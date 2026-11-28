@@ -28,6 +28,20 @@ Leave these keys unset to upgrade with no functional change. Behavior that chang
 - **Docker manifest `GET`/`HEAD` honour the client's `Accept` header** and answer `406` when the stored manifest's media type is not acceptable; an absent `Accept` or `*/*` is unaffected. Registry API deletes (shipped in 2.2.10) also maintain the OCI 1.1 referrers index: deleting a referrer manifest by digest removes it from `GET .../referrers/<digest>`.
 - **`go-proxy` proxies the Go checksum database** (`/sumdb/...`) to its upstream, so clients can keep `GOSUMDB` at its default; `go` and `go-group` repositories answer `404` for `/sumdb/`.
 - **Per-node event draining.** Each node drains its own artifact-events queue and proxy package processors on a local scheduler instead of the cluster-shared Quartz job store; a Quartz firing that lands on a node without the job's dependencies is skipped and logged (`event.action=job_skip_unresolved`) rather than deleting the job. No operator action is required.
+### Upgrading to 2.2.16
+
+- **Role grants left by earlier renames and deletes stay as they are.** On 2.2.14 and 2.2.15 a rename, delete or restore of a repository did not change role grants. The upgrade does not rewrite them: a role can still grant on the old name of a renamed repository, which a repository created later under that name inherits, and on a deleted repository. This query lists the grants to check; move or remove them in the role editor:
+
+  ```sql
+  SELECT r.name AS role, t.key AS permission_type, g.key AS granted_on
+  FROM roles r
+  CROSS JOIN LATERAL jsonb_each(COALESCE(r.permissions -> 'permissions', r.permissions)) AS t(key, value)
+  CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(t.value) = 'object' THEN t.value ELSE '{}'::jsonb END) AS g(key, value)
+  WHERE g.key NOT LIKE '%*%'
+    AND (g.key NOT IN (SELECT name FROM repositories)
+         OR g.key IN (SELECT repo_key FROM repositories WHERE name <> repo_key))
+  ORDER BY 1, 2, 3;
+  ```
 
 ### Upgrading to 2.2.14
 

@@ -11,8 +11,11 @@
 package com.auto1.pantera.repojob;
 
 import com.auto1.pantera.db.PostgreSQLTestConfig;
+import com.auto1.pantera.db.dao.RoleDao;
+import java.io.StringReader;
 import java.time.Duration;
 import java.util.List;
+import javax.json.Json;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.collection.IsEmptyCollection;
 import org.hamcrest.core.IsEqual;
@@ -252,6 +255,21 @@ final class RepoLifecycleDaoTest {
         );
     }
 
+    /**
+     * Save a role the way the REST API does ({@code PUT /api/v1/roles/:name}
+     * hands its body to {@link RoleDao#addOrUpdate}).
+     * @param name Role name
+     * @param permissions Permission document
+     */
+    private static void apiRole(final String name, final String permissions) {
+        new RoleDao(RepoLifecycleDaoTest.db.source()).addOrUpdate(
+            Json.createReader(
+                new StringReader("{\"permissions\":" + permissions + "}")
+            ).readObject(),
+            name
+        );
+    }
+
     private static void routing(final String group, final String rules) {
         RepoLifecycleDaoTest.db.exec(
             "UPDATE repositories SET config = jsonb_set(config, '{repo,routing}', ?::jsonb)"
@@ -429,6 +447,76 @@ final class RepoLifecycleDaoTest {
         );
         MatcherAssert.assertThat(
             "the changed role is reported", deleted.roles(), new IsEqual<>(List.of("test-dev"))
+        );
+    }
+
+    @Test
+    void renameMovesTheGrantsOfARoleSavedThroughTheApi() {
+        RepoLifecycleDaoTest.db.repo("libs", "maven");
+        RepoLifecycleDaoTest.apiRole(
+            "test-dev",
+            "{\"adapter_basic_permissions\":{\"libs\":[\"read\"],\"maven-*\":[\"read\"]},"
+                + "\"docker_repository_permissions\":{\"libs\":{\"*\":[\"pull\"]}},"
+                + "\"api_search_permissions\":[\"read\"]}"
+        );
+        final RepoLifecycleDao.Renamed renamed = this.dao.rename("libs", "releases", 0, "admin");
+        MatcherAssert.assertThat(
+            "the exact grants moved to the new name, the pattern grant is untouched",
+            RepoLifecycleDaoTest.db.value(
+                "SELECT (jsonb_exists(permissions -> 'permissions' -> 'adapter_basic_permissions', 'releases')"
+                    + " AND NOT jsonb_exists(permissions -> 'permissions' -> 'adapter_basic_permissions', 'libs')"
+                    + " AND jsonb_exists(permissions -> 'permissions' -> 'adapter_basic_permissions', 'maven-*')"
+                    + " AND jsonb_exists(permissions -> 'permissions' -> 'docker_repository_permissions', 'releases')"
+                    + " AND NOT jsonb_exists(permissions -> 'permissions' -> 'docker_repository_permissions', 'libs'))::text"
+                    + " FROM roles WHERE name = 'test-dev'"
+            ),
+            new IsEqual<>("true")
+        );
+        MatcherAssert.assertThat(
+            "the document keeps the form the API stores, other permissions included",
+            RepoLifecycleDaoTest.db.value(
+                "SELECT (NOT jsonb_exists(permissions, 'adapter_basic_permissions')"
+                    + " AND permissions -> 'permissions' -> 'api_search_permissions' = '[\"read\"]'::jsonb)::text"
+                    + " FROM roles WHERE name = 'test-dev'"
+            ),
+            new IsEqual<>("true")
+        );
+        MatcherAssert.assertThat(
+            "the changed role is reported", renamed.roles(), new IsEqual<>(List.of("test-dev"))
+        );
+    }
+
+    @Test
+    void deleteAndRestoreTakeAndGiveBackTheGrantsOfARoleSavedThroughTheApi() {
+        RepoLifecycleDaoTest.db.repo("libs", "maven");
+        RepoLifecycleDaoTest.apiRole(
+            "test-dev",
+            "{\"adapter_basic_permissions\":{\"libs\":[\"read\",\"write\"],\"*\":[\"read\"]}}"
+        );
+        final RepoLifecycleDao.Deleted deleted =
+            this.dao.delete("libs", true, Duration.ofHours(1), "admin", null);
+        MatcherAssert.assertThat(
+            "the exact grant is taken out, the wildcard stays",
+            RepoLifecycleDaoTest.db.value(
+                "SELECT permissions -> 'permissions' ->> 'adapter_basic_permissions'"
+                    + " FROM roles WHERE name = 'test-dev'"
+            ),
+            new IsEqual<>("{\"*\": [\"read\"]}")
+        );
+        MatcherAssert.assertThat(
+            "the changed role is reported on delete", deleted.roles(), new IsEqual<>(List.of("test-dev"))
+        );
+        final RepoLifecycleDao.Restored restored = this.dao.restore("libs", null, "admin");
+        MatcherAssert.assertThat(
+            "the grant is back inside the stored document",
+            RepoLifecycleDaoTest.db.value(
+                "SELECT permissions -> 'permissions' -> 'adapter_basic_permissions' ->> 'libs'"
+                    + " FROM roles WHERE name = 'test-dev'"
+            ),
+            new IsEqual<>("[\"read\", \"write\"]")
+        );
+        MatcherAssert.assertThat(
+            "the changed role is reported on restore", restored.roles(), new IsEqual<>(List.of("test-dev"))
         );
     }
 
