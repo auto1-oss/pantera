@@ -29,15 +29,33 @@ import javax.json.JsonValue;
 /**
  * Role grants that name one repository exactly.
  *
- * <p>{@code roles.permissions} is a document of permission types, each an
+ * <p>{@code roles.permissions} holds a document of permission types, each an
  * object keyed by repository name ({@code {"adapter_basic_permissions":
- * {"maven": ["read"]}}}). A grant keyed by a pattern ({@code *},
+ * {"maven": ["read"]}}}). The REST API stores the body it receives, which
+ * wraps them: {@code {"permissions": {"adapter_basic_permissions": ...}}};
+ * a document without the wrapper holds them at the top. Both are read as
+ * {@code CachedDbPolicy} reads them, and a changed document is written back
+ * in the form it had. A grant keyed by a pattern ({@code *},
  * {@code maven-*}) names no single repository and is never touched: the
  * renamed repository matches it by its new name or not at all.</p>
  *
  * @since 2.2.14
  */
 final class RoleGrants {
+
+    /**
+     * Key under which the REST API stores the permission types.
+     */
+    private static final String WRAPPER = "permissions";
+
+    /**
+     * SQL of the permission types of a stored document.
+     */
+    private static final String TYPES = String.join(
+        " ",
+        "CASE WHEN jsonb_typeof(permissions -> 'permissions') = 'object'",
+        "THEN permissions -> 'permissions' ELSE permissions END"
+    );
 
     /**
      * Move every grant keyed by the old name to the new name. A role that
@@ -54,7 +72,7 @@ final class RoleGrants {
         for (final Map.Entry<String, JsonObject> role : RoleGrants.rolesNaming(conn, name).entrySet()) {
             final JsonObjectBuilder doc = Json.createObjectBuilder();
             boolean touched = false;
-            for (final Map.Entry<String, JsonValue> type : role.getValue().entrySet()) {
+            for (final Map.Entry<String, JsonValue> type : RoleGrants.types(role.getValue()).entrySet()) {
                 if (RoleGrants.keyed(type.getValue(), name)) {
                     final JsonObject grants = type.getValue().asJsonObject();
                     final JsonObjectBuilder moved = Json.createObjectBuilder();
@@ -72,7 +90,7 @@ final class RoleGrants {
                 }
             }
             if (touched) {
-                RoleGrants.save(conn, role.getKey(), doc.build());
+                RoleGrants.save(conn, role.getKey(), RoleGrants.stored(role.getValue(), doc.build()));
                 changed.add(role.getKey());
             }
         }
@@ -91,7 +109,7 @@ final class RoleGrants {
         for (final Map.Entry<String, JsonObject> role : RoleGrants.rolesNaming(conn, name).entrySet()) {
             final JsonObjectBuilder doc = Json.createObjectBuilder();
             boolean touched = false;
-            for (final Map.Entry<String, JsonValue> type : role.getValue().entrySet()) {
+            for (final Map.Entry<String, JsonValue> type : RoleGrants.types(role.getValue()).entrySet()) {
                 if (RoleGrants.keyed(type.getValue(), name)) {
                     final JsonObject grants = type.getValue().asJsonObject();
                     taken.add(
@@ -113,7 +131,7 @@ final class RoleGrants {
                 }
             }
             if (touched) {
-                RoleGrants.save(conn, role.getKey(), doc.build());
+                RoleGrants.save(conn, role.getKey(), RoleGrants.stored(role.getValue(), doc.build()));
             }
         }
         return taken.build();
@@ -145,16 +163,20 @@ final class RoleGrants {
                         continue;
                     }
                     final JsonObject doc = RoleGrants.json(rows.getString(1));
-                    final JsonObject grants = doc.containsKey(type)
-                        && doc.get(type).getValueType() == JsonValue.ValueType.OBJECT
-                        ? doc.getJsonObject(type) : JsonValue.EMPTY_JSON_OBJECT;
+                    final JsonObject types = RoleGrants.types(doc);
+                    final JsonObject grants = types.containsKey(type)
+                        && types.get(type).getValueType() == JsonValue.ValueType.OBJECT
+                        ? types.getJsonObject(type) : JsonValue.EMPTY_JSON_OBJECT;
                     if (!grants.containsKey(name)) {
                         RoleGrants.save(
                             conn, role,
-                            Json.createObjectBuilder(doc).add(
-                                type,
-                                Json.createObjectBuilder(grants).add(name, record.get("grant"))
-                            ).build()
+                            RoleGrants.stored(
+                                doc,
+                                Json.createObjectBuilder(types).add(
+                                    type,
+                                    Json.createObjectBuilder(grants).add(name, record.get("grant"))
+                                ).build()
+                            )
                         );
                         if (!changed.contains(role)) {
                             changed.add(role);
@@ -194,7 +216,7 @@ final class RoleGrants {
         final Map<String, JsonObject> res = new LinkedHashMap<>();
         try (PreparedStatement stmt = conn.prepareStatement(
             "SELECT name, permissions FROM roles WHERE EXISTS ("
-                + "SELECT 1 FROM jsonb_each(permissions) AS perm(ptype, grants)"
+                + "SELECT 1 FROM jsonb_each(" + RoleGrants.TYPES + ") AS perm(ptype, grants)"
                 + " WHERE jsonb_typeof(perm.grants) = 'object' AND jsonb_exists(perm.grants, ?)"
                 + ") ORDER BY name FOR UPDATE"
         )) {
@@ -206,6 +228,48 @@ final class RoleGrants {
             }
         }
         return res;
+    }
+
+    /**
+     * The permission types of a stored role document.
+     * @param doc Stored document
+     * @return Permission types
+     */
+    private static JsonObject types(final JsonObject doc) {
+        final JsonObject res;
+        if (RoleGrants.wrapped(doc)) {
+            res = doc.getJsonObject(RoleGrants.WRAPPER);
+        } else {
+            res = doc;
+        }
+        return res;
+    }
+
+    /**
+     * The document to store for changed permission types, in the form the
+     * stored one had.
+     * @param doc Stored document
+     * @param types Changed permission types
+     * @return Document to store
+     */
+    private static JsonObject stored(final JsonObject doc, final JsonObject types) {
+        final JsonObject res;
+        if (RoleGrants.wrapped(doc)) {
+            res = Json.createObjectBuilder(doc).add(RoleGrants.WRAPPER, types).build();
+        } else {
+            res = types;
+        }
+        return res;
+    }
+
+    /**
+     * Whether a stored document wraps its permission types.
+     * @param doc Stored document
+     * @return True if so
+     */
+    private static boolean wrapped(final JsonObject doc) {
+        return doc.containsKey(RoleGrants.WRAPPER)
+            && doc.get(RoleGrants.WRAPPER).getValueType() == JsonValue.ValueType.OBJECT;
     }
 
     /**
