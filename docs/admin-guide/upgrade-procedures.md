@@ -8,6 +8,21 @@ This page covers the process for upgrading Pantera to a new version, including p
 
 ## Version-Specific Notes
 
+### Upgrading to 2.2.16
+
+- **Role grants left by earlier renames and deletes stay as they are.** On 2.2.14 and 2.2.15 a rename, delete or restore of a repository did not change role grants. The upgrade does not rewrite them: a role can still grant on the old name of a renamed repository, which a repository created later under that name inherits, and on a deleted repository. This query lists the grants to check; move or remove them in the role editor:
+
+  ```sql
+  SELECT r.name AS role, t.key AS permission_type, g.key AS granted_on
+  FROM roles r
+  CROSS JOIN LATERAL jsonb_each(COALESCE(r.permissions -> 'permissions', r.permissions)) AS t(key, value)
+  CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(t.value) = 'object' THEN t.value ELSE '{}'::jsonb END) AS g(key, value)
+  WHERE g.key NOT LIKE '%*%'
+    AND (g.key NOT IN (SELECT name FROM repositories)
+         OR g.key IN (SELECT repo_key FROM repositories WHERE name <> repo_key))
+  ORDER BY 1, 2, 3;
+  ```
+
 ### Upgrading to 2.2.14
 
 - **Migration `V148`** adds `repositories.repo_key`, `repository_tombstones`, `repository_aliases` and `repo_jobs`. Every existing repository gets `repo_key = name`; no data moves and no index row changes. The migration touches only the `repositories` table (one row per repository) and is quick whatever the size of the artifact index.

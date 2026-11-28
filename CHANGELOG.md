@@ -1,5 +1,11 @@
 # Changelog
 
+## Version 2.2.16
+
+### 🔧 Bug fixes
+
+- **Renaming, deleting and restoring a repository changes the role grants that name it.** Since 2.2.14 a rename was to move a role's grant on the repository to the new name, a delete to take it out and a restore to give it back, but they looked for grants at the wrong level of the role as Pantera stores it and never found one (the response's `roles_updated` was always empty). After a rename, roles kept granting on the old name: their users lost access to the renamed repository, and a repository created later under the old name inherited the grant. A delete left the grant in place. Grants left by renames and deletes made before the upgrade are not rewritten: see [Upgrading to 2.2.16](docs/admin-guide/upgrade-procedures.md#upgrading-to-2216) for how to find them. ([@aydasraf](https://github.com/aydasraf))
+
 ## Version 2.2.15
 
 ### ⚠️ Breaking changes
