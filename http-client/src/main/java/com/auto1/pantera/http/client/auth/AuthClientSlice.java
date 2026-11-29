@@ -76,8 +76,18 @@ public final class AuthClientSlice implements Slice {
                                 response -> {
                                     if (response.status() == RsStatus.UNAUTHORIZED) {
                                         return this.auth.authenticate(response.headers())
-                                            .thenCompose(
-                                                authSecond -> {
+                                            .handle(
+                                                (authSecond, error) -> {
+                                                    if (error != null) {
+                                                        // A token service that refuses the
+                                                        // request (GCR, ghcr.io and DHI do for an
+                                                        // image they do not have) leaves the
+                                                        // upstream's own 401 as the answer, as an
+                                                        // authenticator without credentials does.
+                                                        return AuthClientSlice.denied(error)
+                                                            ? CompletableFuture.completedFuture(response)
+                                                            : CompletableFuture.<Response>failedFuture(error);
+                                                    }
                                                     if (authSecond.isEmpty()) {
                                                         return CompletableFuture.completedFuture(response);
                                                     }
@@ -85,12 +95,28 @@ public final class AuthClientSlice implements Slice {
                                                         line, headers.copy().addAll(authSecond), copyContent
                                                     );
                                                 }
-                                            );
+                                            )
+                                            .thenCompose(Function.identity());
                                     }
                                     return CompletableFuture.completedFuture(response);
                                 })
                             .thenCompose(Function.identity())
                     );
             }).thenCompose(Function.identity());
+    }
+
+    /**
+     * Whether a failed authentication is the upstream's refusal to issue a
+     * token ({@link UpstreamAuthDeniedException}, possibly wrapped by the
+     * future that carried it).
+     * @param error Failure
+     * @return True if so
+     */
+    private static boolean denied(final Throwable error) {
+        boolean res = false;
+        for (Throwable cause = error; cause != null && !res; cause = cause.getCause()) {
+            res = cause instanceof UpstreamAuthDeniedException;
+        }
+        return res;
     }
 }

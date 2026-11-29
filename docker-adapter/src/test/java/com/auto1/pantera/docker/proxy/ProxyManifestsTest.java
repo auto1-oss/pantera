@@ -18,6 +18,12 @@ import com.auto1.pantera.docker.http.DigestHeader;
 import com.auto1.pantera.docker.manifest.Manifest;
 import com.auto1.pantera.docker.misc.Pagination;
 import com.auto1.pantera.http.ResponseBuilder;
+import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.client.auth.AuthClientSlice;
+import com.auto1.pantera.http.client.auth.Authenticator;
+import com.auto1.pantera.http.client.auth.GenericAuthenticator;
+import com.auto1.pantera.http.client.auth.UpstreamAuthDeniedException;
+import com.auto1.pantera.http.headers.WwwAuthenticate;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
@@ -29,6 +35,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -59,6 +66,40 @@ class ProxyManifestsTest {
         Assertions.assertArrayEquals(data, content.asBytes());
         Assertions.assertEquals(Optional.of((long) data.length), content.size());
 
+    }
+
+    @Test
+    void findsNothingWhereTheTokenServiceRefuses() {
+        final Slice remote = new AuthClientSlice(
+            (line, headers, body) -> ResponseBuilder.unauthorized()
+                .header(
+                    new WwwAuthenticate(
+                        "Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\","
+                            + "scope=\"repository:acme/missing:pull\""
+                    )
+                )
+                .completedFuture(),
+            new GenericAuthenticator(
+                Authenticator.ANONYMOUS,
+                headers -> CompletableFuture.failedFuture(
+                    new UpstreamAuthDeniedException(
+                        "[{\"code\":\"DENIED\",\"message\":\"requested access to the resource is denied\"}]"
+                    )
+                )
+            )
+        );
+        MatcherAssert.assertThat(
+            "a manifest read finds nothing",
+            new ProxyManifests(remote, "acme/missing").get(ManifestReference.from("latest"))
+                .toCompletableFuture().join().isPresent(),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "a tag check finds no digest",
+            new ProxyManifests(remote, "acme/missing").digest(ManifestReference.from("latest"))
+                .toCompletableFuture().join().isPresent(),
+            new IsEqual<>(false)
+        );
     }
 
     @Test
