@@ -12,14 +12,20 @@ package com.auto1.pantera.http.client.auth;
 
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.http.Headers;
+import com.auto1.pantera.http.Response;
+import com.auto1.pantera.http.RsStatus;
+import com.auto1.pantera.http.client.FakeClientSlices;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.headers.Authorization;
 import com.auto1.pantera.http.headers.Header;
+import com.auto1.pantera.http.headers.WwwAuthenticate;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
 import org.hamcrest.core.IsEqual;
+import org.hamcrest.core.IsInstanceOf;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -27,6 +33,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -37,6 +44,78 @@ import java.util.concurrent.atomic.AtomicReference;
  * @since 0.3
  */
 final class AuthClientSliceTest {
+
+    @Test
+    void answersTheUpstreamRefusalWhenTheTokenServiceDenies() {
+        final AtomicInteger asked = new AtomicInteger();
+        final Response response = new AuthClientSlice(
+            (line, headers, body) -> {
+                asked.incrementAndGet();
+                return ResponseBuilder.unauthorized()
+                    .header(
+                        new WwwAuthenticate(
+                            "Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\","
+                                + "scope=\"repository:acme/missing:pull\""
+                        )
+                    )
+                    .completedFuture();
+            },
+            new GenericAuthenticator(
+                new FakeClientSlices(
+                    (line, headers, body) -> CompletableFuture.completedFuture(
+                        ResponseBuilder.forbidden().jsonBody(
+                            "{\"errors\":[{\"code\":\"DENIED\","
+                                + "\"message\":\"requested access to the resource is denied\"}]}"
+                        ).build()
+                    )
+                )
+            )
+        ).response(
+            new RequestLine(RqMethod.GET, "/v2/acme/missing/manifests/latest"),
+            Headers.EMPTY,
+            Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(
+            "the upstream's own 401 is the answer",
+            response.status(),
+            new IsEqual<>(RsStatus.UNAUTHORIZED)
+        );
+        MatcherAssert.assertThat(
+            "the request is not sent again without a token",
+            asked.get(),
+            new IsEqual<>(1)
+        );
+    }
+
+    @Test
+    void keepsAFailureOfTheTokenRequestThatIsNoRefusal() {
+        final AtomicInteger calls = new AtomicInteger();
+        final CompletableFuture<Response> answer = new AuthClientSlice(
+            (line, headers, body) -> ResponseBuilder.unauthorized().completedFuture(),
+            headers -> {
+                final CompletableFuture<Headers> res;
+                if (calls.getAndIncrement() == 0) {
+                    res = CompletableFuture.completedFuture(Headers.EMPTY);
+                } else {
+                    res = CompletableFuture.failedFuture(
+                        new IllegalStateException("token endpoint unreachable")
+                    );
+                }
+                return res;
+            }
+        ).response(
+            new RequestLine(RqMethod.GET, "/v2/acme/app/manifests/latest"),
+            Headers.EMPTY,
+            Content.EMPTY
+        );
+        final CompletionException failure = Assertions.assertThrows(
+            CompletionException.class, answer::join
+        );
+        MatcherAssert.assertThat(
+            failure.getCause(),
+            new IsInstanceOf(IllegalStateException.class)
+        );
+    }
 
     @Test
     void shouldAuthenticateFirstRequestWithEmptyHeadersFirst() {

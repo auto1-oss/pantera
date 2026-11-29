@@ -1,5 +1,11 @@
 # Changelog
 
+## Version 2.2.17
+
+### 🔧 Bug fixes
+
+- **A registry that refuses a token is answered as "not found", not as a server error.** When a registry asks for a token, the proxy requests one from the registry's token service. gcr.io, ghcr.io and dhi.io refuse it for an image they do not have (`DENIED`, `NAME_INVALID`), and Pantera answered such a request with `502` (`internal_error`). In a group of proxies, every request for an image another member serves, or that exists nowhere, then produced server errors and counted as a failure of each such member, which could open the group's circuit breaker for it. The refusal is now handled like the registry's own `401`: a Docker proxy answers that it does not have the image, the proxies of the other formats answer `404` without remembering it, and the group asks its next member. ([@aydasraf](https://github.com/aydasraf))
+
 ## Version 2.2.16
 
 ### 🔧 Bug fixes
