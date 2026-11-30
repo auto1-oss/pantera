@@ -121,7 +121,8 @@ repository's override in the global cooldown settings, which also carries a
 SNAPSHOT policy. Removing it (or deleting
 the repository) falls back to the type and global windows. Cached cooldown
 decisions and the repository's filtered metadata are dropped when the
-window changes.
+window changes, and the stored blocks are brought in line with it (see
+[Blocks Follow a Settings Change](#blocks-follow-a-settings-change)).
 
 ---
 
@@ -164,7 +165,31 @@ curl -X PUT http://pantera-host:8086/api/v1/cooldown/config \
   }'
 ```
 
-When cooldown is disabled for a repo type via the API, all active blocks for that type are automatically released.
+### Blocks Follow a Settings Change
+
+A block is stored with the end the settings gave it when it was made. When
+the settings are saved, the stored blocks are brought in line with the new
+ones before the save is answered, so the Blocked list shows the policy in
+force:
+
+- **Cooldown switched off** (globally, for a repository type or for one
+  repository): the active blocks cooldown no longer applies to are released
+  and recorded in the history as `MANUAL_UNBLOCK` by the administrator who
+  saved. A type or repository whose own override keeps cooldown on keeps its
+  blocks.
+- **Window changed**: every block whose release date is known ends that date
+  plus the window now in force. A block whose new end has passed is closed
+  and recorded as `EXPIRED`.
+- **A manual unblock stays an unblock**: it is kept for the whole of a longer
+  window, so the version is not blocked a second time.
+- **A block stored without a release date** keeps the end it was stored with.
+
+This holds for the global settings, the repository-type and repository
+overrides, the SNAPSHOT policy and a repository's own `cooldown.duration`.
+Exemptions release their blocks when they are saved (see
+[Exempt Packages from Cooldown](#exempt-packages-from-cooldown)). A block
+exists only for a version a client asked for: a version that a stricter
+setting now blocks gets its block on the next request for it.
 
 ### View Blocked Artifacts
 

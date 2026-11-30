@@ -723,6 +723,15 @@ public final class VertxMain {
                     com.auto1.pantera.cooldown.CooldownSupport
                         .loadDbCooldownSettings(settings.cooldown(), ds)
                 );
+                // The stored blocks were made under the earlier settings:
+                // bring them in line with the ones just loaded. The cooldown
+                // settings API does so itself before it answers; this covers
+                // a save through the generic settings API and is a no-op
+                // after either on every other node.
+                sharedDs.ifPresent(ds ->
+                    com.auto1.pantera.cooldown.CooldownSupport
+                        .alignAfterSettingsChange(slices.cooldownService(), ds)
+                );
                 slices.cooldownMetadataService().clearAll();
                 settings.cacheInvalidationPubSub().ifPresent(bus ->
                     bus.publishAll("cooldown-envelope")
