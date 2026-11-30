@@ -336,8 +336,8 @@ public final class CooldownHandler {
             return;
         }
         // Capture the pre-mutation state for the audit_log.old_value column.
-        // Must happen before any csettings.update() / repository.archive*()
-        // call so the snapshot reflects what the operator is replacing.
+        // Must happen before any csettings.update() call so the snapshot
+        // reflects what the operator is replacing.
         final String oldValueJson = this.snapshotConfig().encode();
         final boolean newEnabled = body.getBoolean("enabled", this.csettings.enabled());
         final Duration newAge = body.containsKey("minimum_allowed_age")
