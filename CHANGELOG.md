@@ -1,5 +1,13 @@
 # Changelog
 
+## Version 2.2.18
+
+### 🔧 Bug fixes
+
+- **Cooldown blocks follow a change of the cooldown settings.** A block kept the end it was given when it was made. After the window was changed, or cooldown was switched off for one repository, the Blocked list went on showing the old blocks with the old dates; only switching cooldown off globally or for a repository type released blocks, and that also released the blocks of a type or repository whose own override kept cooldown on. Saving the settings now brings the stored blocks in line before it answers, at every level (global, repository type, repository, SNAPSHOT policy, a repository's own `cooldown.duration`): the blocks cooldown no longer applies to are released and recorded as an unblock by the administrator who saved, and every block whose release date is known ends that date plus the window in force, closed as expired when that has passed. A manual unblock is kept for the whole of a longer window. A block stored without a release date keeps its end. ([@aydasraf](https://github.com/aydasraf))
+- **The records of a cooldown settings change and of an unblock name the administrator who did it.** They took `user.name` from the thread they were written on, which could still hold the user of an earlier request, so a record could name another user than the one in its text. ([@aydasraf](https://github.com/aydasraf))
+- **The record of a cooldown settings change says what changed.** It listed the global values only, and the record of a reload counted repository-type overrides only, so a change for one repository could not be read from the logs. The record of a save (`cooldown_policy_update`) now names every setting that changed with its value before and after and says how many blocks were released, expired and recalculated; the record of a reload counts the overrides of both levels. ([@aydasraf](https://github.com/aydasraf))
+
 ## Version 2.2.17
 
 ### 🔧 Bug fixes
