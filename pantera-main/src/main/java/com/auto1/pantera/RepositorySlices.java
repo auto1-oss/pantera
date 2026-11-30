@@ -330,6 +330,27 @@ public class RepositorySlices {
             com.auto1.pantera.http.timeout.AutoBlockSettings
         > circuitBreakerSettings
     ) {
+        this(settings, repos, tokens, circuitBreakerSettings, CooldownSupport.create(settings));
+    }
+
+    /**
+     * @param settings Pantera settings
+     * @param repos Repositories
+     * @param tokens Tokens: authentication and generation
+     * @param circuitBreakerSettings Supplier returning the current circuit-
+     *                               breaker settings
+     * @param cooldown Cooldown service of the repositories
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    RepositorySlices(
+        final Settings settings,
+        final Repositories repos,
+        final Tokens tokens,
+        final java.util.function.Supplier<
+            com.auto1.pantera.http.timeout.AutoBlockSettings
+        > circuitBreakerSettings,
+        final CooldownService cooldown
+    ) {
         this.circuitBreakerSettings = circuitBreakerSettings;
         this.settings = settings;
         this.metaCache = new StorageMetaCache();
@@ -338,7 +359,7 @@ public class RepositorySlices {
         );
         this.repos = repos;
         this.tokens = tokens;
-        this.cooldown = CooldownSupport.create(settings);
+        this.cooldown = cooldown;
         this.cooldownMetadata = CooldownSupport.createMetadataService(this.cooldown, settings);
         // Register per-repo cooldown durations from repo configurations;
         // kept in sync on every repository change by invalidateRepo().
@@ -650,7 +671,43 @@ public class RepositorySlices {
                 .field("repository.name", name)
                 .field("log.source", "application")
                 .log();
+            this.alignCooldownBlocks(name);
         }
+    }
+
+    /**
+     * Bring the stored cooldown blocks in line with the window a
+     * repository's config now gives it. The blocks were made under the
+     * earlier window; a block that cannot be changed here follows on the
+     * next request for its version.
+     * @param name Repository whose window changed
+     */
+    private void alignCooldownBlocks(final String name) {
+        java.util.concurrent.CompletableFuture<
+            com.auto1.pantera.cooldown.api.BlockAlignment
+        > aligned;
+        try {
+            aligned = this.cooldown.alignBlocks("system");
+        } catch (final RuntimeException ex) {
+            aligned = java.util.concurrent.CompletableFuture.failedFuture(ex);
+        }
+        aligned.exceptionally(
+            err -> {
+                EcsLogger.warn("com.auto1.pantera")
+                    .message(
+                        "Cooldown blocks were not brought in line with the repository's"
+                            + " new window; each follows on the next request for its version"
+                    )
+                    .eventCategory("configuration")
+                    .eventAction("cooldown_blocks_align")
+                    .eventOutcome("failure")
+                    .field("repository.name", name)
+                    .error(err)
+                    .field("log.source", "application")
+                    .log();
+                return com.auto1.pantera.cooldown.api.BlockAlignment.NONE;
+            }
+        );
     }
 
     /**

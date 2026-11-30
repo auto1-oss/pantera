@@ -93,6 +93,31 @@ public final class SettingsDao {
         }
     }
 
+    /**
+     * Who last saved a setting.
+     * @param key Setting key
+     * @return The {@code updated_by} of the row; empty when the row does
+     *  not exist or names nobody
+     */
+    public Optional<String> updatedBy(final String key) {
+        try (Connection conn = this.source.getConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                 "SELECT updated_by FROM settings WHERE key = ?"
+             )) {
+            ps.setString(1, key);
+            try (ResultSet rs = ps.executeQuery()) {
+                Optional<String> actor = Optional.empty();
+                if (rs.next()) {
+                    actor = Optional.ofNullable(rs.getString("updated_by"))
+                        .filter(name -> !name.isBlank());
+                }
+                return actor;
+            }
+        } catch (final Exception ex) {
+            throw new IllegalStateException("Failed to read who saved setting: " + key, ex);
+        }
+    }
+
     public Map<String, JsonObject> listAll() {
         final Map<String, JsonObject> result = new LinkedHashMap<>();
         try (Connection conn = this.source.getConnection();

@@ -97,6 +97,21 @@ public interface CooldownService {
     CompletableFuture<List<CooldownBlock>> activeBlocks(String repoType, String repoName);
 
     /**
+     * Bring the stored blocks in line with the settings in force, after the
+     * settings changed: a block of a repository or version cooldown no
+     * longer applies to is released, a block whose release date is known
+     * ends that date plus the window in force (and is closed when that has
+     * passed), and decisions remembered under the earlier settings are
+     * forgotten. Calling it when nothing changed changes nothing.
+     *
+     * @param actor Who changed the settings: recorded on the blocks released
+     * @return What changed
+     */
+    default CompletableFuture<BlockAlignment> alignBlocks(final String actor) {
+        return CompletableFuture.completedFuture(BlockAlignment.NONE);
+    }
+
+    /**
      * Mark a package as "all versions blocked".
      * Called when all versions of a package are blocked during metadata filtering.
      * Persists to database and updates metrics.

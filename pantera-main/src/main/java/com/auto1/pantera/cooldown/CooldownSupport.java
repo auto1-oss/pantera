@@ -265,6 +265,56 @@ public final class CooldownSupport {
     }
 
     /**
+     * Bring the stored blocks in line after this node learned that the
+     * stored cooldown settings changed, whichever way they were saved (the
+     * cooldown settings API, the generic settings API, another node). The
+     * blocks released are recorded for whoever saved the settings. Never
+     * fails: a block that could not be changed follows on the next request
+     * for its version.
+     *
+     * <p>Call it once the in-memory settings are reloaded
+     * ({@link #loadDbCooldownSettings}): the blocks are compared with the
+     * settings in force.</p>
+     *
+     * @param cooldown Cooldown service
+     * @param ds Database data source
+     */
+    public static void alignAfterSettingsChange(
+        final CooldownService cooldown, final javax.sql.DataSource ds
+    ) {
+        try {
+            final String actor = new SettingsDao(ds).updatedBy("cooldown").orElse("system");
+            cooldown.alignBlocks(actor).exceptionally(
+                err -> {
+                    CooldownSupport.notAligned(err);
+                    return com.auto1.pantera.cooldown.api.BlockAlignment.NONE;
+                }
+            );
+        } catch (final RuntimeException ex) {
+            CooldownSupport.notAligned(ex);
+        }
+    }
+
+    /**
+     * Record that the blocks could not be brought in line.
+     *
+     * @param err Failure
+     */
+    private static void notAligned(final Throwable err) {
+        EcsLogger.warn("com.auto1.pantera.cooldown")
+            .message(
+                "Cooldown blocks were not brought in line with the changed settings;"
+                    + " each follows on the next request for its version"
+            )
+            .eventCategory("configuration")
+            .eventAction("cooldown_blocks_align")
+            .eventOutcome("failure")
+            .error(err)
+            .field("log.source", "application")
+            .log();
+    }
+
+    /**
      * Load cooldown settings from DB and apply to in-memory CooldownSettings.
      * DB settings (saved via the UI) take precedence over YAML defaults.
      *
@@ -328,7 +378,9 @@ public final class CooldownSupport {
             applyDbLegacyRepoNameSnapshots(csettings, cfg);
             EcsLogger.info("com.auto1.pantera.cooldown")
                 .message("Loaded cooldown settings from database (enabled: "
-                    + enabled + ", overrides: " + overrides.size()
+                    + enabled + ", minimum_allowed_age: " + minAge
+                    + ", repo-type overrides: " + overrides.size()
+                    + ", repository overrides: " + csettings.repoNameOverrides().size()
                     + ", history_retention_days: " + historyRetentionDays
                     + ", cleanup_batch_limit: " + cleanupBatchLimit + ")")
                 .eventCategory("configuration")
