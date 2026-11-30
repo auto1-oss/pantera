@@ -11,6 +11,7 @@
 package com.auto1.pantera.cooldown;
 
 import com.auto1.pantera.cache.CacheInvalidationPubSub;
+import com.auto1.pantera.cooldown.api.BlockAlignment;
 import com.auto1.pantera.cooldown.api.CooldownBlock;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownReason;
@@ -29,11 +30,14 @@ import com.auto1.pantera.publishdate.PublishDateRegistry;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
@@ -47,6 +51,11 @@ final class JdbcCooldownService implements CooldownService {
     private final Executor executor;
     private final CooldownCache cache;
     private final CooldownCircuitBreaker circuitBreaker;
+
+    /**
+     * Held while the stored blocks are brought in line with the settings.
+     */
+    private final Object aligning = new Object();
 
     /**
      * Per-repository resolvers of versions released together with a
@@ -140,6 +149,11 @@ final class JdbcCooldownService implements CooldownService {
     private static final String CHANNEL_ENVELOPE = "cooldown-envelope";
 
     private static final String SYSTEM_ACTOR = "system";
+
+    /**
+     * Blocks read and changed per round of {@link #alignBlocks(String)}.
+     */
+    private static final int ALIGN_PAGE = 500;
 
     /**
      * Limits the record of a failed release-date lookup to one per
@@ -804,6 +818,7 @@ final class JdbcCooldownService implements CooldownService {
             .eventCategory("database")
             .eventAction("block_released")
             .eventOutcome("success")
+            .userContext(actor)
             .field("package.name", source.artifact())
             .field("package.version", version)
             .field("repository.type", source.repoType())
@@ -870,6 +885,116 @@ final class JdbcCooldownService implements CooldownService {
                     .toArray(CompletableFuture[]::new)
             )
         );
+    }
+
+    @Override
+    public CompletableFuture<BlockAlignment> alignBlocks(final String actor) {
+        return CompletableFuture.supplyAsync(
+            () -> this.align(actor, JdbcCooldownService.ALIGN_PAGE), this.executor
+        );
+    }
+
+    /**
+     * Bring the stored blocks in line with the settings in force, one page
+     * of blocks at a time, and forget the decisions remembered under the
+     * earlier settings. One run at a time per node: a second caller waits
+     * and then finds the blocks already in line.
+     *
+     * @param actor Who changed the settings
+     * @param page Blocks read and changed per round
+     * @return What changed
+     */
+    BlockAlignment align(final String actor, final int page) {
+        final BlockAlignment done;
+        final Set<RepoRef> touched = new HashSet<>();
+        synchronized (this.aligning) {
+            final Instant now = Instant.now();
+            int released = 0;
+            int expired = 0;
+            int moved = 0;
+            long after = 0L;
+            List<DbBlockRecord> rows;
+            do {
+                rows = this.repository.storedAfter(after, page);
+                final List<Long> release = new ArrayList<>(rows.size());
+                final List<Long> expire = new ArrayList<>(rows.size());
+                final Map<Long, Instant> moves = new HashMap<>();
+                final Map<Long, Instant> ended = new HashMap<>();
+                for (final DbBlockRecord row : rows) {
+                    after = row.id();
+                    final CooldownRequest request = new CooldownRequest(
+                        row.repoType(), row.repoName(), row.artifact(), row.version(),
+                        actor, now
+                    );
+                    final BlockUnderPolicy block = new BlockUnderPolicy(
+                        row, this.effectiveEnabled(request), this.effectiveDuration(request)
+                    );
+                    final BlockUnderPolicy.Verdict verdict = block.verdict(now);
+                    if (verdict == BlockUnderPolicy.Verdict.RELEASE) {
+                        release.add(row.id());
+                        touched.add(new RepoRef(row.repoType(), row.repoName()));
+                    } else if (verdict == BlockUnderPolicy.Verdict.EXPIRE) {
+                        // The history row carries the end under the window
+                        // in force, not the one the block was made with.
+                        ended.put(row.id(), block.until());
+                        expire.add(row.id());
+                        touched.add(new RepoRef(row.repoType(), row.repoName()));
+                    } else if (verdict == BlockUnderPolicy.Verdict.MOVE) {
+                        moves.put(row.id(), block.until());
+                    }
+                }
+                moved += this.repository.moveUntil(moves);
+                this.repository.moveUntil(ended);
+                released += this.repository.archiveAndDelete(
+                    release, ArchiveReason.MANUAL_UNBLOCK, actor
+                );
+                expired += this.repository.archiveAndDelete(
+                    expire, ArchiveReason.EXPIRED, SYSTEM_ACTOR
+                );
+            } while (rows.size() == page);
+            done = new BlockAlignment(released, expired, moved);
+        }
+        // Decisions were remembered under the earlier settings, also for
+        // versions that have no block: forget them on this node and on its
+        // peers whether or not a block changed.
+        this.cache.clear();
+        this.publishBulkInvalidation();
+        for (final RepoRef repo : touched) {
+            this.unmarkAllBlockedForRepo(repo.type(), repo.name());
+            this.invalidateAllEnvelopes(repo.type(), repo.name());
+            if (CooldownMetrics.isAvailable()) {
+                CooldownMetrics.getInstance().updateActiveBlocks(
+                    repo.type(), repo.name(),
+                    this.repository.countActiveBlocks(repo.type(), repo.name())
+                );
+            }
+        }
+        final EcsLogger log = done.changed()
+            ? EcsLogger.info("com.auto1.pantera.cooldown")
+            : EcsLogger.debug("com.auto1.pantera.cooldown");
+        log.message(
+            String.format(
+                "Cooldown blocks brought in line with the settings: %d released,"
+                    + " %d expired, %d recalculated (changed_by=%s)",
+                done.released(), done.expired(), done.moved(), actor
+            )
+        )
+            .eventCategory("configuration")
+            .eventAction("cooldown_blocks_align")
+            .eventOutcome("success")
+            .userContext(actor)
+            .field("log.source", "application")
+            .log();
+        return done;
+    }
+
+    /**
+     * A repository by type and name.
+     *
+     * @param type Repository type
+     * @param name Repository name
+     */
+    private record RepoRef(String type, String name) {
     }
 
     @Override
@@ -1429,6 +1554,7 @@ final class JdbcCooldownService implements CooldownService {
                     + " unblocked_at=" + now)
                 .eventCategory("database")
                 .eventAction("block_released")
+                .userContext(actor)
                 .field("package.name", record.artifact())
                 .field("package.version", record.version())
                 .field("repository.type", repoType)
@@ -1454,6 +1580,7 @@ final class JdbcCooldownService implements CooldownService {
                 + " unblocked_at=" + when)
             .eventCategory("database")
             .eventAction("block_released")
+            .userContext(actor)
             .field("package.name", record.artifact())
             .field("package.version", record.version())
             .field("repository.type", record.repoType())

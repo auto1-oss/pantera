@@ -19,6 +19,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -410,6 +411,107 @@ public final class CooldownRepository {
         } catch (final SQLException err) {
             throw new IllegalStateException(
                 "Failed to archive+delete all active cooldown blocks", err);
+        }
+    }
+
+    /**
+     * Stored blocks of every repository in id order, whatever their status,
+     * one page at a time.
+     * @param after Id the page starts after; zero for the first page
+     * @param limit Rows per page
+     * @return Blocks with an id greater than {@code after}
+     */
+    List<DbBlockRecord> storedAfter(final long after, final int limit) {
+        final String sql =
+            "SELECT id, repo_type, repo_name, artifact, version, reason, status, blocked_by, "
+                + "blocked_at, blocked_until, unblocked_at, unblocked_by, installed_by, release_date "
+                + "FROM artifact_cooldowns WHERE id > ? ORDER BY id LIMIT ?";
+        try (Connection conn = this.dataSource.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setLong(1, after);
+            stmt.setInt(2, limit);
+            try (ResultSet rs = stmt.executeQuery()) {
+                final List<DbBlockRecord> result = new ArrayList<>(limit);
+                while (rs.next()) {
+                    result.add(readRecord(rs));
+                }
+                return result;
+            }
+        } catch (final SQLException err) {
+            throw new IllegalStateException("Failed to page stored cooldown blocks", err);
+        }
+    }
+
+    /**
+     * Set the end of stored blocks. A block that is gone meanwhile is
+     * skipped.
+     * @param ends New {@code blocked_until} by block id
+     * @return Number of rows changed
+     */
+    int moveUntil(final Map<Long, Instant> ends) {
+        if (ends.isEmpty()) {
+            return 0;
+        }
+        final String sql = "UPDATE artifact_cooldowns SET blocked_until = ? WHERE id = ?";
+        try (Connection conn = this.dataSource.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(sql)) {
+            for (final Map.Entry<Long, Instant> end : ends.entrySet()) {
+                stmt.setLong(1, end.getValue().toEpochMilli());
+                stmt.setLong(2, end.getKey());
+                stmt.addBatch();
+            }
+            int changed = 0;
+            for (final int count : stmt.executeBatch()) {
+                if (count > 0) {
+                    changed += count;
+                }
+            }
+            return changed;
+        } catch (final SQLException err) {
+            throw new IllegalStateException("Failed to move the end of cooldown blocks", err);
+        }
+    }
+
+    /**
+     * Archive the named active blocks into history and delete them from the
+     * live table, in one statement. A block that is gone or no longer
+     * active is skipped, so a run that repeats writes no second history
+     * row.
+     * @param ids Ids of the blocks
+     * @param reason Archive reason written to each history row
+     * @param actor Username written to {@code archived_by}
+     * @return Number of rows moved to history
+     */
+    int archiveAndDelete(final Collection<Long> ids, final ArchiveReason reason,
+        final String actor) {
+        if (ids.isEmpty()) {
+            return 0;
+        }
+        final String sql = "WITH victims AS ("
+            + "SELECT id FROM artifact_cooldowns"
+            + " WHERE id = ANY(?) AND status = 'ACTIVE'"
+            + " FOR UPDATE SKIP LOCKED"
+            + "), archived AS ("
+            + "INSERT INTO artifact_cooldowns_history ("
+            + "original_id, repo_type, repo_name, artifact, version, "
+            + "reason, blocked_by, blocked_at, blocked_until, "
+            + "installed_by, release_date, archived_at, archive_reason, archived_by"
+            + ") SELECT c.id, c.repo_type, c.repo_name, c.artifact, c.version, "
+            + "c.reason, c.blocked_by, c.blocked_at, c.blocked_until, "
+            + "c.installed_by, c.release_date, ?, ?, ? "
+            + "FROM artifact_cooldowns c JOIN victims v ON v.id = c.id "
+            + "RETURNING original_id) "
+            + "DELETE FROM artifact_cooldowns c USING archived a "
+            + "WHERE c.id = a.original_id";
+        try (Connection conn = this.dataSource.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setArray(1, conn.createArrayOf("bigint", ids.toArray()));
+            stmt.setLong(2, Instant.now().toEpochMilli());
+            stmt.setString(3, reason.name());
+            stmt.setString(4, actor);
+            return stmt.executeUpdate();
+        } catch (final SQLException err) {
+            throw new IllegalStateException("Failed to archive+delete cooldown blocks", err);
         }
     }
 

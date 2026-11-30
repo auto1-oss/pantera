@@ -16,10 +16,11 @@ import com.auto1.pantera.api.RepoAuthzHandler;
 import com.auto1.pantera.api.RepositoryName;
 import com.auto1.pantera.api.perms.ApiCooldownHistoryPermission;
 import com.auto1.pantera.api.perms.ApiCooldownPermission;
-import com.auto1.pantera.cooldown.ArchiveReason;
+import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.cooldown.CooldownRepository;
 import com.auto1.pantera.cooldown.DbBlockRecord;
 import com.auto1.pantera.cooldown.DbHistoryRecord;
+import com.auto1.pantera.cooldown.api.BlockAlignment;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.cache.CooldownCache;
 import com.auto1.pantera.cooldown.config.CooldownSettings;
@@ -28,7 +29,7 @@ import com.auto1.pantera.cooldown.metrics.CooldownMetrics;
 import com.auto1.pantera.db.dao.SettingsDao;
 import com.auto1.pantera.http.auth.AuthUser;
 import com.auto1.pantera.http.context.HandlerExecutor;
-import com.auto1.pantera.http.observability.StructuredLogger;
+import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.security.perms.Action;
 import com.auto1.pantera.security.perms.AdapterBasicPermission;
 import com.auto1.pantera.security.policy.Policy;
@@ -62,7 +63,7 @@ import javax.sql.DataSource;
 public final class CooldownHandler {
 
     /**
-     * Logger component name for StructuredLogger.local() (Tier-4).
+     * Logger of the records of admin actions on cooldown.
      */
     private static final String LOG_COMPONENT = "com.auto1.pantera.cooldown.admin";
 
@@ -371,42 +372,10 @@ public final class CooldownHandler {
                     ));
             }
         }
-        final boolean wasEnabled = this.csettings.enabled();
-        final Map<String, CooldownSettings.RepoTypeConfig> oldOverrides =
-            this.csettings.repoTypeOverrides();
         final int effectiveRetentionDays = historyRetentionDays != null
             ? historyRetentionDays : this.csettings.historyRetentionDays();
         final int effectiveBatchLimit = cleanupBatchLimit != null
             ? cleanupBatchLimit : this.csettings.cleanupBatchLimit();
-        // Auto-unblock when cooldown changes
-        if (this.repository != null) {
-            final String actor = ctx.user() != null
-                ? ctx.user().principal().getString(AuthTokenRest.SUB, "system")
-                : "system";
-            if (wasEnabled && !newEnabled) {
-                // Global cooldown disabled — archive + unblock everything so
-                // the sweep leaves a MANUAL_UNBLOCK audit trail in history.
-                this.repository.archiveAndDeleteAll(
-                    ArchiveReason.MANUAL_UNBLOCK, actor);
-            } else if (newEnabled) {
-                // Check each repo type override for disable transitions
-                for (final Map.Entry<String, CooldownSettings.RepoTypeConfig> entry
-                    : overrides.entrySet()) {
-                    if (!entry.getValue().enabled()) {
-                        final CooldownSettings.RepoTypeConfig old =
-                            oldOverrides.get(entry.getKey());
-                        // Unblock if was enabled (or new) and now disabled —
-                        // archive + delete so per-repo-type sweeps also
-                        // produce MANUAL_UNBLOCK history rows.
-                        if (old == null || old.enabled()) {
-                            this.repository.archiveAndDeleteByRepoType(
-                                entry.getKey(),
-                                ArchiveReason.MANUAL_UNBLOCK, actor);
-                        }
-                    }
-                }
-            }
-        }
         // Persist to DB FIRST — if the DB write fails, the exception propagates
         // and we do NOT mutate in-memory state. This prevents drift where
         // in-memory is ahead of DB and a restart reverts to the stale blob.
@@ -598,6 +567,53 @@ public final class CooldownHandler {
                 }
             }
         }
+        final String actor = ctx.user() != null
+            ? ctx.user().principal().getString(AuthTokenRest.SUB, "system")
+            : "system";
+        // Build the post-mutation snapshot AFTER csettings.update so the
+        // "new_value" reflects what readers will see going forward.
+        final JsonObject newValue = this.snapshotConfig();
+        // The stored blocks were made under the earlier settings. Bring
+        // them in line with the settings now in force before answering, so
+        // the Blocked list a client loads next shows the new policy: blocks
+        // of a repository or type cooldown is now off for are released, and
+        // every block whose release date is known ends that date plus the
+        // window in force. The settings are saved either way: a block that
+        // could not be changed here follows on the next request for its
+        // version.
+        this.aligned(actor).whenComplete(
+            (blocks, failure) -> {
+                try {
+                    this.saved(
+                        ctx, actor, new JsonObject(oldValueJson), newValue,
+                        blocks == null ? BlockAlignment.NONE : blocks, failure
+                    );
+                } catch (final RuntimeException ex) {
+                    // Runs on the thread that aligned the blocks: an
+                    // exception nobody answers would leave the request open.
+                    ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", ex);
+                }
+            }
+        );
+    }
+
+    /**
+     * Finish a save of the settings once the stored blocks are in line:
+     * drop the caches, write the record and the audit event, answer.
+     *
+     * @param ctx Routing context
+     * @param actor Admin who saved
+     * @param before Settings before the save
+     * @param after Settings after the save
+     * @param done What became of the stored blocks
+     * @param failure Why the blocks could not be brought in line, or null
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    private void saved(
+        final RoutingContext ctx, final String actor, final JsonObject before,
+        final JsonObject after, final BlockAlignment done, final Throwable failure
+    ) {
+        final AuditContext correlation = new ApiAuditContext(ctx).value();
         // Invalidate ALL caches: a policy change (e.g. 30d→7d) can shift
         // which versions are in/out of the cooldown window, so every cached
         // decision and every cached filtered-metadata response may be stale.
@@ -606,27 +622,58 @@ public final class CooldownHandler {
             this.cooldownCache.clear();
         }
         CooldownHandler.recordAdminMetric("policy_change");
-        StructuredLogger.local().forComponent(LOG_COMPONENT)
-            .message("Cooldown policy updated — all caches invalidated"
-                + " (enabled=" + newEnabled
-                + ", minimum_allowed_age=" + CooldownHandler.formatDuration(newAge) + ")")
-            .info();
-        final String auditActor = ctx.user() != null
-            ? ctx.user().principal().getString(AuthTokenRest.SUB, "system")
-            : "system";
-        // Build the post-mutation snapshot AFTER csettings.update so the
-        // "new_value" reflects what readers will see going forward.
+        final EcsLogger record = failure == null
+            ? EcsLogger.info(LOG_COMPONENT) : EcsLogger.warn(LOG_COMPONENT);
+        record.message(
+            String.format(
+                "Cooldown policy updated (enabled=%s, minimum_allowed_age=%s): %s."
+                    + " Blocks: %s. All caches invalidated",
+                after.getValue("enabled"), after.getValue("minimum_allowed_age"),
+                new CooldownPolicyChange(before, after).summary(),
+                failure == null
+                    ? String.format(
+                        "%d released, %d expired, %d recalculated",
+                        done.released(), done.expired(), done.moved()
+                    )
+                    : "not brought in line, each follows on the next request for its version"
+            )
+        )
+            .eventCategory("configuration")
+            .eventAction("cooldown_policy_update")
+            .eventOutcome("success")
+            .userContext(actor)
+            .traceContext(correlation.traceId(), correlation.clientIp())
+            .field("log.source", "application");
+        if (failure != null) {
+            record.error(failure);
+        }
+        record.log();
         // "details" is intentionally empty: every field of the policy is
         // captured in old_value / new_value, so duplicating it here would
         // just bloat the row and create a second source of truth.
-        final String newValueJson = this.snapshotConfig().encode();
-        CooldownHandler.audit(auditActor, "COOLDOWN_POLICY_UPDATE",
+        CooldownHandler.audit(actor, "COOLDOWN_POLICY_UPDATE",
             "cooldown", Map.of(), true, CooldownHandler.clientIp(ctx),
-            oldValueJson, newValueJson);
+            before.encode(), after.encode());
         ctx.response()
             .setStatusCode(200)
             .putHeader("Content-Type", "application/json")
             .end(new JsonObject().put("status", "saved").encode());
+    }
+
+    /**
+     * Bring the stored blocks in line with the settings in force.
+     *
+     * @param actor Admin who saved the settings
+     * @return What changed; a failure when the blocks could not be changed
+     */
+    private CompletableFuture<BlockAlignment> aligned(final String actor) {
+        CompletableFuture<BlockAlignment> res;
+        try {
+            res = this.cooldown.alignBlocks(actor);
+        } catch (final RuntimeException ex) {
+            res = CompletableFuture.failedFuture(ex);
+        }
+        return res;
     }
 
     /**
@@ -972,7 +1019,9 @@ public final class CooldownHandler {
         final String actor = ctx.user().principal().getString(AuthTokenRest.SUB);
         final String unblockIp = CooldownHandler.clientIp(ctx);
         // DB write completes first, then synchronous cache invalidation, then response
-        this.unblockOne(name, repoType, artifact, version, actor)
+        this.unblockOne(
+            name, repoType, artifact, version, actor, new ApiAuditContext(ctx).value()
+        )
             .thenRun(() -> CooldownHandler.recordAdminMetric("unblock"))
             .whenComplete((ignored, error) -> {
                 if (error == null) {
@@ -1007,25 +1056,32 @@ public final class CooldownHandler {
      * @param artifact Normalised artifact name
      * @param version Version
      * @param actor Authenticated principal
+     * @param correlation Trace id and client IP of the request, for the record
      * @return Completes when the version is released and caches are invalidated
-     * @checkstyle ParameterNumberCheck (3 lines)
+     * @checkstyle ParameterNumberCheck (4 lines)
      */
     private CompletableFuture<Void> unblockOne(final String name, final String repoType,
-        final String artifact, final String version, final String actor) {
+        final String artifact, final String version, final String actor,
+        final AuditContext correlation) {
         return this.cooldown.unblock(repoType, name, artifact, version, actor)
             .thenRun(() -> {
                 if (this.cooldownCache != null) {
                     this.cooldownCache.unblock(name, artifact, version);
                 }
                 this.metadataService.invalidate(repoType, name, artifact);
-                StructuredLogger.local().forComponent(LOG_COMPONENT)
+                EcsLogger.info(LOG_COMPONENT)
                     .message("Admin unblock: version unblocked")
+                    .eventCategory("configuration")
+                    .eventAction("cooldown_unblock")
+                    .eventOutcome("success")
+                    .userContext(actor)
+                    .traceContext(correlation.traceId(), correlation.clientIp())
                     .field("repository.name", name)
                     .field("repository.type", repoType)
                     .field("package.name", artifact)
                     .field("package.version", version)
-                    .field("user.name", actor)
-                    .info();
+                    .field("log.source", "application")
+                    .log();
             });
     }
 
@@ -1050,13 +1106,14 @@ public final class CooldownHandler {
         final String actor = ctx.user().principal().getString(AuthTokenRest.SUB);
         final String context = ctx.user().principal().getString(AuthTokenRest.CONTEXT);
         final String ip = CooldownHandler.clientIp(ctx);
+        final AuditContext correlation = new ApiAuditContext(ctx).value();
         final PermissionCollection perms =
             this.policy.getPermissions(new AuthUser(actor, context));
         new BulkUnblocker(
             name -> this.repoType(new RepositoryName.Simple(name)),
             name -> perms.implies(new AdapterBasicPermission(name, Action.Standard.WRITE)),
             (repo, type, artifact, version) ->
-                this.unblockOne(repo, type, artifact, version, actor),
+                this.unblockOne(repo, type, artifact, version, actor, correlation),
             (repo, details, ok) -> CooldownHandler.audit(
                 actor, "COOLDOWN_UNBLOCK", repo, details, ok, ip
             ),
@@ -1067,16 +1124,20 @@ public final class CooldownHandler {
                 return;
             }
             CooldownHandler.recordAdminMetric("unblock_bulk");
-            StructuredLogger.local().forComponent(LOG_COMPONENT)
+            EcsLogger.info(LOG_COMPONENT)
                 .message(
                     String.format(
                         "Admin bulk unblock finished: %d unblocked, %d failed",
                         out.unblocked().size(), out.failed().size()
                     )
                 )
-                .field("user.name", actor)
-                .field("event.outcome", out.failed().isEmpty() ? "success" : "failure")
-                .info();
+                .eventCategory("configuration")
+                .eventAction("cooldown_unblock_bulk")
+                .eventOutcome(out.failed().isEmpty() ? "success" : "failure")
+                .userContext(actor)
+                .traceContext(correlation.traceId(), correlation.clientIp())
+                .field("log.source", "application")
+                .log();
             ctx.response().setStatusCode(200)
                 .putHeader("Content-Type", "application/json")
                 .end(
@@ -1110,6 +1171,7 @@ public final class CooldownHandler {
         }
         final String actor = ctx.user().principal().getString(AuthTokenRest.SUB);
         final String unblockAllIp = CooldownHandler.clientIp(ctx);
+        final AuditContext correlation = new ApiAuditContext(ctx).value();
         // DB write completes first, then synchronous cache invalidation, then response
         this.cooldown.unblockAll(repoType, name, actor)
             .thenRun(() -> {
@@ -1120,12 +1182,17 @@ public final class CooldownHandler {
                 // FilteredMetadataCache invalidation
                 this.metadataService.invalidateAll(repoType, name);
                 CooldownHandler.recordAdminMetric("unblock_all");
-                StructuredLogger.local().forComponent(LOG_COMPONENT)
+                EcsLogger.info(LOG_COMPONENT)
                     .message("Admin unblock-all: all versions unblocked for repo")
+                    .eventCategory("configuration")
+                    .eventAction("cooldown_unblock_all")
+                    .eventOutcome("success")
+                    .userContext(actor)
+                    .traceContext(correlation.traceId(), correlation.clientIp())
                     .field("repository.name", name)
                     .field("repository.type", repoType)
-                    .field("user.name", actor)
-                    .info();
+                    .field("log.source", "application")
+                    .log();
             })
             .whenComplete((ignored, error) -> {
                 if (error == null) {

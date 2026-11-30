@@ -2288,7 +2288,7 @@ curl http://localhost:8086/api/v1/cooldown/config \
 
 ### PUT /api/v1/cooldown/config
 
-Update cooldown configuration with hot reload. Changes take effect immediately without restart. When cooldown is disabled for a repo type, all active blocks for that type are automatically released.
+Update cooldown configuration with hot reload. Changes take effect immediately without restart. Before the request is answered the stored blocks are brought in line with the new settings: the active blocks of a level cooldown is switched off for (global, repository type, repository) are released and recorded as an unblock by the caller, and every block whose release date is known ends that date plus the window now in force (a block whose new end has passed is closed as expired). See [Blocks Follow a Settings Change](admin-guide/cooldown.md#blocks-follow-a-settings-change).
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_cooldown_permissions:write`
