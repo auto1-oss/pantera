@@ -79,11 +79,12 @@ public final class EcsLogger {
     private final Map<String, Object> fields = new HashMap<>();
 
     /**
-     * Request correlation bound by {@link #requestContext(com.auto1.pantera.http.Headers)}:
-     * MDC-owned key to value, applied to {@link ThreadContext} for the duration
-     * of {@link #log()} only. Empty when the record relies on the thread's MDC.
+     * Request correlation bound by {@link #requestContext(com.auto1.pantera.http.Headers)}
+     * and the user named by {@link #userContext(String)}: MDC-owned key to
+     * value, applied to {@link ThreadContext} for the duration of
+     * {@link #log()} only. Empty when the record relies on the thread's MDC.
      */
-    private final Map<String, String> context = new HashMap<>(2);
+    private final Map<String, String> context = new HashMap<>(3);
 
     /**
      * Log levels matching ECS and user requirements.
@@ -305,6 +306,29 @@ public final class EcsLogger {
         }
         if (clientIp != null && !clientIp.isEmpty()) {
             this.context.put(EcsMdc.CLIENT_IP, clientIp);
+        }
+        return this;
+    }
+
+    /**
+     * Name the user this record is about, for records written where the
+     * thread's context does not belong to that user: after an async hop, on
+     * a pooled thread, or for an admin action whose actor is known to the
+     * call site. The name is put into {@link ThreadContext} while this
+     * record is emitted and the thread gets its own value back right after.
+     *
+     * <p>A {@code field("user.name", ...)} does not do this: a key the
+     * thread's context holds wins over a field (see {@link #field}), so on
+     * a thread that last worked for another user the record carried that
+     * other user. A null or empty name leaves the thread's context in
+     * charge.</p>
+     *
+     * @param name ECS {@code user.name}
+     * @return this
+     */
+    public EcsLogger userContext(final String name) {
+        if (name != null && !name.isEmpty()) {
+            this.context.put(EcsMdc.USER_NAME, name);
         }
         return this;
     }
