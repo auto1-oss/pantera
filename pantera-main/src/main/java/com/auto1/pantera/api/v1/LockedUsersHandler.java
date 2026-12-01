@@ -17,6 +17,7 @@ import com.auto1.pantera.auth.failedlogins.FailedLogins;
 import com.auto1.pantera.auth.failedlogins.LockedName;
 import com.auto1.pantera.http.context.HandlerExecutor;
 import com.auto1.pantera.security.policy.Policy;
+import com.auto1.pantera.settings.users.UserAccounts;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.Router;
@@ -60,6 +61,11 @@ public final class LockedUsersHandler {
     private final FailedLogins logins;
 
     /**
+     * Which locked names are Pantera users.
+     */
+    private final UserAccounts accounts;
+
+    /**
      * Security policy.
      */
     private final Policy<?> policy;
@@ -68,10 +74,14 @@ public final class LockedUsersHandler {
      * Ctor.
      *
      * @param logins Failed logins
+     * @param accounts Which locked names are Pantera users
      * @param policy Security policy
      */
-    public LockedUsersHandler(final FailedLogins logins, final Policy<?> policy) {
+    public LockedUsersHandler(
+        final FailedLogins logins, final UserAccounts accounts, final Policy<?> policy
+    ) {
         this.logins = logins;
+        this.accounts = accounts;
         this.policy = policy;
     }
 
@@ -102,7 +112,12 @@ public final class LockedUsersHandler {
                 for (final LockedName one : names) {
                     items.add(LockedUsersHandler.json(one).put("locked", true));
                 }
-                return new JsonObject().put("items", items).put("total", names.size());
+                return new JsonObject()
+                    .put(
+                        "items",
+                        new AccountStatus(this.accounts).describe(items, LockedUsersHandler.NAME)
+                    )
+                    .put("total", names.size());
             }
         );
     }
