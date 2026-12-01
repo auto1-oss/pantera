@@ -10,8 +10,22 @@ import type { PaginatedResponse } from '@/types'
  * `user`, `client_ip` and `user_agent` can be empty strings.
  */
 
+/**
+ * Whether a name is a Pantera user (2.2.19): `enabled` or `disabled` for
+ * a user, `none` for a name no user has (an empty name included),
+ * `unknown` when the server cannot tell.
+ */
+export type AccountStatus = 'enabled' | 'disabled' | 'none' | 'unknown'
+
+/** Whether the name of a line or of a lock is a Pantera user. */
+export interface AccountOfName {
+  account_status?: AccountStatus
+  /** The user's name as it is stored; null for anything but a user. */
+  account_name?: string | null
+}
+
 /** Where a failed sign-in came from. Part of every line. */
-interface SignInOrigin {
+interface SignInOrigin extends AccountOfName {
   user: string
   client_ip: string
   user_agent: string
@@ -97,14 +111,28 @@ export interface SecondFactorLine extends SignInOrigin {
 }
 
 /**
- * Page and filters of a list. A filter matches a part of the value, in
- * any case, on the server. The server's page size is 50, at most 200.
+ * Column a list is sorted by on the server (2.2.19). `count` is the main
+ * count of the list: rejected, failed or unconfirmed.
+ */
+export type SignInFailuresSort =
+  'last_seen' | 'first_seen' | 'count' | 'refused' | 'user' | 'client_ip'
+
+/**
+ * Page, filters and order of a list. `user` and `client_ip` match a part
+ * of the value, in any case; `reason` the whole token; `verified` whether
+ * the user is proven (for API keys: issued by this Pantera). Without a
+ * sort the most recent line comes first. The server's page size is 50, at
+ * most 200.
  */
 export interface SignInFailuresQuery {
   page?: number
   size?: number
   user?: string
   client_ip?: string
+  reason?: string
+  verified?: boolean
+  sort?: SignInFailuresSort
+  order?: 'asc' | 'desc'
 }
 
 /** The query as sent: without a filter that is empty. */
@@ -116,6 +144,10 @@ function listParams(query: SignInFailuresQuery): SignInFailuresQuery {
   if (user) params.user = user
   const clientIp = query.client_ip?.trim()
   if (clientIp) params.client_ip = clientIp
+  if (query.reason) params.reason = query.reason
+  if (query.verified !== undefined) params.verified = query.verified
+  if (query.sort) params.sort = query.sort
+  if (query.order) params.order = query.order
   return params
 }
 

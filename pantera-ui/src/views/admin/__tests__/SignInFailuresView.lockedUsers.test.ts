@@ -193,6 +193,55 @@ describe('SignInFailuresView: the locked users', () => {
     expect(row.find('[data-testid="locked-user-unlock"]').exists(), 'it can be unlocked').toBe(true)
   })
 
+  it('says which locked names are Pantera users', async () => {
+    listLockedUsersMock.mockResolvedValue([
+      { ...ALICE, account_status: 'enabled', account_name: 'Alice@Example.com' },
+      { ...STRANGER, account_status: 'none', account_name: null },
+      { ...STRANGER, name: 'shared-build', account_status: 'disabled', account_name: 'shared-build' },
+    ])
+
+    const w = await mountPage()
+    const rows = section(w).findAll('tbody tr')
+
+    expect(
+      JSON.parse(rows[0].find('a[data-to]').attributes('data-to')!),
+      'a user links to the user page, by the name as stored',
+    ).toEqual({ name: 'admin-user-detail', params: { name: 'Alice@Example.com' } })
+    expect(rows[1].find('[data-testid="account-tag"]').text(), 'a name of nobody').toBe('No Pantera user')
+    expect(rows[2].find('[data-testid="account-tag"]').text(), 'a disabled user').toBe('Disabled')
+  })
+
+  it('filters the locked names by a part of the name, address or program', async () => {
+    listLockedUsersMock.mockResolvedValue([ALICE, STRANGER])
+    const w = await mountPage()
+    const filter = section(w).find('[data-testid="locked-users-filter"]')
+
+    await filter.setValue('ALICE')
+    expect(section(w).findAll('tbody tr').length, 'by the name, in any case').toBe(1)
+
+    await filter.setValue('192.0.2')
+    expect(section(w).findAll('tbody tr').length, 'by the address').toBe(1)
+
+    await filter.setValue('maven')
+    expect(section(w).findAll('tbody tr').length, 'by the program').toBe(1)
+
+    await filter.setValue('nobody here')
+    expect(section(w).find('tbody').text(), 'nothing matches').toContain('No locked name matches the filter')
+    expect(section(w).find('[data-testid="locked-users-count"]').text(), 'every locked name is still counted').toBe('(2)')
+  })
+
+  it('sorts the locked names by the column clicked, largest first', async () => {
+    listLockedUsersMock.mockResolvedValue([ALICE, STRANGER])
+    const w = await mountPage()
+    const names = () => section(w).findAll('[data-testid="locked-user-name"]').map(n => n.text())
+    expect(names(), 'oldest lock first').toEqual(['alice@example.com', 'no-such-user'])
+
+    const head = section(w).findAll('thead th').find(th => th.text().trim() === 'Failed logins')
+    await head!.trigger('click')
+
+    expect(names(), 'most failed logins first').toEqual(['no-such-user', 'alice@example.com'])
+  })
+
   it('pages a long list', async () => {
     listLockedUsersMock.mockResolvedValue(
       Array.from({ length: 25 }, (_, i) => ({ ...STRANGER, name: `name-${String(i).padStart(2, '0')}` })),

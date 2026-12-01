@@ -3,6 +3,7 @@ import { mount, flushPromises, type DOMWrapper, type VueWrapper } from '@vue/tes
 import { createPinia, setActivePinia } from 'pinia'
 import PrimeVue from 'primevue/config'
 import Aura from '@primeuix/themes/aura'
+import Select from 'primevue/select'
 import SignInRejectedKeys from '../SignInRejectedKeys.vue'
 import { localDateTime } from '@/utils/relativeTime'
 import type { RejectedApiKey, SignInFailuresQuery } from '@/api/signInFailures'
@@ -31,6 +32,9 @@ const UNKNOWN: RejectedApiKey = {
   reason: 'api_key_unknown', rejected: 1,
   first_rejected_at: '2026-11-26T10:00:00Z', last_rejected_at: '2026-11-26T10:00:00Z',
 }
+
+/** What a request asks for besides its page and its text filters, until they are changed. */
+const ASKED = { reason: '', verified: true, sort: 'last_seen', order: 'desc' }
 
 function page(items: RejectedApiKey[], total = items.length, pageNo = 0, size = 50) {
   return { items, page: pageNo, size, total, hasMore: (pageNo + 1) * size < total }
@@ -64,6 +68,26 @@ function rows(w: VueWrapper): DOMWrapper<Element>[] {
   return w.findAll('tbody tr')
 }
 
+/** Picks a value in the select with this test id. */
+async function choose(w: VueWrapper, testid: string, value: unknown) {
+  const select = w.findAllComponents(Select).find(c => c.attributes('data-testid') === testid)
+  expect(select, `the select ${testid}`).toBeDefined()
+  select!.vm.$emit('update:modelValue', value)
+  await flushPromises()
+}
+
+/** Column heads, each by its text. */
+function heads(w: VueWrapper): string[] {
+  return w.findAll('thead th').map(th => th.text().trim())
+}
+
+async function clickHead(w: VueWrapper, text: string) {
+  const th = w.findAll('thead th').find(h => h.text().trim() === text)
+  expect(th, `the column "${text}"`).toBeDefined()
+  await th!.trigger('click')
+  await flushPromises()
+}
+
 beforeEach(() => {
   setActivePinia(createPinia())
   listRejectedApiKeysMock.mockReset().mockResolvedValue(page([EXPIRED]))
@@ -77,12 +101,12 @@ afterEach(() => {
 })
 
 describe('Rejected API keys: the lines', () => {
-  it('asks for the first page without a filter', async () => {
+  it('asks for the first page of the keys issued here', async () => {
     await mountTab()
 
     expect(listRejectedApiKeysMock, 'one request').toHaveBeenCalledTimes(1)
-    expect(query(), 'page 0 at the size of the server, no filter').toEqual({
-      page: 0, size: 50, user: '', client_ip: '',
+    expect(query(), 'page 0 at the size of the server, the keys issued here, most recent first').toEqual({
+      ...ASKED, page: 0, size: 50, user: '', client_ip: '',
     })
   })
 
@@ -198,6 +222,121 @@ describe('Rejected API keys: the lines', () => {
   })
 })
 
+describe('Rejected API keys: issued here or not', () => {
+  it('lists the keys this Pantera issued until asked for others', async () => {
+    const w = await mountTab()
+
+    expect(query().verified, 'the keys issued here').toBe(true)
+    const select = w.findAllComponents(Select).find(c => c.attributes('data-testid') === 'list-filter-verified')
+    expect(select?.props('modelValue'), 'the filter shows it').toBe('issued')
+  })
+
+  it('asks for the keys not issued here from the first page, without the columns they have no value for', async () => {
+    listRejectedApiKeysMock.mockResolvedValue(page([EXPIRED], 120))
+    const w = await mountTab()
+    await w.find('.p-paginator-next').trigger('click')
+    await flushPromises()
+    listRejectedApiKeysMock.mockResolvedValue(page([UNKNOWN]))
+
+    await choose(w, 'list-filter-verified', 'elsewhere')
+
+    expect(query(), 'the keys not issued here, at the first page').toEqual({
+      ...ASKED, verified: false, page: 0, size: 50, user: '', client_ip: '',
+    })
+    expect(heads(w), 'no key columns').not.toContain('Key created')
+    expect(heads(w), 'no key columns').not.toContain('Key expires')
+    expect(heads(w), 'no key columns').not.toContain('Key')
+    expect(w.find('[data-testid="list-intro"]').text(), 'what these lines are').toBe(
+      'This Pantera did not issue these tokens, so they name no owner. '
+        + 'The client address and program tell where they come from.',
+    )
+  })
+
+  it('asks for every key', async () => {
+    const w = await mountTab()
+
+    await choose(w, 'list-filter-verified', 'all')
+
+    expect(query().verified, 'no filter').toBeUndefined()
+    expect(heads(w), 'the key columns').toContain('Key created')
+  })
+})
+
+describe('Rejected API keys: order and reason', () => {
+  it('sorts on the server by the column clicked, largest first, then the other way', async () => {
+    const w = await mountTab()
+
+    await clickHead(w, 'Rejected')
+    expect(query(), 'the most rejected first').toEqual({
+      ...ASKED, sort: 'count', order: 'desc', page: 0, size: 50, user: '', client_ip: '',
+    })
+
+    await clickHead(w, 'Rejected')
+    expect(query().order, 'then the least rejected first').toBe('asc')
+  })
+
+  it.each([
+    ['User', 'user'],
+    ['First rejected', 'first_seen'],
+    ['Last rejected', 'last_seen'],
+    ['Client address', 'client_ip'],
+  ])('sorts by the column "%s" as %s', async (head, sort) => {
+    const w = await mountTab()
+
+    await clickHead(w, head)
+    if (sort === 'last_seen') {
+      // Already sorted by it, latest first: a click turns the order.
+      expect(query().order, 'the earliest first').toBe('asc')
+    }
+    expect(query().sort).toBe(sort)
+  })
+
+  it('goes back to the first page when the order changes', async () => {
+    listRejectedApiKeysMock.mockResolvedValue(page([EXPIRED], 120))
+    const w = await mountTab()
+    await w.find('.p-paginator-next').trigger('click')
+    await flushPromises()
+
+    await clickHead(w, 'Rejected')
+
+    expect(query().page).toBe(0)
+  })
+
+  it('says "All reasons" until a reason is chosen', async () => {
+    const w = await mountTab()
+
+    expect(w.find('[data-testid="list-filter-reason"]').text()).toBe('All reasons')
+  })
+
+  it('asks for one reason', async () => {
+    const w = await mountTab()
+    const select = w.findAllComponents(Select).find(c => c.attributes('data-testid') === 'list-filter-reason')
+
+    expect(select?.props('options'), 'every reason of a rejected key').toEqual([
+      { value: '', label: 'All reasons' },
+      { value: 'api_key_expired', label: 'Expired' },
+      { value: 'api_key_revoked', label: 'Revoked' },
+      { value: 'api_key_refused', label: 'Not accepted' },
+      { value: 'api_key_unknown', label: 'Not issued here' },
+    ])
+    await choose(w, 'list-filter-reason', 'api_key_revoked')
+
+    expect(query().reason).toBe('api_key_revoked')
+  })
+
+  it('says whether the name of a line is a Pantera user', async () => {
+    listRejectedApiKeysMock.mockResolvedValue(page([
+      { ...UNKNOWN, account_status: 'none', account_name: null },
+      { ...EXPIRED, account_status: 'disabled', account_name: 'alice' },
+    ]))
+
+    const w = await mountTab()
+
+    expect(rows(w)[0].find('[data-testid="account-tag"]').text(), 'a name of nobody').toBe('No Pantera user')
+    expect(rows(w)[1].find('[data-testid="account-tag"]').text(), 'a disabled user').toBe('Disabled')
+  })
+})
+
 describe('Rejected API keys: filters', () => {
   it('sends the user filter to the server, once the typing stops', async () => {
     const w = await mountTab()
@@ -215,7 +354,7 @@ describe('Rejected API keys: filters', () => {
     vi.advanceTimersByTime(1)
 
     expect(listRejectedApiKeysMock, 'one request for the three keystrokes').toHaveBeenCalledTimes(2)
-    expect(query(), 'the filter as typed').toEqual({ page: 0, size: 50, user: 'ali', client_ip: '' })
+    expect(query(), 'the filter as typed').toEqual({ ...ASKED, page: 0, size: 50, user: 'ali', client_ip: '' })
   })
 
   it('sends the client address filter to the server', async () => {
@@ -225,7 +364,7 @@ describe('Rejected API keys: filters', () => {
     await afterDebounce()
     await flushPromises()
 
-    expect(query()).toEqual({ page: 0, size: 50, user: '', client_ip: '192.0.2' })
+    expect(query()).toEqual({ ...ASKED, page: 0, size: 50, user: '', client_ip: '192.0.2' })
   })
 
   it('sends both filters together', async () => {
@@ -237,7 +376,7 @@ describe('Rejected API keys: filters', () => {
     await flushPromises()
 
     expect(listRejectedApiKeysMock, 'one request for both').toHaveBeenCalledTimes(2)
-    expect(query()).toEqual({ page: 0, size: 50, user: 'alice', client_ip: '192.0.2.7' })
+    expect(query()).toEqual({ ...ASKED, page: 0, size: 50, user: 'alice', client_ip: '192.0.2.7' })
   })
 
   it('sends a filter at once on Enter', async () => {
@@ -267,7 +406,7 @@ describe('Rejected API keys: filters', () => {
     await flushPromises()
 
     expect(query(), 'the filtered list starts at its first page').toEqual({
-      page: 0, size: 50, user: 'alice', client_ip: '',
+      ...ASKED, page: 0, size: 50, user: 'alice', client_ip: '',
     })
   })
 
@@ -301,7 +440,7 @@ describe('Rejected API keys: paging', () => {
 
     await w.find('.p-paginator-next').trigger('click')
     await flushPromises()
-    expect(query(), 'the second page').toEqual({ page: 1, size: 50, user: '', client_ip: '' })
+    expect(query(), 'the second page').toEqual({ ...ASKED, page: 1, size: 50, user: '', client_ip: '' })
 
     await w.find('.p-paginator-next').trigger('click')
     await flushPromises()
@@ -323,7 +462,7 @@ describe('Rejected API keys: paging', () => {
     await w.find('.p-paginator-next').trigger('click')
     await flushPromises()
 
-    expect(query()).toEqual({ page: 1, size: 50, user: 'alice', client_ip: '' })
+    expect(query()).toEqual({ ...ASKED, page: 1, size: 50, user: 'alice', client_ip: '' })
   })
 
   it('shows no pager for a list that fits one page', async () => {
@@ -359,7 +498,7 @@ describe('Rejected API keys: paging', () => {
     await flushPromises()
 
     expect(listRejectedApiKeysMock, 'a third request').toHaveBeenCalledTimes(3)
-    expect(query(), 'the page that was open').toEqual({ page: 1, size: 50, user: '', client_ip: '' })
+    expect(query(), 'the page that was open').toEqual({ ...ASKED, page: 1, size: 50, user: '', client_ip: '' })
     expect(rows(w).length, 'the new line is listed').toBe(2)
   })
 })
@@ -386,8 +525,21 @@ describe('Rejected API keys: states', () => {
 
     const w = await mountTab()
 
-    expect(w.find('[data-testid="list-empty"]').text(), 'the empty state').toBe('No API key was rejected')
+    expect(w.find('[data-testid="list-empty"]').text(), 'the empty state of the keys issued here')
+      .toBe('No API key issued here was rejected')
     expect(w.find('table').exists(), 'no table').toBe(false)
+  })
+
+  it.each([
+    ['elsewhere', 'No token issued elsewhere was rejected'],
+    ['all', 'No API key was rejected'],
+  ])('says what is empty when the keys %s are listed', async (issued, text) => {
+    listRejectedApiKeysMock.mockResolvedValue(page([]))
+    const w = await mountTab()
+
+    await choose(w, 'list-filter-verified', issued)
+
+    expect(w.find('[data-testid="list-empty"]').text()).toBe(text)
   })
 
   it('says so when no line matches the filter', async () => {
