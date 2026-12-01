@@ -16,6 +16,7 @@ import com.auto1.pantera.auth.failedlogins.LoginOrigin;
 import com.auto1.pantera.security.perms.EmptyPermissions;
 import com.auto1.pantera.security.policy.Policy;
 import com.auto1.pantera.settings.policy.FailedLoginsConfig;
+import com.auto1.pantera.settings.users.UserAccounts;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpMethod;
@@ -172,6 +173,30 @@ final class LockedUsersHandlerTest {
     }
 
     @Test
+    void lockedNamesSayWhetherTheyArePanteraUsers() throws Exception {
+        this.lock("alice");
+        this.lock("bob");
+        this.lock("carol");
+        final JsonObject body = this.call(HttpMethod.GET, "/api/v1/locked-users").bodyAsJsonObject();
+        final java.util.Map<String, String> found = new java.util.HashMap<>();
+        for (int idx = 0; idx < body.getJsonArray("items").size(); idx += 1) {
+            final JsonObject item = body.getJsonArray("items").getJsonObject(idx);
+            found.put(
+                item.getString("name"),
+                item.getString("account_status") + " " + item.getString("account_name")
+            );
+        }
+        MatcherAssert.assertThat(
+            found,
+            new IsEqual<>(
+                java.util.Map.of(
+                    "alice", "enabled Alice", "bob", "none null", "carol", "disabled carol"
+                )
+            )
+        );
+    }
+
+    @Test
     void userWithoutThePermissionCanNeitherSeeNorUnlock() throws Exception {
         this.lock("alice@example.com");
         this.stop();
@@ -207,7 +232,21 @@ final class LockedUsersHandlerTest {
                 ctx.next();
             }
         );
-        new LockedUsersHandler(this.logins, policy).register(router);
+        new LockedUsersHandler(
+            this.logins,
+            names -> {
+                final java.util.Map<String, UserAccounts.Account> found =
+                    new java.util.HashMap<>();
+                if (names.contains("alice")) {
+                    found.put("alice", new UserAccounts.Account("Alice", true));
+                }
+                if (names.contains("carol")) {
+                    found.put("carol", new UserAccounts.Account("carol", false));
+                }
+                return java.util.Optional.of(found);
+            },
+            policy
+        ).register(router);
         this.server = this.vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
             .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
         this.client = WebClient.create(this.vertx);

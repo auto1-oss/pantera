@@ -3578,7 +3578,9 @@ List the user names locked after failed logins, oldest lock first (2.2.15). A lo
       "client_ip": "192.0.2.7",
       "user_agent": "Apache-Maven/3.9.9",
       "path": "repository",
-      "credential": "password"
+      "credential": "password",
+      "account_status": "enabled",
+      "account_name": "Alice@Example.com"
     }
   ],
   "total": 1
@@ -3586,6 +3588,8 @@ List the user names locked after failed logins, oldest lock first (2.2.15). A lo
 ```
 
 `path` is `repository`, `ui` or `api`; `credential` is `password` or `api_key`.
+
+`account_status` says whether the name is a Pantera user (2.2.19): `enabled` or `disabled` for a user, `none` for a name no user has, `unknown` when the installation keeps no users or the lookup failed. A name matches a user whatever the case of either. `account_name` is the user's name as it is stored, `null` for anything but a user. The four sign-in failures lists below carry the same two fields for their `user`; there an empty `user` is `none`.
 
 ---
 
@@ -3676,7 +3680,7 @@ curl -X POST http://localhost:8086/api/v1/admin/revoke-user/jdoe \
 
 ### GET /api/v1/sign-in-failures/api-keys
 
-Rejected API keys with their owner, the most recent first (2.2.15). One line per user, client address and key. See [Sign-in Failures Report](admin-guide/sign-in-failures.md).
+Rejected API keys with their owner, the most recent first unless `sort` says otherwise (2.2.15). One line per user, client address and key. See [Sign-in Failures Report](admin-guide/sign-in-failures.md).
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_user_permissions:read`
@@ -3687,8 +3691,14 @@ Rejected API keys with their owner, the most recent first (2.2.15). One line per
 |-------------|---------|-------------|
 | `user`      | --      | Part of the user name, any case |
 | `client_ip` | --      | Part of the client address |
+| `reason`    | --      | The whole reason token of the line (2.2.19): `reason` of a rejected key, `last_reason` of the other two lists |
+| `verified`  | --      | `true` or `false`: only lines whose user is proven, or only the others (2.2.19). For rejected keys, `false` is the keys this installation did not issue (`api_key_unknown`) |
+| `sort`      | `last_seen` | Column the lines are sorted by (2.2.19): `last_seen`, `first_seen`, `count` (`rejected`, `failed` or `unconfirmed`), `refused`, `user`, `client_ip`. Lines with equal values come most recent first |
+| `order`     | `desc`  | `asc` or `desc` (2.2.19) |
 | `page`      | `0`     | Page number, from 0 |
 | `size`      | `50`    | Lines per page, at most 200 |
+
+Any other value of `sort`, `order` or `verified` is refused with `400 BAD_REQUEST`. Text is sorted by its bytes, so upper case comes before lower case.
 
 **Response (200):**
 
@@ -3708,7 +3718,9 @@ Rejected API keys with their owner, the most recent first (2.2.15). One line per
       "reason": "api_key_expired",
       "rejected": 48,
       "first_rejected_at": "2026-02-02T16:12:00Z",
-      "last_rejected_at": "2026-02-02T19:29:00Z"
+      "last_rejected_at": "2026-02-02T19:29:00Z",
+      "account_status": "enabled",
+      "account_name": "Alice@Example.com"
     }
   ],
   "page": 0,
@@ -3726,6 +3738,7 @@ Rejected API keys with their owner, the most recent first (2.2.15). One line per
 | `key_name`, `key_created_at`, `key_expires_at` | From the stored key; `null` for an unverified key or one that is no longer stored |
 | `rejected` | Requests rejected with this key from this address |
 | `path` | `repository` or `api` |
+| `account_status`, `account_name` | Whether `user` is a Pantera user, as for [`GET /api/v1/locked-users`](#get-apiv1locked-users) |
 
 ---
 

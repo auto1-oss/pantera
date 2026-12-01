@@ -16,8 +16,10 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import javax.json.Json;
@@ -27,6 +29,7 @@ import javax.json.JsonObject;
 import javax.json.JsonObjectBuilder;
 import javax.sql.DataSource;
 import com.auto1.pantera.settings.users.CrudUsers;
+import com.auto1.pantera.settings.users.UserAccounts;
 import org.mindrot.jbcrypt.BCrypt;
 
 /**
@@ -62,6 +65,42 @@ public final class UserDao implements CrudUsers {
             throw new IllegalStateException("Failed to list users", ex);
         }
         return arr.build();
+    }
+
+    /**
+     * The users among names, whatever the case of either: which names of
+     * the sign-in failures report are Pantera users.
+     *
+     * @param names Names to look for
+     * @return Users by the name in lower case; a name no user has is missing
+     */
+    public Map<String, UserAccounts.Account> accounts(final Collection<String> names) {
+        final Map<String, UserAccounts.Account> found = new java.util.HashMap<>();
+        if (names.isEmpty()) {
+            return found;
+        }
+        final String[] lower = names.stream()
+            .map(name -> name.toLowerCase(Locale.ROOT)).distinct().toArray(String[]::new);
+        try (Connection conn = this.source.getConnection();
+             PreparedStatement ps = conn.prepareStatement(
+                 "SELECT username, enabled FROM users WHERE LOWER(username) = ANY(?)"
+             )) {
+            ps.setArray(1, conn.createArrayOf("varchar", lower));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    final String name = rs.getString(1);
+                    final String key = name.toLowerCase(Locale.ROOT);
+                    // Two users that differ only in case: the one spelled
+                    // as the report spells it.
+                    if (!found.containsKey(key) || name.equals(key)) {
+                        found.put(key, new UserAccounts.Account(name, rs.getBoolean(2)));
+                    }
+                }
+            }
+        } catch (final java.sql.SQLException ex) {
+            throw new IllegalStateException("Failed to look up users", ex);
+        }
+        return found;
     }
 
     /**

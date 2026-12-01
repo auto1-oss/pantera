@@ -59,10 +59,7 @@ public final class InMemorySignInFailureStore implements SignInFailureStore {
                 found.add(line);
             }
         }
-        found.sort(
-            Comparator.comparing(SignInFailure::lastSeen).reversed()
-                .thenComparing(SignInFailure::line)
-        );
+        found.sort(query.sort().order(query.descending()));
         final int from = Math.min(Math.max(query.offset(), 0), found.size());
         final int upto = Math.min(from + Math.max(query.limit(), 0), found.size());
         return new Page(List.copyOf(found.subList(from, upto)), found.size());
