@@ -41,6 +41,13 @@
 - **Authorization and resilience-threshold changes propagate across the cluster** — role/permission, publishing-filter and circuit-breaker threshold edits made on one node invalidate every peer's cache over pub/sub, with the cache TTL as the backstop. ([@aydasraf](https://github.com/aydasraf))
 - **Removed a non-functional Go archive integrity claim** — the proxy no longer writes a `.ziphash` sidecar the GOPROXY protocol does not define; genuine verification is the proxied `sumdb`. ([@aydasraf](https://github.com/aydasraf))
 
+## Version 2.2.19
+
+### 🌟 New features
+
+- **The Sign-in failures page says what each name is.** The report counts a failed sign-in under the name the client sent, so its lists mix users with short forms of user names, unfilled build-file placeholders and names of nobody, all looking alike, and the locked users list offered **Unlock** for each without telling them apart. Every name on the page (locked users, rejected API keys, failed password logins, second factor) now links to the user's page when it is a Pantera user, is marked **Disabled** for a disabled user and **No Pantera user** for a name no user has, matched whatever the case. The API gives the same as `account_status` and `account_name` on every item of `GET /api/v1/locked-users` and of the three `GET /api/v1/sign-in-failures/*` lists. ([@aydasraf](https://github.com/aydasraf))
+- **The sign-in failures lists can be sorted and filtered by reason, and rejected keys start with the keys issued here.** A click on a column head sorts a list on the server by count, refused, first or last event, user or client address (`sort`, `order`); a **Reason** filter (`reason`) shows one reason. **Rejected API keys** starts with the keys this installation issued, each with an owner to tell; the tokens it did not issue, which name no owner, are one click away under **Keys: Not issued here** (`verified=false`) without the key columns they have no value for. The locked users list can be filtered by a part of the name, address or client program and sorted by column. ([@aydasraf](https://github.com/aydasraf))
+
 ## Version 2.2.18
 
 ### 🔧 Bug fixes
