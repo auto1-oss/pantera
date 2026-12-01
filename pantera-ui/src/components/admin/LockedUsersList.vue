@@ -3,15 +3,19 @@ import { computed, onMounted, ref } from 'vue'
 import DataTable from 'primevue/datatable'
 import Column from 'primevue/column'
 import Button from 'primevue/button'
+import InputText from 'primevue/inputtext'
 import { useAuthStore } from '@/stores/auth'
 import { useLockedUsers } from '@/composables/useLockedUsers'
 import { localDateTime, relativeTime } from '@/utils/relativeTime'
+import ReportUserName from './ReportUserName.vue'
 import UnlockAllDialog from './UnlockAllDialog.vue'
 
 // Every locked name with the origin of its last failed login, for the
 // Sign-in failures page. Unlike the users list it also shows names that
 // have no Pantera user: a login checked with an identity provider is
-// counted for the directory account behind it.
+// counted for the directory account behind it. The server says which
+// names are users. The whole list is loaded, so it is filtered and sorted
+// here.
 const auth = useAuthStore()
 const {
   locked, loading, loadError, unlocking, unlockingAll, canUnlock, load, unlock, unlockAll,
@@ -24,6 +28,16 @@ const PAGE_ROWS = 20
 /** The list is served to whoever may read users. */
 const canRead = computed(() => auth.hasAction('api_user_permissions', 'read'))
 const confirmVisible = ref(false)
+
+/** A part of a name, address or client program; empty for all. */
+const filter = ref('')
+
+const shown = computed(() => {
+  const part = filter.value.trim().toLowerCase()
+  if (!part) return locked.value
+  return locked.value.filter(entry => [entry.name, entry.client_ip, entry.user_agent]
+    .some(value => (value ?? '').toLowerCase().includes(part)))
+})
 
 /** A name, or every name, was unlocked: other lists of the page show the lock too. */
 const emit = defineEmits<{ unlocked: [] }>()
@@ -108,58 +122,76 @@ defineExpose({ reload })
     >
       No user is locked
     </div>
-    <div v-else class="overflow-x-auto">
-      <DataTable
-        :value="locked"
-        data-key="name"
-        size="small"
-        striped-rows
-        class="text-sm"
-        :paginator="locked.length > PAGE_ROWS"
-        :rows="PAGE_ROWS"
-      >
-        <Column field="name" header="Name">
-          <template #body="{ data }">
-            <span class="font-mono break-all" data-testid="locked-user-name">{{ data.name }}</span>
-          </template>
-        </Column>
-        <Column header="Locked since">
-          <template #body="{ data }">
-            <div :title="data.locked_at ?? ''">{{ localDateTime(data.locked_at) }}</div>
-            <div v-if="data.locked_at" class="text-xs text-gray-400">{{ relativeTime(data.locked_at) }}</div>
-          </template>
-        </Column>
-        <Column field="failures" header="Failed logins" />
-        <Column header="Client address">
-          <template #body="{ data }">{{ data.client_ip || '—' }}</template>
-        </Column>
-        <Column header="Client program">
-          <template #body="{ data }">
-            <div class="max-w-[14rem] truncate" :title="data.user_agent ?? ''">{{ data.user_agent || '—' }}</div>
-          </template>
-        </Column>
-        <Column header="Sign-in path">
-          <template #body="{ data }">{{ data.path || '—' }}</template>
-        </Column>
-        <Column header="Credential">
-          <template #body="{ data }">{{ data.credential || '—' }}</template>
-        </Column>
-        <Column v-if="canUnlock" header="Actions">
-          <template #body="{ data }">
-            <Button
-              label="Unlock"
-              icon="pi pi-lock-open"
-              size="small"
-              text
-              severity="warn"
-              :loading="unlocking === data.name"
-              :disabled="unlockingAll"
-              data-testid="locked-user-unlock"
-              @click="unlockOne(data.name)"
-            />
-          </template>
-        </Column>
-      </DataTable>
+    <div v-else class="space-y-2">
+      <InputText
+        v-model="filter"
+        placeholder="Part of a name, address or program"
+        aria-label="Filter the locked users"
+        class="w-80"
+        autocomplete="off"
+        data-testid="locked-users-filter"
+      />
+      <div class="overflow-x-auto">
+        <DataTable
+          :value="shown"
+          data-key="name"
+          size="small"
+          striped-rows
+          class="text-sm"
+          :paginator="shown.length > PAGE_ROWS"
+          :rows="PAGE_ROWS"
+          :default-sort-order="-1"
+          removable-sort
+        >
+          <template #empty>No locked name matches the filter</template>
+          <Column field="name" header="Name" sortable>
+            <template #body="{ data }">
+              <ReportUserName
+                :name="data.name"
+                :status="data.account_status"
+                :account="data.account_name"
+                data-testid="locked-user-name"
+              />
+            </template>
+          </Column>
+          <Column field="locked_at" header="Locked since" sortable>
+            <template #body="{ data }">
+              <div :title="data.locked_at ?? ''">{{ localDateTime(data.locked_at) }}</div>
+              <div v-if="data.locked_at" class="text-xs text-gray-400">{{ relativeTime(data.locked_at) }}</div>
+            </template>
+          </Column>
+          <Column field="failures" header="Failed logins" sortable />
+          <Column field="client_ip" header="Client address" sortable>
+            <template #body="{ data }">{{ data.client_ip || '—' }}</template>
+          </Column>
+          <Column field="user_agent" header="Client program" sortable>
+            <template #body="{ data }">
+              <div class="max-w-[14rem] truncate" :title="data.user_agent ?? ''">{{ data.user_agent || '—' }}</div>
+            </template>
+          </Column>
+          <Column header="Sign-in path">
+            <template #body="{ data }">{{ data.path || '—' }}</template>
+          </Column>
+          <Column header="Credential">
+            <template #body="{ data }">{{ data.credential || '—' }}</template>
+          </Column>
+          <Column v-if="canUnlock" header="Actions">
+            <template #body="{ data }">
+              <Button
+                label="Unlock"
+                icon="pi pi-lock-open"
+                size="small"
+                text
+                severity="warn"
+                :loading="unlocking === data.name"
+                :disabled="unlockingAll"
+                data-testid="locked-user-unlock"
+                @click="unlockOne(data.name)"
+              />
+            </template>
+          </Column>
+        </DataTable>
+      </div>
     </div>
 
     <UnlockAllDialog

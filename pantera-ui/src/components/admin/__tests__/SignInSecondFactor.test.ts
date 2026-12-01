@@ -3,6 +3,7 @@ import { mount, flushPromises, type DOMWrapper, type VueWrapper } from '@vue/tes
 import { createPinia, setActivePinia } from 'pinia'
 import PrimeVue from 'primevue/config'
 import Aura from '@primeuix/themes/aura'
+import Select from 'primevue/select'
 import SignInSecondFactor from '../SignInSecondFactor.vue'
 import { localDateTime } from '@/utils/relativeTime'
 import type { SecondFactorLine, SignInFailuresQuery } from '@/api/signInFailures'
@@ -33,6 +34,9 @@ const NO_PAUSE: SecondFactorLine = {
   ...PAUSED, user: 'carol', unconfirmed: 1, refused: 0, last_reason: 'second_factor_failed',
   counted: 1, paused: false, paused_until: null,
 }
+
+/** What a request asks for besides its page and its text filters, until they are changed. */
+const ASKED = { reason: '', sort: 'last_seen', order: 'desc' }
 
 function page(items: SecondFactorLine[], total = items.length) {
   return { items, page: 0, size: 50, total, hasMore: false }
@@ -168,7 +172,7 @@ describe('Sign-ins with an unconfirmed second factor', () => {
   it('sends both filters to the server and starts at the first page', async () => {
     listSecondFactorLinesMock.mockResolvedValue(page([PAUSED], 120))
     const w = await mountTab()
-    expect(query(), 'the first page without a filter').toEqual({ page: 0, size: 50, user: '', client_ip: '' })
+    expect(query(), 'the first page without a filter').toEqual({ ...ASKED, page: 0, size: 50, user: '', client_ip: '' })
     await w.find('.p-paginator-next').trigger('click')
     await flushPromises()
     expect(query().page, 'the second page is asked for').toBe(1)
@@ -178,7 +182,7 @@ describe('Sign-ins with an unconfirmed second factor', () => {
     await afterDebounce()
     await flushPromises()
 
-    expect(query()).toEqual({ page: 0, size: 50, user: 'alice', client_ip: '192.0.2' })
+    expect(query()).toEqual({ ...ASKED, page: 0, size: 50, user: 'alice', client_ip: '192.0.2' })
   })
 
   it('says so when no sign-in had an unconfirmed second factor', async () => {
@@ -212,5 +216,50 @@ describe('Sign-ins with an unconfirmed second factor', () => {
     await flushPromises()
 
     expect(rows(w).length, 'the line is listed').toBe(1)
+  })
+})
+
+describe('Sign-ins with an unconfirmed second factor: order, reason and names', () => {
+  it.each([
+    ['User', 'user'],
+    ['Unconfirmed', 'count'],
+    ['Refused', 'refused'],
+    ['First seen', 'first_seen'],
+    ['Client address', 'client_ip'],
+  ])('sorts on the server by the column "%s", largest first', async (head, sort) => {
+    const w = await mountTab()
+    const th = w.findAll('thead th').find(h => h.text().trim() === head)
+
+    await th!.trigger('click')
+    await flushPromises()
+
+    expect(query(), 'from the first page').toEqual({
+      ...ASKED, sort, order: 'desc', page: 0, size: 50, user: '', client_ip: '',
+    })
+  })
+
+  it('asks for one last reason', async () => {
+    const w = await mountTab()
+    const select = w.findAllComponents(Select).find(c => c.attributes('data-testid') === 'list-filter-reason')
+
+    expect(select?.props('options'), 'every last reason of a line').toEqual([
+      { value: '', label: 'All reasons' },
+      { value: 'second_factor_failed', label: 'Second factor not confirmed' },
+      { value: 'sign_in_paused', label: 'Refused during a pause' },
+    ])
+    select!.vm.$emit('update:modelValue', 'sign_in_paused')
+    await flushPromises()
+
+    expect(query().reason).toBe('sign_in_paused')
+  })
+
+  it('says whether the name of a line is a Pantera user', async () => {
+    listSecondFactorLinesMock.mockResolvedValue(page([
+      { ...PAUSED, account_status: 'none', account_name: null },
+    ]))
+
+    const w = await mountTab()
+
+    expect(rows(w)[0].find('[data-testid="account-tag"]').text()).toBe('No Pantera user')
   })
 })

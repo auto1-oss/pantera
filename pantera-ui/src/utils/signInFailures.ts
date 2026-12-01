@@ -22,6 +22,31 @@ const SECOND_FACTOR_REASONS: Record<string, string> = {
   sign_in_paused: 'Refused during a pause',
 }
 
+/** Which rejected keys a list shows: those this Pantera issued, the others, or all. */
+export type Issued = 'issued' | 'elsewhere' | 'all'
+
+/** A reason a list can be filtered by; the empty value stands for all. */
+export interface ReasonOption {
+  value: string
+  label: string
+}
+
+function reasonOptions(texts: Record<string, string>): ReasonOption[] {
+  return [
+    { value: '', label: 'All reasons' },
+    ...Object.entries(texts).map(([value, label]) => ({ value, label })),
+  ]
+}
+
+/** The reasons of a rejected API key, for the filter of its list. */
+export const REJECTED_KEY_REASON_OPTIONS: ReasonOption[] = reasonOptions(REJECTED_KEY_REASONS)
+
+/** The last reasons of a failed password login, for the filter of its list. */
+export const PASSWORD_FAILURE_REASON_OPTIONS: ReasonOption[] = reasonOptions(PASSWORD_FAILURE_REASONS)
+
+/** The last reasons of an unconfirmed second factor, for the filter of its list. */
+export const SECOND_FACTOR_REASON_OPTIONS: ReasonOption[] = reasonOptions(SECOND_FACTOR_REASONS)
+
 /** Why an API key was rejected. */
 export function rejectedKeyReason(token: string): string {
   return REJECTED_KEY_REASONS[token] ?? (token || '—')

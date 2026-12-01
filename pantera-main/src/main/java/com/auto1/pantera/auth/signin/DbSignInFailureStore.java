@@ -66,13 +66,26 @@ public final class DbSignInFailureStore implements SignInFailureStore {
 
     /**
      * What a query matches. The user name is compared whole or as a part,
-     * the address as a part; an empty text matches all.
+     * the address as a part, the reason whole; an empty text matches all.
+     * Whether the user is proven matches when the query asks for it.
      */
     private static final String MATCH = String.join(
         " ",
         "FROM sign_in_failures WHERE kind = ?",
         "AND (? = '' OR (? AND username = ?) OR (NOT ? AND username LIKE ? ESCAPE '!'))",
-        "AND (? = '' OR client_ip LIKE ? ESCAPE '!')"
+        "AND (? = '' OR client_ip LIKE ? ESCAPE '!')",
+        "AND (? OR verified = ?)",
+        "AND (? = '' OR reason = ?)"
+    );
+
+    /**
+     * Lines with equal values in the column asked for: the most recent
+     * first, then by user, client address and key, as in memory.
+     */
+    private static final String TIES = String.join(
+        " ",
+        "last_seen DESC, username COLLATE \"C\", client_ip COLLATE \"C\",",
+        "token_id COLLATE \"C\""
     );
 
     /**
@@ -144,7 +157,7 @@ public final class DbSignInFailureStore implements SignInFailureStore {
             try (PreparedStatement page = conn.prepareStatement(
                 String.join(
                     " ", DbSignInFailureStore.COLUMNS, DbSignInFailureStore.MATCH,
-                    "ORDER BY last_seen DESC, username, client_ip, token_id LIMIT ? OFFSET ?"
+                    DbSignInFailureStore.order(query), "LIMIT ? OFFSET ?"
                 )
             )) {
                 final int next = DbSignInFailureStore.match(page, query);
@@ -218,7 +231,28 @@ public final class DbSignInFailureStore implements SignInFailureStore {
         stmt.setString(6, '%' + DbSignInFailureStore.literal(user) + '%');
         stmt.setString(7, address);
         stmt.setString(8, '%' + DbSignInFailureStore.literal(address) + '%');
-        return 9;
+        stmt.setBoolean(9, query.verified() == null);
+        stmt.setBoolean(10, Boolean.TRUE.equals(query.verified()));
+        stmt.setString(11, query.reason());
+        stmt.setString(12, query.reason());
+        return 13;
+    }
+
+    /**
+     * The ORDER BY clause of a query. The column comes from
+     * {@link SignInFailureStore.Sort}, never from the request.
+     *
+     * @param query Query
+     * @return Clause
+     */
+    private static String order(final Query query) {
+        final String direction;
+        if (query.descending()) {
+            direction = " DESC, ";
+        } else {
+            direction = " ASC, ";
+        }
+        return "ORDER BY " + query.sort().column() + direction + DbSignInFailureStore.TIES;
     }
 
     /**

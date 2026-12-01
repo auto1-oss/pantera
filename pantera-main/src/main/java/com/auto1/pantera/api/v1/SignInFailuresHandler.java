@@ -21,6 +21,7 @@ import com.auto1.pantera.auth.signin.SignInFailureStore;
 import com.auto1.pantera.auth.signin.SignInFailures;
 import com.auto1.pantera.http.context.HandlerExecutor;
 import com.auto1.pantera.security.policy.Policy;
+import com.auto1.pantera.settings.users.UserAccounts;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.Router;
@@ -69,6 +70,11 @@ public final class SignInFailuresHandler {
     private static final int DEFAULT_SIZE = 50;
 
     /**
+     * Columns a list can be sorted by, by their name in the request.
+     */
+    private static final Map<String, SignInFailureStore.Sort> SORTS = SignInFailuresHandler.sorts();
+
+    /**
      * The report.
      */
     private final SignInFailures report;
@@ -84,6 +90,11 @@ public final class SignInFailuresHandler {
     private final Function<Collection<String>, Map<String, KeyName>> keys;
 
     /**
+     * Which names of the lines are Pantera users.
+     */
+    private final UserAccounts accounts;
+
+    /**
      * Security policy.
      */
     private final Policy<?> policy;
@@ -94,15 +105,18 @@ public final class SignInFailuresHandler {
      * @param report The report
      * @param logins Failed logins, for the state of a user
      * @param keys Names and dates of API keys by their ids
+     * @param accounts Which names of the lines are Pantera users
      * @param policy Security policy
      */
     public SignInFailuresHandler(
         final SignInFailures report, final FailedLogins logins,
-        final Function<Collection<String>, Map<String, KeyName>> keys, final Policy<?> policy
+        final Function<Collection<String>, Map<String, KeyName>> keys,
+        final UserAccounts accounts, final Policy<?> policy
     ) {
         this.report = report;
         this.logins = logins;
         this.keys = keys;
+        this.accounts = accounts;
         this.policy = policy;
     }
 
@@ -162,8 +176,35 @@ public final class SignInFailuresHandler {
         } else {
             user = SignInFailuresHandler.text(ctx, "user");
         }
+        final String sort = SignInFailuresHandler.text(ctx, "sort");
+        final String order = SignInFailuresHandler.text(ctx, "order");
+        final String verified = SignInFailuresHandler.text(ctx, "verified");
+        if (!sort.isEmpty() && !SignInFailuresHandler.SORTS.containsKey(sort)) {
+            ApiResponse.sendError(
+                ctx, 400, "BAD_REQUEST",
+                "sort must be one of " + String.join(", ", SignInFailuresHandler.SORTS.keySet())
+            );
+            return;
+        }
+        if (!order.isEmpty() && !"asc".equals(order) && !"desc".equals(order)) {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST", "order must be asc or desc");
+            return;
+        }
+        if (!verified.isEmpty() && !"true".equals(verified) && !"false".equals(verified)) {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST", "verified must be true or false");
+            return;
+        }
+        final Boolean proven;
+        if (verified.isEmpty()) {
+            proven = null;
+        } else {
+            proven = Boolean.valueOf(verified);
+        }
         final SignInFailureStore.Query query = new SignInFailureStore.Query(
-            kind, user, exact, SignInFailuresHandler.text(ctx, "client_ip"), size, page * size
+            kind, user, exact, SignInFailuresHandler.text(ctx, "client_ip"), proven,
+            SignInFailuresHandler.text(ctx, "reason").strip(),
+            SignInFailuresHandler.SORTS.getOrDefault(sort, SignInFailureStore.Sort.LAST_SEEN),
+            !"asc".equals(order), size, page * size
         );
         final Supplier<JsonObject> call = () -> {
             final SignInFailureStore.Page found = this.report.list(query);
@@ -175,7 +216,10 @@ public final class SignInFailuresHandler {
             } else {
                 items = SignInFailuresHandler.secondFactorItems(found.items());
             }
-            return ApiResponse.paginated(items, page, size, found.total());
+            return ApiResponse.paginated(
+                new AccountStatus(this.accounts).describe(items, "user"), page, size,
+                found.total()
+            );
         };
         CompletableFuture.supplyAsync(call, HandlerExecutor.get()).whenComplete(
             (body, err) -> {
@@ -324,6 +368,17 @@ public final class SignInFailuresHandler {
             res = time.toString();
         }
         return res;
+    }
+
+    private static Map<String, SignInFailureStore.Sort> sorts() {
+        final Map<String, SignInFailureStore.Sort> sorts = new java.util.LinkedHashMap<>();
+        sorts.put("last_seen", SignInFailureStore.Sort.LAST_SEEN);
+        sorts.put("first_seen", SignInFailureStore.Sort.FIRST_SEEN);
+        sorts.put("count", SignInFailureStore.Sort.COUNT);
+        sorts.put("refused", SignInFailureStore.Sort.REFUSED);
+        sorts.put("user", SignInFailureStore.Sort.USER);
+        sorts.put("client_ip", SignInFailureStore.Sort.CLIENT_IP);
+        return java.util.Collections.unmodifiableMap(sorts);
     }
 
     private static String text(final RoutingContext ctx, final String name) {

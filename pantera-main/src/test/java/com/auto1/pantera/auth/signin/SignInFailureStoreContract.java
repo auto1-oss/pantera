@@ -207,6 +207,131 @@ abstract class SignInFailureStoreContract {
     }
 
     @Test
+    void linesAreSortedByTheColumnAskedFor() {
+        final SignInFailureStore store = this.store();
+        store.save(
+            List.of(
+                SignInFailureStoreContract.line("carol", "192.0.2.30", 5L, 2L, 30, 300),
+                SignInFailureStoreContract.line("alice", "192.0.2.10", 50L, 0L, 10, 100),
+                SignInFailureStoreContract.line("bob", "192.0.2.20", 1L, 9L, 20, 200)
+            )
+        );
+        MatcherAssert.assertThat(
+            "most rejected first",
+            SignInFailureStoreContract.users(
+                store, SignInFailureStore.Sort.COUNT, true
+            ),
+            new IsEqual<>(List.of("alice", "carol", "bob"))
+        );
+        MatcherAssert.assertThat(
+            "least rejected first",
+            SignInFailureStoreContract.users(
+                store, SignInFailureStore.Sort.COUNT, false
+            ),
+            new IsEqual<>(List.of("bob", "carol", "alice"))
+        );
+        MatcherAssert.assertThat(
+            "most refused first",
+            SignInFailureStoreContract.users(
+                store, SignInFailureStore.Sort.REFUSED, true
+            ),
+            new IsEqual<>(List.of("bob", "carol", "alice"))
+        );
+        MatcherAssert.assertThat(
+            "by user name",
+            SignInFailureStoreContract.users(
+                store, SignInFailureStore.Sort.USER, false
+            ),
+            new IsEqual<>(List.of("alice", "bob", "carol"))
+        );
+        MatcherAssert.assertThat(
+            "by client address, last first",
+            SignInFailureStoreContract.users(
+                store, SignInFailureStore.Sort.CLIENT_IP, true
+            ),
+            new IsEqual<>(List.of("carol", "bob", "alice"))
+        );
+        MatcherAssert.assertThat(
+            "first seen earliest first",
+            SignInFailureStoreContract.users(
+                store, SignInFailureStore.Sort.FIRST_SEEN, false
+            ),
+            new IsEqual<>(List.of("alice", "bob", "carol"))
+        );
+        MatcherAssert.assertThat(
+            "last seen earliest first",
+            SignInFailureStoreContract.users(
+                store, SignInFailureStore.Sort.LAST_SEEN, false
+            ),
+            new IsEqual<>(List.of("alice", "bob", "carol"))
+        );
+    }
+
+    @Test
+    void equalValuesKeepTheMostRecentFirstAcrossPages() {
+        final SignInFailureStore store = this.store();
+        for (int idx = 0; idx < 5; idx += 1) {
+            store.save(
+                List.of(
+                    SignInFailureStoreContract.line(
+                        "user-" + idx, "192.0.2.7", 3L, 0L, idx, idx
+                    )
+                )
+            );
+        }
+        final SignInFailureStore.Page page = store.list(
+            new SignInFailureStore.Query(
+                SignInFailure.API_KEY, "", false, "", null, "",
+                SignInFailureStore.Sort.COUNT, true, 2, 1
+            )
+        );
+        MatcherAssert.assertThat(
+            page.items().stream().map(SignInFailure::username).toList(),
+            new IsEqual<>(List.of("user-3", "user-2"))
+        );
+    }
+
+    @Test
+    void linesAreFilteredByWhetherTheKeyWasIssuedHereAndByReason() {
+        final SignInFailureStore store = this.store();
+        store.save(
+            List.of(
+                SignInFailureStoreContract.key("alice", "192.0.2.7", 1),
+                new SignInFailure(
+                    SignInFailure.API_KEY, "", "192.0.2.8", "", "api_key_unknown", false,
+                    "npm/11.0.0", "repository", 7L, 0L, SignInFailureStoreContract.START,
+                    SignInFailureStoreContract.START, 0, null, ""
+                ),
+                new SignInFailure(
+                    SignInFailure.API_KEY, "bob", "192.0.2.9", "key-2", "api_key_revoked", true,
+                    "npm/11.0.0", "repository", 2L, 0L, SignInFailureStoreContract.START,
+                    SignInFailureStoreContract.START, 0, null, ""
+                )
+            )
+        );
+        MatcherAssert.assertThat(
+            "the keys issued here",
+            SignInFailureStoreContract.users(store, true, ""),
+            new IsEqual<>(List.of("alice", "bob"))
+        );
+        MatcherAssert.assertThat(
+            "the keys issued elsewhere",
+            SignInFailureStoreContract.users(store, false, ""),
+            new IsEqual<>(List.of(""))
+        );
+        MatcherAssert.assertThat(
+            "one reason",
+            SignInFailureStoreContract.users(store, null, "api_key_revoked"),
+            new IsEqual<>(List.of("bob"))
+        );
+        MatcherAssert.assertThat(
+            "both filters at once",
+            SignInFailureStoreContract.users(store, false, "api_key_revoked"),
+            new IsEqual<>(List.of())
+        );
+    }
+
+    @Test
     void linesNotSeenSinceATimeArePurged() {
         final SignInFailureStore store = this.store();
         store.save(
@@ -267,6 +392,67 @@ abstract class SignInFailureStoreContract {
             "Apache-Maven/3.9.9", "repository", hits, 0L, SignInFailureStoreContract.START,
             SignInFailureStoreContract.START, 0, null, ""
         );
+    }
+
+    /**
+     * A rejected key with its own counts and times.
+     *
+     * @param user User name
+     * @param address Client address
+     * @param hits Times rejected
+     * @param refused Times refused
+     * @param first Seconds after {@link #START} it was first seen
+     * @param last Seconds after {@link #START} it was last seen
+     * @return Event
+     */
+    private static SignInFailure line(
+        final String user, final String address, final long hits, final long refused,
+        final int first, final int last
+    ) {
+        return new SignInFailure(
+            SignInFailure.API_KEY, user, address, "key-1", "api_key_expired", true,
+            "Apache-Maven/3.9.9", "repository", hits, refused,
+            SignInFailureStoreContract.START.plusSeconds(first),
+            SignInFailureStoreContract.START.plusSeconds(last), 0, null, ""
+        );
+    }
+
+    /**
+     * Users of the rejected keys in the order asked for.
+     *
+     * @param store Store
+     * @param sort Column
+     * @param descending Whether the largest value comes first
+     * @return User names
+     */
+    private static List<String> users(
+        final SignInFailureStore store, final SignInFailureStore.Sort sort,
+        final boolean descending
+    ) {
+        return store.list(
+            new SignInFailureStore.Query(
+                SignInFailure.API_KEY, "", false, "", null, "", sort, descending, 100, 0
+            )
+        ).items().stream().map(SignInFailure::username).toList();
+    }
+
+    /**
+     * Users of the rejected keys that match the filters, by user name.
+     *
+     * @param store Store
+     * @param verified Whether the key was issued here; null for both
+     * @param reason Reason, empty for all
+     * @return User names
+     */
+    private static List<String> users(
+        final SignInFailureStore store, final Boolean verified, final String reason
+    ) {
+        return store.list(
+            new SignInFailureStore.Query(
+                SignInFailure.API_KEY, "", false, "", verified, reason,
+                SignInFailureStore.Sort.USER, false, 100, 0
+            )
+        ).items().stream().map(SignInFailure::username).toList();
     }
 
     private static SignInFailureStore.Query all(final String kind) {

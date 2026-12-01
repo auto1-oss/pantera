@@ -600,14 +600,17 @@ public final class AsyncApiVerticle extends AbstractVerticle {
         // A locked name need not be a Pantera user, so these routes do not
         // depend on a users store.
         this.settings.failedLogins().ifPresent(
-            logins -> new LockedUsersHandler(logins, this.security.policy()).register(router)
+            logins -> new LockedUsersHandler(
+                logins, this.accounts(users), this.security.policy()
+            ).register(router)
         );
         // Sign-in failures report: rejected API keys, failed password
         // logins, unconfirmed second factors.
         this.settings.failedLogins().ifPresent(
             logins -> logins.report().ifPresent(
                 report -> new SignInFailuresHandler(
-                    report, logins, this::keyNames, this.security.policy()
+                    report, logins, this::keyNames, this.accounts(users),
+                    this.security.policy()
                 ).register(router)
             )
         );
@@ -857,6 +860,25 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                 return merged;
             }
         );
+    }
+
+    /**
+     * Which names are Pantera users, for the sign-in failures page: asked
+     * of the database, else of the list of users kept in files.
+     * @param users Users, null when the installation keeps none
+     * @return Lookup
+     */
+    private com.auto1.pantera.settings.users.UserAccounts accounts(final CrudUsers users) {
+        final com.auto1.pantera.settings.users.UserAccounts res;
+        if (this.dataSource != null) {
+            final UserDao dao = new UserDao(this.dataSource);
+            res = names -> java.util.Optional.of(dao.accounts(names));
+        } else if (users != null) {
+            res = new com.auto1.pantera.settings.users.ListedUserAccounts(users);
+        } else {
+            res = com.auto1.pantera.settings.users.UserAccounts.UNKNOWN;
+        }
+        return res;
     }
 
     /**

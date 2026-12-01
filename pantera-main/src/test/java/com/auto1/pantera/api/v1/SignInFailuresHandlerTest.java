@@ -21,6 +21,7 @@ import com.auto1.pantera.security.perms.EmptyPermissions;
 import com.auto1.pantera.security.policy.Policy;
 import com.auto1.pantera.settings.policy.FailedLoginsConfig;
 import com.auto1.pantera.settings.policy.SignInReportConfig;
+import com.auto1.pantera.settings.users.UserAccounts;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServer;
@@ -62,6 +63,21 @@ final class SignInFailuresHandlerTest {
      */
     private static final LoginSource IDE =
         new LoginSource("198.51.100.9", "IntelliJ IDEA/2026.2", LoginSource.REPOSITORY);
+
+    /**
+     * Users of the installation: Alice, stored with a capital, and carol,
+     * disabled.
+     */
+    private static final UserAccounts ACCOUNTS = names -> {
+        final Map<String, UserAccounts.Account> found = new HashMap<>();
+        if (names.contains("alice")) {
+            found.put("alice", new UserAccounts.Account("Alice", true));
+        }
+        if (names.contains("carol")) {
+            found.put("carol", new UserAccounts.Account("carol", false));
+        }
+        return java.util.Optional.of(found);
+    };
 
     /**
      * Failed logins of the installation.
@@ -260,6 +276,177 @@ final class SignInFailuresHandlerTest {
         );
     }
 
+    @Test
+    void everyLineSaysWhetherItsNameIsAPanteraUser() throws Exception {
+        this.report.rejectedKey(
+            new RejectedKey("api_key_expired", "alice", "key-1", true),
+            SignInFailuresHandlerTest.MAVEN
+        );
+        this.report.rejectedKey(
+            new RejectedKey("api_key_unknown", "carol", "", false), SignInFailuresHandlerTest.IDE
+        );
+        this.report.rejectedKey(
+            new RejectedKey("api_key_unknown", "bob", "", false), SignInFailuresHandlerTest.IDE
+        );
+        this.report.rejectedKey(
+            new RejectedKey("api_key_unknown", "", "", false), SignInFailuresHandlerTest.MAVEN
+        );
+        this.report.failedPassword("bob", SignInFailuresHandlerTest.MAVEN);
+        this.report.unconfirmedSecondFactor(
+            "alice", SignInFailuresHandlerTest.IDE, 1, Instant.now().plusSeconds(60L)
+        );
+        final JsonObject keys = this.get("/api/v1/sign-in-failures/api-keys");
+        MatcherAssert.assertThat(
+            "a user as stored, a disabled user, a name of nobody, no name",
+            List.of(
+                SignInFailuresHandlerTest.account(SignInFailuresHandlerTest.of(keys, "alice")),
+                SignInFailuresHandlerTest.account(SignInFailuresHandlerTest.of(keys, "carol")),
+                SignInFailuresHandlerTest.account(SignInFailuresHandlerTest.of(keys, "bob")),
+                SignInFailuresHandlerTest.account(SignInFailuresHandlerTest.of(keys, ""))
+            ),
+            new IsEqual<>(List.of("enabled Alice", "disabled carol", "none null", "none null"))
+        );
+        MatcherAssert.assertThat(
+            "the failed password logins say it too",
+            SignInFailuresHandlerTest.account(
+                SignInFailuresHandlerTest.of(this.get("/api/v1/sign-in-failures/passwords"), "bob")
+            ),
+            new IsEqual<>("none null")
+        );
+        MatcherAssert.assertThat(
+            "and so do the unconfirmed second factors",
+            SignInFailuresHandlerTest.account(
+                SignInFailuresHandlerTest.of(
+                    this.get("/api/v1/sign-in-failures/second-factor"), "alice"
+                )
+            ),
+            new IsEqual<>("enabled Alice")
+        );
+    }
+
+    @Test
+    void withoutAStoreOfUsersTheAccountIsUnknown() throws Exception {
+        this.report.failedPassword("bob", SignInFailuresHandlerTest.MAVEN);
+        this.stop();
+        this.start(Policy.FREE, "admin", UserAccounts.UNKNOWN);
+        MatcherAssert.assertThat(
+            SignInFailuresHandlerTest.account(
+                SignInFailuresHandlerTest.of(this.get("/api/v1/sign-in-failures/passwords"), "bob")
+            ),
+            new IsEqual<>("unknown null")
+        );
+    }
+
+    @Test
+    void aFailedLookupOfUsersLeavesTheListWithoutIt() throws Exception {
+        this.report.failedPassword("bob", SignInFailuresHandlerTest.MAVEN);
+        this.stop();
+        this.start(
+            Policy.FREE, "admin",
+            names -> {
+                throw new IllegalStateException("database down");
+            }
+        );
+        final HttpResponse<Buffer> resp = this.call("/api/v1/sign-in-failures/passwords");
+        MatcherAssert.assertThat(
+            List.of(
+                String.valueOf(resp.statusCode()),
+                SignInFailuresHandlerTest.account(
+                    SignInFailuresHandlerTest.of(resp.bodyAsJsonObject(), "bob")
+                )
+            ),
+            new IsEqual<>(List.of("200", "unknown null"))
+        );
+    }
+
+    @Test
+    void listsAreSortedByTheColumnAndOrderAskedFor() throws Exception {
+        this.report.failedPassword("alice", SignInFailuresHandlerTest.MAVEN);
+        for (int idx = 0; idx < 3; idx += 1) {
+            this.report.failedPassword("bob", SignInFailuresHandlerTest.MAVEN);
+        }
+        this.report.failedPassword("carol", SignInFailuresHandlerTest.IDE);
+        this.report.failedPassword("carol", SignInFailuresHandlerTest.IDE);
+        MatcherAssert.assertThat(
+            "most failures first",
+            SignInFailuresHandlerTest.users(
+                this.get("/api/v1/sign-in-failures/passwords?sort=count&order=desc")
+            ),
+            new IsEqual<>(List.of("bob", "carol", "alice"))
+        );
+        MatcherAssert.assertThat(
+            "by user name",
+            SignInFailuresHandlerTest.users(
+                this.get("/api/v1/sign-in-failures/passwords?sort=user&order=asc")
+            ),
+            new IsEqual<>(List.of("alice", "bob", "carol"))
+        );
+        MatcherAssert.assertThat(
+            "the order is descending when none is given",
+            SignInFailuresHandlerTest.users(
+                this.get("/api/v1/sign-in-failures/passwords?sort=client_ip")
+            ).get(0),
+            new IsEqual<>("carol")
+        );
+    }
+
+    @Test
+    void rejectedKeysAreFilteredByWhetherTheyWereIssuedHereAndByReason() throws Exception {
+        this.report.rejectedKey(
+            new RejectedKey("api_key_expired", "alice", "key-1", true),
+            SignInFailuresHandlerTest.MAVEN
+        );
+        this.report.rejectedKey(
+            new RejectedKey("api_key_revoked", "bob", "key-2", true),
+            SignInFailuresHandlerTest.MAVEN
+        );
+        this.report.rejectedKey(
+            new RejectedKey("api_key_unknown", "", "", false), SignInFailuresHandlerTest.IDE
+        );
+        MatcherAssert.assertThat(
+            "issued here",
+            SignInFailuresHandlerTest.users(
+                this.get("/api/v1/sign-in-failures/api-keys?verified=true&sort=user&order=asc")
+            ),
+            new IsEqual<>(List.of("alice", "bob"))
+        );
+        MatcherAssert.assertThat(
+            "not issued here",
+            SignInFailuresHandlerTest.users(
+                this.get("/api/v1/sign-in-failures/api-keys?verified=false")
+            ),
+            new IsEqual<>(List.of(""))
+        );
+        MatcherAssert.assertThat(
+            "one reason",
+            SignInFailuresHandlerTest.users(
+                this.get("/api/v1/sign-in-failures/api-keys?reason=api_key_revoked")
+            ),
+            new IsEqual<>(List.of("bob"))
+        );
+    }
+
+    @Test
+    void valuesTheListDoesNotKnowAreRefused() throws Exception {
+        MatcherAssert.assertThat(
+            List.of(
+                this.call("/api/v1/sign-in-failures/api-keys?sort=key_id").statusCode(),
+                this.call("/api/v1/sign-in-failures/passwords?order=up").statusCode(),
+                this.call("/api/v1/sign-in-failures/api-keys?verified=maybe").statusCode()
+            ),
+            new IsEqual<>(List.of(400, 400, 400))
+        );
+    }
+
+    private static String account(final JsonObject line) {
+        return line.getString("account_status") + " " + line.getString("account_name");
+    }
+
+    private static List<String> users(final JsonObject body) {
+        return body.getJsonArray("items").stream()
+            .map(item -> ((JsonObject) item).getString("user")).toList();
+    }
+
     private static JsonObject of(final JsonObject body, final String user) {
         final JsonArray items = body.getJsonArray("items");
         for (int idx = 0; idx < items.size(); idx += 1) {
@@ -271,6 +458,12 @@ final class SignInFailuresHandlerTest {
     }
 
     private void start(final Policy<?> policy, final String caller) throws Exception {
+        this.start(policy, caller, SignInFailuresHandlerTest.ACCOUNTS);
+    }
+
+    private void start(
+        final Policy<?> policy, final String caller, final UserAccounts accounts
+    ) throws Exception {
         final Router router = Router.router(this.vertx);
         router.route().handler(
             ctx -> {
@@ -295,7 +488,7 @@ final class SignInFailuresHandlerTest {
                 }
                 return names;
             },
-            policy
+            accounts, policy
         ).register(router);
         this.server = this.vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
             .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
