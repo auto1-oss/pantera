@@ -1,27 +1,41 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import Button from 'primevue/button'
 import InputText from 'primevue/inputtext'
 import Message from 'primevue/message'
 import Paginator from 'primevue/paginator'
+import Select from 'primevue/select'
 import { apiErrorMessage } from '@/utils/apiError'
-import type { SignInFailuresQuery } from '@/api/signInFailures'
+import type { SignInFailuresQuery, SignInFailuresSort } from '@/api/signInFailures'
 import type { PaginatedResponse } from '@/types'
+import type { Issued, ReasonOption } from '@/utils/signInFailures'
 
-// One list of the sign-in failures report: the filters for user and
-// client address, the paging and the states around the table. The three
-// tabs of the page give it their endpoint and draw their own table in
-// the default slot, from the lines of the page that is loaded.
+// One list of the sign-in failures report: the filters for user, client
+// address and reason, the order, the paging and the states around the
+// table. The three tabs of the page give it their endpoint and draw their
+// own table in the default slot, from the lines of the page that is
+// loaded; the table hands a click on a column head to `onSort`, and the
+// server sorts.
 const props = defineProps<{
   /** Reads one page of the list. */
   fetch: (query: SignInFailuresQuery, signal: AbortSignal) => Promise<PaginatedResponse<unknown>>
   /** What the list says when it has no line at all. */
   emptyText: string
+  /** The reasons a line of this list can have; no reason filter without them. */
+  reasons?: ReasonOption[]
+  /** Whether the list can be limited to the keys this Pantera issued, and starts so. */
+  issuedFilter?: boolean
 }>()
 const emit = defineEmits<{
   /** The lines of a page that was loaded. */
   loaded: [items: unknown[]]
 }>()
+
+const ISSUED_OPTIONS: { value: Issued; label: string }[] = [
+  { value: 'issued', label: 'Issued here' },
+  { value: 'elsewhere', label: 'Not issued here' },
+  { value: 'all', label: 'All keys' },
+]
 
 /** Typing in a filter sends one request, this long after the last key. */
 const FILTER_DELAY_MS = 300
@@ -41,11 +55,23 @@ const error = ref<string | null>(null)
 const forbidden = ref(false)
 const user = ref('')
 const clientIp = ref('')
+const reason = ref('')
+const issued = ref<Issued>(props.issuedFilter ? 'issued' : 'all')
+/** Column and order of the lines: the most recent first until a head is clicked. */
+const sortField = ref<SignInFailuresSort>('last_seen')
+const sortOrder = ref<1 | -1>(-1)
 /** Whether the lines on screen were asked for with a filter. */
 const filtered = ref(false)
 
 const userInput = useId()
 const clientIpInput = useId()
+const reasonInput = useId()
+const issuedInput = useId()
+
+const verified = computed<boolean | undefined>(() => {
+  if (!props.issuedFilter || issued.value === 'all') return undefined
+  return issued.value === 'issued'
+})
 
 let timer: ReturnType<typeof setTimeout> | null = null
 let ctrl: AbortController | null = null
@@ -65,8 +91,10 @@ async function load(): Promise<void> {
   if (ctrl) ctrl.abort()
   ctrl = new AbortController()
   const mine = ctrl
-  const query = {
+  const query: SignInFailuresQuery & { page: number; size: number; user: string; client_ip: string } = {
     page: page.value, size: size.value, user: user.value, client_ip: clientIp.value,
+    reason: reason.value, verified: verified.value,
+    sort: sortField.value, order: sortOrder.value === 1 ? 'asc' : 'desc',
   }
   loading.value = true
   try {
@@ -83,7 +111,9 @@ async function load(): Promise<void> {
     }
     items.value = lines
     total.value = all
+    // The choice of keys is no filter here: the tab says what is empty.
     filtered.value = query.user.trim() !== '' || query.client_ip.trim() !== ''
+      || query.reason !== ''
     error.value = null
     forbidden.value = false
     emit('loaded', lines)
@@ -107,6 +137,21 @@ watch([user, clientIp], () => {
   timer = setTimeout(() => { void load() }, FILTER_DELAY_MS)
 })
 
+// A reason or a choice of keys is a new list too, asked for at once.
+watch([reason, issued], () => {
+  page.value = 0
+  void load()
+})
+
+/** A click on a column head of the table: the server sorts, from the first page. */
+function onSort(event: { sortField?: unknown; sortOrder?: number | null }) {
+  if (typeof event.sortField !== 'string' || !event.sortField) return
+  sortField.value = event.sortField as SignInFailuresSort
+  sortOrder.value = event.sortOrder === 1 ? 1 : -1
+  page.value = 0
+  void load()
+}
+
 function onPage(event: { page: number; rows: number }) {
   page.value = event.page
   size.value = event.rows
@@ -125,7 +170,7 @@ defineExpose({ reload: load })
 <template>
   <div class="space-y-3">
     <p v-if="$slots.intro" class="text-sm text-gray-500" data-testid="list-intro">
-      <slot name="intro" />
+      <slot name="intro" :issued="issued" />
     </p>
 
     <div class="flex flex-wrap items-end gap-3">
@@ -151,6 +196,31 @@ defineExpose({ reload: load })
           autocomplete="off"
           data-testid="list-filter-client-ip"
           @keyup.enter="load"
+        />
+      </div>
+      <div v-if="issuedFilter" class="flex flex-col gap-1">
+        <label :id="issuedInput" class="text-sm text-gray-500">Keys</label>
+        <Select
+          v-model="issued"
+          :options="ISSUED_OPTIONS"
+          option-label="label"
+          option-value="value"
+          :aria-labelledby="issuedInput"
+          class="w-52"
+          data-testid="list-filter-verified"
+        />
+      </div>
+      <div v-if="reasons && reasons.length > 0" class="flex flex-col gap-1">
+        <label :id="reasonInput" class="text-sm text-gray-500">Reason</label>
+        <Select
+          v-model="reason"
+          :options="reasons"
+          option-label="label"
+          option-value="value"
+          :aria-labelledby="reasonInput"
+          placeholder="All reasons"
+          class="w-56"
+          data-testid="list-filter-reason"
         />
       </div>
       <div class="flex items-center gap-3 ml-auto">
@@ -198,10 +268,18 @@ defineExpose({ reload: load })
       class="text-sm text-gray-500 border border-dashed border-gray-300 dark:border-gray-700 rounded p-4 text-center"
       data-testid="list-empty"
     >
-      {{ filtered ? 'No line matches the filter' : emptyText }}
+      <template v-if="filtered">No line matches the filter</template>
+      <slot v-else name="empty" :issued="issued">{{ emptyText }}</slot>
     </div>
     <div v-else class="overflow-x-auto">
-      <slot :items="items" :loading="loading" />
+      <slot
+        :items="items"
+        :loading="loading"
+        :sort-field="sortField"
+        :sort-order="sortOrder"
+        :on-sort="onSort"
+        :issued="issued"
+      />
     </div>
 
     <Paginator

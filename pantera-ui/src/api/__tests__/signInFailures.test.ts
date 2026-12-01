@@ -53,9 +53,21 @@ describe('the three lists of all users', () => {
   it('sends no filter that is empty or only spaces', async () => {
     get.mockResolvedValue({ data: page([]) })
 
-    await listRejectedApiKeys({ page: 0, size: 50, user: '  ', client_ip: '' })
+    await listRejectedApiKeys({ page: 0, size: 50, user: '  ', client_ip: '', reason: '', verified: undefined })
 
     expect(get.mock.calls[0][1].params).toEqual({ page: 0, size: 50 })
+  })
+
+  it('sends the reason, the choice of keys and the order', async () => {
+    get.mockResolvedValue({ data: page([]) })
+
+    await listRejectedApiKeys({
+      page: 0, size: 50, reason: 'api_key_unknown', verified: false, sort: 'count', order: 'desc',
+    })
+
+    expect(get.mock.calls[0][1].params, 'false is sent, not dropped').toEqual({
+      page: 0, size: 50, reason: 'api_key_unknown', verified: false, sort: 'count', order: 'desc',
+    })
   })
 
   it('sends a filter without the spaces around it', async () => {

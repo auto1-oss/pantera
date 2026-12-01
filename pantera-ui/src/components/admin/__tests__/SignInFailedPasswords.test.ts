@@ -3,6 +3,7 @@ import { mount, flushPromises, type DOMWrapper, type VueWrapper } from '@vue/tes
 import { createPinia, setActivePinia } from 'pinia'
 import PrimeVue from 'primevue/config'
 import Aura from '@primeuix/themes/aura'
+import Select from 'primevue/select'
 import SignInFailedPasswords from '../SignInFailedPasswords.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useNotificationStore } from '@/stores/notifications'
@@ -11,7 +12,6 @@ import type { FailedPasswordLogin, PasswordLoginState, SignInFailuresQuery } fro
 
 const listFailedPasswordLoginsMock = vi.fn()
 const unlockUserMock = vi.fn()
-const listUsersMock = vi.fn()
 
 vi.mock('@/api/signInFailures', () => ({
   listFailedPasswordLogins: (...a: unknown[]) => listFailedPasswordLoginsMock(...a),
@@ -19,10 +19,6 @@ vi.mock('@/api/signInFailures', () => ({
 
 vi.mock('@/api/failedLogins', () => ({
   unlockUser: (...a: unknown[]) => unlockUserMock(...a),
-}))
-
-vi.mock('@/api/users', () => ({
-  listUsers: (...a: unknown[]) => listUsersMock(...a),
 }))
 
 const NO_STATE: PasswordLoginState = {
@@ -56,22 +52,15 @@ const ONCE: FailedPasswordLogin = {
   state: { ...NO_STATE, failures: 1 },
 }
 
+/** What a request asks for besides its page and its text filters, until they are changed. */
+const ASKED = { reason: '', sort: 'last_seen', order: 'desc' }
+
 function page(items: FailedPasswordLogin[], total = items.length) {
   return { items, page: 0, size: 50, total, hasMore: false }
 }
 
 function query(n = listFailedPasswordLoginsMock.mock.calls.length - 1): SignInFailuresQuery {
   return listFailedPasswordLoginsMock.mock.calls[n][0] as SignInFailuresQuery
-}
-
-/** Answers `listUsers` from the Pantera users there are, matched the way the API matches. */
-function serveUsers(names: string[]) {
-  listUsersMock.mockImplementation(async (params: { q?: string } = {}) => {
-    const items = names
-      .filter(name => name.toLowerCase().includes((params.q ?? '').toLowerCase()))
-      .map(name => ({ name }))
-    return { items, page: 0, size: 100, total: items.length, hasMore: false }
-  })
 }
 
 function afterDebounce() {
@@ -120,8 +109,6 @@ beforeEach(() => {
   signInAs(['read', 'create', 'update', 'delete', 'enable'])
   listFailedPasswordLoginsMock.mockReset().mockResolvedValue(page([LOCKED]))
   unlockUserMock.mockReset().mockResolvedValue(true)
-  listUsersMock.mockReset()
-  serveUsers([])
 })
 
 afterEach(() => {
@@ -283,7 +270,7 @@ describe('Failed password logins: unlock', () => {
     expect(unlockUserMock, 'the user of the line').toHaveBeenCalledWith('alice@example.com')
     expect(unlockUserMock, 'one request').toHaveBeenCalledTimes(1)
     expect(listFailedPasswordLoginsMock, 'the list is loaded again').toHaveBeenCalledTimes(2)
-    expect(query(), 'the same page and filters').toEqual({ page: 0, size: 50, user: '', client_ip: '' })
+    expect(query(), 'the same page and filters').toEqual({ ...ASKED, page: 0, size: 50, user: '', client_ip: '' })
     expect(rows(w)[0].find('[data-testid="pw-locked"]').exists(), 'the lock is gone').toBe(false)
     expect(w.find('[data-testid="pw-unlock"]').exists(), 'and the action with it').toBe(false)
     expect(inBody('unlock-dialog'), 'the dialog is closed').toBeNull()
@@ -343,10 +330,11 @@ describe('Failed password logins: unlock', () => {
   })
 })
 
-describe('Failed password logins: the link to the user', () => {
-  it('links a name that is a Pantera user to the page of that user', async () => {
-    // The report counts names in lower case; the user is stored with capitals.
-    serveUsers(['Alice@Example.com', 'malice@example.com.au'])
+describe('Failed password logins: what a name is', () => {
+  it('links a name that is a Pantera user to the page of that user, as stored', async () => {
+    listFailedPasswordLoginsMock.mockResolvedValue(page([
+      { ...LOCKED, account_status: 'enabled', account_name: 'Alice@Example.com' },
+    ]))
 
     const w = await mountTab()
     const link = rows(w)[0].find('a[data-to]')
@@ -355,51 +343,81 @@ describe('Failed password logins: the link to the user', () => {
     expect(JSON.parse(link.attributes('data-to')!), 'to the user as stored').toEqual({
       name: 'admin-user-detail', params: { name: 'Alice@Example.com' },
     })
-    expect(listUsersMock.mock.calls[0][0], 'the name is looked up among the users')
-      .toEqual({ q: 'alice@example.com', size: 100 })
   })
 
-  it('does not link a name that is no Pantera user', async () => {
-    serveUsers(['malice@example.com.au'])
+  it('says that a name belongs to no Pantera user and does not link it', async () => {
+    listFailedPasswordLoginsMock.mockResolvedValue(page([
+      { ...LOCKED, user: '${env.packages_username}', account_status: 'none', account_name: null },
+    ]))
 
     const w = await mountTab()
 
     expect(rows(w)[0].find('a[data-to]').exists(), 'no link').toBe(false)
-    expect(rows(w)[0].find('[data-testid="line-user"]').text(), 'the name is shown').toBe('alice@example.com')
+    expect(rows(w)[0].find('[data-testid="account-tag"]').text(), 'the tag').toBe('No Pantera user')
   })
 
-  it('looks a name up once, however many lines and loads show it', async () => {
-    serveUsers(['alice@example.com'])
+  it('marks a disabled user', async () => {
     listFailedPasswordLoginsMock.mockResolvedValue(page([
-      LOCKED, { ...LOCKED, client_ip: '192.0.2.8' }, { ...ONCE, user: '' },
+      { ...LOCKED, user: 'shared-build', account_status: 'disabled', account_name: 'shared-build' },
     ]))
+
     const w = await mountTab()
 
-    await w.find('[data-testid="list-refresh"]').trigger('click')
+    expect(rows(w)[0].find('[data-testid="account-tag"]').text()).toBe('Disabled')
+  })
+
+  it('does not link without the permission to edit users', async () => {
+    signInAs(['read', 'enable'])
+    listFailedPasswordLoginsMock.mockResolvedValue(page([
+      { ...LOCKED, account_status: 'enabled', account_name: 'alice@example.com' },
+    ]))
+
+    const w = await mountTab()
+
+    expect(rows(w)[0].find('a[data-to]').exists(), 'no link').toBe(false)
+  })
+})
+
+describe('Failed password logins: order and reason', () => {
+  it.each([
+    ['User', 'user'],
+    ['Failed', 'count'],
+    ['Refused', 'refused'],
+    ['First failure', 'first_seen'],
+    ['Client address', 'client_ip'],
+  ])('sorts on the server by the column "%s", largest first', async (head, sort) => {
+    const w = await mountTab()
+    const th = w.findAll('thead th').find(h => h.text().trim() === head)
+
+    await th!.trigger('click')
     await flushPromises()
 
-    expect(listUsersMock, 'one lookup, and none for the line without a name').toHaveBeenCalledTimes(1)
-    expect(w.findAll('a[data-to]').length, 'both lines of the user are linked').toBe(2)
+    expect(query(), 'from the first page').toEqual({
+      ...ASKED, sort, order: 'desc', page: 0, size: 50, user: '', client_ip: '',
+    })
   })
 
-  it('neither looks up nor links without the permission to edit users', async () => {
-    signInAs(['read', 'enable'])
-    serveUsers(['alice@example.com'])
-
+  it('asks for one last reason', async () => {
     const w = await mountTab()
+    const select = w.findAllComponents(Select).find(c => c.attributes('data-testid') === 'list-filter-reason')
 
-    expect(listUsersMock, 'no lookup').not.toHaveBeenCalled()
-    expect(rows(w)[0].find('a[data-to]').exists(), 'no link').toBe(false)
+    expect(select?.props('options'), 'every last reason of a line').toEqual([
+      { value: '', label: 'All reasons' },
+      { value: 'wrong_credentials', label: 'Wrong credentials' },
+      { value: 'login_delayed', label: 'Login delayed' },
+      { value: 'account_locked', label: 'Account locked' },
+    ])
+    select!.vm.$emit('update:modelValue', 'account_locked')
+    await flushPromises()
+
+    expect(query().reason).toBe('account_locked')
   })
 
-  it('shows the lines without links when the lookup fails', async () => {
-    listUsersMock.mockReset().mockRejectedValue(new Error('Network Error'))
-
+  it('has no filter of keys', async () => {
     const w = await mountTab()
 
-    expect(rows(w).length, 'the line is shown').toBe(1)
-    expect(rows(w)[0].find('a[data-to]').exists(), 'without a link').toBe(false)
-    expect(toasts().length, 'and without an error').toBe(0)
+    expect(w.find('[data-testid="list-filter-verified"]').exists()).toBe(false)
+    expect(query().verified).toBeUndefined()
   })
 })
 
@@ -416,7 +434,7 @@ describe('Failed password logins: filters, paging and refusal', () => {
     await afterDebounce()
     await flushPromises()
 
-    expect(query()).toEqual({ page: 0, size: 50, user: 'alice', client_ip: '192.0.2' })
+    expect(query()).toEqual({ ...ASKED, page: 0, size: 50, user: 'alice', client_ip: '192.0.2' })
   })
 
   it('says that the permission is missing on a 403', async () => {

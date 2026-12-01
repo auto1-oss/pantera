@@ -189,6 +189,13 @@ export interface FailedLogins {
   path?: string | null
   /** What was presented: a password or an API key. */
   credential?: string | null
+  /**
+   * Whether the name is a Pantera user (in `GET /locked-users` only):
+   * `enabled`, `disabled`, `none` or `unknown`.
+   */
+  account_status?: 'enabled' | 'disabled' | 'none' | 'unknown'
+  /** The user's name as it is stored; null for anything but a user. */
+  account_name?: string | null
 }
 
 // Role
