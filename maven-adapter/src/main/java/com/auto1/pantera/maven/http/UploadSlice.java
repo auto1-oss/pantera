@@ -253,18 +253,6 @@ public final class UploadSlice implements Slice {
             .map(h -> Long.parseLong(h.getValue()))
             .orElse(0L);
         
-        // Track upload metric
-        this.recordMetric(() ->
-            com.auto1.pantera.metrics.PanteraMetrics.instance().upload(this.rname, "maven")
-        );
-
-        // Track bandwidth (upload)
-        if (size > 0) {
-            this.recordMetric(() ->
-                com.auto1.pantera.metrics.PanteraMetrics.instance().bandwidth(this.rname, "maven", "upload", size)
-            );
-        }
-        
         final String keyPath = key.string();
         // Captured before any async hop (CLAUDE.md audit rules) — used by the
         // checksum-mismatch / release-immutability / pgp-verification-failed
@@ -1502,23 +1490,5 @@ public final class UploadSlice implements Slice {
         // Sync path: write the index row inline so the next group lookup
         // sees the artifact without waiting for the async batch.
         return this.syncIndex.recordSync(event);
-    }
-
-    /**
-     * Record metric safely (only if metrics are enabled).
-     * @param metric Metric recording action
-     */
-    private void recordMetric(final Runnable metric) {
-        try {
-            if (com.auto1.pantera.metrics.PanteraMetrics.isEnabled()) {
-                metric.run();
-            }
-        } catch (final Exception ex) {
-            EcsLogger.debug("com.auto1.pantera.maven")
-                .message("Failed to record metric")
-                .error(ex)
-                .field("log.source", "application")
-                .log();
-        }
     }
 }

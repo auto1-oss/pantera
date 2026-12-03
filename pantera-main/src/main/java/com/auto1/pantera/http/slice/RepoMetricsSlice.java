@@ -88,61 +88,48 @@ public final class RepoMetricsSlice implements Slice {
                 final long duration = System.currentTimeMillis() - startTime;
                 final String statusCode = String.valueOf(response.status().code());
 
-                // Record HTTP request metrics with repository context
-                if (MicrometerMetrics.isInitialized()) {
-                    MicrometerMetrics.getInstance().recordRepoRequest(
-                        method,
-                        statusCode,
-                        duration,
-                        this.repoName,
-                        this.repoType
-                    );
-
-                    // Record upload traffic based on method
-                    final long reqBytes = requestBytes.get();
-                    if (reqBytes > 0 && isUploadMethod(method)) {
-                        MicrometerMetrics.getInstance().recordRepoBytesUploaded(
-                            this.repoName,
-                            this.repoType,
-                            reqBytes
-                        );
-                        // pantera.artifact.uploads + pantera.artifact.size.bytes —
-                        // the repository dashboard's upload panels chart these;
-                        // they had no recording call site until now.
-                        MicrometerMetrics.getInstance().recordUpload(
-                            this.repoName,
-                            this.repoType,
-                            reqBytes
-                        );
-                    }
+                if (!MicrometerMetrics.isInitialized()) {
+                    return response;
+                }
+                MicrometerMetrics.getInstance().recordRepoRequest(
+                    method,
+                    statusCode,
+                    duration,
+                    this.repoName,
+                    this.repoType
+                );
+                if (!isSuccessStatus(response.status())) {
+                    return response;
                 }
 
-                // CRITICAL FIX: Do NOT wrap response body with Flowable.
-                // Response bodies from storage are often Content.OneTime which can only
-                // be subscribed once. Wrapping causes double subscription.
-                // Use Content-Length header for download size tracking instead.
-                if (MicrometerMetrics.isInitialized() && isSuccessStatus(response.status())) {
+                // An upload is a PUT or POST that was accepted; recordUpload
+                // counts it and its bytes (read from the body, so a chunked
+                // upload counts too).
+                final long reqBytes = requestBytes.get();
+                if (reqBytes > 0 && isUploadMethod(method)) {
+                    MicrometerMetrics.getInstance().recordUpload(
+                        this.repoName,
+                        this.repoType,
+                        reqBytes
+                    );
+                }
+
+                // A download is a GET that sent a body; recordDownload counts
+                // it and its bytes. HEAD carries Content-Length without a body.
+                // The response body is not wrapped: storage bodies are often
+                // Content.OneTime, so the size comes from Content-Length.
+                if ("GET".equals(method)) {
                     response.headers().values("Content-Length").stream()
                         .findFirst()
                         .ifPresent(contentLength -> {
                             try {
                                 final long respBytes = Long.parseLong(contentLength);
                                 if (respBytes > 0) {
-                                    MicrometerMetrics.getInstance().recordRepoBytesDownloaded(
+                                    MicrometerMetrics.getInstance().recordDownload(
                                         RepoMetricsSlice.this.repoName,
                                         RepoMetricsSlice.this.repoType,
                                         respBytes
                                     );
-                                    // Download COUNT only for GET: HEAD carries
-                                    // Content-Length without transferring a body,
-                                    // and upload-method responses are not downloads.
-                                    if ("GET".equals(method)) {
-                                        MicrometerMetrics.getInstance().recordDownload(
-                                            RepoMetricsSlice.this.repoName,
-                                            RepoMetricsSlice.this.repoType,
-                                            respBytes
-                                        );
-                                    }
                                 }
                             } catch (final NumberFormatException ex) {
                                 EcsLogger.debug("com.auto1.pantera.http.slice")
@@ -153,8 +140,6 @@ public final class RepoMetricsSlice implements Slice {
                             }
                         });
                 }
-
-                // Pass response through unchanged - no body wrapping
                 return response;
             });
     }

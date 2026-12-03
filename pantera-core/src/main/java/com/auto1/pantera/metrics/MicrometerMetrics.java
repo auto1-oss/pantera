@@ -189,7 +189,7 @@ public final class MicrometerMetrics {
      * @param repoType Repository type
      * @param bytes Bytes downloaded
      */
-    public void recordRepoBytesDownloaded(String repoName, String repoType, long bytes) {
+    private void recordRepoBytesDownloaded(String repoName, String repoType, long bytes) {
         Counter.builder("pantera.repo.bytes.downloaded")
             .description("Total bytes downloaded from repository")
             .tags("repo_name", repoName, "repo_type", repoType)
@@ -204,7 +204,7 @@ public final class MicrometerMetrics {
      * @param repoType Repository type
      * @param bytes Bytes uploaded
      */
-    public void recordRepoBytesUploaded(String repoName, String repoType, long bytes) {
+    private void recordRepoBytesUploaded(String repoName, String repoType, long bytes) {
         Counter.builder("pantera.repo.bytes.uploaded")
             .description("Total bytes uploaded to repository")
             .tags("repo_name", repoName, "repo_type", repoType)

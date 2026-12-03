@@ -22,7 +22,6 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.Slice;
-import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.headers.ContentLength;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.headers.Location;
@@ -148,9 +147,6 @@ final class LocalMavenSlice implements Slice {
             .flatMap(target -> target.presignIfDurable(this.policy.presignTtlSeconds()));
         final Optional<Response> result;
         if (presigned.isPresent()) {
-            this.recordMetric(() ->
-                com.auto1.pantera.metrics.PanteraMetrics.instance().download(this.repoName, "maven")
-            );
             this.recordDownloadDecision("redirect");
             result = Optional.of(
                 ResponseBuilder.found().header(new Location(presigned.get().toString())).build()
@@ -253,9 +249,6 @@ final class LocalMavenSlice implements Slice {
             if (!exists) {
                 return CompletableFuture.completedFuture(ResponseBuilder.notFound().build());
             }
-            this.recordMetric(() ->
-                com.auto1.pantera.metrics.PanteraMetrics.instance().download(this.repoName, "maven")
-            );
             return storage.metadata(artifact).thenCombine(
                 new RepositoryChecksums(storage).checksums(artifact),
                 (meta, checksums) -> this.serveArtifact(line, headers, artifact, meta, checksums)
@@ -353,21 +346,4 @@ final class LocalMavenSlice implements Slice {
 
     }
 
-    /**
-     * Record metric safely (only if metrics are enabled).
-     * @param metric Metric recording action
-     */
-    private void recordMetric(final Runnable metric) {
-        try {
-            if (com.auto1.pantera.metrics.PanteraMetrics.isEnabled()) {
-                metric.run();
-            }
-        } catch (final Exception ex) {
-            EcsLogger.debug("com.auto1.pantera.maven")
-                .message("Failed to record metric")
-                .error(ex)
-                .field("log.source", "application")
-                .log();
-        }
-    }
 }
