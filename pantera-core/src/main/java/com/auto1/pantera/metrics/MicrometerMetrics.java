@@ -39,8 +39,7 @@ public final class MicrometerMetrics {
 
     private final MeterRegistry registry;
 
-    // === Upstream availability tracking ===
-    private final Map<String, AtomicLong> upstreamAvailability = new ConcurrentHashMap<>();
+    // === Upstream failure tracking ===
     private final Map<String, AtomicLong> consecutiveFailures = new ConcurrentHashMap<>();
 
     private MicrometerMetrics(final MeterRegistry registry) {
@@ -161,24 +160,6 @@ public final class MicrometerMetrics {
                 "repo_name", repoName, "repo_type", repoType)
             .register(registry)
             .record(java.time.Duration.ofMillis(durationMs));
-    }
-
-    public void recordHttpRequestSize(String method, long bytes) {
-        DistributionSummary.builder("pantera.http.request.size.bytes")
-            .description("HTTP request body size")
-            .tags("method", method)
-            .baseUnit("bytes")
-            .register(registry)
-            .record(bytes);
-    }
-
-    public void recordHttpResponseSize(String method, String statusCode, long bytes) {
-        DistributionSummary.builder("pantera.http.response.size.bytes")
-            .description("HTTP response body size")
-            .tags("method", method, "status_code", statusCode)
-            .baseUnit("bytes")
-            .register(registry)
-            .record(bytes);
     }
 
     // ========== Repository Operation Metrics ==========
@@ -382,28 +363,12 @@ public final class MicrometerMetrics {
             .increment();
     }
 
-    public void recordCacheError(String cacheType, String cacheTier, String errorType) {
-        Counter.builder("pantera.cache.errors")
-            .description("Cache errors")
-            .tags("cache_type", cacheType, "cache_tier", cacheTier, "error_type", errorType)
-            .register(registry)
-            .increment();
-    }
-
     public void recordCacheOperationDuration(String cacheType, String cacheTier, String operation, long durationMs) {
         Timer.builder("pantera.cache.operation.duration")
             .description("Cache operation latency")
             .tags("cache_type", cacheType, "cache_tier", cacheTier, "operation", operation)
             .register(registry)
             .record(java.time.Duration.ofMillis(durationMs));
-    }
-
-    public void recordCacheDeduplication(String cacheType, String cacheTier) {
-        Counter.builder("pantera.cache.deduplications")
-            .description("Deduplicated cache requests")
-            .tags("cache_type", cacheType, "cache_tier", cacheTier)
-            .register(registry)
-            .increment();
     }
 
     // ========== Publish-Date Registry Metrics ==========
@@ -575,14 +540,6 @@ public final class MicrometerMetrics {
             .record(java.time.Duration.ofMillis(durationMs));
     }
 
-    public void recordUpstreamLatency(String upstream, String result, long durationMs) {
-        Timer.builder("pantera.upstream.latency")
-            .description("Upstream request latency")
-            .tags("upstream", upstream, "result", result)
-            .register(registry)
-            .record(java.time.Duration.ofMillis(durationMs));
-    }
-
     public void recordUpstreamError(String repoName, String upstream, String errorType) {
         Counter.builder("pantera.upstream.errors")
             .description("Upstream errors")
@@ -600,17 +557,6 @@ public final class MicrometerMetrics {
         if (failures != null) {
             failures.set(0);
         }
-    }
-
-    public void setUpstreamAvailability(String upstream, boolean available) {
-        upstreamAvailability.computeIfAbsent(upstream, k -> {
-            AtomicLong gauge = new AtomicLong(0);
-            Gauge.builder("pantera.upstream.available", gauge, AtomicLong::get)
-                .description("Upstream availability (1=available, 0=unavailable)")
-                .tags("upstream", upstream)
-                .register(registry);
-            return gauge;
-        }).set(available ? 1 : 0);
     }
 
     // ========== Group Repository Metrics ==========
