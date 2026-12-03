@@ -545,6 +545,319 @@
       ],
       "title": "Artifact size (avg / max)",
       "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 15
+      },
+      "id": 7,
+      "panels": [],
+      "title": "Requests (from clients)",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "id": 8,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "last"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(pantera_repo_requests_total{job=\"pantera\",repo_name=~\"$repo_name\",repo_type=~\"$repo_type\"}[5m])) by (repo_name)",
+          "legendFormat": "{{repo_name}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Request rate by repository",
+      "type": "timeseries",
+      "description": "Requests clients sent to the repository. A group's calls to its members are not counted: a request through a group counts for the group only."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "id": 9,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "last"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(pantera_repo_requests_total{job=\"pantera\",repo_name=~\"$repo_name\",repo_type=~\"$repo_type\",status_code=~\"[45]..\"}[5m])) by (repo_name, status_code)",
+          "legendFormat": "{{repo_name}} {{status_code}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Error answers by repository",
+      "type": "timeseries",
+      "description": "Requests clients sent to the repository. A group's calls to its members are not counted: a request through a group counts for the group only. 4xx and 5xx answers by status."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "id": 10,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "last"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum(rate(pantera_repo_request_duration_seconds_bucket{job=\"pantera\",repo_name=~\"$repo_name\",repo_type=~\"$repo_type\"}[5m])) by (repo_name, le))",
+          "legendFormat": "{{repo_name}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "p95 latency by repository",
+      "type": "timeseries",
+      "description": "Time to the answer's head (the body may stream longer). Needs PANTERA_METRICS_PERCENTILES_HISTOGRAM=true for buckets."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "id": 11,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "last"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(pantera_repo_requests_total{job=\"pantera\",repo_name=~\"$repo_name\",repo_type=~\"$repo_type\"}[5m])) by (method, status_code)",
+          "legendFormat": "{{method}} {{status_code}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Requests by method and status",
+      "type": "timeseries",
+      "description": "Requests clients sent to the repository. A group's calls to its members are not counted: a request through a group counts for the group only."
     }
   ],
   "refresh": "30s",
@@ -566,7 +879,7 @@
           "type": "prometheus",
           "uid": "prometheus"
         },
-        "definition": "label_values(pantera_http_requests_total, repo_name)",
+        "definition": "label_values(pantera_repo_requests_total, repo_name)",
         "hide": 0,
         "includeAll": true,
         "label": "Repository",
@@ -574,7 +887,7 @@
         "name": "repo_name",
         "options": [],
         "query": {
-          "query": "label_values(pantera_http_requests_total, repo_name)",
+          "query": "label_values(pantera_repo_requests_total, repo_name)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 1,
@@ -593,7 +906,7 @@
           "type": "prometheus",
           "uid": "prometheus"
         },
-        "definition": "label_values(pantera_http_requests_total, repo_type)",
+        "definition": "label_values(pantera_repo_requests_total, repo_type)",
         "hide": 0,
         "includeAll": true,
         "label": "Repository Type",
@@ -601,34 +914,7 @@
         "name": "repo_type",
         "options": [],
         "query": {
-          "query": "label_values(pantera_http_requests_total, repo_type)",
-          "refId": "PrometheusVariableQueryEditor-VariableQuery"
-        },
-        "refresh": 1,
-        "regex": "",
-        "skipUrlSync": false,
-        "sort": 1,
-        "type": "query"
-      },
-      {
-        "current": {
-          "selected": false,
-          "text": "All",
-          "value": "$__all"
-        },
-        "datasource": {
-          "type": "prometheus",
-          "uid": "prometheus"
-        },
-        "definition": "label_values(pantera_artifact_downloads_total, operation)",
-        "hide": 0,
-        "includeAll": true,
-        "label": "Operation Type",
-        "multi": true,
-        "name": "operation",
-        "options": [],
-        "query": {
-          "query": "label_values(pantera_artifact_downloads_total, operation)",
+          "query": "label_values(pantera_repo_requests_total, repo_type)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 1,
