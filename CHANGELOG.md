@@ -41,6 +41,21 @@
 - **Authorization and resilience-threshold changes propagate across the cluster** — role/permission, publishing-filter and circuit-breaker threshold edits made on one node invalidate every peer's cache over pub/sub, with the cache TTL as the backstop. ([@aydasraf](https://github.com/aydasraf))
 - **Removed a non-functional Go archive integrity claim** — the proxy no longer writes a `.ziphash` sidecar the GOPROXY protocol does not define; genuine verification is the proxied `sumdb`. ([@aydasraf](https://github.com/aydasraf))
 
+## Version 2.2.20
+
+### ⚠️ Breaking changes
+
+- **Requests per repository have their own metric names.** Requests per repository are now `pantera_repo_requests_total` and `pantera_repo_request_duration_seconds` (tags `repo_name`, `repo_type`, `method`, `status_code`; on the transfer bucket ladder). `pantera_http_requests_total` and `pantera_http_request_duration_seconds` count all traffic with `method` and `status_code` only. Queries and alerts that filter those two by `repo_name` or `repo_type` move to the new names. ([@aydasraf](https://github.com/aydasraf))
+
+### 🔧 Bug fixes
+
+- **Per-repository request counts and latency reach Prometheus.** The repository wrapper recorded `pantera_http_requests_total` and `pantera_http_request_duration_seconds` with `repo_name` and `repo_type` tags, while the server recorded the same names without them; Prometheus keeps one set of tag keys per name, so whichever registered second was dropped without a trace. ([@aydasraf](https://github.com/aydasraf))
+- **A repository's numbers count what clients asked of it.** A group's calls to its members were counted as requests to the members as well, so a request through a group counted two or more times and the numbers did not add up across repositories. Every call a group makes to a member (file walks, metadata merges, Composer and npm lookups, npm audit) is now marked internal and not counted for the member; what each member answered stays in `pantera_group_member_*` where the group records it. ([@aydasraf](https://github.com/aydasraf))
+- **Downloads, uploads and their bytes are counted once.** A `GET` added its bytes to `pantera_repo_bytes_downloaded_bytes_total` twice, a hosted Maven download was counted twice and a Maven upload three times, a `HEAD` counted the bytes it did not send, and a refused upload counted as an upload. A download is now a `GET` answered 2xx with a `Content-Length` above 0, and an upload a `PUT` or `POST` answered 2xx with a body, each counted once with its bytes. ([@aydasraf](https://github.com/aydasraf))
+- **A group request is counted once.** `pantera_group_requests_total` counted every group request as `result="success"` when it started, then again when it finished. ([@aydasraf](https://github.com/aydasraf))
+- **Ten meters that nothing recorded are gone**, among them `pantera_upstream_available`, `pantera_cache_errors_total`, `pantera_group_drain_dropped_total` and the cooldown evaluation and cache-load timers, together with the dashboard panels that charted them. ([@aydasraf](https://github.com/aydasraf))
+- **The Grafana dashboards chart what Pantera exports, correctly.** Every metric family has a panel; the repository dashboard charts requests, errors and latency per repository; panels of rare events also show the count since start, so a first event is not lost to `rate()`; time since the last breaker trip, the blocked share of cooldown checks, cooldown L2 hits and the group result filter now show what their titles say; panels of meters that appear only after their first event say so. The monitoring guide's HTTP panels and alerts use metrics that exist. The local Prometheus scrapes Pantera every 15 s, longer than the 10 s the endpoint caches a scrape. ([@aydasraf](https://github.com/aydasraf))
+
 ## Version 2.2.19
 
 ### 🌟 New features
