@@ -2036,7 +2036,7 @@ public final class VertxMain {
      *
      * @param registry Registry without meters
      */
-    private static void configureMeters(final MeterRegistry registry) {
+    static void configureMeters(final MeterRegistry registry) {
         // Add common tags to all metrics
         registry.config().commonTags("job", "pantera");
 
@@ -2080,6 +2080,7 @@ public final class VertxMain {
         )) {
             final java.util.Set<String> transferTimers = java.util.Set.of(
                 "pantera.http.request.duration",
+                "pantera.repo.request.duration",
                 "pantera.proxy.request.duration",
                 "pantera.upstream.request.duration",
                 "pantera.storage.operation.duration",

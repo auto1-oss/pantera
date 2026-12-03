@@ -117,45 +117,48 @@ public final class MicrometerMetrics {
     // ========== HTTP Request Metrics ==========
 
     /**
-     * Record HTTP request without repository context (legacy method).
+     * Record one HTTP request of all traffic, without repository tags.
      * @param method HTTP method
      * @param statusCode HTTP status code
      * @param durationMs Request duration in milliseconds
-     * @deprecated Use {@link #recordHttpRequest(String, String, long, String, String)} instead
      */
-    @Deprecated
     public void recordHttpRequest(String method, String statusCode, long durationMs) {
-        recordHttpRequest(method, statusCode, durationMs, null, null);
-    }
-
-    /**
-     * Record HTTP request with repository context.
-     * @param method HTTP method
-     * @param statusCode HTTP status code
-     * @param durationMs Request duration in milliseconds
-     * @param repoName Repository name (null if not in repository context)
-     * @param repoType Repository type (null if not in repository context)
-     */
-    public void recordHttpRequest(String method, String statusCode, long durationMs,
-                                   String repoName, String repoType) {
-        // Build tags conditionally
-        final String[] tags;
-        if (repoName != null && repoType != null) {
-            tags = new String[]{"method", method, "status_code", statusCode,
-                               "repo_name", repoName, "repo_type", repoType};
-        } else {
-            tags = new String[]{"method", method, "status_code", statusCode};
-        }
-
         Counter.builder("pantera.http.requests")
             .description("Total HTTP requests")
-            .tags(tags)
+            .tags("method", method, "status_code", statusCode)
             .register(registry)
             .increment();
 
         Timer.builder("pantera.http.request.duration")
             .description("HTTP request duration")
-            .tags(tags)
+            .tags("method", method, "status_code", statusCode)
+            .register(registry)
+            .record(java.time.Duration.ofMillis(durationMs));
+    }
+
+    /**
+     * Record one request a client sent to a repository. These meters have
+     * names of their own: Prometheus keeps one set of tag keys per name, so
+     * per-repository series under {@code pantera.http.requests} were dropped.
+     * @param method HTTP method
+     * @param statusCode HTTP status code
+     * @param durationMs Request duration in milliseconds
+     * @param repoName Repository name
+     * @param repoType Repository type
+     */
+    public void recordRepoRequest(String method, String statusCode, long durationMs,
+                                  String repoName, String repoType) {
+        Counter.builder("pantera.repo.requests")
+            .description("Requests clients sent to a repository")
+            .tags("method", method, "status_code", statusCode,
+                "repo_name", repoName, "repo_type", repoType)
+            .register(registry)
+            .increment();
+
+        Timer.builder("pantera.repo.request.duration")
+            .description("Duration of requests clients sent to a repository")
+            .tags("method", method, "status_code", statusCode,
+                "repo_name", repoName, "repo_type", repoType)
             .register(registry)
             .record(java.time.Duration.ofMillis(durationMs));
     }
