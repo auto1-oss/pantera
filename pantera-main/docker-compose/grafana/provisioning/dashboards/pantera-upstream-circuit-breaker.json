@@ -232,7 +232,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Trip events per upstream host over the last 24 hours. Each trip is a transition from CLOSED → OPEN. Bursts indicate flapping or a real outage.",
+      "description": "Trip events per upstream host over the last 24 hours. Each trip is a transition from CLOSED → OPEN. Bursts indicate flapping or a real outage. Empty until an upstream circuit breaker trips after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -313,7 +313,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Synthetic 502s emitted by the fast-fail path. High counts during an outage are EXPECTED — they prove the breaker is absorbing amplification that would otherwise hammer the upstream.",
+      "description": "Synthetic 502s emitted by the fast-fail path. High counts during an outage are EXPECTED — they prove the breaker is absorbing amplification that would otherwise hammer the upstream. Empty until an upstream circuit breaker trips after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -405,7 +405,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Time elapsed since the last trip per upstream host. A long quiet period after a trip storm is the recovery signal. Computed as time() - timestamp(last_increase(...)).",
+      "description": "Time elapsed since the last trip per upstream host. A long quiet period after a trip storm is the recovery signal. Computed as time() - timestamp(last_increase(...)). Empty until an upstream circuit breaker trips after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -472,7 +472,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Trips per hour rolled up across all hosts. Use as the headline 'breaker activity' meter — a flat line at 0 is healthy; spikes warrant a look at the per-host breakdown above.",
+      "description": "Trips per hour rolled up across all hosts. Use as the headline 'breaker activity' meter — a flat line at 0 is healthy; spikes warrant a look at the per-host breakdown above. Empty until an upstream circuit breaker trips after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {

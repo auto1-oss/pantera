@@ -1096,7 +1096,8 @@
             }
           ],
           "title": "Vert.x HTTP Client - Connections & Queue",
-          "type": "timeseries"
+          "type": "timeseries",
+          "description": "Empty until Pantera's Vert.x HTTP client makes a call (publish-date lookups) after Pantera starts."
         },
         {
           "datasource": {
@@ -1416,8 +1417,8 @@
                 "uid": "prometheus"
               },
               "editorMode": "code",
-              "expr": "rate(vertx_eventbus_sent_total{job=\"pantera\"}[5m])",
-              "legendFormat": "Sent Rate",
+              "expr": "rate(vertx_eventbus_published_total{job=\"pantera\"}[5m])",
+              "legendFormat": "Published Rate",
               "range": true,
               "refId": "C"
             },
@@ -2391,7 +2392,8 @@
             }
           ],
           "title": "Events Dropped",
-          "type": "timeseries"
+          "type": "timeseries",
+          "description": "Empty until an artifact event is dropped because its queue is full after Pantera starts."
         },
         {
           "datasource": {
@@ -2626,7 +2628,7 @@
       ],
       "title": "Repository purge: objects removed",
       "type": "timeseries",
-      "description": "Storage objects removed per second by repository purge jobs (delete of a repository, purge of an unowned directory), per node."
+      "description": "Storage objects removed per second by repository purge jobs (delete of a repository, purge of an unowned directory), per node. Empty until a purge removes objects after Pantera starts."
     },
     {
       "datasource": {
@@ -2726,7 +2728,7 @@
       ],
       "title": "Repository jobs: finished, failed, throttled",
       "type": "timeseries",
-      "description": "Repository jobs that finished, jobs parked as failed after repeated attempts (need an operator: Repository Jobs > Retry), and storage answers that asked the purge to slow down."
+      "description": "Repository jobs that finished, jobs parked as failed after repeated attempts (need an operator: Repository Jobs > Retry), and storage answers that asked the purge to slow down. Empty until a repository job finishes or fails after Pantera starts."
     }
   ],
   "preload": false,

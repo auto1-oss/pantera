@@ -468,7 +468,8 @@
         }
       ],
       "title": "Total Blocked Versions",
-      "type": "stat"
+      "type": "stat",
+      "description": "Empty until cooldown blocks a version after Pantera starts."
     },
     {
       "datasource": {
@@ -540,7 +541,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Events where all versions of a package were blocked\t",
+      "description": "Events where all versions of a package were blocked. Empty until cooldown filters a metadata document after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {
