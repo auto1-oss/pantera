@@ -75,8 +75,8 @@ public final class RepoMetricsSlice implements Slice {
         final String method = line.method().value();
         final AtomicLong requestBytes = new AtomicLong(0);
 
-        // Wrap request body to count bytes
-        // CRITICAL: Use restore=true to preserve buffer position for downstream consumers
+        // Count the request body's bytes as they pass through; the buffers
+        // reach the origin unchanged.
         final Content wrappedBody = new Content.From(
             body.size(),
             Flowable.fromPublisher(body)
@@ -114,35 +114,35 @@ public final class RepoMetricsSlice implements Slice {
                     );
                 }
 
-                // A download is a GET that sent a body; recordDownload counts
-                // it and its bytes. HEAD carries Content-Length without a body.
-                // The response body is not wrapped: storage bodies are often
-                // Content.OneTime, so the size comes from Content-Length. A body
-                // streamed without a length (an upstream answer relayed on a
-                // cache miss) is a download of unknown size: counted, no bytes.
+                // A download is a GET answered with a body of known length;
+                // recordDownload counts it and its bytes. HEAD carries
+                // Content-Length without a body. The response body is not
+                // wrapped: storage bodies are often Content.OneTime, so the size
+                // comes from Content-Length. A body streamed without a length
+                // is not counted: most are metadata documents (npm packuments,
+                // Composer metadata), the rest upstream answers relayed on a
+                // cache miss.
                 if ("GET".equals(method)) {
-                    final java.util.Optional<String> length =
-                        response.headers().values("Content-Length").stream().findFirst();
-                    if (length.isEmpty()) {
-                        MicrometerMetrics.getInstance().recordDownload(
-                            this.repoName, this.repoType, 0L
-                        );
-                    } else {
-                        try {
-                            final long respBytes = Long.parseLong(length.get());
-                            if (respBytes > 0) {
-                                MicrometerMetrics.getInstance().recordDownload(
-                                    this.repoName, this.repoType, respBytes
-                                );
+                    response.headers().values("Content-Length").stream()
+                        .findFirst()
+                        .ifPresent(contentLength -> {
+                            try {
+                                final long respBytes = Long.parseLong(contentLength);
+                                if (respBytes > 0) {
+                                    MicrometerMetrics.getInstance().recordDownload(
+                                        RepoMetricsSlice.this.repoName,
+                                        RepoMetricsSlice.this.repoType,
+                                        respBytes
+                                    );
+                                }
+                            } catch (final NumberFormatException ex) {
+                                EcsLogger.debug("com.auto1.pantera.http.slice")
+                                    .message("Invalid Content-Length header value")
+                                    .error(ex)
+                                    .field("log.source", "application")
+                                    .log();
                             }
-                        } catch (final NumberFormatException ex) {
-                            EcsLogger.debug("com.auto1.pantera.http.slice")
-                                .message("Invalid Content-Length header value")
-                                .error(ex)
-                                .field("log.source", "application")
-                                .log();
-                        }
-                    }
+                        });
                 }
                 return response;
             });
