@@ -26,7 +26,9 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Slice decorator that records repository-level HTTP metrics:
  * pantera_repo_requests_total and pantera_repo_request_duration_seconds,
- * tagged with repo_name and repo_type.
+ * tagged with repo_name and repo_type. A request a group sends to one of
+ * its members ({@link EcsLoggingSlice#INTERNAL_ROUTING_HEADER}) is not
+ * counted, so a repository's numbers are what clients asked of it.
  *
  * @since 1.0
  */
@@ -66,6 +68,9 @@ public final class RepoMetricsSlice implements Slice {
         final Headers headers,
         final Content body
     ) {
+        if (!headers.find(EcsLoggingSlice.INTERNAL_ROUTING_HEADER).isEmpty()) {
+            return this.origin.response(line, headers, body);
+        }
         final long startTime = System.currentTimeMillis();
         final String method = line.method().value();
         final AtomicLong requestBytes = new AtomicLong(0);
