@@ -389,7 +389,6 @@ public final class GroupResolver implements Slice {
             );
         }
 
-        recordRequestStart();
         final long requestStartTime = System.currentTimeMillis();
 
         // Stream the winning member's response straight through to the client.
@@ -2175,14 +2174,6 @@ public final class GroupResolver implements Slice {
                 com.auto1.pantera.metrics.MicrometerMetrics.getInstance()
                     .recordGroupMemberLatency(this.group, member.name(), result, latencyMs);
             }
-        }
-    }
-
-    private void recordRequestStart() {
-        final com.auto1.pantera.metrics.GroupResolverMetrics metrics =
-            com.auto1.pantera.metrics.GroupResolverMetrics.instance();
-        if (metrics != null) {
-            metrics.recordRequest(this.group);
         }
     }
 
