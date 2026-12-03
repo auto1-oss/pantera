@@ -597,9 +597,10 @@ public class RepositorySlices {
     }
 
     /**
-     * Slice that serves through the repository's CURRENT slice, resolved on
-     * every request, so a group embedding it follows the repository's
-     * config changes.
+     * Member slice that serves through the repository's CURRENT slice,
+     * resolved on every request, so a group embedding it follows the
+     * repository's config changes. Its requests are marked as a group's
+     * member calls ({@link com.auto1.pantera.group.MemberCallSlice}).
      *
      * @param name Repository name
      * @param port Server port
@@ -607,7 +608,9 @@ public class RepositorySlices {
      */
     private Slice currentSlice(final String name, final int port) {
         final Key key = new Key.From(name);
-        return (line, headers, body) -> this.slice(key, port, 0).response(line, headers, body);
+        return new com.auto1.pantera.group.MemberCallSlice(
+            (line, headers, body) -> this.slice(key, port, 0).response(line, headers, body)
+        );
     }
 
     /**
@@ -2483,20 +2486,25 @@ public class RepositorySlices {
      */
     /**
      * Resolver of a group's members that applies the group's routing rules:
-     * a member that has rules is asked only for the paths they match.
+     * a member that has rules is asked only for the paths they match. Every
+     * member slice it gives marks its requests as a group's member calls
+     * ({@link com.auto1.pantera.group.MemberCallSlice}), so a member does not
+     * count them as requests of clients.
      * @param cfg Group configuration
      * @return Resolver of member slices
      */
     private com.auto1.pantera.group.SliceResolver routedMembers(final RepoConfig cfg) {
         final List<com.auto1.pantera.group.RoutingRule> rules =
             this.routingRules(cfg, new java.util.HashSet<>());
-        final com.auto1.pantera.group.SliceResolver result;
+        final com.auto1.pantera.group.SliceResolver members;
         if (rules.isEmpty()) {
-            result = this::slice;
+            members = this::slice;
         } else {
-            result = new com.auto1.pantera.group.RoutedMembers(this::slice, rules);
+            members = new com.auto1.pantera.group.RoutedMembers(this::slice, rules);
         }
-        return result;
+        return (name, port, depth) -> new com.auto1.pantera.group.MemberCallSlice(
+            members.slice(name, port, depth)
+        );
     }
 
     /**
