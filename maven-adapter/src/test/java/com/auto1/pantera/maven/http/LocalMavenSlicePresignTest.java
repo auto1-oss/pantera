@@ -104,7 +104,7 @@ final class LocalMavenSlicePresignTest {
     }
 
     @Test
-    void redirectedDownloadIsCountedOnce() {
+    void redirectIsLeftToTheRepositoryWrapper() {
         MicrometerMetrics.initialize(new SimpleMeterRegistry());
         final PresigningStorage storage = new PresigningStorage(new InMemoryStorage());
         storage.save(new Key.From("com/example/app/1.0.0/app-1.0.0.jar"), content("jar")).join();
@@ -114,9 +114,9 @@ final class LocalMavenSlicePresignTest {
         final double before = LocalMavenSlicePresignTest.downloads("redirect-repo");
         get(slice, "/com/example/app/1.0.0/app-1.0.0.jar");
         MatcherAssert.assertThat(
-            "a redirect sends no body through the repository wrapper, which counts 2xx only:"
-                + " the slice counts the download itself",
-            LocalMavenSlicePresignTest.downloads("redirect-repo") - before, new IsEqual<>(1.0)
+            "the repository wrapper counts a redirected download; the slice counting it as"
+                + " well would count it twice, and for a group's member call",
+            LocalMavenSlicePresignTest.downloads("redirect-repo") - before, new IsEqual<>(0.0)
         );
     }
 

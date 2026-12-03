@@ -188,6 +188,33 @@ final class RepoMetricsSlicePrometheusTest {
     }
 
     @Test
+    void redirectedDownloadIsCounted() {
+        RepoMetricsSlicePrometheusTest.send(
+            new RepoMetricsSlice(
+                (line, headers, body) -> ResponseBuilder.found()
+                    .header("Location", "https://bucket.example/blob?X-Amz-Signature=abc")
+                    .completedFuture(),
+                "redirect-repo", "docker"
+            ),
+            RqMethod.GET, "/redirect-repo/v2/app/blobs/sha256:abc", Headers.EMPTY, Content.EMPTY
+        );
+        MatcherAssert.assertThat(
+            "one download: the storage sends the bytes",
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_artifact_downloads_total", "repo_name=\"redirect-repo\""
+            ),
+            new IsEqual<>(Optional.of(1.0))
+        );
+        MatcherAssert.assertThat(
+            "no bytes: none passed through Pantera",
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_repo_bytes_downloaded_bytes_total", "repo_name=\"redirect-repo\""
+            ),
+            new IsEqual<>(Optional.empty())
+        );
+    }
+
+    @Test
     void dockerChunkCountsAsAnUpload() {
         RepoMetricsSlicePrometheusTest.send(
             RepoMetricsSlicePrometheusTest.reading("docker-push", "docker", RsStatus.ACCEPTED),

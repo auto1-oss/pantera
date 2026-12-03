@@ -148,12 +148,6 @@ final class LocalMavenSlice implements Slice {
         final Optional<Response> result;
         if (presigned.isPresent()) {
             this.recordDownloadDecision("redirect");
-            // The repository wrapper counts downloads answered 2xx; a redirect
-            // carries no body there, so the download is counted here, once.
-            if (com.auto1.pantera.metrics.MicrometerMetrics.isInitialized()) {
-                com.auto1.pantera.metrics.MicrometerMetrics.getInstance()
-                    .recordDownload(this.repoName, "maven", 0L);
-            }
             result = Optional.of(
                 ResponseBuilder.found().header(new Location(presigned.get().toString())).build()
             );
