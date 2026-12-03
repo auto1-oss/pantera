@@ -19,7 +19,6 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.Slice;
-import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.headers.ContentLength;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
@@ -53,19 +52,12 @@ final class LocalMavenSlice implements Slice {
     private final Storage storage;
 
     /**
-     * Repository name.
-     */
-    private final String repoName;
-
-    /**
      * New local {@code GET} slice.
      *
      * @param storage Repository storage
-     * @param repoName Repository name
      */
-    LocalMavenSlice(Storage storage, String repoName) {
+    LocalMavenSlice(Storage storage) {
         this.storage = storage;
-        this.repoName = repoName;
     }
 
     @Override
@@ -89,10 +81,6 @@ final class LocalMavenSlice implements Slice {
                 .thenApply(
                     exists -> {
                         if (exists) {
-                            // Track download metric
-                            this.recordMetric(() ->
-                                com.auto1.pantera.metrics.PanteraMetrics.instance().download(this.repoName, "maven")
-                            );
                             // Use storage-specific optimized content retrieval for 100-1000x faster downloads
                             return StorageArtifactSlice.optimizedValue(storage, artifact)
                                 .thenCombine(
@@ -172,23 +160,5 @@ final class LocalMavenSlice implements Slice {
                     : CompletableFuture.completedFuture(ResponseBuilder.notFound().build())
             ).thenCompose(Function.identity());
 
-    }
-
-    /**
-     * Record metric safely (only if metrics are enabled).
-     * @param metric Metric recording action
-     */
-    private void recordMetric(final Runnable metric) {
-        try {
-            if (com.auto1.pantera.metrics.PanteraMetrics.isEnabled()) {
-                metric.run();
-            }
-        } catch (final Exception ex) {
-            EcsLogger.debug("com.auto1.pantera.maven")
-                .message("Failed to record metric")
-                .error(ex)
-                .field("log.source", "application")
-                .log();
-        }
     }
 }
