@@ -303,7 +303,7 @@
       ],
       "title": "Artifact Bandwidth (Download/Upload)",
       "type": "timeseries",
-      "description": "Downloaded bytes come from Content-Length: a body streamed without a length (npm packuments, Composer metadata, upstream answers relayed on a cache miss) is neither counted as a download nor in these bytes"
+      "description": "A download is a GET answered 2xx, counted with the bytes its body carried, with or without a Content-Length; index and metadata documents (npm packuments, maven-metadata.xml, PyPI simple pages) count too. An upload is a PUT, POST or PATCH answered 2xx with a body; npm registry calls (audit, login, tokens, dist-tags), the conda sign-in and the Conan request for upload URLs are not uploads."
     },
     {
       "datasource": {

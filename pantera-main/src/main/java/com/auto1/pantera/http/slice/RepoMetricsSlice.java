@@ -15,20 +15,21 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.Slice;
-import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.metrics.MicrometerMetrics;
 import io.reactivex.Flowable;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Slice decorator that records repository-level HTTP metrics:
  * pantera_repo_requests_total and pantera_repo_request_duration_seconds,
- * tagged with repo_name and repo_type. A request a group sends to one of
- * its members ({@link EcsLoggingSlice#INTERNAL_ROUTING_HEADER}) is not
- * counted, so a repository's numbers are what clients asked of it.
+ * tagged with repo_name and repo_type, and the downloads and uploads of the
+ * repository with their bytes. A request a group sends to one of its members
+ * ({@link EcsLoggingSlice#INTERNAL_ROUTING_HEADER}) is not counted, so a
+ * repository's numbers are what clients asked of it.
  *
  * @since 1.0
  */
@@ -73,6 +74,7 @@ public final class RepoMetricsSlice implements Slice {
         }
         final long startTime = System.currentTimeMillis();
         final String method = line.method().value();
+        final String path = line.uri().getPath();
         final AtomicLong requestBytes = new AtomicLong(0);
 
         // Count the request body's bytes as they pass through; the buffers
@@ -102,50 +104,78 @@ public final class RepoMetricsSlice implements Slice {
                     return response;
                 }
 
-                // An upload is a PUT or POST that was accepted; recordUpload
-                // counts it and its bytes (read from the body, so a chunked
-                // upload counts too).
+                // An upload is a write that was accepted with a body;
+                // recordUpload counts it and its bytes (read from the body,
+                // so a chunked upload and a Docker layer chunk count too).
                 final long reqBytes = requestBytes.get();
-                if (reqBytes > 0 && isUploadMethod(method)) {
+                if (reqBytes > 0 && isUploadMethod(method) && !this.storesNothing(path)) {
                     MicrometerMetrics.getInstance().recordUpload(
                         this.repoName,
                         this.repoType,
                         reqBytes
                     );
                 }
-
-                // A download is a GET answered with a body of known length;
-                // recordDownload counts it and its bytes. HEAD carries
-                // Content-Length without a body. The response body is not
-                // wrapped: storage bodies are often Content.OneTime, so the size
-                // comes from Content-Length. A body streamed without a length
-                // is not counted: most are metadata documents (npm packuments,
-                // Composer metadata), the rest upstream answers relayed on a
-                // cache miss.
                 if ("GET".equals(method)) {
-                    response.headers().values("Content-Length").stream()
-                        .findFirst()
-                        .ifPresent(contentLength -> {
-                            try {
-                                final long respBytes = Long.parseLong(contentLength);
-                                if (respBytes > 0) {
-                                    MicrometerMetrics.getInstance().recordDownload(
-                                        RepoMetricsSlice.this.repoName,
-                                        RepoMetricsSlice.this.repoType,
-                                        respBytes
-                                    );
-                                }
-                            } catch (final NumberFormatException ex) {
-                                EcsLogger.debug("com.auto1.pantera.http.slice")
-                                    .message("Invalid Content-Length header value")
-                                    .error(ex)
-                                    .field("log.source", "application")
-                                    .log();
-                            }
-                        });
+                    return this.counted(response);
                 }
                 return response;
             });
+    }
+
+    /**
+     * The answer to a GET, with a body that counts the download when it
+     * ends: the bytes it carried, whether or not the answer had a length
+     * (npm tarballs and upstream answers relayed on a cache miss have none).
+     * A body broken off counts the bytes sent. A body without bytes is no
+     * download. Only the body is wrapped, outside the repository's own
+     * slices, so its date was already read.
+     * @param response Answer of the repository
+     * @return Same answer whose body counts the download
+     */
+    private Response counted(final Response response) {
+        final AtomicLong sent = new AtomicLong(0);
+        final AtomicBoolean recorded = new AtomicBoolean(false);
+        return new Response(
+            response.status(),
+            response.headers(),
+            new Content.From(
+                response.body().size(),
+                Flowable.fromPublisher(response.body())
+                    .doOnNext(buffer -> sent.addAndGet(buffer.remaining()))
+                    .doFinally(
+                        () -> {
+                            if (sent.get() > 0 && recorded.compareAndSet(false, true)
+                                && MicrometerMetrics.isInitialized()) {
+                                MicrometerMetrics.getInstance().recordDownload(
+                                    this.repoName, this.repoType, sent.get()
+                                );
+                            }
+                        }
+                    )
+            )
+        );
+    }
+
+    /**
+     * Whether an accepted write with a body stores no artifact: npm's
+     * registry API (audit, sign-in, tokens, dist-tags, teams: everything
+     * under {@code /-/} but a tarball) and its unpublish rewrite, the conda
+     * sign-in and Conan's request for upload URLs.
+     * @param path Request path
+     * @return True if the write is no upload
+     */
+    private boolean storesNothing(final String path) {
+        final boolean nothing;
+        if (this.repoType.startsWith("npm")) {
+            nothing = path.contains("/-rev/") || path.contains("/-/") && !path.endsWith(".tgz");
+        } else if (this.repoType.startsWith("conda")) {
+            nothing = path.endsWith("/authentications");
+        } else if (this.repoType.startsWith("conan")) {
+            nothing = path.endsWith("/upload_urls");
+        } else {
+            nothing = false;
+        }
+        return nothing;
     }
 
     /**
@@ -154,7 +184,8 @@ public final class RepoMetricsSlice implements Slice {
      * @return True if upload method
      */
     private static boolean isUploadMethod(final String method) {
-        return "PUT".equalsIgnoreCase(method) || "POST".equalsIgnoreCase(method);
+        return "PUT".equalsIgnoreCase(method) || "POST".equalsIgnoreCase(method)
+            || "PATCH".equalsIgnoreCase(method);
     }
 
     /**

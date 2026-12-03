@@ -154,21 +154,132 @@ final class RepoMetricsSlicePrometheusTest {
     }
 
     @Test
-    void downloadWithoutLengthIsNotCounted() {
+    void downloadWithoutLengthCountsTheBytesSent() {
         RepoMetricsSlicePrometheusTest.send(
             new RepoMetricsSlice(
                 (line, headers, body) -> ResponseBuilder.ok()
-                    .body(new Content.From(Flowable.just(ByteBuffer.wrap(new byte[512]))))
+                    .body(
+                        new Content.From(
+                            Flowable.just(
+                                ByteBuffer.wrap(new byte[512]), ByteBuffer.wrap(new byte[512])
+                            )
+                        )
+                    )
                     .completedFuture(),
                 "streamed-repo", "npm"
             ),
-            RqMethod.GET, "/streamed-repo/pkg", Headers.EMPTY, Content.EMPTY
+            RqMethod.GET, "/streamed-repo/pkg/-/pkg-1.0.0.tgz", Headers.EMPTY, Content.EMPTY
         );
         MatcherAssert.assertThat(
-            "no download: bodies without a length are mostly metadata documents"
-                + " (npm packuments, Composer metadata)",
+            "one download: npm tarballs and upstream answers relayed on a cache miss"
+                + " carry no length",
             RepoMetricsSlicePrometheusTest.value(
                 "pantera_artifact_downloads_total", "repo_name=\"streamed-repo\""
+            ),
+            new IsEqual<>(Optional.of(1.0))
+        );
+        MatcherAssert.assertThat(
+            "the bytes the body carried",
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_repo_bytes_downloaded_bytes_total", "repo_name=\"streamed-repo\""
+            ),
+            new IsEqual<>(Optional.of(1024.0))
+        );
+    }
+
+    @Test
+    void dockerChunkCountsAsAnUpload() {
+        RepoMetricsSlicePrometheusTest.send(
+            RepoMetricsSlicePrometheusTest.reading("docker-push", "docker", RsStatus.ACCEPTED),
+            RqMethod.PATCH, "/docker-push/v2/app/blobs/uploads/0f3c", Headers.EMPTY,
+            new Content.From(new byte[4096])
+        );
+        MatcherAssert.assertThat(
+            "one upload",
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_artifact_uploads_total", "repo_name=\"docker-push\""
+            ),
+            new IsEqual<>(Optional.of(1.0))
+        );
+        MatcherAssert.assertThat(
+            "the layer's bytes",
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_repo_bytes_uploaded_bytes_total", "repo_name=\"docker-push\""
+            ),
+            new IsEqual<>(Optional.of(4096.0))
+        );
+    }
+
+    @Test
+    void npmRegistryCallsAreNotUploads() {
+        RepoMetricsSlicePrometheusTest.send(
+            RepoMetricsSlicePrometheusTest.reading("npm-api", "npm-group", RsStatus.OK),
+            RqMethod.POST, "/npm-api/-/npm/v1/security/audits/quick", Headers.EMPTY,
+            new Content.From(new byte[300])
+        );
+        RepoMetricsSlicePrometheusTest.send(
+            RepoMetricsSlicePrometheusTest.reading("npm-api", "npm-group", RsStatus.CREATED),
+            RqMethod.PUT, "/npm-api/-/user/org.couchdb.user:alice", Headers.EMPTY,
+            new Content.From(new byte[100])
+        );
+        RepoMetricsSlicePrometheusTest.send(
+            RepoMetricsSlicePrometheusTest.reading("npm-api", "npm-group", RsStatus.OK),
+            RqMethod.PUT, "/npm-api/pkg/-rev/3-abc", Headers.EMPTY,
+            new Content.From(new byte[100])
+        );
+        MatcherAssert.assertThat(
+            "audit, login and unpublish store no package",
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_artifact_uploads_total", "repo_name=\"npm-api\""
+            ),
+            new IsEqual<>(Optional.empty())
+        );
+    }
+
+    @Test
+    void npmPublishIsAnUpload() {
+        RepoMetricsSlicePrometheusTest.send(
+            RepoMetricsSlicePrometheusTest.reading("npm-pub", "npm", RsStatus.OK),
+            RqMethod.PUT, "/npm-pub/@scope/pkg", Headers.EMPTY, new Content.From(new byte[500])
+        );
+        RepoMetricsSlicePrometheusTest.send(
+            RepoMetricsSlicePrometheusTest.reading("npm-pub", "npm", RsStatus.CREATED),
+            RqMethod.PUT, "/npm-pub/pkg/-/pkg-1.0.0.tgz", Headers.EMPTY,
+            new Content.From(new byte[500])
+        );
+        MatcherAssert.assertThat(
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_artifact_uploads_total", "repo_name=\"npm-pub\""
+            ),
+            new IsEqual<>(Optional.of(2.0))
+        );
+    }
+
+    @Test
+    void condaSignInIsNotAnUpload() {
+        RepoMetricsSlicePrometheusTest.send(
+            RepoMetricsSlicePrometheusTest.reading("conda-in", "conda", RsStatus.OK),
+            RqMethod.POST, "/conda-in/authentications", Headers.EMPTY,
+            new Content.From(new byte[80])
+        );
+        MatcherAssert.assertThat(
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_artifact_uploads_total", "repo_name=\"conda-in\""
+            ),
+            new IsEqual<>(Optional.empty())
+        );
+    }
+
+    @Test
+    void conanUploadUrlRequestIsNotAnUpload() {
+        RepoMetricsSlicePrometheusTest.send(
+            RepoMetricsSlicePrometheusTest.reading("conan-urls", "conan", RsStatus.OK),
+            RqMethod.POST, "/conan-urls/v1/conans/zlib/1.3/_/_/upload_urls", Headers.EMPTY,
+            new Content.From(new byte[120])
+        );
+        MatcherAssert.assertThat(
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_artifact_uploads_total", "repo_name=\"conan-urls\""
             ),
             new IsEqual<>(Optional.empty())
         );
@@ -282,10 +393,21 @@ final class RepoMetricsSlicePrometheusTest {
      * @return Slice wrapped in {@link RepoMetricsSlice}
      */
     private static Slice reading(final String repo, final RsStatus status) {
+        return RepoMetricsSlicePrometheusTest.reading(repo, "maven", status);
+    }
+
+    /**
+     * Repository slice of a type that reads the whole request body, then answers.
+     * @param repo Repository name
+     * @param type Repository type
+     * @param status Status of the answer
+     * @return Slice wrapped in {@link RepoMetricsSlice}
+     */
+    private static Slice reading(final String repo, final String type, final RsStatus status) {
         return new RepoMetricsSlice(
             (line, headers, body) -> body.asBytesFuture()
                 .thenApply(bytes -> ResponseBuilder.from(status).build()),
-            repo, "maven"
+            repo, type
         );
     }
 
