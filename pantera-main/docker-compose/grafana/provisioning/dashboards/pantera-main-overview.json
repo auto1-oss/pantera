@@ -541,7 +541,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Events where all versions of a package were blocked. Empty until cooldown filters a metadata document after Pantera starts.",
+      "description": "p99 time cooldown takes to filter a metadata document, in milliseconds. Empty until cooldown filters a metadata document after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1432,7 +1432,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Average request/response body size per HTTP method",
+      "description": "Requests: average chunk of a request body (the meter records each chunk). Responses: average body size, from Content-Length.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1534,7 +1534,7 @@
           "refId": "B"
         }
       ],
-      "title": "Request/response body size (avg)",
+      "title": "Request body chunk / response body size (avg)",
       "type": "timeseries"
     },
     {
@@ -2114,9 +2114,9 @@
           "refId": "B"
         }
       ],
-      "title": "Largest request and response body (max)",
+      "title": "Largest request body chunk / response body (max)",
       "type": "timeseries",
-      "description": "A _max series is the longest single value in the last two minutes or so."
+      "description": "Requests: largest chunk of a request body (the meter records each chunk). Responses: largest body, from Content-Length. A _max series is the longest single value in the last two minutes or so."
     }
   ],
   "preload": false,

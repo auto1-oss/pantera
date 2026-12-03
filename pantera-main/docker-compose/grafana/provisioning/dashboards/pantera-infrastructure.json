@@ -2352,7 +2352,34 @@
               },
               "unit": "ops"
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": ".*\\(since start\\)"
+                },
+                "properties": [
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "unit",
+                    "value": "short"
+                  },
+                  {
+                    "id": "custom.lineStyle",
+                    "value": {
+                      "dash": [
+                        10,
+                        10
+                      ],
+                      "fill": "dash"
+                    }
+                  }
+                ]
+              }
+            ]
           },
           "gridPos": {
             "h": 8,
@@ -2389,11 +2416,22 @@
               "legendFormat": "{{queue}}",
               "range": true,
               "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "sum by (queue) (pantera_events_queue_dropped_total{job=\"pantera\"})",
+              "legendFormat": "{{queue}} (since start)",
+              "range": true,
+              "refId": "B"
             }
           ],
           "title": "Events Dropped",
           "type": "timeseries",
-          "description": "Empty until an artifact event is dropped because its queue is full after Pantera starts."
+          "description": "Empty until an artifact event is dropped because its queue is full after Pantera starts. Dashed lines on the right axis count since Pantera started: rate() and increase() need two samples, so they miss the first event of a series."
         },
         {
           "datasource": {
@@ -2586,7 +2624,34 @@
           },
           "unit": "ops"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*\\(since start\\)"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -2594,7 +2659,7 @@
         "x": 0,
         "y": 25
       },
-      "id": 28,
+      "id": 45,
       "options": {
         "legend": {
           "calcs": [
@@ -2624,11 +2689,22 @@
           "legendFormat": "{{instance}}",
           "range": true,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (instance) (pantera_repo_jobs_objects_purged_total{job=\"pantera\",instance=~\"$instance\"})",
+          "legendFormat": "{{instance}} (since start)",
+          "range": true,
+          "refId": "B"
         }
       ],
       "title": "Repository purge: objects removed",
       "type": "timeseries",
-      "description": "Storage objects removed per second by repository purge jobs (delete of a repository, purge of an unowned directory), per node. Empty until a purge removes objects after Pantera starts."
+      "description": "Storage objects removed per second by repository purge jobs (delete of a repository, purge of an unowned directory), per node. Empty until a purge removes objects after Pantera starts. Dashed lines on the right axis count since Pantera started: rate() and increase() need two samples, so they miss the first event of a series."
     },
     {
       "datasource": {
@@ -2686,7 +2762,34 @@
           },
           "unit": "short"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*\\(since start\\)"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -2694,7 +2797,7 @@
         "x": 12,
         "y": 25
       },
-      "id": 29,
+      "id": 46,
       "options": {
         "legend": {
           "calcs": [
@@ -2724,11 +2827,22 @@
           "legendFormat": "{{event}} {{type}}",
           "range": true,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (event, type) (pantera_repo_jobs_events_total{job=\"pantera\",instance=~\"$instance\"})",
+          "legendFormat": "{{event}} {{type}} (since start)",
+          "range": true,
+          "refId": "B"
         }
       ],
       "title": "Repository jobs: finished, failed, throttled",
       "type": "timeseries",
-      "description": "Repository jobs that finished, jobs parked as failed after repeated attempts (need an operator: Repository Jobs > Retry), and storage answers that asked the purge to slow down. Empty until a repository job finishes or fails after Pantera starts."
+      "description": "Repository jobs that finished, jobs parked as failed after repeated attempts (need an operator: Repository Jobs > Retry), and storage answers that asked the purge to slow down. Empty until a repository job finishes or fails after Pantera starts. Dashed lines on the right axis count since Pantera started: rate() and increase() need two samples, so they miss the first event of a series."
     },
     {
       "collapsed": false,
