@@ -76,6 +76,65 @@ final class RepoMetricsSlicePrometheusTest {
         );
     }
 
+    @Test
+    void memberCallOfAGroupIsNotCounted() {
+        RepoMetricsSlicePrometheusTest.send(
+            RepoMetricsSlicePrometheusTest.serving("maven-member"),
+            RqMethod.GET, "/maven-member/a.jar",
+            Headers.from(EcsLoggingSlice.INTERNAL_ROUTING_HEADER, "true"), Content.EMPTY
+        );
+        MatcherAssert.assertThat(
+            "no request counted",
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_repo_requests_total", "repo_name=\"maven-member\""
+            ),
+            new IsEqual<>(Optional.empty())
+        );
+        MatcherAssert.assertThat(
+            "no download counted",
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_artifact_downloads_total", "repo_name=\"maven-member\""
+            ),
+            new IsEqual<>(Optional.empty())
+        );
+        MatcherAssert.assertThat(
+            "no downloaded bytes counted",
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_repo_bytes_downloaded_total", "repo_name=\"maven-member\""
+            ),
+            new IsEqual<>(Optional.empty())
+        );
+    }
+
+    @Test
+    void clientRequestIsCounted() {
+        RepoMetricsSlicePrometheusTest.send(
+            RepoMetricsSlicePrometheusTest.serving("maven-client"),
+            RqMethod.GET, "/maven-client/a.jar", Headers.EMPTY, Content.EMPTY
+        );
+        MatcherAssert.assertThat(
+            RepoMetricsSlicePrometheusTest.value(
+                "pantera_repo_requests_total", "repo_name=\"maven-client\""
+            ),
+            new IsEqual<>(Optional.of(1.0))
+        );
+    }
+
+    /**
+     * Repository slice answering 200 with a 3-byte body and its length.
+     * @param repo Repository name
+     * @return Slice wrapped in {@link RepoMetricsSlice}
+     */
+    private static Slice serving(final String repo) {
+        return new RepoMetricsSlice(
+            (line, headers, body) -> ResponseBuilder.ok()
+                .header("Content-Length", "3")
+                .body("abc".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .completedFuture(),
+            repo, "maven"
+        );
+    }
+
     /**
      * Send one request through a slice and wait for the answer.
      * @param slice Slice
