@@ -117,28 +117,32 @@ public final class RepoMetricsSlice implements Slice {
                 // A download is a GET that sent a body; recordDownload counts
                 // it and its bytes. HEAD carries Content-Length without a body.
                 // The response body is not wrapped: storage bodies are often
-                // Content.OneTime, so the size comes from Content-Length.
+                // Content.OneTime, so the size comes from Content-Length. A body
+                // streamed without a length (an upstream answer relayed on a
+                // cache miss) is a download of unknown size: counted, no bytes.
                 if ("GET".equals(method)) {
-                    response.headers().values("Content-Length").stream()
-                        .findFirst()
-                        .ifPresent(contentLength -> {
-                            try {
-                                final long respBytes = Long.parseLong(contentLength);
-                                if (respBytes > 0) {
-                                    MicrometerMetrics.getInstance().recordDownload(
-                                        RepoMetricsSlice.this.repoName,
-                                        RepoMetricsSlice.this.repoType,
-                                        respBytes
-                                    );
-                                }
-                            } catch (final NumberFormatException ex) {
-                                EcsLogger.debug("com.auto1.pantera.http.slice")
-                                    .message("Invalid Content-Length header value")
-                                    .error(ex)
-                                    .field("log.source", "application")
-                                    .log();
+                    final java.util.Optional<String> length =
+                        response.headers().values("Content-Length").stream().findFirst();
+                    if (length.isEmpty()) {
+                        MicrometerMetrics.getInstance().recordDownload(
+                            this.repoName, this.repoType, 0L
+                        );
+                    } else {
+                        try {
+                            final long respBytes = Long.parseLong(length.get());
+                            if (respBytes > 0) {
+                                MicrometerMetrics.getInstance().recordDownload(
+                                    this.repoName, this.repoType, respBytes
+                                );
                             }
-                        });
+                        } catch (final NumberFormatException ex) {
+                            EcsLogger.debug("com.auto1.pantera.http.slice")
+                                .message("Invalid Content-Length header value")
+                                .error(ex)
+                                .field("log.source", "application")
+                                .log();
+                        }
+                    }
                 }
                 return response;
             });

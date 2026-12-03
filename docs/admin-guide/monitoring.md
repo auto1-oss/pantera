@@ -92,7 +92,7 @@ scrape_configs:
 | `pantera_http_request_duration_seconds` | Timer | Latency of every HTTP request, by `method` and `status_code` |
 | `pantera_repo_requests_total` | Counter | Requests clients sent to a repository, by `repo_name`, `repo_type`, `method` and `status_code` (2.2.20+). A group's calls to its members are not counted: a group request counts for the group only, so the numbers add up across repositories. |
 | `pantera_repo_request_duration_seconds` | Timer | Latency of those requests, same tags (2.2.20+) |
-| `pantera_artifact_downloads_total` / `pantera_artifact_uploads_total` | Counter | Per repository: a `GET` answered 2xx with a body / a `PUT` or `POST` answered 2xx with a body, each counted once; the bytes are in `pantera_repo_bytes_downloaded_bytes_total` / `pantera_repo_bytes_uploaded_bytes_total` |
+| `pantera_artifact_downloads_total` / `pantera_artifact_uploads_total` | Counter | Per repository: a `GET` answered 2xx with a body / a `PUT` or `POST` answered 2xx with a body, each counted once; the bytes are in `pantera_repo_bytes_downloaded_bytes_total` / `pantera_repo_bytes_uploaded_bytes_total` (a download relayed from an upstream without `Content-Length` is counted without its bytes) |
 | `vertx_http_server_response_time_seconds` | Timer | Vert.x server response time, including body streaming |
 | `vertx_http_server_active_connections` | Gauge | Current active HTTP connections |
 
