@@ -24,9 +24,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Slice decorator that records repository-level HTTP metrics.
- * Adds repo_name and repo_type labels to pantera_http_requests_total and
- * pantera_http_request_duration_seconds metrics.
+ * Slice decorator that records repository-level HTTP metrics:
+ * pantera_repo_requests_total and pantera_repo_request_duration_seconds,
+ * tagged with repo_name and repo_type.
  *
  * @since 1.0
  */
@@ -85,7 +85,7 @@ public final class RepoMetricsSlice implements Slice {
 
                 // Record HTTP request metrics with repository context
                 if (MicrometerMetrics.isInitialized()) {
-                    MicrometerMetrics.getInstance().recordHttpRequest(
+                    MicrometerMetrics.getInstance().recordRepoRequest(
                         method,
                         statusCode,
                         duration,
