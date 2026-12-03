@@ -13,7 +13,9 @@ package com.auto1.pantera.group;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.cache.NegativeCacheConfig;
 import com.auto1.pantera.http.Headers;
+import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
+import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.cache.NegativeCache;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.metrics.MicrometerMetrics;
@@ -24,6 +26,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ForkJoinPool;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
@@ -45,12 +48,57 @@ final class GroupRequestMetricsTest {
 
     @Test
     void groupRequestIsCountedOnceWithItsResult() {
+        GroupRequestMetricsTest.ask("grp", ResponseBuilder.notFound().build());
+        MatcherAssert.assertThat(
+            "counted once as not found",
+            GroupRequestMetricsTest.count("grp", "not_found"), new IsEqual<>(1.0)
+        );
+        MatcherAssert.assertThat(
+            "never counted as a success",
+            GroupRequestMetricsTest.count("grp", "success"), new IsEqual<>(0.0)
+        );
+    }
+
+    @Test
+    void groupFailureIsCountedAsAnError() {
+        GroupRequestMetricsTest.ask(
+            "grp-failed", ResponseBuilder.from(RsStatus.INTERNAL_ERROR).build()
+        );
+        MatcherAssert.assertThat(
+            "counted as an error",
+            GroupRequestMetricsTest.count("grp-failed", "error"), new IsEqual<>(1.0)
+        );
+        MatcherAssert.assertThat(
+            "not as not found",
+            GroupRequestMetricsTest.count("grp-failed", "not_found"), new IsEqual<>(0.0)
+        );
+    }
+
+    @Test
+    void groupRefusalIsCountedAsRefused() {
+        GroupRequestMetricsTest.ask("grp-refused", ResponseBuilder.forbidden().build());
+        MatcherAssert.assertThat(
+            "counted as refused",
+            GroupRequestMetricsTest.count("grp-refused", "refused"), new IsEqual<>(1.0)
+        );
+        MatcherAssert.assertThat(
+            "not as not found",
+            GroupRequestMetricsTest.count("grp-refused", "not_found"), new IsEqual<>(0.0)
+        );
+    }
+
+    /**
+     * Ask a group of one hosted member that answers as given.
+     * @param group Group name
+     * @param answer The member's answer
+     */
+    private static void ask(final String group, final Response answer) {
         final GroupResolver resolver = new GroupResolver(
-            "grp",
+            group,
             List.of(
                 new MemberSlice(
                     "hosted",
-                    (line, headers, body) -> ResponseBuilder.notFound().completedFuture()
+                    (line, headers, body) -> CompletableFuture.completedFuture(answer)
                 )
             ),
             Collections.emptyList(),
@@ -71,24 +119,17 @@ final class GroupRequestMetricsTest {
         resolver.response(
             new RequestLine("GET", "/com/example/x/1.0/x-1.0.jar"), Headers.EMPTY, Content.EMPTY
         ).thenCompose(resp -> resp.body().asBytesFuture()).join();
-        MatcherAssert.assertThat(
-            "counted once as not found",
-            GroupRequestMetricsTest.count("not_found"), new IsEqual<>(1.0)
-        );
-        MatcherAssert.assertThat(
-            "never counted as a success",
-            GroupRequestMetricsTest.count("success"), new IsEqual<>(0.0)
-        );
     }
 
     /**
-     * Group requests of group {@code grp} with a result.
+     * Group requests of a group with a result.
+     * @param group Group name
      * @param result Result tag
      * @return Count, 0 when the series does not exist
      */
-    private static double count(final String result) {
+    private static double count(final String group, final String result) {
         return MicrometerMetrics.getInstance().getRegistry()
-            .find("pantera.group.requests").tag("group_name", "grp").tag("result", result)
+            .find("pantera.group.requests").tag("group_name", group).tag("result", result)
             .counters().stream().mapToDouble(Counter::count).sum();
     }
 }

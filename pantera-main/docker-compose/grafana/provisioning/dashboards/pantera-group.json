@@ -158,7 +158,8 @@
         }
       ],
       "title": "Group Request Rate by Result",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Requests clients sent to the group, by the group's answer: success (2xx, 304), not_found (404, 410), refused (another 4xx, such as a cooldown block), error (5xx, or the group failed)."
     },
     {
       "datasource": {
