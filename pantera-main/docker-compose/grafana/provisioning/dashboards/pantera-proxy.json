@@ -204,7 +204,8 @@
         }
       ],
       "title": "Proxy Request Rate by Upstream & Result",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until a proxy fetches from its upstream (cache miss) after Pantera starts."
     },
     {
       "datasource": {
@@ -303,7 +304,8 @@
         }
       ],
       "title": "Upstream Errors by Type",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until an upstream call fails after Pantera starts."
     },
     {
       "datasource": {
@@ -424,7 +426,8 @@
         }
       ],
       "title": "Proxy Request Latency by Upstream (p50, p95, p99)",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until a proxy fetches from its upstream (cache miss) after Pantera starts."
     },
     {
       "collapsed": false,
@@ -745,7 +748,8 @@
         }
       ],
       "title": "Upstream 429s",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until an upstream answers 429 after Pantera starts."
     },
     {
       "datasource": {
@@ -844,7 +848,8 @@
         }
       ],
       "title": "Outbound rate-limit gate closures",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until Pantera holds back a request to a rate-limited upstream after Pantera starts."
     },
     {
       "collapsed": false,
@@ -949,14 +954,15 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "max(pantera_upstream_available{job=\"pantera\"}) by (upstream)",
-          "legendFormat": "{{upstream}}",
+          "expr": "1 - max(pantera_circuit_breaker_state{job=\"pantera\"}) by (upstream_host)",
+          "legendFormat": "{{upstream_host}}",
           "range": true,
           "refId": "A"
         }
       ],
       "title": "Upstream availability",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "1 = the upstream HTTP circuit breaker of the host is closed (requests go through), 0 = open (requests fast-fail with 502)."
     },
     {
       "datasource": {
@@ -1165,7 +1171,8 @@
         }
       ],
       "title": "Bulkhead overflows / ramp events",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until a proxy's bulkhead refuses a request after Pantera starts."
     },
     {
       "datasource": {
@@ -1275,7 +1282,8 @@
         }
       ],
       "title": "Proxy cache write failures",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until a cached file fails its checksum check after Pantera starts."
     },
     {
       "datasource": {

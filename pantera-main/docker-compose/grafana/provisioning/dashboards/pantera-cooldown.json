@@ -124,7 +124,8 @@
         }
       ],
       "title": "Versions Blocked (Rate)",
-      "type": "stat"
+      "type": "stat",
+      "description": "Empty until cooldown blocks a version after Pantera starts."
     },
     {
       "datasource": {
@@ -189,7 +190,8 @@
         }
       ],
       "title": "Versions Allowed (Rate)",
-      "type": "stat"
+      "type": "stat",
+      "description": "Empty until cooldown checks and allows a version after Pantera starts."
     },
     {
       "datasource": {
@@ -254,7 +256,8 @@
         }
       ],
       "title": "Blocked Percentage",
-      "type": "stat"
+      "type": "stat",
+      "description": "Empty until cooldown checks and allows a version after Pantera starts."
     },
     {
       "datasource": {
@@ -325,7 +328,8 @@
         }
       ],
       "title": "Cache Hit Rate",
-      "type": "stat"
+      "type": "stat",
+      "description": "Empty until cooldown filters a metadata document after Pantera starts."
     },
     {
       "datasource": {
@@ -536,7 +540,8 @@
         }
       ],
       "title": "Blocked vs Allowed Versions by Repo Type",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until cooldown blocks a version after Pantera starts."
     },
     {
       "datasource": {
@@ -803,7 +808,8 @@
         }
       ],
       "title": "Cache Hits vs Misses",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until cooldown filters a metadata document after Pantera starts."
     },
     {
       "datasource": {
@@ -898,7 +904,8 @@
         }
       ],
       "title": "Cache Invalidations by Reason",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until filtered metadata is invalidated (an unblock or a policy change) after Pantera starts."
     },
     {
       "collapsed": false,
@@ -1034,7 +1041,8 @@
         }
       ],
       "title": "Metadata Filter Latency (p50/p95/p99)",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until cooldown filters a metadata document after Pantera starts."
     },
     {
       "datasource": {
@@ -1138,111 +1146,15 @@
         }
       ],
       "title": "Latency by Metadata Size (p99)",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until cooldown filters a metadata document after Pantera starts."
     },
     {
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Average per-version cooldown evaluation duration by repo type and result",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisBorderShow": false,
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "barAlignment": 0,
-            "barWidthFactor": 0.6,
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "gradientMode": "none",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "insertNulls": false,
-            "lineInterpolation": "linear",
-            "lineWidth": 1,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "auto",
-            "showValues": false,
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": 0
-              }
-            ]
-          },
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 33
-      },
-      "id": 16,
-      "options": {
-        "legend": {
-          "calcs": [
-            "mean",
-            "max"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "hideZeros": false,
-          "mode": "multi",
-          "sort": "none"
-        }
-      },
-      "pluginVersion": "12.3.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "rate(pantera_cooldown_evaluate_duration_seconds_sum[5m]) / rate(pantera_cooldown_evaluate_duration_seconds_count[5m])",
-          "legendFormat": "{{repo_type}} - {{result}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Cooldown evaluation latency (avg)",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "description": "Average cooldown cache load duration on miss",
+      "description": "Average latency of the cooldown cache by operation (pantera_cache_operation_duration_seconds, cache_type=cooldown). Empty until cooldown checks a version after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1326,12 +1238,12 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "rate(pantera_cooldown_cache_load_duration_seconds_sum[5m]) / rate(pantera_cooldown_cache_load_duration_seconds_count[5m])",
-          "legendFormat": "cache load avg",
+          "expr": "sum(rate(pantera_cache_operation_duration_seconds_sum{job=\"pantera\",cache_type=\"cooldown\"}[5m])) by (operation) / sum(rate(pantera_cache_operation_duration_seconds_count{job=\"pantera\",cache_type=\"cooldown\"}[5m])) by (operation)",
+          "legendFormat": "{{operation}}",
           "refId": "A"
         }
       ],
-      "title": "Cooldown cache load latency (avg)",
+      "title": "Cooldown cache latency (avg)",
       "type": "timeseries"
     },
     {
@@ -1352,7 +1264,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Cooldown admin actions (unblock, unblock_bulk, unblock_all, policy_change) by action",
+      "description": "Cooldown admin actions (unblock, unblock_bulk, unblock_all, policy_change) by action. Empty until an administrator unblocks a version or changes the cooldown policy after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {

@@ -162,7 +162,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Logins the login delay, the account lock or the pause after unconfirmed second factors refused before any provider was asked, by reason (login_delayed, account_locked, sign_in_paused, sign_in_busy).",
+      "description": "Logins the login delay, the account lock or the pause after unconfirmed second factors refused before any provider was asked, by reason (login_delayed, account_locked, sign_in_paused, sign_in_busy). Empty until a login is refused by the login delay, a lock or a pause after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -261,7 +261,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Users locked after failed logins, and locks that ended, by cause: an admin, the automatic unlock time, or the lock being switched off.",
+      "description": "Users locked after failed logins, and locks that ended, by cause: an admin, the automatic unlock time, or the lock being switched off. Empty until an account is locked after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -371,7 +371,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "API keys that were rejected, by reason: expired, revoked, not accepted (the owner is disabled or the key came with another user name), or not issued by this installation. Who sends them is on the Sign-in failures page.",
+      "description": "API keys that were rejected, by reason: expired, revoked, not accepted (the owner is disabled or the key came with another user name), or not issued by this installation. Who sends them is on the Sign-in failures page. Empty until an API key is rejected after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -470,7 +470,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Logins refused by the sign-in form's own limit (Login Throttling: failures per user and client address in a window). Who was refused is on the Sign-in failures page.",
+      "description": "Sign-ins whose password was accepted but whose second factor was not confirmed (a push denied or not answered, a wrong code), and pauses of password sign-in after too many of them (Failed logins policy). Who it was is on the Sign-in failures page. Empty until a second factor is not confirmed after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {
