@@ -1911,13 +1911,6 @@ public final class VertxMain {
             // Initialize MicrometerMetrics with the registry
             com.auto1.pantera.metrics.MicrometerMetrics.initialize(registry);
 
-            // Initialize GroupResolverMetrics so the drain-drop counter
-            // (pantera.group.drain.dropped) registers with Prometheus. Without
-            // this call, GroupResolverMetrics.instance() returns null and the
-            // counter is never emitted — operators fly blind on drain pool
-            // saturation even though the code-level counter increments.
-            com.auto1.pantera.metrics.GroupResolverMetrics.initialize(registry);
-
             // Initialize storage metrics recorder
             com.auto1.pantera.metrics.StorageMetricsRecorder.initialize();
 
@@ -1956,7 +1949,7 @@ public final class VertxMain {
      *
      * @param registry Registry without meters
      */
-    private static void configureMeters(final MeterRegistry registry) {
+    static void configureMeters(final MeterRegistry registry) {
         // Add common tags to all metrics
         registry.config().commonTags("job", "pantera");
 
@@ -2000,6 +1993,7 @@ public final class VertxMain {
         )) {
             final java.util.Set<String> transferTimers = java.util.Set.of(
                 "pantera.http.request.duration",
+                "pantera.repo.request.duration",
                 "pantera.proxy.request.duration",
                 "pantera.upstream.request.duration",
                 "pantera.storage.operation.duration",

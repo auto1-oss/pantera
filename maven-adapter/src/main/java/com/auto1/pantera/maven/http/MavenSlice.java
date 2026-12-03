@@ -178,7 +178,7 @@ public final class MavenSlice extends Slice.Wrap {
                     MethodRule.GET, MethodRule.HEAD
                 ),
                 MavenSlice.createAuthSlice(
-                    new LocalMavenSlice(storage, name),
+                    new LocalMavenSlice(storage),
                     basicAuth,
                     tokenAuth,
                     new OperationControl(

@@ -204,7 +204,8 @@
         }
       ],
       "title": "Proxy Request Rate by Upstream & Result",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until a proxy fetches from its upstream (cache miss) after Pantera starts."
     },
     {
       "datasource": {
@@ -262,7 +263,34 @@
           },
           "unit": "ops"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*\\(since start\\)"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -300,10 +328,22 @@
           "legendFormat": "{{upstream}} - {{error_type}}",
           "range": true,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (upstream, error_type) (pantera_upstream_errors_total{job=\"pantera\",repo_name=~\"$repo_name\", upstream=~\"$upstream\", error_type=~\"$error_type\"})",
+          "legendFormat": "{{upstream}} - {{error_type}} (since start)",
+          "range": true,
+          "refId": "B"
         }
       ],
       "title": "Upstream Errors by Type",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until an upstream call fails after Pantera starts. Dashed lines on the right axis count since Pantera started: rate() and increase() need two samples, so they miss the first event of a series."
     },
     {
       "datasource": {
@@ -424,7 +464,8 @@
         }
       ],
       "title": "Proxy Request Latency by Upstream (p50, p95, p99)",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until a proxy fetches from its upstream (cache miss) after Pantera starts."
     },
     {
       "collapsed": false,
@@ -704,7 +745,34 @@
           },
           "unit": "reqps"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*\\(since start\\)"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -742,10 +810,22 @@
           "legendFormat": "{{upstream_host}} - {{repo_name}}",
           "range": true,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (upstream_host, repo_name) (pantera_proxy_429_total{job=\"pantera\",repo_name=~\"$repo_name\"})",
+          "legendFormat": "{{upstream_host}} - {{repo_name}} (since start)",
+          "range": true,
+          "refId": "B"
         }
       ],
       "title": "Upstream 429s",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until an upstream answers 429 after Pantera starts. Dashed lines on the right axis count since Pantera started: rate() and increase() need two samples, so they miss the first event of a series."
     },
     {
       "datasource": {
@@ -803,7 +883,34 @@
           },
           "unit": "reqps"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*\\(since start\\)"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -841,10 +948,22 @@
           "legendFormat": "{{upstream_host}} - {{reason}}",
           "range": true,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (upstream_host, reason) (pantera_outbound_rate_limited_total{job=\"pantera\"})",
+          "legendFormat": "{{upstream_host}} - {{reason}} (since start)",
+          "range": true,
+          "refId": "B"
         }
       ],
       "title": "Outbound rate-limit gate closures",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until Pantera holds back a request to a rate-limited upstream after Pantera starts. Dashed lines on the right axis count since Pantera started: rate() and increase() need two samples, so they miss the first event of a series."
     },
     {
       "collapsed": false,
@@ -949,14 +1068,15 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "max(pantera_upstream_available{job=\"pantera\"}) by (upstream)",
-          "legendFormat": "{{upstream}}",
+          "expr": "1 - max(pantera_circuit_breaker_state{job=\"pantera\"}) by (upstream_host)",
+          "legendFormat": "{{upstream_host}}",
           "range": true,
           "refId": "A"
         }
       ],
       "title": "Upstream availability",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "1 = the upstream HTTP circuit breaker of the host is closed (requests go through), 0 = open (requests fast-fail with 502)."
     },
     {
       "datasource": {
@@ -1113,7 +1233,34 @@
           },
           "unit": "ops"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*\\(since start\\)"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -1162,10 +1309,33 @@
           "legendFormat": "{{repo}} - ramp {{direction}}",
           "range": true,
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (repo) (pantera_bulkhead_overflow_total{job=\"pantera\"})",
+          "legendFormat": "{{repo}} - overflow (since start)",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (repo, direction) (pantera_bulkhead_ramp_events_total{job=\"pantera\"})",
+          "legendFormat": "{{repo}} - ramp {{direction}} (since start)",
+          "range": true,
+          "refId": "D"
         }
       ],
       "title": "Bulkhead overflows / ramp events",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until a proxy's bulkhead refuses a request after Pantera starts. Dashed lines on the right axis count since Pantera started: rate() and increase() need two samples, so they miss the first event of a series."
     },
     {
       "datasource": {
@@ -1223,7 +1393,34 @@
           },
           "unit": "ops"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*\\(since start\\)"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -1272,10 +1469,33 @@
           "legendFormat": "{{repo}} - partial write",
           "range": true,
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (repo, algo) (pantera_proxy_cache_integrity_failure_total{job=\"pantera\"})",
+          "legendFormat": "{{repo}} - integrity {{algo}} (since start)",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (repo) (pantera_proxy_cache_write_partial_failure_total{job=\"pantera\"})",
+          "legendFormat": "{{repo}} - partial write (since start)",
+          "range": true,
+          "refId": "D"
         }
       ],
       "title": "Proxy cache write failures",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Empty until a cached file fails its checksum check after Pantera starts. Dashed lines on the right axis count since Pantera started: rate() and increase() need two samples, so they miss the first event of a series."
     },
     {
       "datasource": {
@@ -1376,6 +1596,255 @@
       "title": "Bulkhead waiting requests",
       "type": "timeseries",
       "description": "Requests of a proxy repository waiting for a bulkhead permit. Above zero: the repository gets more concurrent requests than it has permits; they are served as permits come free. A request that waited 20 s is refused (see Bulkhead overflows)."
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 59
+      },
+      "id": 16,
+      "panels": [],
+      "title": "Publish dates and slowest fetches",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 60
+      },
+      "id": 17,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "last"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (repository_type, outcome) (rate(pantera_publish_date_lookup_seconds_count{job=\"pantera\"}[5m]))",
+          "legendFormat": "{{repository_type}} {{outcome}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Publish-date lookups",
+      "type": "timeseries",
+      "description": "Release dates asked of their source (Maven Central for Maven) when cooldown needs one. Empty until a publish date is looked up after Pantera starts."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 60
+      },
+      "id": 18,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "last"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (repository_type) (rate(pantera_publish_date_lookup_seconds_sum{job=\"pantera\"}[5m])) / sum by (repository_type) (rate(pantera_publish_date_lookup_seconds_count{job=\"pantera\"}[5m]))",
+          "legendFormat": "{{repository_type}} avg",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "max by (repository_type) (pantera_publish_date_lookup_seconds_max{job=\"pantera\"})",
+          "legendFormat": "{{repository_type}} max",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Publish-date lookup time (avg, max)",
+      "type": "timeseries",
+      "description": "A _max series is the longest single value in the last two minutes or so. Empty until a publish date is looked up after Pantera starts."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 68
+      },
+      "id": 19,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "last"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "max by (upstream) (pantera_proxy_request_duration_seconds_max{job=\"pantera\",repo_name=~\"$repo_name\",upstream=~\"$upstream\"})",
+          "legendFormat": "{{upstream}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Slowest upstream fetch (max)",
+      "type": "timeseries",
+      "description": "A _max series is the longest single value in the last two minutes or so. Empty until a proxy fetches from its upstream (cache miss) after Pantera starts."
     }
   ],
   "preload": false,

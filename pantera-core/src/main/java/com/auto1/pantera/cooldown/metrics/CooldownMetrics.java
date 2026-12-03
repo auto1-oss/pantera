@@ -48,8 +48,6 @@ import java.util.function.Supplier;
  *   <li><b>Timers:</b></li>
  *   <ul>
  *     <li>{@code pantera.cooldown.metadata.filter.duration} - metadata filtering duration</li>
- *     <li>{@code pantera.cooldown.evaluate.duration} - per-version evaluation duration</li>
- *     <li>{@code pantera.cooldown.cache.load.duration} - cache load duration</li>
  *   </ul>
  * </ul>
  *
@@ -344,38 +342,6 @@ public final class CooldownMetrics {
             .description("Cooldown metadata filtering duration")
             .tag("repo_type", repoType)
             .tag("versions_bucket", versionsBucket(versionsTotal))
-            .register(this.registry)
-            .record(durationMs, TimeUnit.MILLISECONDS);
-    }
-
-    /**
-     * Record per-version evaluation duration.
-     *
-     * @param repoType Repository type
-     * @param durationMs Duration in milliseconds
-     * @param blocked Whether version was blocked
-     */
-    public void recordEvaluateDuration(
-        final String repoType,
-        final long durationMs,
-        final boolean blocked
-    ) {
-        Timer.builder("pantera.cooldown.evaluate.duration")
-            .description("Per-version cooldown evaluation duration")
-            .tag("repo_type", repoType)
-            .tag("result", blocked ? "blocked" : "allowed")
-            .register(this.registry)
-            .record(durationMs, TimeUnit.MILLISECONDS);
-    }
-
-    /**
-     * Record cache load duration.
-     *
-     * @param durationMs Duration in milliseconds
-     */
-    public void recordCacheLoadDuration(final long durationMs) {
-        Timer.builder("pantera.cooldown.cache.load.duration")
-            .description("Cooldown cache load duration on miss")
             .register(this.registry)
             .record(durationMs, TimeUnit.MILLISECONDS);
     }

@@ -66,7 +66,7 @@ final class LocalMavenSliceHeadersTest {
         "HEAD,lib-1.0.jar.sha1,text/plain"
     })
     void servesContentTypeAndLength(final String method, final String name, final String type) {
-        final Response resp = new LocalMavenSlice(this.storage, "maven").response(
+        final Response resp = new LocalMavenSlice(this.storage).response(
             new RequestLine(RqMethod.valueOf(method), "/" + DIR + name),
             Headers.EMPTY, Content.EMPTY
         ).join();

@@ -79,30 +79,6 @@ public final class PanteraMetrics {
         return 0.0;
     }
     
-    public void download(final String repoType) {
-        if (MicrometerMetrics.isInitialized()) {
-            MicrometerMetrics.getInstance().recordDownload(repoType, repoType, 0);
-        }
-    }
-
-    public void download(final String repoName, final String repoType) {
-        if (MicrometerMetrics.isInitialized()) {
-            MicrometerMetrics.getInstance().recordDownload(repoName, repoType, 0);
-        }
-    }
-
-    public void upload(final String repoType) {
-        if (MicrometerMetrics.isInitialized()) {
-            MicrometerMetrics.getInstance().recordUpload(repoType, repoType, 0);
-        }
-    }
-
-    public void upload(final String repoName, final String repoType) {
-        if (MicrometerMetrics.isInitialized()) {
-            MicrometerMetrics.getInstance().recordUpload(repoName, repoType, 0);
-        }
-    }
-    
     public ActiveOperation startUpload() {
         // Not tracked in OpenTelemetry version
         return () -> {};
@@ -111,26 +87,6 @@ public final class PanteraMetrics {
     public ActiveOperation startDownload() {
         // Not tracked in OpenTelemetry version
         return () -> {};
-    }
-    
-    public void bandwidth(final String repoType, final String direction, final long bytes) {
-        if (MicrometerMetrics.isInitialized()) {
-            if ("download".equals(direction)) {
-                MicrometerMetrics.getInstance().recordDownload(repoType, repoType, bytes);
-            } else if ("upload".equals(direction)) {
-                MicrometerMetrics.getInstance().recordUpload(repoType, repoType, bytes);
-            }
-        }
-    }
-
-    public void bandwidth(final String repoName, final String repoType, final String direction, final long bytes) {
-        if (MicrometerMetrics.isInitialized()) {
-            if ("download".equals(direction)) {
-                MicrometerMetrics.getInstance().recordDownload(repoName, repoType, bytes);
-            } else if ("upload".equals(direction)) {
-                MicrometerMetrics.getInstance().recordUpload(repoName, repoType, bytes);
-            }
-        }
     }
     
     public Object startMetadataGeneration(final String repoType) {

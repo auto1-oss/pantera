@@ -232,7 +232,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Trip events per upstream host over the last 24 hours. Each trip is a transition from CLOSED → OPEN. Bursts indicate flapping or a real outage.",
+      "description": "Trip events per upstream host over the last 24 hours. Each trip is a transition from CLOSED → OPEN. Bursts indicate flapping or a real outage. Empty until an upstream circuit breaker trips after Pantera starts. Dashed lines on the right axis count since Pantera started: rate() and increase() need two samples, so they miss the first event of a series.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -270,7 +270,35 @@
             }
           },
           "unit": "short"
-        }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*\\(since start\\)"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -303,6 +331,17 @@
           "expr": "increase(pantera_circuit_breaker_trips_total[24h])",
           "legendFormat": "{{upstream_host}}",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum (pantera_circuit_breaker_trips_total)",
+          "legendFormat": "{{upstream_host}} (since start)",
+          "range": true,
+          "refId": "B"
         }
       ],
       "title": "Trip count per upstream host (last 24h)",
@@ -313,7 +352,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Synthetic 502s emitted by the fast-fail path. High counts during an outage are EXPECTED — they prove the breaker is absorbing amplification that would otherwise hammer the upstream.",
+      "description": "Synthetic 502s emitted by the fast-fail path. High counts during an outage are EXPECTED — they prove the breaker is absorbing amplification that would otherwise hammer the upstream. Empty until an upstream circuit breaker trips after Pantera starts. Dashed lines on the right axis count since Pantera started: rate() and increase() need two samples, so they miss the first event of a series.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -348,7 +387,35 @@
             }
           },
           "unit": "reqps"
-        }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*\\(since start\\)"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -382,6 +449,17 @@
           "expr": "rate(pantera_circuit_breaker_fastfail_total[5m])",
           "legendFormat": "{{upstream_host}}",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum (pantera_circuit_breaker_fastfail_total)",
+          "legendFormat": "{{upstream_host}} (since start)",
+          "range": true,
+          "refId": "B"
         }
       ],
       "title": "Fast-fail rate per upstream host",
@@ -405,7 +483,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Time elapsed since the last trip per upstream host. A long quiet period after a trip storm is the recovery signal. Computed as time() - timestamp(last_increase(...)).",
+      "description": "Time since the last trip per upstream host, looked up over the last 24 hours: about 24 h means no trip in the last day. A long quiet period after a trip storm is the recovery signal. Empty until an upstream circuit breaker trips after Pantera starts.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -459,7 +537,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "time() - timestamp(pantera_circuit_breaker_trips_total != bool 0)",
+          "expr": "time() - max by (upstream_host) (max_over_time((timestamp(changes(pantera_circuit_breaker_trips_total[2m]) > 0))[24h:1m]) or min_over_time(timestamp(pantera_circuit_breaker_trips_total)[24h:1m]))",
           "legendFormat": "{{upstream_host}}",
           "refId": "A"
         }
@@ -472,7 +550,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Trips per hour rolled up across all hosts. Use as the headline 'breaker activity' meter — a flat line at 0 is healthy; spikes warrant a look at the per-host breakdown above.",
+      "description": "Trips per hour rolled up across all hosts. Use as the headline 'breaker activity' meter — a flat line at 0 is healthy; spikes warrant a look at the per-host breakdown above. Empty until an upstream circuit breaker trips after Pantera starts. Dashed lines on the right axis count since Pantera started: rate() and increase() need two samples, so they miss the first event of a series.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -507,7 +585,35 @@
             }
           },
           "unit": "short"
-        }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*\\(since start\\)"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    10,
+                    10
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -540,6 +646,17 @@
           "expr": "sum(increase(pantera_circuit_breaker_trips_total[1h]))",
           "legendFormat": "Trips per hour (fleet-wide)",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum (pantera_circuit_breaker_trips_total)",
+          "legendFormat": "Trips per hour (fleet-wide) (since start)",
+          "range": true,
+          "refId": "B"
         }
       ],
       "title": "Fleet-wide trip rate (per hour)",

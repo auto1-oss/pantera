@@ -158,7 +158,8 @@
         }
       ],
       "title": "Group Request Rate by Result",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Requests clients sent to the group, by the group's answer: success (2xx, 304), not_found (404, 410), refused (another 4xx, such as a cooldown block), error (5xx, or the group failed)."
     },
     {
       "datasource": {
@@ -595,48 +596,37 @@
       "type": "timeseries"
     },
     {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 25
+      },
+      "id": 7,
+      "panels": [],
+      "title": "Slowest members",
+      "type": "row"
+    },
+    {
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Response body drain tasks dropped due to saturated drain executor. Each drop = leaked Jetty connection until idle-timeout. Alert on any sustained non-zero rate.",
       "fieldConfig": {
         "defaults": {
           "color": {
             "mode": "palette-classic"
           },
           "custom": {
-            "axisBorderShow": false,
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "Drops/sec",
-            "axisPlacement": "auto",
-            "barAlignment": 0,
-            "barWidthFactor": 0.6,
             "drawStyle": "line",
-            "fillOpacity": 20,
-            "gradientMode": "opacity",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "insertNulls": false,
-            "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
+            "fillOpacity": 10,
+            "lineWidth": 1,
             "showPoints": "never",
-            "showValues": false,
             "spanNulls": false,
             "stacking": {
               "group": "A",
               "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
             }
           },
           "mappings": [],
@@ -645,21 +635,21 @@
             "steps": [
               {
                 "color": "green",
-                "value": 0
+                "value": null
               }
             ]
           },
-          "unit": "ops"
+          "unit": "s"
         },
         "overrides": []
       },
       "gridPos": {
         "h": 8,
-        "w": 24,
+        "w": 12,
         "x": 0,
-        "y": 25
+        "y": 26
       },
-      "id": 7,
+      "id": 8,
       "options": {
         "legend": {
           "calcs": [
@@ -672,12 +662,10 @@
           "showLegend": true
         },
         "tooltip": {
-          "hideZeros": false,
           "mode": "multi",
           "sort": "desc"
         }
       },
-      "pluginVersion": "12.3.0",
       "targets": [
         {
           "datasource": {
@@ -685,14 +673,90 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "rate(pantera_group_drain_dropped_total{job=\"pantera\"}[5m])",
-          "legendFormat": "drops/sec",
+          "expr": "max by (group_name, member_name) (pantera_group_member_latency_seconds_max{job=\"pantera\"})",
+          "legendFormat": "{{group_name}} / {{member_name}}",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Group drain drops",
-      "type": "timeseries"
+      "title": "Slowest member answer (max)",
+      "type": "timeseries",
+      "description": "A _max series is the longest single value in the last two minutes or so."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 26
+      },
+      "id": 9,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "last"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "max by (repo_name) (pantera_maven_group_member_metadata_size_bytes_max{job=\"pantera\"})",
+          "legendFormat": "{{repo_name}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Largest member maven-metadata.xml (max)",
+      "type": "timeseries",
+      "description": "A _max series is the longest single value in the last two minutes or so. Empty until a Maven group merges its members' metadata after Pantera starts."
     }
   ],
   "preload": false,
@@ -775,7 +839,8 @@
         "refresh": 1,
         "regex": "",
         "sort": 1,
-        "type": "query"
+        "type": "query",
+        "allValue": ".*"
       }
     ]
   },

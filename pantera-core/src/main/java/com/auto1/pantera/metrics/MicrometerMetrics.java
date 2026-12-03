@@ -39,8 +39,7 @@ public final class MicrometerMetrics {
 
     private final MeterRegistry registry;
 
-    // === Upstream availability tracking ===
-    private final Map<String, AtomicLong> upstreamAvailability = new ConcurrentHashMap<>();
+    // === Upstream failure tracking ===
     private final Map<String, AtomicLong> consecutiveFailures = new ConcurrentHashMap<>();
 
     private MicrometerMetrics(final MeterRegistry registry) {
@@ -117,65 +116,50 @@ public final class MicrometerMetrics {
     // ========== HTTP Request Metrics ==========
 
     /**
-     * Record HTTP request without repository context (legacy method).
+     * Record one HTTP request of all traffic, without repository tags.
      * @param method HTTP method
      * @param statusCode HTTP status code
      * @param durationMs Request duration in milliseconds
-     * @deprecated Use {@link #recordHttpRequest(String, String, long, String, String)} instead
      */
-    @Deprecated
     public void recordHttpRequest(String method, String statusCode, long durationMs) {
-        recordHttpRequest(method, statusCode, durationMs, null, null);
-    }
-
-    /**
-     * Record HTTP request with repository context.
-     * @param method HTTP method
-     * @param statusCode HTTP status code
-     * @param durationMs Request duration in milliseconds
-     * @param repoName Repository name (null if not in repository context)
-     * @param repoType Repository type (null if not in repository context)
-     */
-    public void recordHttpRequest(String method, String statusCode, long durationMs,
-                                   String repoName, String repoType) {
-        // Build tags conditionally
-        final String[] tags;
-        if (repoName != null && repoType != null) {
-            tags = new String[]{"method", method, "status_code", statusCode,
-                               "repo_name", repoName, "repo_type", repoType};
-        } else {
-            tags = new String[]{"method", method, "status_code", statusCode};
-        }
-
         Counter.builder("pantera.http.requests")
             .description("Total HTTP requests")
-            .tags(tags)
+            .tags("method", method, "status_code", statusCode)
             .register(registry)
             .increment();
 
         Timer.builder("pantera.http.request.duration")
             .description("HTTP request duration")
-            .tags(tags)
+            .tags("method", method, "status_code", statusCode)
             .register(registry)
             .record(java.time.Duration.ofMillis(durationMs));
     }
 
-    public void recordHttpRequestSize(String method, long bytes) {
-        DistributionSummary.builder("pantera.http.request.size.bytes")
-            .description("HTTP request body size")
-            .tags("method", method)
-            .baseUnit("bytes")
+    /**
+     * Record one request a client sent to a repository. These meters have
+     * names of their own: Prometheus keeps one set of tag keys per name, so
+     * per-repository series under {@code pantera.http.requests} were dropped.
+     * @param method HTTP method
+     * @param statusCode HTTP status code
+     * @param durationMs Request duration in milliseconds
+     * @param repoName Repository name
+     * @param repoType Repository type
+     */
+    public void recordRepoRequest(String method, String statusCode, long durationMs,
+                                  String repoName, String repoType) {
+        Counter.builder("pantera.repo.requests")
+            .description("Requests clients sent to a repository")
+            .tags("method", method, "status_code", statusCode,
+                "repo_name", repoName, "repo_type", repoType)
             .register(registry)
-            .record(bytes);
-    }
+            .increment();
 
-    public void recordHttpResponseSize(String method, String statusCode, long bytes) {
-        DistributionSummary.builder("pantera.http.response.size.bytes")
-            .description("HTTP response body size")
-            .tags("method", method, "status_code", statusCode)
-            .baseUnit("bytes")
+        Timer.builder("pantera.repo.request.duration")
+            .description("Duration of requests clients sent to a repository")
+            .tags("method", method, "status_code", statusCode,
+                "repo_name", repoName, "repo_type", repoType)
             .register(registry)
-            .record(bytes);
+            .record(java.time.Duration.ofMillis(durationMs));
     }
 
     // ========== Repository Operation Metrics ==========
@@ -186,7 +170,7 @@ public final class MicrometerMetrics {
      * @param repoType Repository type
      * @param bytes Bytes downloaded
      */
-    public void recordRepoBytesDownloaded(String repoName, String repoType, long bytes) {
+    private void recordRepoBytesDownloaded(String repoName, String repoType, long bytes) {
         Counter.builder("pantera.repo.bytes.downloaded")
             .description("Total bytes downloaded from repository")
             .tags("repo_name", repoName, "repo_type", repoType)
@@ -201,7 +185,7 @@ public final class MicrometerMetrics {
      * @param repoType Repository type
      * @param bytes Bytes uploaded
      */
-    public void recordRepoBytesUploaded(String repoName, String repoType, long bytes) {
+    private void recordRepoBytesUploaded(String repoName, String repoType, long bytes) {
         Counter.builder("pantera.repo.bytes.uploaded")
             .description("Total bytes uploaded to repository")
             .tags("repo_name", repoName, "repo_type", repoType)
@@ -379,28 +363,12 @@ public final class MicrometerMetrics {
             .increment();
     }
 
-    public void recordCacheError(String cacheType, String cacheTier, String errorType) {
-        Counter.builder("pantera.cache.errors")
-            .description("Cache errors")
-            .tags("cache_type", cacheType, "cache_tier", cacheTier, "error_type", errorType)
-            .register(registry)
-            .increment();
-    }
-
     public void recordCacheOperationDuration(String cacheType, String cacheTier, String operation, long durationMs) {
         Timer.builder("pantera.cache.operation.duration")
             .description("Cache operation latency")
             .tags("cache_type", cacheType, "cache_tier", cacheTier, "operation", operation)
             .register(registry)
             .record(java.time.Duration.ofMillis(durationMs));
-    }
-
-    public void recordCacheDeduplication(String cacheType, String cacheTier) {
-        Counter.builder("pantera.cache.deduplications")
-            .description("Deduplicated cache requests")
-            .tags("cache_type", cacheType, "cache_tier", cacheTier)
-            .register(registry)
-            .increment();
     }
 
     // ========== Publish-Date Registry Metrics ==========
@@ -454,14 +422,6 @@ public final class MicrometerMetrics {
             .record(java.time.Duration.ofMillis(durationMs));
     }
 
-    public void recordUpstreamLatency(String upstream, String result, long durationMs) {
-        Timer.builder("pantera.upstream.latency")
-            .description("Upstream request latency")
-            .tags("upstream", upstream, "result", result)
-            .register(registry)
-            .record(java.time.Duration.ofMillis(durationMs));
-    }
-
     public void recordUpstreamError(String repoName, String upstream, String errorType) {
         Counter.builder("pantera.upstream.errors")
             .description("Upstream errors")
@@ -479,17 +439,6 @@ public final class MicrometerMetrics {
         if (failures != null) {
             failures.set(0);
         }
-    }
-
-    public void setUpstreamAvailability(String upstream, boolean available) {
-        upstreamAvailability.computeIfAbsent(upstream, k -> {
-            AtomicLong gauge = new AtomicLong(0);
-            Gauge.builder("pantera.upstream.available", gauge, AtomicLong::get)
-                .description("Upstream availability (1=available, 0=unavailable)")
-                .tags("upstream", upstream)
-                .register(registry);
-            return gauge;
-        }).set(available ? 1 : 0);
     }
 
     // ========== Group Repository Metrics ==========

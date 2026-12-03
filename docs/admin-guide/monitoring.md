@@ -88,7 +88,13 @@ scrape_configs:
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `http_server_requests_seconds` | Timer | HTTP request latency distribution |
+| `pantera_http_requests_total` | Counter | Every HTTP request, by `method` and `status_code` |
+| `pantera_http_request_duration_seconds` | Timer | Latency of every HTTP request, by `method` and `status_code` |
+| `pantera_repo_requests_total` | Counter | Requests clients sent to a repository, by `repo_name`, `repo_type`, `method` and `status_code` (2.2.20+). A group's calls to its members are not counted: a group request counts for the group only, so the numbers add up across repositories. |
+| `pantera_repo_request_duration_seconds` | Timer | Latency of those requests, same tags (2.2.20+) |
+| `pantera_artifact_downloads_total` / `pantera_artifact_uploads_total` | Counter | Per repository, each counted once. A download is a `GET` answered 2xx whose body carried bytes, counted with the bytes it carried, whether or not the answer had a `Content-Length` (npm tarballs and upstream answers relayed on a cache miss have none); index and metadata documents (npm packuments, `maven-metadata.xml`, PyPI simple pages) count as downloads too. A body broken off counts with the bytes sent. An upload is a `PUT`, `POST` or `PATCH` answered 2xx with a body, counted with the bytes read; a Docker layer pushed in chunks counts once per chunk. Writes that store no package are not uploads: npm registry calls (audit, login, tokens, dist-tags, teams, unpublish), the conda sign-in and the Conan request for upload URLs. The bytes are in `pantera_repo_bytes_downloaded_bytes_total` / `pantera_repo_bytes_uploaded_bytes_total` |
+| `pantera_group_requests_total` | Counter | Requests clients sent to a group, by `group_name` and `result`: `success` (2xx, 304), `not_found` (404, 410), `refused` (another 4xx, such as a cooldown block) or `error` (5xx, or the group failed). What each member answered is in `pantera_group_member_requests_total`. |
+| `vertx_http_server_response_time_seconds` | Timer | Vert.x server response time, including body streaming |
 | `vertx_http_server_active_connections` | Gauge | Current active HTTP connections |
 
 ### Database Metrics (HikariCP)
@@ -158,8 +164,8 @@ Import the Pantera dashboard JSON or create custom panels using the metrics abov
 
 | Panel | Metrics | Visualization |
 |-------|---------|---------------|
-| Request Rate | `rate(http_server_requests_seconds_count[5m])` | Time series |
-| Request Latency (p99) | `histogram_quantile(0.99, http_server_requests_seconds_bucket)` | Time series |
+| Request Rate | `sum(rate(pantera_http_requests_total[5m]))` | Time series |
+| Request Latency (p99) | `histogram_quantile(0.99, sum by (le) (rate(pantera_http_request_duration_seconds_bucket[5m])))` (needs `PANTERA_METRICS_PERCENTILES_HISTOGRAM=true`) | Time series |
 | Pool Queue Depth | `pantera.pool.{read,write,list}.queue` | Time series |
 | Heap Usage | `jvm_memory_used_bytes{area="heap"}` | Gauge |
 | DB Pool Utilization | `hikaricp_connections_active / hikaricp_connections_max` | Gauge |
@@ -231,8 +237,8 @@ The following alert rules are recommended for production Pantera deployments. Ad
 | Read Pool Saturated | `pantera.pool.read.queue > 100` for 5m | Read thread pool is backlogged; increase `PANTERA_IO_READ_THREADS` |
 | Write Pool Saturated | `pantera.pool.write.queue > 50` for 5m | Write thread pool is backlogged; increase `PANTERA_IO_WRITE_THREADS` |
 | High GC Pause | `rate(jvm_gc_pause_seconds_sum[5m]) > 0.1` | GC is consuming more than 10% of time |
-| Elevated Error Rate | `rate(http_server_requests_seconds_count{status=~"5.."}[5m]) > 1` | More than 1 server error per second |
-| High Request Latency | `histogram_quantile(0.99, rate(http_server_requests_seconds_bucket[5m])) > 10` | p99 latency exceeds 10 seconds |
+| Elevated Error Rate | `sum(rate(pantera_http_requests_total{status_code=~"5.."}[5m])) > 1` | More than 1 server error per second |
+| High Request Latency | `histogram_quantile(0.99, sum by (le) (rate(pantera_http_request_duration_seconds_bucket[5m]))) > 10` | p99 latency exceeds 10 seconds |
 
 ### Informational Alerts
 
