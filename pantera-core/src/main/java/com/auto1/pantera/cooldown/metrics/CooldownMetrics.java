@@ -48,8 +48,6 @@ import java.util.function.Supplier;
  *   <li><b>Timers:</b></li>
  *   <ul>
  *     <li>{@code pantera.cooldown.metadata.filter.duration} - metadata filtering duration</li>
- *     <li>{@code pantera.cooldown.evaluate.duration} - per-version evaluation duration</li>
- *     <li>{@code pantera.cooldown.cache.load.duration} - cache load duration</li>
  *   </ul>
  * </ul>
  *
