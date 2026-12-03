@@ -2177,17 +2177,29 @@ public final class GroupResolver implements Slice {
         }
     }
 
+    /**
+     * Record the group's answer on {@code pantera.group.requests}:
+     * {@code success} (2xx, 304), {@code not_found} (404, 410),
+     * {@code refused} (any other 4xx, such as a cooldown block) or
+     * {@code error} (5xx, or the group failed).
+     *
+     * @param resp      The group's answer, null when it failed.
+     * @param err       Failure, or null.
+     * @param startTime When the group request started.
+     */
     private void recordMetrics(
         final Response resp, final Throwable err, final long startTime
     ) {
         final long duration = System.currentTimeMillis() - startTime;
         final String result;
-        if (err != null) {
+        if (err != null || resp.status().code() >= 500) {
             result = "error";
-        } else if (resp.status().success()) {
-            result = "success";
-        } else {
+        } else if (resp.status() == RsStatus.NOT_FOUND || resp.status().code() == 410) {
             result = "not_found";
+        } else if (resp.status().code() >= 400) {
+            result = "refused";
+        } else {
+            result = "success";
         }
         recordGroupRequest(result, duration);
     }
