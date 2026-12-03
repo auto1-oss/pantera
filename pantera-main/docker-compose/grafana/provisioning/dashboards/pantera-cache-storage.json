@@ -1943,6 +1943,17 @@
           "legendFormat": "storage {{operation}}",
           "range": true,
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "max by (backend, operation) (pantera_storage_blobstore_request_duration_seconds_max{job=\"pantera\"})",
+          "legendFormat": "blob store {{backend}} {{operation}}",
+          "range": true,
+          "refId": "C"
         }
       ],
       "title": "Slowest cache and storage operations (max)",
