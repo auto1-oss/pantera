@@ -24,6 +24,9 @@ import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.headers.Location;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqHeaders;
+import com.auto1.pantera.metrics.MicrometerMetrics;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
@@ -98,6 +101,29 @@ final class LocalMavenSlicePresignTest {
             "only the two real artifact GETs (.jar + .pom) triggered a presign",
             storage.presignCalls.get(), new IsEqual<>(2)
         );
+    }
+
+    @Test
+    void redirectedDownloadIsCountedOnce() {
+        MicrometerMetrics.initialize(new SimpleMeterRegistry());
+        final PresigningStorage storage = new PresigningStorage(new InMemoryStorage());
+        storage.save(new Key.From("com/example/app/1.0.0/app-1.0.0.jar"), content("jar")).join();
+        final LocalMavenSlice slice = new LocalMavenSlice(
+            storage, "redirect-repo", new DownloadPolicy(DownloadMode.REDIRECT, 600L)
+        );
+        final double before = LocalMavenSlicePresignTest.downloads("redirect-repo");
+        get(slice, "/com/example/app/1.0.0/app-1.0.0.jar");
+        MatcherAssert.assertThat(
+            "a redirect sends no body through the repository wrapper, which counts 2xx only:"
+                + " the slice counts the download itself",
+            LocalMavenSlicePresignTest.downloads("redirect-repo") - before, new IsEqual<>(1.0)
+        );
+    }
+
+    private static double downloads(final String repo) {
+        return MicrometerMetrics.getInstance().getRegistry()
+            .find("pantera.artifact.downloads").tag("repo_name", repo)
+            .counters().stream().mapToDouble(Counter::count).sum();
     }
 
     private static Response get(final LocalMavenSlice slice, final String path) {
