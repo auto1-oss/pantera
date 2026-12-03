@@ -154,27 +154,21 @@ final class RepoMetricsSlicePrometheusTest {
     }
 
     @Test
-    void streamedDownloadWithoutLengthIsCounted() {
+    void downloadWithoutLengthIsNotCounted() {
         RepoMetricsSlicePrometheusTest.send(
             new RepoMetricsSlice(
                 (line, headers, body) -> ResponseBuilder.ok()
                     .body(new Content.From(Flowable.just(ByteBuffer.wrap(new byte[512]))))
                     .completedFuture(),
-                "streamed-repo", "maven-proxy"
+                "streamed-repo", "npm"
             ),
-            RqMethod.GET, "/streamed-repo/a.jar", Headers.EMPTY, Content.EMPTY
+            RqMethod.GET, "/streamed-repo/pkg", Headers.EMPTY, Content.EMPTY
         );
         MatcherAssert.assertThat(
-            "one download",
+            "no download: bodies without a length are mostly metadata documents"
+                + " (npm packuments, Composer metadata)",
             RepoMetricsSlicePrometheusTest.value(
                 "pantera_artifact_downloads_total", "repo_name=\"streamed-repo\""
-            ),
-            new IsEqual<>(Optional.of(1.0))
-        );
-        MatcherAssert.assertThat(
-            "no bytes: the size is unknown",
-            RepoMetricsSlicePrometheusTest.value(
-                "pantera_repo_bytes_downloaded_bytes_total", "repo_name=\"streamed-repo\""
             ),
             new IsEqual<>(Optional.empty())
         );
