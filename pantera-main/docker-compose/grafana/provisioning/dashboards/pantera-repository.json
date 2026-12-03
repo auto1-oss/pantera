@@ -302,7 +302,8 @@
         }
       ],
       "title": "Artifact Bandwidth (Download/Upload)",
-      "type": "timeseries"
+      "type": "timeseries",
+      "description": "Downloaded bytes come from Content-Length: a body streamed without a length (npm packuments, Composer metadata, upstream answers relayed on a cache miss) is neither counted as a download nor in these bytes"
     },
     {
       "datasource": {
@@ -707,7 +708,7 @@
       ],
       "title": "Error answers by repository",
       "type": "timeseries",
-      "description": "Requests clients sent to the repository. A group's calls to its members are not counted: a request through a group counts for the group only. 4xx and 5xx answers by status."
+      "description": "Requests clients sent to the repository. A group's calls to its members are not counted: a request through a group counts for the group only. 4xx and 5xx answers by status. 401 answers to anonymous requests and 413 answers to bodies over the size limit are given before the repository is reached and are not in these numbers."
     },
     {
       "datasource": {
