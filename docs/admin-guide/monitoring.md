@@ -88,7 +88,12 @@ scrape_configs:
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `http_server_requests_seconds` | Timer | HTTP request latency distribution |
+| `pantera_http_requests_total` | Counter | Every HTTP request, by `method` and `status_code` |
+| `pantera_http_request_duration_seconds` | Timer | Latency of every HTTP request, by `method` and `status_code` |
+| `pantera_repo_requests_total` | Counter | Requests clients sent to a repository, by `repo_name`, `repo_type`, `method` and `status_code` (2.2.20+). A group's calls to its members are not counted: a group request counts for the group only, so the numbers add up across repositories. |
+| `pantera_repo_request_duration_seconds` | Timer | Latency of those requests, same tags (2.2.20+) |
+| `pantera_artifact_downloads_total` / `pantera_artifact_uploads_total` | Counter | Per repository: a `GET` answered 2xx with a body / a `PUT` or `POST` answered 2xx with a body, each counted once; the bytes are in `pantera_repo_bytes_downloaded_bytes_total` / `pantera_repo_bytes_uploaded_bytes_total` |
+| `vertx_http_server_response_time_seconds` | Timer | Vert.x server response time, including body streaming |
 | `vertx_http_server_active_connections` | Gauge | Current active HTTP connections |
 
 ### Database Metrics (HikariCP)
@@ -206,8 +211,8 @@ Import the Pantera dashboard JSON or create custom panels using the metrics abov
 
 | Panel | Metrics | Visualization |
 |-------|---------|---------------|
-| Request Rate | `rate(http_server_requests_seconds_count[5m])` | Time series |
-| Request Latency (p99) | `histogram_quantile(0.99, http_server_requests_seconds_bucket)` | Time series |
+| Request Rate | `sum(rate(pantera_http_requests_total[5m]))` | Time series |
+| Request Latency (p99) | `histogram_quantile(0.99, sum by (le) (rate(pantera_http_request_duration_seconds_bucket[5m])))` (needs `PANTERA_METRICS_PERCENTILES_HISTOGRAM=true`) | Time series |
 | Pool Queue Depth | `pantera.pool.{read,write,list}.queue` | Time series |
 | Heap Usage | `jvm_memory_used_bytes{area="heap"}` | Gauge |
 | DB Pool Utilization | `hikaricp_connections_active / hikaricp_connections_max` | Gauge |
@@ -279,8 +284,8 @@ The following alert rules are recommended for production Pantera deployments. Ad
 | Read Pool Saturated | `pantera.pool.read.queue > 100` for 5m | Read thread pool is backlogged; increase `PANTERA_IO_READ_THREADS` |
 | Write Pool Saturated | `pantera.pool.write.queue > 50` for 5m | Write thread pool is backlogged; increase `PANTERA_IO_WRITE_THREADS` |
 | High GC Pause | `rate(jvm_gc_pause_seconds_sum[5m]) > 0.1` | GC is consuming more than 10% of time |
-| Elevated Error Rate | `rate(http_server_requests_seconds_count{status=~"5.."}[5m]) > 1` | More than 1 server error per second |
-| High Request Latency | `histogram_quantile(0.99, rate(http_server_requests_seconds_bucket[5m])) > 10` | p99 latency exceeds 10 seconds |
+| Elevated Error Rate | `sum(rate(pantera_http_requests_total{status_code=~"5.."}[5m])) > 1` | More than 1 server error per second |
+| High Request Latency | `histogram_quantile(0.99, sum by (le) (rate(pantera_http_request_duration_seconds_bucket[5m]))) > 10` | p99 latency exceeds 10 seconds |
 
 ### Informational Alerts
 

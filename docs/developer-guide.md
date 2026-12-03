@@ -1250,7 +1250,7 @@ jattach 1 jcmd "JFR.dump name=pantera filename=/var/pantera/logs/pantera.jfr"
 | `hikaricp_connections_pending` | > 10 | DB pool exhaustion imminent. |
 | `pantera.events.queue.size` | > 1000 | Event processing falling behind. |
 | `vertx_http_server_active_connections` | -- | Current connection count. |
-| `pantera_http_requests_total` | -- | Request throughput by repo. |
+| `pantera_repo_requests_total` | -- | Requests clients sent to each repository (a group's calls to its members are not counted). |
 
 ---
 
