@@ -19,8 +19,6 @@ import com.auto1.pantera.pypi.PyProxyPackageProcessor;
 import com.auto1.pantera.composer.http.proxy.ComposerProxyPackageProcessor;
 import com.auto1.pantera.settings.repo.RepoConfig;
 import com.auto1.pantera.http.log.EcsLogger;
-import io.micrometer.core.instrument.Gauge;
-import io.micrometer.core.instrument.MeterRegistry;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -76,11 +74,6 @@ public final class MetadataEventQueues {
     private final QuartzService quartz;
 
     /**
-     * Optional meter registry for metrics.
-     */
-    private final Optional<MeterRegistry> registry;
-
-    /**
      * Ctor.
      *
      * @param queue Artifact events queue
@@ -89,31 +82,10 @@ public final class MetadataEventQueues {
     public MetadataEventQueues(
         final Queue<ArtifactEvent> queue, final QuartzService quartz
     ) {
-        this(queue, quartz, Optional.empty());
-    }
-
-    /**
-     * Ctor.
-     *
-     * @param queue Artifact events queue
-     * @param quartz Quartz service
-     * @param registry Optional meter registry for queue depth metrics
-     */
-    public MetadataEventQueues(
-        final Queue<ArtifactEvent> queue, final QuartzService quartz,
-        final Optional<MeterRegistry> registry
-    ) {
         this.queue = queue;
         this.queues = new ConcurrentHashMap<>();
         this.quartz = quartz;
         this.keys = new ConcurrentHashMap<>();
-        this.registry = registry;
-        this.registry.ifPresent(
-            reg -> Gauge.builder("pantera.events.queue.size", queue, Queue::size)
-                .tag("type", "events")
-                .description("Size of the artifact events queue")
-                .register(reg)
-        );
     }
 
     /**
@@ -192,13 +164,6 @@ public final class MetadataEventQueues {
                         } catch (final SchedulerException err) {
                             throw new PanteraException(err);
                         }
-                        this.registry.ifPresent(
-                            reg -> Gauge.builder(
-                                "pantera.proxy.queue.size", res, Queue::size
-                            ).tag("repo", config.name())
-                                .description("Size of proxy artifact event queue")
-                                .register(reg)
-                        );
                         return res;
                     }
                 );

@@ -349,38 +349,6 @@ public final class CooldownMetrics {
     }
 
     /**
-     * Record per-version evaluation duration.
-     *
-     * @param repoType Repository type
-     * @param durationMs Duration in milliseconds
-     * @param blocked Whether version was blocked
-     */
-    public void recordEvaluateDuration(
-        final String repoType,
-        final long durationMs,
-        final boolean blocked
-    ) {
-        Timer.builder("pantera.cooldown.evaluate.duration")
-            .description("Per-version cooldown evaluation duration")
-            .tag("repo_type", repoType)
-            .tag("result", blocked ? "blocked" : "allowed")
-            .register(this.registry)
-            .record(durationMs, TimeUnit.MILLISECONDS);
-    }
-
-    /**
-     * Record cache load duration.
-     *
-     * @param durationMs Duration in milliseconds
-     */
-    public void recordCacheLoadDuration(final long durationMs) {
-        Timer.builder("pantera.cooldown.cache.load.duration")
-            .description("Cooldown cache load duration on miss")
-            .register(this.registry)
-            .record(durationMs, TimeUnit.MILLISECONDS);
-    }
-
-    /**
      * Get versions bucket for histogram.
      */
     private static String versionsBucket(final int versions) {

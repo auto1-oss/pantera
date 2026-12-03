@@ -16,7 +16,6 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.cache.NegativeCache;
 import com.auto1.pantera.http.rq.RequestLine;
-import com.auto1.pantera.metrics.GroupResolverMetrics;
 import com.auto1.pantera.metrics.MicrometerMetrics;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -42,7 +41,6 @@ final class GroupRequestMetricsTest {
     @BeforeAll
     static void metrics() {
         MicrometerMetrics.initialize(new SimpleMeterRegistry());
-        GroupResolverMetrics.initialize(null);
     }
 
     @Test
