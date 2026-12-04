@@ -159,7 +159,7 @@
       ],
       "title": "Group Request Rate by Result",
       "type": "timeseries",
-      "description": "Requests clients sent to the group, by the group's answer: success (2xx, 304), not_found (404, 410), refused (another 4xx, such as a cooldown block), error (5xx, or the group failed)."
+      "description": "Client requests the group answered by asking its members, by the group's answer: success (2xx, 304), not_found (404, 410), refused (another 4xx, such as a cooldown block), error (5xx, or the group failed). Not counted: documents the group builds from its members itself (Maven maven-metadata.xml and its checksums, Composer packages.json, Go @v/list, the Docker catalog, npm audit) and requests the group's access check refuses. Every request to the group is on the Repository Metrics dashboard (pantera_repo_requests_total)."
     },
     {
       "datasource": {
