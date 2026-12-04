@@ -92,7 +92,7 @@ scrape_configs:
 | `pantera_http_request_duration_seconds` | Timer | Latency of every HTTP request, by `method` and `status_code` |
 | `pantera_repo_requests_total` | Counter | Requests clients sent to a repository, by `repo_name`, `repo_type`, `method` and `status_code` (2.2.20+). A group's calls to its members are not counted: a group request counts for the group only, so the numbers add up across repositories. |
 | `pantera_repo_request_duration_seconds` | Timer | Latency of those requests, same tags (2.2.20+) |
-| `pantera_artifact_downloads_total` / `pantera_artifact_uploads_total` | Counter | Per repository, each counted once. A download is a `GET` answered 2xx whose body carried bytes, counted with the bytes it carried, whether or not the answer had a `Content-Length` (npm tarballs and upstream answers relayed on a cache miss have none); index and metadata documents (npm packuments, `maven-metadata.xml`, PyPI simple pages) count as downloads too. A body broken off counts with the bytes sent. An upload is a `PUT`, `POST` or `PATCH` answered 2xx with a body, counted with the bytes read; a Docker layer pushed in chunks counts once per chunk. Writes that store no package are not uploads: npm registry calls (audit, login, tokens, dist-tags, teams, unpublish), the conda sign-in and the Conan request for upload URLs. The bytes are in `pantera_repo_bytes_downloaded_bytes_total` / `pantera_repo_bytes_uploaded_bytes_total` |
+| `pantera_artifact_downloads_total` / `pantera_artifact_uploads_total` | Counter | Per repository, each counted once. A download is a `GET` answered 2xx whose body carried bytes, counted with the bytes it carried, whether or not the answer had a `Content-Length` (npm tarballs and upstream answers relayed on a cache miss have none); index and metadata documents (npm packuments, `maven-metadata.xml`, PyPI simple pages) count as downloads too. A body broken off counts with the bytes sent. A `GET` answered with a presigned redirect (`302`) counts as a download without bytes: the storage sends them. An upload is a `PUT`, `POST` or `PATCH` answered 2xx with a body, counted with the bytes read; a Docker layer pushed in chunks counts once per chunk. Writes that store no package are not uploads: npm registry calls (audit, login, tokens, dist-tags, teams, unpublish), the conda sign-in and the Conan request for upload URLs. The bytes are in `pantera_repo_bytes_downloaded_bytes_total` / `pantera_repo_bytes_uploaded_bytes_total` |
 | `pantera_group_requests_total` | Counter | Client requests a group answered by asking its members, by `group_name` and `result`: `success` (2xx, 304), `not_found` (404, 410), `refused` (another 4xx, such as a cooldown block) or `error` (5xx, or the group failed). Not counted here: the documents a group builds from its members itself (Maven `maven-metadata.xml` and its checksums, Composer `packages.json`, Go `@v/list`, the Docker catalog, npm audit) and requests the group's access check refuses. Every request clients sent to a group is in `pantera_repo_requests_total` under the group's `repo_name`. What each member answered is in `pantera_group_member_requests_total`. |
 | `vertx_http_server_response_time_seconds` | Timer | Vert.x server response time, including body streaming |
 | `vertx_http_server_active_connections` | Gauge | Current active HTTP connections |
@@ -121,7 +121,55 @@ Pantera 2.2.0 introduced a per-host upstream circuit breaker and a per-repo conc
 | `pantera_proxy_429_total` | Counter | `upstream_host` | Upstream 429 responses (already in the repo since 2.1.x). |
 | `pantera_proxy_phase_seconds` | Histogram | `phase`, `repo_name` | Latency per phase of a proxy request (`cache_first_flow`, `cache_load`, `cooldown_and_fetch_miss`, `metadata_load_on_hit`, `negative_cache_short_circuit`, `pre_process_branch`, `serve_checksum_sidecar`, ...). |
 
-**Alerting hooks:** The v2.2.0 release ships Prometheus recording-rule alerts (`pantera-main/docker-compose/prometheus/rules/`) and four corresponding runbooks under `docs/runbooks/` — `upstream-circuit-breaker-open.md`, `bulkhead-overflow.md`, `upstream-429-sustained.md`, `low-conditional-get-hit-rate.md`. See [Runbooks](runbooks.md).
+**Alerting hooks:** The v2.2.0 release ships Prometheus alert rules
+(`pantera-main/src/main/resources/prometheus/alert-rules.yml` — importable
+into any Prometheus instance, not auto-loaded by the local docker-compose
+stack) and four corresponding runbooks under `docs/runbooks/` —
+`upstream-circuit-breaker-open.md`, `bulkhead-overflow.md`,
+`upstream-429-sustained.md`, `low-conditional-get-hit-rate.md`. See
+[Runbooks](runbooks.md).
+
+---
+
+### Storage Metrics (v2.3.0+)
+
+Pantera 2.3.0 instruments the blob-store tier (S3 and compatible) and its
+on-disk cache — previously `RepoConfig` deliberately skipped storage
+metrics, so slow-at-scale storage was undiagnosable. All of the below are
+guarded by `MicrometerMetrics.isInitialized()` and use bounded tags only.
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `pantera_storage_blobstore_requests_total` | Counter | `backend`, `operation`, `outcome` | One per `BlobStore`-tier call (`exists`/`head`/`get`/`put`/`delete`/`list`). Zero on a disk-cache hit by design — only calls that actually reach the object store are counted. `backend` ∈ `s3`/`gcs`/`azure`/`other`; `outcome` ∈ `success`/`throttled`/`error`. |
+| `pantera_storage_blobstore_request_duration_seconds` | Timer (transfer SLO ladder) | `backend`, `operation`, `outcome` | Latency of the same calls. GET/PUT stream full artifact bodies, so this is on the transfer ladder, not control-plane. |
+| `pantera_storage_cache_disk_bytes_used` / `..._bytes_max` | Gauge | `cache` | Current vs configured (`cache.max-disk-bytes`) size of one `cache.mode: index` disk-cache instance. `cache` is the cache's disk-root path, not a repo name. |
+| `pantera_storage_cache_writeback_queue_depth` / `..._queue_capacity` | Gauge | `cache` | Outstanding durable write-back admissions vs the configured high-water mark (`cache.write-back-queue-capacity`). Depth reaching capacity triggers admission-first backpressure (client-visible 503). |
+| `pantera_storage_cache_writeback_oldest_pending_age_seconds` | Gauge | `cache` | Age of the longest-outstanding pending upload; 0 if none pending. High age with unchanged depth indicates stuck uploads, not just volume. |
+| `pantera_cache_eviction_bytes_total` | Counter | `cache_type`, `cache_tier` | Bytes freed by cache eviction; the disk tier reports under `cache_type="blob_disk"`. Chart `rate()` for an eviction-bytes/sec panel. |
+| `pantera_storage_invalidation_total` | Counter | `stage`, `outcome` | Cross-node cache-invalidation lifecycle over the Valkey pub/sub bus: `stage` ∈ `published`/`received`/`applied`. |
+| `pantera_storage_download_decision_total` | Counter | `repo_name`, `decision` | Presigned-direct-download serving decision per redirect-eligible byte GET (Docker blob GET is the first wired route). `decision="redirect"` is a `302` to a presigned URL (zero blob-store round trip); `decision="stream"` is served through Pantera. The redirect rate IS the presign issuance rate; redirect vs stream share is the redirect ratio. |
+| `pantera_go_sumdb_cache_total` | Counter | `repo_name`, `kind`, `result` | Go module proxy sumdb lookup/tile immutable-cache hit/miss. `kind` ∈ `lookup`/`tile`; `result` ∈ `hit`/`miss`. |
+
+The existing `pantera_cache_requests_total{cache_type,cache_tier,result}` and
+`pantera_cache_evictions_total{cache_type,cache_tier,reason}` counters (not
+new in 2.3.0) also carry the disk tier's hit/miss and eviction-count data
+under `cache_type="blob_disk"`.
+
+**Dashboard:** all of the above are charted on the **Cache & Storage**
+Grafana dashboard (`pantera-cache-storage.json`) — see
+[Grafana Dashboards](../observability/dashboards.md).
+
+**Alerting hook:** `PanteraWriteBackQueueNearCapacity` fires when a cache's
+write-back queue depth sustains ≥ 80% of capacity for 5 minutes — see
+[Write-Back Queue Near Capacity](../runbooks/write-back-queue-near-capacity.md).
+
+**Known gap:** index entry count and boot-rebuild duration
+(`StorageIndex.rebuildFromDisk`) are currently logged only (a
+non-ECS custom log field, `pantera.storage.index.entries`) — no Micrometer
+meter exists yet, so there is no panel for either. Likewise, the WS2 HA
+surface (revocation-set size, event-queue depth/drain lag, per-dependency
+readiness state, settings-propagation lag) has state-transition logs but no
+metrics. Both are tracked as follow-up work, not silently dropped.
 
 ### Sign-in Metrics (v2.2.15+)
 

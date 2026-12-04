@@ -100,6 +100,16 @@ public final class RepoMetricsSlice implements Slice {
                     this.repoName,
                     this.repoType
                 );
+                // A GET answered 302 is a presigned redirect
+                // (ResponseBuilder.found()): a download whose bytes the
+                // storage sends, so it counts without bytes.
+                if ("GET".equals(method)
+                    && response.status() == RsStatus.MOVED_TEMPORARILY) {
+                    MicrometerMetrics.getInstance().recordDownload(
+                        this.repoName, this.repoType, 0L
+                    );
+                    return response;
+                }
                 if (!isSuccessStatus(response.status())) {
                     return response;
                 }

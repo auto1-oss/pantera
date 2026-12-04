@@ -51,7 +51,7 @@ final class MavenSliceMetricsTest {
             new Content.From("jar".getBytes(StandardCharsets.UTF_8))
         ).join();
         final double before = MavenSliceMetricsTest.count("pantera.artifact.downloads");
-        new LocalMavenSlice(storage).response(
+        new LocalMavenSlice(storage, "maven").response(
             new RequestLine(RqMethod.GET, "/com/example/lib/1.0/lib-1.0.jar"),
             Headers.EMPTY, Content.EMPTY
         ).thenCompose(resp -> resp.body().asBytesFuture()).join();
