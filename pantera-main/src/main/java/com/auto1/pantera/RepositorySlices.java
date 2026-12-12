@@ -1035,8 +1035,11 @@ public class RepositorySlices {
                         new AdapterBasicPermission(cfg.name(), Action.Standard.READ)
                     )
                 );
-                // Browsing disabled for proxy repos - files are fetched on-demand from upstream
-                slice = trimPathSlice(this.proxyEvict(cfg, fileProxySlice));
+                // A listing (path ending with a slash) shows the cache and never
+                // asks the upstream: FileProxySlice lists the storage in plain
+                // text and answers a browser 404, so BrowsableSlice renders its
+                // HTML index of the same storage, behind the same credentials.
+                slice = browsableTrimPathSlice(this.proxyEvict(cfg, fileProxySlice), cfg);
                 break;
             case "npm":
                 // `url:` is OPTIONAL for hosted npm since 2.2.6: when absent the

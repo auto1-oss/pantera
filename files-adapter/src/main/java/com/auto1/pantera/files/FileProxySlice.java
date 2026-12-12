@@ -11,6 +11,7 @@
 package com.auto1.pantera.files;
 
 import com.auto1.pantera.asto.Content;
+import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.cache.Cache;
 import com.auto1.pantera.asto.cache.CacheControl;
@@ -36,6 +37,7 @@ import com.auto1.pantera.http.headers.Login;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.slice.EcsLoggingSlice;
 import com.auto1.pantera.http.slice.KeyFromPath;
+import com.auto1.pantera.http.slice.PlainDirectorySlice;
 import com.auto1.pantera.publishdate.PublishDateRegistries;
 import com.auto1.pantera.publishdate.RegistryBackedInspector;
 import com.auto1.pantera.scheduling.ArtifactEvent;
@@ -262,6 +264,9 @@ public final class FileProxySlice implements Slice {
     public CompletableFuture<Response> response(
         RequestLine line, Headers rqheaders, Content pub
     ) {
+        if (FileProxySlice.listing(line.uri().getPath())) {
+            return this.listing(line, rqheaders, pub);
+        }
         final AtomicReference<Headers> rshdr = new AtomicReference<>();
         final KeyFromPath key = new KeyFromPath(line.uri().getPath());
         final String artifact = line.uri().getPath();
@@ -272,6 +277,105 @@ public final class FileProxySlice implements Slice {
         // CRITICAL FIX: Check cache FIRST before any network calls (cooldown/inspector)
         // This ensures offline mode works - serve cached content even when upstream is down
         return this.checkCacheFirst(line, key, artifact, user, rshdr, rqheaders);
+    }
+
+    /**
+     * Whether a path is a directory listing: it ends with a slash, the root
+     * {@code /} included.
+     *
+     * @param path Request path
+     * @return True for a listing
+     */
+    static boolean listing(final String path) {
+        return path.endsWith("/");
+    }
+
+    /**
+     * A listing shows what the cache holds and never asks the upstream: a
+     * client that did not ask for HTML gets the plain listing of the
+     * storage; a browser gets 404, so that the wrapping browse slice renders
+     * its HTML index of the same storage.
+     *
+     * @param line Request line
+     * @param headers Request headers
+     * @param body Request body
+     * @return Response future
+     */
+    private CompletableFuture<Response> listing(
+        final RequestLine line, final Headers headers, final Content body
+    ) {
+        if (this.storage.isEmpty()) {
+            return CompletableFuture.completedFuture(ResponseBuilder.notFound().build());
+        }
+        return new PlainDirectorySlice(this.storage.get()).response(line, headers, body);
+    }
+
+    /**
+     * Remove the stored files that stop a key from being stored: a stored
+     * parent of the key, at {@code a} or {@code a/b} for {@code a/b/c}, is a
+     * file where a directory is needed (a listing of the upstream that an
+     * earlier version stored as a file). A directory is never removed: only
+     * a key that {@code exists} as a file is.
+     *
+     * @param key Key about to be stored
+     * @return Completion, also when a removal failed
+     */
+    private CompletableFuture<Void> removeBlockingParents(final Key key) {
+        CompletableFuture<Void> res = CompletableFuture.completedFuture(null);
+        if (this.storage.isEmpty()) {
+            return res;
+        }
+        final Storage asto = this.storage.get();
+        final java.util.List<String> parts = key.parts();
+        for (int end = 1; end < parts.size(); end += 1) {
+            final Key parent = new Key.From(parts.subList(0, end));
+            res = res.thenCompose(
+                nothing -> asto.exists(parent).thenCompose(
+                    file -> {
+                        final CompletableFuture<Void> done;
+                        if (file) {
+                            done = asto.delete(parent).thenRun(
+                                () -> this.logRemoved(parent, key)
+                            );
+                        } else {
+                            done = CompletableFuture.completedFuture(null);
+                        }
+                        return done;
+                    }
+                )
+            ).exceptionally(
+                err -> {
+                    EcsLogger.warn("com.auto1.pantera.files")
+                        .message("Stored file blocking a directory could not be removed")
+                        .eventCategory("file")
+                        .eventAction("file_proxy_listing_removed")
+                        .eventOutcome("failure")
+                        .field("file.path", parent.string())
+                        .field("repository.name", this.rname)
+                        .field("log.source", "application")
+                        .error(err)
+                        .log();
+                    return null;
+                }
+            );
+        }
+        return res;
+    }
+
+    private void logRemoved(final Key parent, final Key key) {
+        EcsLogger.warn("com.auto1.pantera.files")
+            .message(
+                String.format(
+                    "Stored file removed, it blocked the directory of %s", key.string()
+                )
+            )
+            .eventCategory("file")
+            .eventAction("file_proxy_listing_removed")
+            .eventOutcome("success")
+            .field("file.path", parent.string())
+            .field("repository.name", this.rname)
+            .field("log.source", "application")
+            .log();
     }
 
     /**
@@ -434,7 +538,13 @@ public final class FileProxySlice implements Slice {
                                             unstored.set(new Content.From(body));
                                             promise.complete(Optional.empty());
                                         } else {
-                                            promise.complete(Optional.of(new Content.From(body)));
+                                            // A miss that will store: free the key's
+                                            // directory first, then let the cache save.
+                                            this.removeBlockingParents(key).whenComplete(
+                                                (nothing, err) -> promise.complete(
+                                                    Optional.of(new Content.From(body))
+                                                )
+                                            );
                                         }
 
                                         if (this.events.isPresent() && !replay) {

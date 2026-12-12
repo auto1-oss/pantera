@@ -13,6 +13,9 @@
 
 ### 🔧 Bug fixes
 
+- **A `file-proxy` listing shows the cache and is never fetched from the upstream.** A path ending with `/` (the root `/` included) was passed to the upstream, and the answer was stored as a file at the key of the directory (`/consul/` as `consul`); nothing below `consul/` could be stored after that. A listing is now answered from the repository's storage: a browser gets the HTML index, any other client the plain-text list of a hosted `file` repository. ([@aydasraf](https://github.com/aydasraf))
+- **A stored file that blocks a directory is removed when a file below it is stored.** On a cache miss that will store `a/b/c`, a stored file at `a` or `a/b` (left by an earlier version) is deleted first, with a `WARN` (`event.action: file_proxy_listing_removed`); a directory is never deleted, and a Troubleshoot replay removes nothing. ([@aydasraf](https://github.com/aydasraf))
+
 ### 🔒 Security
 
 - **The client address of a repository request is no longer taken from a client-sent `X-Forwarded-For`.** Repository listeners now follow `trust_forwarded_headers`: with it on, the right-most `X-Forwarded-For` entry is the client address; with it off, the connection peer. A listener with `proxy_protocol` on always uses the address the load balancer reports, and repository ports created at runtime now honour `proxy_protocol` too. HTTP/3 listeners record no client address. ([@aydasraf](https://github.com/aydasraf))

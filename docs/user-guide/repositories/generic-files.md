@@ -103,6 +103,10 @@ curl -fL --netrc -o tool.tar.gz \
   http://pantera-host:8080/file-proxy/path/to/tool.tar.gz
 ```
 
+Every file the upstream answers with 2xx is cached, with or without a `Last-Modified` header (the header only feeds the cooldown check).
+
+A path ending with `/` is a listing, and a file proxy listing shows what the cache holds: it never asks the upstream, so a directory that was not fetched yet is not listed. A browser gets the HTML directory index, any other client the plain-text list described under [Directory Browsing](#directory-browsing). A listing of the upstream that an earlier version stored as a file (for example `consul` for `/consul/`) blocked the files below it; it is removed when a file below it is stored.
+
 ---
 
 ## Directory Browsing
