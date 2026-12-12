@@ -29,13 +29,15 @@ import javax.sql.DataSource;
  * counts the same failures and a restart forgets none.
  *
  * <p>A row is kept per name and client address; the row of address
- * {@link FailedLoginStore#USER_WIDE} holds the user as a whole. A failure is
- * counted in one transaction that locks the row of its address and then, to
- * decide on the full lock, the user-wide row: concurrent failures, on one
- * node or on several, are each counted, and the failure that completes the
- * set of addresses sees the others. The rows are always locked in that
- * order, so transactions do not wait for each other in a circle. All times
- * are the database's ({@code clock_timestamp()}), never a node's.</p>
+ * {@link FailedLoginStore#USER_WIDE} holds the user as a whole and is the lock
+ * of the name. A failure is counted in one transaction that locks the
+ * user-wide row, creating it when it is missing, and then the row of its
+ * address: concurrent failures, on one node or on several, are each counted,
+ * and the failure that completes the set of addresses sees the others.
+ * Forgetting a name and unlocking every name take the user-wide row the same
+ * way first, so transactions do not wait for each other in a circle and a
+ * full lock set meanwhile is not left behind. All times are the database's
+ * ({@code clock_timestamp()}), never a node's.</p>
  *
  * @since 2.2.15
  */
@@ -66,6 +68,16 @@ public final class DbFailedLoginStore implements FailedLoginStore {
         "ON CONFLICT (username, address) DO UPDATE SET username = EXCLUDED.username",
         "RETURNING clock_timestamp() AS now, failures, last_failure_at, locked_at,",
         "second_factor_failures, last_second_factor_at"
+    );
+
+    /**
+     * Reads every row of a name.
+     */
+    private static final String TOTAL = String.join(
+        " ",
+        "SELECT failures, last_failure_at, locked_at,",
+        "second_factor_failures, last_second_factor_at",
+        "FROM login_failures WHERE username = ?"
     );
 
     /**
@@ -102,7 +114,9 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     );
 
     /**
-     * Locks the user-wide row of a name, the lock of the name, when it exists.
+     * Locks the user-wide row of a name, the lock of the name, when it
+     * exists. Enough for removing one row: a full lock set meanwhile is the
+     * state that follows, not one left behind.
      */
     private static final String NAME_LOCK =
         "SELECT 1 FROM login_failures WHERE username = ? AND address = '*' FOR UPDATE";
@@ -224,6 +238,28 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     }
 
     @Override
+    public LoginState total(final String name) {
+        final Optional<String> counted = new Counted(name).name();
+        final List<LoginState> rows = new ArrayList<>(4);
+        if (counted.isPresent()) {
+            try (Connection conn = this.source.getConnection();
+                PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.TOTAL)) {
+                stmt.setString(1, counted.get());
+                try (ResultSet res = stmt.executeQuery()) {
+                    while (res.next()) {
+                        rows.add(DbFailedLoginStore.state(res));
+                    }
+                }
+            } catch (final SQLException err) {
+                throw new IllegalStateException(
+                    "Failed to read the failed logins of a user", err
+                );
+            }
+        }
+        return FailedLoginStore.combined(rows);
+    }
+
+    @Override
     public Seen fail(
         final String name, final String address, final FailedLoginsConfig policy,
         final LoginOrigin origin
@@ -309,7 +345,9 @@ public final class DbFailedLoginStore implements FailedLoginStore {
             state = FailedLoginStore.combined(
                 this.transaction(
                     conn -> {
-                        DbFailedLoginStore.nameLock(conn, counted.get());
+                        // Created when missing: a failure that sets the full
+                        // lock meanwhile waits for it, and is not left behind.
+                        DbFailedLoginStore.lock(conn, counted.get(), FailedLoginStore.USER_WIDE);
                         return DbFailedLoginStore.removed(
                             conn, DbFailedLoginStore.FORGET, counted.get(), null
                         );
@@ -414,7 +452,7 @@ public final class DbFailedLoginStore implements FailedLoginStore {
             // lock: a name that was forgotten meanwhile is not named.
             final int rows = this.transaction(
                 conn -> {
-                    DbFailedLoginStore.nameLock(conn, name);
+                    DbFailedLoginStore.lock(conn, name, FailedLoginStore.USER_WIDE);
                     try (PreparedStatement stmt =
                         conn.prepareStatement(DbFailedLoginStore.UNLOCK)) {
                         stmt.setString(1, name);
@@ -504,8 +542,9 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     }
 
     /**
-     * Take the lock of a name: its user-wide row, when it has one. Every
-     * change of a name takes it before any other row of the name.
+     * Take the lock of a name: its user-wide row, when it has one. A change
+     * of one row takes it before that row; a change of a whole name creates
+     * it with {@link #lock(Connection, String, String)}.
      *
      * @param conn Connection of the transaction
      * @param name Counted name

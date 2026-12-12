@@ -68,6 +68,15 @@ public interface FailedLoginStore {
     Seen read(String name, String address);
 
     /**
+     * The rows of a name seen as one: every address and the row of the user
+     * (see {@link #combined(Collection)}).
+     *
+     * @param name User name
+     * @return Combined state, {@link LoginState#NONE} for a name without rows
+     */
+    LoginState total(String name);
+
+    /**
      * Count one failed login at a client address. Concurrent failures of
      * one name are each counted.
      *

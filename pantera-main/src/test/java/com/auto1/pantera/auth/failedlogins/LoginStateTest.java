@@ -358,7 +358,7 @@ final class LoginStateTest {
         // Two wrong passwords delay by 240 s (60 s x 2 squared); one
         // unconfirmed second factor pauses for one or for 15 minutes.
         final FailedLoginsConfig shortPause = new FailedLoginsConfig(
-            1, 60, 3600, 0, 0, 0, false, true, 1, 1
+            1, 60, 3600, 0, 0, 0, false, true, 1, 1, true, 3
         );
         final FailedLoginsConfig longPause = shortPause.withSecondFactor(1, 15);
         final LoginState state = LoginState.NONE
@@ -384,6 +384,49 @@ final class LoginStateTest {
             "a new count of failures, the second factors as they were",
             java.util.List.of(state.failures(), state.unconfirmed()),
             new IsEqual<>(java.util.List.of(1, 2))
+        );
+    }
+
+    @Test
+    void lockOfTheUserRefusesAnAddressUntilItEnds() {
+        final LoginState user = new LoginState(0, null, LoginStateTest.NOW);
+        MatcherAssert.assertThat(
+            "an address without failures is refused while the user is locked",
+            LoginState.NONE.admission(
+                user, LoginStateTest.NOW.plusSeconds(30L * 60L - 1L), LoginStateTest.AUTO_UNLOCK
+            ),
+            new IsEqual<>(Admission.LOCKED)
+        );
+        MatcherAssert.assertThat(
+            "and admitted once the lock of the user ends by itself",
+            LoginState.NONE.admission(
+                user, LoginStateTest.NOW.plusSeconds(30L * 60L), LoginStateTest.AUTO_UNLOCK
+            ),
+            new IsEqual<>(Admission.OPEN)
+        );
+    }
+
+    @Test
+    void addressKeepsItsOwnDelayAndLockAndTheUsersPause() {
+        final LoginState locked = LoginState.NONE
+            .failed(LoginStateTest.NOW, LoginStateTest.POLICY)
+            .failed(LoginStateTest.NOW, LoginStateTest.POLICY)
+            .failed(LoginStateTest.NOW, LoginStateTest.POLICY);
+        final LoginState delayed = LoginState.NONE
+            .failed(LoginStateTest.NOW, LoginStateTest.POLICY)
+            .failed(LoginStateTest.NOW, LoginStateTest.POLICY);
+        final FailedLoginsConfig pause = LoginStateTest.POLICY.withSecondFactor(1, 15);
+        final LoginState paused = LoginState.NONE.unconfirmed(LoginStateTest.NOW, pause);
+        MatcherAssert.assertThat(
+            "the lock of the address, its delay, and the pause of the user",
+            java.util.List.of(
+                locked.admission(LoginState.NONE, LoginStateTest.NOW, LoginStateTest.POLICY),
+                delayed.admission(LoginState.NONE, LoginStateTest.NOW, LoginStateTest.POLICY),
+                LoginState.NONE.admission(paused, LoginStateTest.NOW, pause)
+            ),
+            new IsEqual<>(
+                java.util.List.of(Admission.LOCKED, Admission.delayed(4L), Admission.paused(900L))
+            )
         );
     }
 }

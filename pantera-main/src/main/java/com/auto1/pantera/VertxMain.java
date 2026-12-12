@@ -319,8 +319,10 @@ public final class VertxMain {
             enabled = com.auto1.pantera.auth.UserEnabledCheck.ALWAYS_ENABLED;
         }
         // The same gate refuses the tokens of a user locked after failed
-        // logins: an API key, a session and a refresh token alike. The lock
-        // is answered from memory (FailedLogins.locked).
+        // logins: an API key, a session and a refresh token alike, from the
+        // client address that is locked or from anywhere once the user is
+        // locked at every address. The lock is answered from memory
+        // (FailedLogins.locked).
         final java.util.Optional<com.auto1.pantera.auth.failedlogins.FailedLogins> failedLogins =
             settings.failedLogins();
         final com.auto1.pantera.auth.UserEnabledCheck enabledCheck =
@@ -332,7 +334,17 @@ public final class VertxMain {
 
                 @Override
                 public boolean isLocked(final String username) {
-                    return failedLogins.map(logins -> logins.locked(username)).orElse(false);
+                    // No address: only the lock of every address applies.
+                    return failedLogins.map(
+                        logins -> logins.policy().lockAllCredentials()
+                            && logins.fullyLocked(username)
+                    ).orElse(false);
+                }
+
+                @Override
+                public boolean isLocked(final String username, final String address) {
+                    return failedLogins.map(logins -> logins.locked(username, address))
+                        .orElse(false);
                 }
             };
         // Revocation blocklist — previously never wired: revocation

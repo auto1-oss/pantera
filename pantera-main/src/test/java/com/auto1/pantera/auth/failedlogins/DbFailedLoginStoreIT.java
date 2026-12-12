@@ -125,12 +125,12 @@ final class DbFailedLoginStoreIT extends FailedLoginStoreContract {
         );
         final LoginOrigin origin = new LoginOrigin("192.0.2.7", "curl", "repository", "password");
         final int failing = 8;
-        final ExecutorService pool = Executors.newFixedThreadPool(failing + 2);
+        final ExecutorService pool = Executors.newFixedThreadPool(failing + 3);
         final AtomicBoolean running = new AtomicBoolean(true);
         final AtomicInteger errors = new AtomicInteger();
         final AtomicInteger rounds = new AtomicInteger();
         try {
-            final List<Future<?>> done = new ArrayList<>(failing + 2);
+            final List<Future<?>> done = new ArrayList<>(failing + 3);
             for (int idx = 0; idx < failing; idx += 1) {
                 final String address = "10.0.0." + idx;
                 done.add(
@@ -146,6 +146,18 @@ final class DbFailedLoginStoreIT extends FailedLoginStoreContract {
                 pool.submit(
                     () -> DbFailedLoginStoreIT.loop(
                         running, errors, rounds, () -> store.forget("alice")
+                    )
+                )
+            );
+            // An admin unlocks the full lock alone, then one address.
+            done.add(
+                pool.submit(
+                    () -> DbFailedLoginStoreIT.loop(
+                        running, errors, rounds,
+                        () -> {
+                            store.forget("alice", FailedLoginStore.USER_WIDE);
+                            store.forget("alice", "10.0.0.1");
+                        }
                     )
                 )
             );

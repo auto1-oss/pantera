@@ -214,37 +214,6 @@ public record FailedLoginsConfig(
     }
 
     /**
-     * Policy that locks a user for every address after the default number
-     * of addresses.
-     *
-     * @param delayFromFailure Failure number from which logins are delayed
-     * @param firstDelaySeconds Unit of the delay, in seconds
-     * @param maxDelaySeconds Longest delay, in seconds
-     * @param lockAfterFailures Failures after which the user is locked
-     * @param unlockAfterMinutes Minutes after which a lock ends by itself
-     * @param forgetAfterMinutes Minutes after which failures are forgotten
-     * @param countRejectedKeys Whether a rejected API key counts
-     * @param lockAllCredentials Whether a lock blocks every credential
-     * @param secondFactorLimit Unconfirmed second factors that pause sign-in
-     * @param secondFactorPauseMinutes Minutes the pause lasts
-     * @checkstyle ParameterNumberCheck (5 lines)
-     */
-    public FailedLoginsConfig(
-        final int delayFromFailure, final int firstDelaySeconds, final int maxDelaySeconds,
-        final int lockAfterFailures, final int unlockAfterMinutes,
-        final int forgetAfterMinutes, final boolean countRejectedKeys,
-        final boolean lockAllCredentials, final int secondFactorLimit,
-        final int secondFactorPauseMinutes
-    ) {
-        this(
-            delayFromFailure, firstDelaySeconds, maxDelaySeconds, lockAfterFailures,
-            unlockAfterMinutes, forgetAfterMinutes, countRejectedKeys, lockAllCredentials,
-            secondFactorLimit, secondFactorPauseMinutes,
-            FailedLoginsConfig.DEFAULT_FULL_LOCK, FailedLoginsConfig.DEFAULT_FULL_LOCK_ADDRESSES
-        );
-    }
-
-    /**
      * Policy with the default pause after unconfirmed second factors.
      *
      * @param delayFromFailure Failure number from which logins are delayed

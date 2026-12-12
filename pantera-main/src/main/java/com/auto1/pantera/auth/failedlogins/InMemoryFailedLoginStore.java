@@ -82,6 +82,23 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
     }
 
     @Override
+    public LoginState total(final String name) {
+        final Optional<String> counted = new Counted(name).name();
+        final List<LoginState> rows = new ArrayList<>(4);
+        if (counted.isPresent()) {
+            synchronized (this.lock) {
+                final Map<String, Entry> held = this.entries.get(counted.get());
+                if (held != null) {
+                    for (final Entry row : held.values()) {
+                        rows.add(row.state());
+                    }
+                }
+            }
+        }
+        return FailedLoginStore.combined(rows);
+    }
+
+    @Override
     public Seen fail(
         final String name, final String address, final FailedLoginsConfig policy,
         final LoginOrigin origin

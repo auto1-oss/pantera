@@ -175,6 +175,18 @@ final class FailedLoginsConfigTest {
         );
     }
 
+    @Test
+    void fullLockAddressesBelow2Rejected() {
+        MatcherAssert.assertThat(
+            "one address is a lock of an address, not of every address",
+            Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> new FailedLoginsConfig(2, 1, 60, 3, 0, 0, false, true, 5, 15, true, 1)
+            ).getMessage(),
+            new IsEqual<>("failed_logins_full_lock_addresses must be between 2 and 100")
+        );
+    }
+
     @ParameterizedTest
     @CsvSource({"2", "3", "100"})
     void fullLockAddressesAtTheEndsOfTheirRangeAreAccepted(final int addresses) {

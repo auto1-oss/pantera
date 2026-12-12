@@ -474,7 +474,11 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                 return;
             }
             final String rawToken = authHeader.substring(7);
-            unifiedAuth.validatedAsync(rawToken).toCompletableFuture()
+            // A lock after failed logins holds at the client address the
+            // sign-ins are counted at, or everywhere: the token is checked,
+            // told apart and counted there.
+            final String address = AuthHandler.clientIp(ctx);
+            unifiedAuth.validatedAsync(rawToken, address).toCompletableFuture()
                 .thenAccept(validOpt -> {
                     if (validOpt.isPresent()) {
                         final com.auto1.pantera.auth.UnifiedJwtAuthHandler.ValidatedToken valid =
@@ -501,7 +505,7 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                         ctx.setUser(io.vertx.ext.auth.User.fromToken(rawToken));
                         ctx.user().principal().mergeIn(principal);
                         ctx.next();
-                    } else if (unifiedAuth.ownerLocked(rawToken)) {
+                    } else if (unifiedAuth.ownerLocked(rawToken, address)) {
                         // The session or key is fine; its user is locked
                         // after failed logins. The UI shows this message.
                         ApiResponse.sendError(
@@ -517,9 +521,7 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                         final boolean locked = unifiedAuth.rejected(
                             rawToken,
                             new com.auto1.pantera.http.auth.LoginSource(
-                                ctx.request().remoteAddress() == null
-                                    ? "" : ctx.request().remoteAddress().host(),
-                                ctx.request().getHeader("User-Agent"), "api"
+                                address, ctx.request().getHeader("User-Agent"), "api"
                             )
                         ).filter(
                             refusal -> refusal.status() == com.auto1.pantera.http.RsStatus.FORBIDDEN

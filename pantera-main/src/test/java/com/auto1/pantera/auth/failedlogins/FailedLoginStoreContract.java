@@ -651,6 +651,80 @@ abstract class FailedLoginStoreContract {
         );
     }
 
+    @Test
+    void unlockUserWideKeepsAddressLocks() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig lock1 = new FailedLoginsConfig(
+            2, 1, 60, 1, 0, 0, false, true, 5, 15, true, 2
+        );
+        store.fail("alice", "A", lock1, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "B", lock1, FailedLoginStoreContract.ORIGIN);
+        MatcherAssert.assertThat(
+            "the user is locked everywhere", store.read("alice", "C").fullLock(),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "forgetting the row of the user hands back its lock",
+            store.forget("alice", FailedLoginStore.USER_WIDE).locked(), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the full lock is gone",
+            store.read("alice", "C").fullLock(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "the address rows keep their state",
+            List.of(
+                store.read("alice", "A").state().locked(),
+                store.read("alice", "B").state().locked()
+            ),
+            new IsEqual<>(List.of(true, true))
+        );
+        MatcherAssert.assertThat(
+            "and are listed as before",
+            store.locked().stream().map(LockedName::address).sorted().toList(),
+            new IsEqual<>(List.of("A", "B"))
+        );
+    }
+
+    @Test
+    void forgettingANameWithoutItsUserRowRemovesEveryRow() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig lock1 = new FailedLoginsConfig(
+            2, 1, 60, 1, 0, 0, false, true, 5, 15, true, 2
+        );
+        store.fail("alice", "A", lock1, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "B", lock1, FailedLoginStoreContract.ORIGIN);
+        store.forget("alice", FailedLoginStore.USER_WIDE);
+        MatcherAssert.assertThat(
+            "the locks of the addresses are handed back",
+            store.forget("alice").locked(), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "and nothing of the name is left",
+            List.of(store.locked().size(), store.counted().size()),
+            new IsEqual<>(List.of(0, 0))
+        );
+    }
+
+    @Test
+    void totalOfANameAddsUpItsRows() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(true, 3);
+        store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "", policy, FailedLoginStoreContract.ORIGIN);
+        store.unconfirmed("alice", policy);
+        final LoginState total = store.total("Alice ");
+        MatcherAssert.assertThat(
+            "failures of every address, second factors of the user",
+            List.of(total.failures(), total.unconfirmed()), new IsEqual<>(List.of(3, 1))
+        );
+        MatcherAssert.assertThat(
+            "a name without rows has none",
+            store.total("bob"), new IsEqual<>(LoginState.NONE)
+        );
+    }
+
     private static FailedLoginsConfig policy(final boolean full, final int addresses) {
         return new FailedLoginsConfig(2, 1, 60, 3, 0, 0, false, true, 5, 15, full, addresses);
     }

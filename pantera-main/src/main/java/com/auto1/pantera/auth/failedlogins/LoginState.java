@@ -35,6 +35,11 @@ import java.time.Instant;
  *   the previous one; from the limit on, password sign-in is paused until
  *   the pause time has passed since the last one. Like the delay, the
  *   pause is not stored.</li>
+ *   <li>Failures are counted per client address, and a lock of an address
+ *   holds there only. The state of the user as a whole carries the lock for
+ *   every address and the second factors:
+ *   {@link #admission(LoginState, Instant, FailedLoginsConfig)} puts the
+ *   two together. The lock for every address ends like any other.</li>
  * </ul>
  *
  * @param failures Failed logins counted
@@ -92,6 +97,34 @@ public record LoginState(
             }
         } else {
             res = this.waiting(now, policy);
+        }
+        return res;
+    }
+
+    /**
+     * Whether a login from a client address may be checked now, this being
+     * the state of that address and {@code user} the state of the user as a
+     * whole: its lock for every address and its unconfirmed second factors.
+     * While the lock of the user is in force, every address is refused as
+     * locked; otherwise the failures and the lock of the address apply, with
+     * the pause of the user.
+     *
+     * @param user State of the user as a whole
+     * @param now Current time
+     * @param policy Policy
+     * @return Admission
+     */
+    public Admission admission(
+        final LoginState user, final Instant now, final FailedLoginsConfig policy
+    ) {
+        final Admission res;
+        if (user.locked() && !user.lockExpired(now, policy)) {
+            res = Admission.LOCKED;
+        } else {
+            res = new LoginState(
+                this.failures, this.lastFailure, this.lockedAt,
+                user.unconfirmed, user.lastUnconfirmed
+            ).admission(now, policy);
         }
         return res;
     }
