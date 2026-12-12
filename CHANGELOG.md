@@ -1,5 +1,15 @@
 # Changelog
 
+## Version 2.2.21
+
+### ⚠️ Breaking changes
+
+### 🌟 New features
+
+### 🔧 Bug fixes
+
+### 🔒 Security
+
 ## Version 2.2.20
 
 ### ⚠️ Breaking changes
