@@ -49,6 +49,10 @@ vi.mock('@/api/auth', () => ({
   updateUpstreamBreakerSettings: vi.fn().mockResolvedValue(undefined),
   getDockerSettings: () => Promise.resolve({ tag_refresh_seconds: 3600 }),
   updateDockerSettings: vi.fn().mockResolvedValue(undefined),
+  getFileProxyMetadataSettings: () => Promise.resolve({
+    file_proxy_metadata_paths: ['**/index.json'], file_proxy_metadata_max_age: 'PT2H',
+  }),
+  updateFileProxyMetadataSettings: vi.fn().mockResolvedValue(undefined),
   getClientBaseUrlSettings: () => Promise.resolve({}),
   updateClientBaseUrlSettings: vi.fn().mockResolvedValue(undefined),
   getRequestLimitsSettings: () => Promise.resolve({}),

@@ -357,6 +357,18 @@ export interface DockerSettings {
   tag_refresh_seconds: number
 }
 
+/**
+ * GET/PUT /admin/file-proxy-metadata-settings. The globs of the file-proxy
+ * paths that are refreshed in the background once their stored copy is older
+ * than `file_proxy_metadata_max_age` (ISO-8601, e.g. `PT2H`). A list of
+ * strings and a duration string, unlike the string-valued settings endpoints.
+ * A repository overrides them with its own `metadata_paths` / `metadata_max_age`.
+ */
+export interface FileProxyMetadataSettings {
+  file_proxy_metadata_paths: string[]
+  file_proxy_metadata_max_age: string
+}
+
 // Health
 export interface HealthResponse {
   status: string

@@ -1,5 +1,7 @@
 import { getApiClient } from './client'
-import type { AuthProvidersResponse, DockerSettings, TokenResponse, UserInfo } from '@/types'
+import type {
+  AuthProvidersResponse, DockerSettings, FileProxyMetadataSettings, TokenResponse, UserInfo,
+} from '@/types'
 
 export async function getProviders(): Promise<AuthProvidersResponse> {
   const { data } = await getApiClient().get<AuthProvidersResponse>('/auth/providers')
@@ -180,6 +182,21 @@ export async function getDockerSettings(): Promise<DockerSettings> {
 
 export async function updateDockerSettings(settings: DockerSettings): Promise<void> {
   await getApiClient().put('/admin/docker-settings', settings)
+}
+
+// --- File-proxy metadata refresh ---
+
+export async function getFileProxyMetadataSettings(): Promise<FileProxyMetadataSettings> {
+  const { data } = await getApiClient().get<FileProxyMetadataSettings>(
+    '/admin/file-proxy-metadata-settings',
+  )
+  return data
+}
+
+export async function updateFileProxyMetadataSettings(
+  settings: FileProxyMetadataSettings,
+): Promise<void> {
+  await getApiClient().put('/admin/file-proxy-metadata-settings', settings)
 }
 
 // --- Security policy settings (2.2.9): request limits, egress ---

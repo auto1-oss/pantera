@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue'
 import { listStorages, putStorage } from '@/api/settings'
+import { getFileProxyMetadataSettings } from '@/api/auth'
 import { useNotificationStore } from '@/stores/notifications'
 import { REPO_TYPE_CREATE_OPTIONS } from '@/utils/repoTypes'
 import { isoToShortDuration, shortToIsoDuration } from '@/utils/duration'
@@ -8,6 +9,7 @@ import { ruleMember, rulesOf } from '@/utils/routingRules'
 import type { RepoConfigEnvelope, RoutingRule } from '@/types/repo'
 import type { StorageAlias } from '@/types'
 import InputText from 'primevue/inputtext'
+import Textarea from 'primevue/textarea'
 import InputNumber from 'primevue/inputnumber'
 import Select from 'primevue/select'
 import Button from 'primevue/button'
@@ -96,7 +98,8 @@ const hadStorage = ref(true)
 // types it applies to (see supportsImmutable); on proxy/group/docker configs
 // any stray value is round-tripped untouched like any other unmodelled key.
 // `tag_refresh_seconds` is not listed for the same reason: owned for
-// docker-proxy only (see isDockerProxy).
+// docker-proxy only (see isDockerProxy); `metadata_paths` / `metadata_max_age`
+// likewise for file-proxy only (see isFileProxy).
 const OWNED_KEYS = [
   'type', 'url', 'storage', 'remotes', 'members', 'cooldown',
   'anonymous_read', 'anonymous_write',
@@ -321,6 +324,22 @@ const tagRefreshSeconds = ref<number | null>(null)
 /** Largest age the server accepts: a year. */
 const TAG_REFRESH_MAX = 31_536_000
 
+// Metadata refresh of a file-proxy (`repo.metadata_paths`, `repo.metadata_max_age`):
+// the patterns are edited as text, one glob per line; empty fields leave the
+// keys out of the config, and the global settings apply. The global values
+// are shown as placeholders.
+const metadataPaths = ref('')
+const metadataMaxAge = ref('')
+const globalMetadataPaths = ref('**/index.json')
+const globalMetadataMaxAge = ref('PT2H')
+/** A positive-looking ISO-8601 duration such as PT2H or P1D; the server decides about zero. */
+const ISO_DURATION = /^P(?=\d|T\d)(\d+D)?(T(?=\d)(\d+H)?(\d+M)?(\d+(\.\d+)?S)?)?$/
+
+/** The patterns as a list: one per line, trimmed, blank lines dropped. */
+function metadataPatternList(): string[] {
+  return metadataPaths.value.split('\n').map(l => l.trim()).filter(Boolean)
+}
+
 // Computed type flags
 const isProxy = computed(() => repoType.value.endsWith('-proxy'))
 const isGroup = computed(() => repoType.value.endsWith('-group'))
@@ -343,6 +362,19 @@ const tagRefreshInvalid = computed(() => {
     && (!Number.isInteger(seconds) || seconds < 0 || seconds > TAG_REFRESH_MAX)
 })
 
+// The metadata refresh applies to file proxies only.
+const isFileProxy = computed(() => repoType.value === 'file-proxy')
+
+// A set period must be an ISO-8601 duration and a pattern needs closed
+// brackets; the server refuses anything else with 400.
+const metadataInvalid = computed(() => {
+  if (!isFileProxy.value) return false
+  const age = metadataMaxAge.value.trim()
+  if (age !== '' && !ISO_DURATION.test(age)) return true
+  return metadataPatternList().some(glob =>
+    (glob.match(/[[{]/g) ?? []).length !== (glob.match(/[\]}]/g) ?? []).length)
+})
+
 const repoTypes = REPO_TYPE_CREATE_OPTIONS
 
 // ---------------------------------------------------------------------------
@@ -355,10 +387,28 @@ const isValid = computed<boolean>(() => {
   if (cooldownEnabled.value && !cooldownDuration.value) return false
   if (baseUrlInvalid.value) return false
   if (tagRefreshInvalid.value) return false
+  if (metadataInvalid.value) return false
   return true
 })
 
 watch(isValid, v => emit('valid-change', v), { immediate: true })
+
+// The global settings are only shown as placeholders; a failure (an admin-only
+// endpoint) leaves the built-in defaults in place.
+watch(isFileProxy, async (yes) => {
+  if (!yes) return
+  try {
+    const global = await getFileProxyMetadataSettings()
+    if (global.file_proxy_metadata_paths) {
+      globalMetadataPaths.value = global.file_proxy_metadata_paths.join('\n')
+    }
+    if (global.file_proxy_metadata_max_age) {
+      globalMetadataMaxAge.value = global.file_proxy_metadata_max_age
+    }
+  } catch {
+    // keep the built-in defaults
+  }
+}, { immediate: true })
 
 // ---------------------------------------------------------------------------
 // Storage aliases
@@ -449,6 +499,13 @@ function decomposeConfig(raw: RepoConfigEnvelope) {
   } else {
     tagRefreshSeconds.value = null
   }
+
+  // A list of globs and an ISO-8601 string from the server.
+  const rawPaths: unknown = repo.metadata_paths
+  metadataPaths.value = Array.isArray(rawPaths)
+    ? rawPaths.filter((g): g is string => typeof g === 'string').join('\n')
+    : ''
+  metadataMaxAge.value = typeof repo.metadata_max_age === 'string' ? repo.metadata_max_age : ''
 
   // Storage
   if (typeof repo.storage === 'string') {
@@ -621,6 +678,23 @@ function buildConfig(): RepoConfigEnvelope {
     }
   }
 
+  // File proxies: the patterns and the period when set; an empty field
+  // removes its key, so the global setting applies. Other types keep a stray
+  // value untouched.
+  if (isFileProxy.value) {
+    const globs = metadataPatternList()
+    if (globs.length > 0) {
+      repo.metadata_paths = globs
+    } else {
+      delete repo.metadata_paths
+    }
+    if (metadataMaxAge.value.trim() !== '') {
+      repo.metadata_max_age = metadataMaxAge.value.trim()
+    } else {
+      delete repo.metadata_max_age
+    }
+  }
+
   return { repo }
 }
 
@@ -639,6 +713,7 @@ watch(
     anonymousRead, anonymousWrite,
     immutableArtifacts,
     tagRefreshSeconds,
+    metadataPaths, metadataMaxAge,
     clientBaseUrl,
   ],
   () => { emitConfig() },
@@ -658,6 +733,9 @@ defineExpose({
   supportsImmutable,
   tagRefreshSeconds,
   isDockerProxy,
+  metadataPaths,
+  metadataMaxAge,
+  isFileProxy,
 })
 </script>
 
@@ -1131,6 +1209,50 @@ defineExpose({
           31536000 (a year). Empty uses the global setting (System Settings, Docker Proxy
           Tags; default 3600).
         </p>
+      </div>
+    </template>
+  </Card>
+
+  <!-- Metadata refresh (file-proxy only) -->
+  <Card v-if="isFileProxy" class="shadow-sm" data-testid="metadata-card">
+    <template #title>Metadata refresh</template>
+    <template #content>
+      <div class="space-y-3">
+        <div>
+          <label for="metadataPaths" class="block text-xs text-gray-500 mb-1">
+            Metadata patterns
+          </label>
+          <Textarea
+            id="metadataPaths"
+            v-model="metadataPaths"
+            rows="3"
+            :placeholder="globalMetadataPaths"
+            class="w-full font-mono text-sm"
+          />
+          <p class="text-xs text-gray-400">
+            One glob per line, relative to the repository root (a pattern starting with
+            <code>**/</code> also matches at the root). A file matching one is refreshed in
+            the background once its stored copy is older than the refresh period; the stored
+            copy is served meanwhile. Metadata is not held by cooldown. Empty uses the global
+            setting (System Settings, File proxy metadata).
+          </p>
+        </div>
+        <div>
+          <label for="metadataMaxAge" class="block text-xs text-gray-500 mb-1">
+            Refresh period
+          </label>
+          <InputText
+            id="metadataMaxAge"
+            v-model="metadataMaxAge"
+            :placeholder="globalMetadataMaxAge"
+            class="w-48"
+            :invalid="metadataInvalid"
+          />
+          <p class="text-xs text-gray-400">
+            ISO-8601 duration, for example <code>PT30M</code>, <code>PT2H</code> or
+            <code>P1D</code>. Empty uses the global setting.
+          </p>
+        </div>
       </div>
     </template>
   </Card>
