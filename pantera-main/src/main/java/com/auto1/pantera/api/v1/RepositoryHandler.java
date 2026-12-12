@@ -66,6 +66,16 @@ public final class RepositoryHandler {
     private static final String TAG_REFRESH = "tag_refresh_seconds";
 
     /**
+     * Key of a file-proxy repository's own metadata globs.
+     */
+    private static final String METADATA_PATHS = "metadata_paths";
+
+    /**
+     * Key of a file-proxy repository's own metadata period (ISO-8601).
+     */
+    private static final String METADATA_MAX_AGE = "metadata_max_age";
+
+    /**
      * Local-path extraction only (no roots): which storage blocks address
      * the local filesystem.
      */
@@ -621,6 +631,11 @@ public final class RepositoryHandler {
             );
             return;
         }
+        final Optional<String> metadataError = RepositoryHandler.metadataError(repo);
+        if (metadataError.isPresent()) {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST", metadataError.get());
+            return;
+        }
         final Optional<String> urlError = RepositoryHandler.urlError(repo);
         if (urlError.isPresent()) {
             ApiResponse.sendError(ctx, 400, "BAD_REQUEST", urlError.get());
@@ -841,6 +856,69 @@ public final class RepositoryHandler {
         return name != null && !name.isBlank() && name.length() <= 200
             && name.matches("[A-Za-z0-9][A-Za-z0-9._/-]*")
             && !name.contains("..") && !name.endsWith("/");
+    }
+
+    /**
+     * Why the file-proxy metadata keys of a repository cannot be saved:
+     * {@code metadata_paths} must be a list of valid globs and
+     * {@code metadata_max_age} a positive ISO-8601 duration. The proxy would
+     * ignore anything else at runtime, so it is refused here, where it was typed.
+     * @param repo Submitted {@code repo} section
+     * @return The message for the client, empty when both keys are absent or valid
+     */
+    private static Optional<String> metadataError(final javax.json.JsonObject repo) {
+        Optional<String> res = Optional.empty();
+        if (repo.containsKey(RepositoryHandler.METADATA_PATHS)) {
+            final JsonValue paths = repo.get(RepositoryHandler.METADATA_PATHS);
+            final java.util.List<String> globs = new java.util.ArrayList<>();
+            boolean valid = paths instanceof javax.json.JsonArray;
+            if (valid) {
+                for (final JsonValue item : (javax.json.JsonArray) paths) {
+                    if (item instanceof javax.json.JsonString str) {
+                        globs.add(str.getString());
+                    } else {
+                        valid = false;
+                    }
+                }
+            }
+            if (valid) {
+                try {
+                    new com.auto1.pantera.http.cache.MetadataFreshness(
+                        globs, com.auto1.pantera.http.cache.MetadataFreshness.DEFAULT_MAX_AGE
+                    );
+                } catch (final IllegalArgumentException ex) {
+                    res = Optional.of(
+                        RepositoryHandler.METADATA_PATHS + " must be a list of valid globs: "
+                            + ex.getMessage()
+                    );
+                }
+            } else {
+                res = Optional.of(
+                    RepositoryHandler.METADATA_PATHS + " must be a list of glob strings"
+                );
+            }
+        }
+        if (res.isEmpty() && repo.containsKey(RepositoryHandler.METADATA_MAX_AGE)) {
+            final JsonValue age = repo.get(RepositoryHandler.METADATA_MAX_AGE);
+            String error = RepositoryHandler.METADATA_MAX_AGE
+                + " must be a positive ISO-8601 duration such as PT2H";
+            if (age instanceof javax.json.JsonString str) {
+                try {
+                    new com.auto1.pantera.http.cache.MetadataFreshness(
+                        java.util.List.of(),
+                        com.auto1.pantera.http.cache.MetadataFreshness.parsePeriod(str.getString())
+                    );
+                    error = null;
+                } catch (final IllegalArgumentException ex) {
+                    error = RepositoryHandler.METADATA_MAX_AGE
+                        + " must be a positive ISO-8601 duration such as PT2H";
+                }
+            }
+            if (error != null) {
+                res = Optional.of(error);
+            }
+        }
+        return res;
     }
 
     /**

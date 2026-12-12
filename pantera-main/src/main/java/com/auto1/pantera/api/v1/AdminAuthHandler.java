@@ -108,6 +108,10 @@ public final class AdminAuthHandler {
             .handler(adminAuthz).handler(this::getClientBaseUrlSettings);
         router.put("/api/v1/admin/client-base-url-settings")
             .handler(adminAuthz).handler(this::updateClientBaseUrlSettings);
+        router.get("/api/v1/admin/file-proxy-metadata-settings")
+            .handler(adminAuthz).handler(this::getFileProxyMetadataSettings);
+        router.put("/api/v1/admin/file-proxy-metadata-settings")
+            .handler(adminAuthz).handler(this::updateFileProxyMetadataSettings);
     }
 
     /**
@@ -596,6 +600,139 @@ public final class AdminAuthHandler {
                     .eventOutcome("success")
                     .field("log.source", "application")
                     .log();
+                ctx.response().setStatusCode(204).end();
+            }
+        });
+    }
+
+    /**
+     * Whitelist of the file-proxy metadata endpoint.
+     */
+    private static final java.util.Set<String> FILE_PROXY_METADATA_KEYS = java.util.Set.of(
+        com.auto1.pantera.settings.FileProxyMetadataSettingsLoader.KEY_PATHS,
+        com.auto1.pantera.settings.FileProxyMetadataSettingsLoader.KEY_MAX_AGE
+    );
+
+    /**
+     * GET /api/v1/admin/file-proxy-metadata-settings — the globs of the
+     * file-proxy paths that are refreshed in the background
+     * ({@code file_proxy_metadata_paths}, a JSON array) and the age that starts
+     * a refresh ({@code file_proxy_metadata_max_age}, ISO-8601), as in force.
+     */
+    private void getFileProxyMetadataSettings(final RoutingContext ctx) {
+        CompletableFuture.supplyAsync(
+            () -> {
+                final com.auto1.pantera.http.cache.MetadataFreshness current =
+                    com.auto1.pantera.settings.FileProxyMetadataSettingsLoader
+                        .activeSupplier().get();
+                return new JsonObject()
+                    .put(
+                        com.auto1.pantera.settings.FileProxyMetadataSettingsLoader.KEY_PATHS,
+                        new io.vertx.core.json.JsonArray(current.globs())
+                    )
+                    .put(
+                        com.auto1.pantera.settings.FileProxyMetadataSettingsLoader.KEY_MAX_AGE,
+                        current.maxAge().toString()
+                    );
+            },
+            HandlerExecutor.get()
+        ).whenComplete((settings, err) -> {
+            if (err != null) {
+                ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
+            } else {
+                ctx.response()
+                    .setStatusCode(200)
+                    .putHeader("Content-Type", "application/json")
+                    .end(settings.encode());
+            }
+        });
+    }
+
+    /**
+     * PUT /api/v1/admin/file-proxy-metadata-settings — one or both keys:
+     * {@code file_proxy_metadata_paths} a JSON array of valid globs,
+     * {@code file_proxy_metadata_max_age} a positive ISO-8601 duration. The
+     * values are checked through the {@code MetadataFreshness} constructor
+     * before anything is written; the loader is reloaded and the change is
+     * audited ({@code FILE_PROXY_METADATA_SETTINGS}).
+     */
+    private void updateFileProxyMetadataSettings(final RoutingContext ctx) {
+        final JsonObject body = ctx.body().asJsonObject();
+        if (body == null || body.isEmpty()) {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST", "Request body is required");
+            return;
+        }
+        if (AdminAuthHandler.refusesNull(ctx, body)) {
+            return;
+        }
+        for (final String key : body.fieldNames()) {
+            if (!FILE_PROXY_METADATA_KEYS.contains(key)) {
+                ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                    "Unknown file-proxy metadata setting: " + key);
+                return;
+            }
+        }
+        final String pathsKey =
+            com.auto1.pantera.settings.FileProxyMetadataSettingsLoader.KEY_PATHS;
+        final String ageKey =
+            com.auto1.pantera.settings.FileProxyMetadataSettingsLoader.KEY_MAX_AGE;
+        final com.auto1.pantera.http.cache.MetadataFreshness current =
+            com.auto1.pantera.settings.FileProxyMetadataSettingsLoader.activeSupplier().get();
+        final java.util.Map<String, String> rows = new java.util.LinkedHashMap<>();
+        String field = pathsKey;
+        try {
+            java.util.List<String> globs = current.globs();
+            java.time.Duration age = current.maxAge();
+            if (body.containsKey(pathsKey)) {
+                final java.util.List<String> parsed = new java.util.ArrayList<>();
+                if (!(body.getValue(pathsKey) instanceof io.vertx.core.json.JsonArray array)) {
+                    throw new IllegalArgumentException("must be a JSON array of glob strings");
+                }
+                for (final Object item : array) {
+                    if (!(item instanceof String)) {
+                        throw new IllegalArgumentException("must be a JSON array of glob strings");
+                    }
+                    parsed.add((String) item);
+                }
+                new com.auto1.pantera.http.cache.MetadataFreshness(parsed, age);
+                globs = parsed;
+                rows.put(pathsKey, new io.vertx.core.json.JsonArray(parsed).encode());
+            }
+            if (body.containsKey(ageKey)) {
+                field = ageKey;
+                if (!(body.getValue(ageKey) instanceof String raw)) {
+                    throw new IllegalArgumentException("must be an ISO-8601 duration string");
+                }
+                age = com.auto1.pantera.http.cache.MetadataFreshness.parsePeriod(raw);
+                rows.put(ageKey, age.toString());
+            }
+            new com.auto1.pantera.http.cache.MetadataFreshness(globs, age);
+        } catch (final IllegalArgumentException ex) {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                "Invalid file-proxy metadata setting: " + field + " " + ex.getMessage());
+            return;
+        }
+        final com.auto1.pantera.api.v1.admin.AdminMutation mutation =
+            new com.auto1.pantera.api.v1.admin.AdminMutation(ctx);
+        final java.util.Map<String, Object> details = new java.util.LinkedHashMap<>(rows);
+        CompletableFuture.runAsync(() -> {
+            rows.forEach(this.settingsDao::put);
+            final com.auto1.pantera.settings.FileProxyMetadataSettingsLoader loader =
+                com.auto1.pantera.settings.FileProxyMetadataSettingsLoader.installed();
+            if (loader != null) {
+                loader.invalidate();
+            }
+        }, HandlerExecutor.get()).whenComplete((ignored, err) -> {
+            mutation.record(
+                "file_proxy_metadata_settings_update", "FILE_PROXY_METADATA_SETTINGS",
+                "file_proxy_metadata_settings",
+                "Admin updated file-proxy metadata settings (keys="
+                    + String.join(",", rows.keySet()) + ")",
+                details, err
+            );
+            if (err != null) {
+                ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
+            } else {
                 ctx.response().setStatusCode(204).end();
             }
         });

@@ -563,11 +563,14 @@ Create a new repository or update an existing one. If the repository exists, the
 | `repo.immutable` | boolean | No     | Local repositories except `docker`: when `true` (the default when the key is absent) a stored artifact is never overwritten; `false` lets users with `write` overwrite. See [Immutable artifacts](configuration-reference.md#immutable-artifacts) |
 | `repo.tag_refresh_seconds` | integer | No | `docker-proxy` only: seconds a cached image tag is served before the upstream is asked for its digest again, `0` (every request) to `31536000`. Absent: the global `docker_tag_refresh_seconds` applies (see [`/admin/docker-settings`](#get-apiv1admindocker-settings)) |
 
+| `repo.metadata_paths` | array of strings | No | `file-proxy` only: globs (relative to the repository root) of the files refreshed in the background once their cached copy is older than `repo.metadata_max_age`. Absent: the global `file_proxy_metadata_paths` applies (see [`/admin/file-proxy-metadata-settings`](#get-apiv1adminfile-proxy-metadata-settings)) |
+| `repo.metadata_max_age` | string | No | `file-proxy` only: ISO-8601 duration (e.g. `PT30M`). Absent: the global `file_proxy_metadata_max_age` applies |
+
 Supported `repo.type` values: `file`, `file-proxy`, `file-group`, `maven`, `maven-proxy`, `maven-group`, `gradle`, `gradle-proxy`, `gradle-group`, `npm`, `npm-proxy`, `npm-group`, `pypi`, `pypi-proxy`, `pypi-group`, `docker`, `docker-proxy`, `docker-group`, `go`, `go-proxy`, `go-group`, `php`, `php-proxy`, `php-group`, `gem`, `gem-group`, `helm`, `rpm`, `nuget`, `deb`, `conda`, `conan`, `hexpm`.
 
 **Response (200):** Empty body on success.
 
-**Response (400):** Invalid body, including a `repo.type` that is not supported (the message lists the supported types), a `repo.immutable` that is not a JSON boolean (`immutable must be a boolean`; the string `"false"` is refused too), or a `repo.tag_refresh_seconds` that is not a JSON integer from 0 to 31536000 (`tag_refresh_seconds must be an integer from 0 to 31536000`; a string such as `"600"` is refused too).
+**Response (400):** Invalid body, including a `repo.type` that is not supported (the message lists the supported types), a `repo.immutable` that is not a JSON boolean (`immutable must be a boolean`; the string `"false"` is refused too), or a `repo.tag_refresh_seconds` that is not a JSON integer from 0 to 31536000 (`tag_refresh_seconds must be an integer from 0 to 31536000`; a string such as `"600"` is refused too). A `repo.metadata_paths` that is not an array of valid globs (`metadata_paths must be a list of valid globs: ...`) or a `repo.metadata_max_age` that is not a positive ISO-8601 duration (`metadata_max_age must be a positive ISO-8601 duration such as PT2H`) is refused too.
 
 For a group, `repo.routing` is checked (v2.2.15+): `Invalid routing rules: rule 2: 'jboss' is not a member of the group; rule 3: pattern is not a valid regular expression: ...`. Rules are numbered from 1 in the order sent. A rule is refused when it is not an object, names no `member`, names a repository that is not in `repo.members`, names a member that is a group, has neither `prefix` nor `pattern` or both, has a `pattern` that is not a valid regular expression, or repeats an earlier rule. Nothing is saved when one rule is refused. See [Routing rules](configuration-reference.md#routing-rules).
 
@@ -3339,6 +3342,75 @@ curl -X PUT http://localhost:8086/api/v1/admin/docker-settings \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"tag_refresh_seconds": 600}'
+```
+
+---
+
+### GET /api/v1/admin/file-proxy-metadata-settings
+
+Retrieve the global metadata rule of `file-proxy` repositories: the globs of the paths that are refreshed in the background and the age of a cached copy that starts a refresh. The value in force: the `file_proxy_metadata_paths` / `file_proxy_metadata_max_age` rows, else `PANTERA_FILE_PROXY_METADATA_PATHS` / `PANTERA_FILE_PROXY_METADATA_MAX_AGE`, else `["**/index.json"]` and `PT2H`. See [File proxy metadata refresh](configuration-reference.md#file-proxy-metadata-refresh-auth_settings-table).
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Response (200):** the paths are a JSON array, the age an ISO-8601 string.
+
+```json
+{
+  "file_proxy_metadata_paths": ["**/index.json"],
+  "file_proxy_metadata_max_age": "PT2H"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `file_proxy_metadata_paths` | array of strings | Globs relative to the repository root. A repository's own `metadata_paths` overrides them. |
+| `file_proxy_metadata_max_age` | string (ISO-8601) | Age of a cached copy that starts a background refresh. A repository's own `metadata_max_age` overrides it. |
+
+**curl example:**
+
+```bash
+curl http://localhost:8086/api/v1/admin/file-proxy-metadata-settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+---
+
+### PUT /api/v1/admin/file-proxy-metadata-settings
+
+Set one or both values. `file_proxy_metadata_paths` is a JSON array of globs that compile (`PathMatcher` syntax; `[]` refreshes nothing); `file_proxy_metadata_max_age` is a positive ISO-8601 duration string. A value of another type, a glob that does not compile, a blank glob, a zero or negative duration, a `null`, an empty body or any other key answers `400` and writes nothing. The rows are written to `auth_settings` and apply to the next request of the node that served the `PUT`, without a restart, and within 30 seconds on every other node of a cluster. Every update is logged (`event.category=configuration`, `event.action=file_proxy_metadata_settings_update`) and audited with the action `FILE_PROXY_METADATA_SETTINGS`.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Request Body:**
+
+```json
+{
+  "file_proxy_metadata_paths": ["**/index.json", "**/versions.json"],
+  "file_proxy_metadata_max_age": "PT30M"
+}
+```
+
+**Response (204):** No content.
+
+**Response (400):**
+
+```json
+{
+  "error": "BAD_REQUEST",
+  "message": "Invalid file-proxy metadata setting: file_proxy_metadata_paths 'a/[b' is not a valid glob: Missing ']'",
+  "status": 400
+}
+```
+
+**curl example:**
+
+```bash
+curl -X PUT http://localhost:8086/api/v1/admin/file-proxy-metadata-settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"file_proxy_metadata_max_age": "PT30M"}'
 ```
 
 ---

@@ -21,14 +21,19 @@ import com.auto1.pantera.asto.cache.Remote;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.cache.BaseCachedProxySlice;
+import com.auto1.pantera.http.cache.FileProxyMetadataSettingsRegistry;
+import com.auto1.pantera.http.cache.MetadataFreshness;
+import com.auto1.pantera.http.cache.UpstreamMiss;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.log.RequestTrace;
+import com.auto1.pantera.http.resilience.SingleFlight;
 import com.auto1.pantera.http.client.ClientSlices;
 import com.auto1.pantera.http.client.UriClientSlice;
 import com.auto1.pantera.http.client.auth.AuthClientSlice;
@@ -46,10 +51,14 @@ import io.reactivex.Flowable;
 
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * Binary files proxy {@link Slice} implementation.
@@ -68,6 +77,15 @@ import java.util.concurrent.atomic.AtomicReference;
  * handed on without being stored, and no artifact event is written.</p>
  */
 public final class FileProxySlice implements Slice {
+
+    /**
+     * Background refreshes in flight, one per repository and key. Shared by
+     * every slice of the process: a repository with several remotes has one
+     * slice per remote, and all of them find the same stored copy stale.
+     */
+    private static final SingleFlight<String, Void> REFRESHES = new SingleFlight<>(
+        Duration.ofMinutes(10), 10_000, ForkJoinPool.commonPool()
+    );
 
     /**
      * Repository type.
@@ -119,6 +137,12 @@ public final class FileProxySlice implements Slice {
      */
     private final Optional<Storage> storage;
 
+    /**
+     * Metadata paths and the age of their stored copy that starts a
+     * background refresh: read on every hit, so a change of the global
+     * settings or of the repository's own applies at once.
+     */
+    private final Supplier<MetadataFreshness> metadata;
 
     /**
      * New files proxy slice.
@@ -245,6 +269,32 @@ public final class FileProxySlice implements Slice {
         final CooldownService cooldown, final String upstreamUrl,
         final Optional<Storage> storage
     ) {
+        this(
+            remote, cache, events, rname, rtype, cooldown, upstreamUrl, storage,
+            FileProxyMetadataSettingsRegistry::active
+        );
+    }
+
+    /**
+     * Full constructor with the metadata rule of the repository.
+     *
+     * @param remote Remote slice
+     * @param cache Cache
+     * @param events Artifact events
+     * @param rname Repository name
+     * @param rtype Repository type (matches {@code cfg.type()})
+     * @param cooldown Cooldown service
+     * @param upstreamUrl Upstream URL for metrics
+     * @param storage Optional storage for cache-first lookup
+     * @param metadata Metadata paths and period, read on every request
+     */
+    public FileProxySlice(
+        final Slice remote, final Cache cache,
+        final Optional<Queue<ArtifactEvent>> events, final String rname,
+        final String rtype,
+        final CooldownService cooldown, final String upstreamUrl,
+        final Optional<Storage> storage, final Supplier<MetadataFreshness> metadata
+    ) {
         this.remote = remote;
         this.cache = cache;
         this.events = events;
@@ -258,6 +308,7 @@ public final class FileProxySlice implements Slice {
         );
         this.upstreamUrl = upstreamUrl;
         this.storage = storage;
+        this.metadata = metadata;
     }
 
     @Override
@@ -448,7 +499,9 @@ public final class FileProxySlice implements Slice {
         return this.cached(key)
             .thenCompose(cached -> {
                 if (cached.isPresent()) {
-                    // Cache HIT - serve immediately without any network calls
+                    // Cache HIT - serve immediately without any network calls.
+                    // A stale metadata file starts a refresh that nobody waits for.
+                    this.refreshWhenStale(cached.get(), line, key, user, headers);
                     return CompletableFuture.completedFuture(
                         ResponseBuilder.ok()
                             .body(cached.get())
@@ -488,7 +541,16 @@ public final class FileProxySlice implements Slice {
             java.time.Instant.now()
         );
 
-        return this.cooldown.evaluate(request, this.inspector)
+        // Metadata is not held by cooldown: the upstream's Last-Modified of
+        // such a file moves with every release. The files it lists are
+        // checked when they are downloaded.
+        final CompletableFuture<CooldownResult> verdict;
+        if (this.metadata.get().isMetadata(key.string())) {
+            verdict = CompletableFuture.completedFuture(CooldownResult.allowed());
+        } else {
+            verdict = this.cooldown.evaluate(request, this.inspector);
+        }
+        return verdict
             .thenCompose(result -> {
                 if (result.blocked()) {
                     return java.util.concurrent.CompletableFuture.completedFuture(
@@ -516,95 +578,9 @@ public final class FileProxySlice implements Slice {
                 final AtomicReference<Content> unstored = new AtomicReference<>();
                 return this.cache.load(key,
                 new Remote.WithErrorHandling(
-                    () -> {
-                        final CompletableFuture<Optional<? extends Content>> promise = new CompletableFuture<>();
-                        this.remote.response(line, Headers.EMPTY, Content.EMPTY)
-                            .thenApply(
-                                response -> {
-                                    final long duration = System.currentTimeMillis() - startTime;
-                                    final CompletableFuture<Void> term = new CompletableFuture<>();
-                                    rshdr.set(response.headers());
-
-                                    if (response.status().success()) {
-                                        this.recordProxyMetric("success", duration);
-                                        final java.util.concurrent.atomic.AtomicLong totalSize =
-                                            new java.util.concurrent.atomic.AtomicLong(0);
-                                        final Flowable<ByteBuffer> body = Flowable.fromPublisher(response.body())
-                                            .doOnNext(buf -> totalSize.addAndGet(buf.remaining()))
-                                            .doOnError(term::completeExceptionally)
-                                            .doOnTerminate(() -> term.complete(null));
-
-                                        if (replay) {
-                                            unstored.set(new Content.From(body));
-                                            promise.complete(Optional.empty());
-                                        } else {
-                                            // A miss that will store: free the key's
-                                            // directory first, then let the cache save.
-                                            this.removeBlockingParents(key).whenComplete(
-                                                (nothing, err) -> promise.complete(
-                                                    Optional.of(new Content.From(body))
-                                                )
-                                            );
-                                        }
-
-                                        if (this.events.isPresent() && !replay) {
-                                            final String finalArtifact = key.string();
-                                            term.thenRun(() -> {
-                                                final long size = totalSize.get();
-                                                String relative = finalArtifact;
-                                                // Exclude repo name prefix if present
-                                                if (this.rname != null && !this.rname.isEmpty()
-                                                    && relative.startsWith(this.rname + "/")) {
-                                                    relative =
-                                                        relative.substring(this.rname.length() + 1);
-                                                }
-                                                // Replace folder separators with dots. The real
-                                                // key is kept as the event's pathPrefix — a dotted
-                                                // name cannot be reversed into a path.
-                                                final String aname = relative.replace('/', '.');
-                                                this.events.get().add(
-                                                    new ArtifactEvent(
-                                                        FileProxySlice.REPO_TYPE, this.rname, user,
-                                                        aname,
-                                                        RepositoryEvents.detectFileVersion(
-                                                            FileProxySlice.REPO_TYPE, aname
-                                                        ),
-                                                        size, System.currentTimeMillis(), null,
-                                                        relative
-                                                    )
-                                                );
-                                            });
-                                        }
-                                    } else {
-                                        missed.set(
-                                            miss.answered(
-                                                response.status().code(), response.headers()
-                                            )
-                                        );
-                                        // CRITICAL: Consume body to prevent Vert.x request leak
-                                        response.body().asBytesFuture().whenComplete((ignored, error) -> {
-                                            final String metricResult = response.status().code() == 404 ? "not_found" :
-                                                (response.status().code() >= 500 ? "error" : "client_error");
-                                            this.recordProxyMetric(metricResult, duration);
-                                            if (response.status().code() >= 500) {
-                                                this.recordUpstreamErrorMetric(new RuntimeException("HTTP " + response.status().code()));
-                                            }
-                                            promise.complete(Optional.empty());
-                                            term.complete(null);
-                                        });
-                                    }
-                                    return term;
-                                })
-                            .exceptionally(error -> {
-                                final long duration = System.currentTimeMillis() - startTime;
-                                missed.set(miss.failed(error, "File upstream fetch failed"));
-                                this.recordProxyMetric("exception", duration);
-                                this.recordUpstreamErrorMetric(error);
-                                promise.complete(Optional.empty());
-                                return null;
-                            });
-                        return promise;
-                    }
+                    () -> this.fetchUpstream(
+                        line, key, user, replay, rshdr, missed, unstored, miss, startTime
+                    )
                 ),
                 CacheControl.Standard.ALWAYS
             ).toCompletableFuture()
@@ -646,6 +622,237 @@ public final class FileProxySlice implements Slice {
                 }
             );
             });
+    }
+
+    /**
+     * Start a background refresh of a stored metadata file whose copy is older
+     * than the metadata period. The age is the modification time the storage
+     * returned with the bytes being served, so a hit costs no further storage
+     * call. A replay starts none: it leaves the proxy as it found it.
+     *
+     * @param hit Stored copy being served
+     * @param line Request line
+     * @param key Cache key
+     * @param user User name
+     * @param headers Request headers
+     */
+    private void refreshWhenStale(
+        final Content hit, final RequestLine line, final KeyFromPath key,
+        final String user, final Headers headers
+    ) {
+        if (RequestTrace.instance().traced(headers)) {
+            return;
+        }
+        final MetadataFreshness rule = this.metadata.get();
+        if (rule.isMetadata(key.string()) && rule.stale(hit.lastModified(), Instant.now())) {
+            this.refresh(line, key, user);
+        }
+    }
+
+    /**
+     * Fetch a metadata file again and store it through the cache, as a miss
+     * does (the stored parent files of the key are removed first), one fetch
+     * per key at a time. Nobody waits for it: a failure leaves the stored copy
+     * in place and is logged.
+     *
+     * @param line Request line
+     * @param key Cache key
+     * @param user User name
+     */
+    private void refresh(final RequestLine line, final KeyFromPath key, final String user) {
+        final String flight = String.format("%s:%s", this.rname, key.string());
+        FileProxySlice.REFRESHES.load(
+            flight, () -> this.fetchAgain(line, key, user)
+        ).whenComplete(
+            (done, err) -> {
+                if (err == null) {
+                    EcsLogger.info("com.auto1.pantera.files")
+                        .message("Metadata file refreshed from the upstream")
+                        .eventCategory("file")
+                        .eventAction("file_proxy_metadata_refresh")
+                        .eventOutcome("success")
+                        .field("file.path", key.string())
+                        .field("repository.name", this.rname)
+                        .field("log.source", "application")
+                        .log();
+                } else {
+                    EcsLogger.warn("com.auto1.pantera.files")
+                        .message(
+                            "Metadata file refresh failed, the stored copy stays: "
+                                + err.getMessage()
+                        )
+                        .eventCategory("file")
+                        .eventAction("file_proxy_metadata_refresh")
+                        .eventOutcome("failure")
+                        .field("file.path", key.string())
+                        .field("repository.name", this.rname)
+                        .field("log.source", "application")
+                        .log();
+                }
+            }
+        );
+    }
+
+    /**
+     * The fetch of a refresh: the cache is asked to ignore its stored copy, so
+     * it loads from the upstream and stores what it gets; the body is read to
+     * its end here, which is what commits the copy.
+     *
+     * @param line Request line
+     * @param key Cache key
+     * @param user User name
+     * @return Completion; fails when the upstream gave no content
+     */
+    private CompletableFuture<Void> fetchAgain(
+        final RequestLine line, final KeyFromPath key, final String user
+    ) {
+        final long started = System.currentTimeMillis();
+        final AtomicReference<Headers> rshdr = new AtomicReference<>();
+        final AtomicReference<Response> missed = new AtomicReference<>();
+        final AtomicReference<Content> unstored = new AtomicReference<>();
+        final UpstreamMiss miss = new UpstreamMiss(
+            "com.auto1.pantera.files", this.rname, key.string(), Headers.EMPTY
+        );
+        return this.cache.load(
+            key,
+            new Remote.WithErrorHandling(
+                () -> this.fetchUpstream(
+                    line, key, user, false, rshdr, missed, unstored, miss, started
+                )
+            ),
+            CacheControl.Standard.NO_CACHE
+        ).toCompletableFuture().thenCompose(
+            content -> {
+                final CompletableFuture<Void> res;
+                if (content.isPresent()) {
+                    res = content.get().asBytesFuture().thenAccept(ignored -> { });
+                } else {
+                    final Response answer = missed.get();
+                    res = CompletableFuture.failedFuture(
+                        new IllegalStateException(
+                            answer == null
+                                ? "the upstream gave no content"
+                                : "the upstream answered " + answer.status().code()
+                        )
+                    );
+                }
+                return res;
+            }
+        );
+    }
+
+    /**
+     * Ask the upstream for a key and hand its body to the cache, which stores
+     * it: the one place a file is fetched and stored, for a miss a client
+     * waits for and for a refresh nobody waits for. A miss that will store
+     * frees the key's directory first; a replay stores nothing and keeps the
+     * body in {@code unstored}; an answer without content is kept in
+     * {@code missed}.
+     *
+     * @param line Request line
+     * @param key Cache key
+     * @param user User name
+     * @param replay Whether the request is a Troubleshoot replay
+     * @param rshdr Receives the upstream's response headers
+     * @param missed Receives the answer for the client when there is no content
+     * @param unstored Receives the body of a replay
+     * @param miss What the upstream said when it gave no content
+     * @param startTime When the request started, in milliseconds
+     * @return Content to store, empty when there is none
+     */
+    private CompletableFuture<Optional<? extends Content>> fetchUpstream(
+        final RequestLine line, final KeyFromPath key, final String user,
+        final boolean replay, final AtomicReference<Headers> rshdr,
+        final AtomicReference<Response> missed, final AtomicReference<Content> unstored,
+        final UpstreamMiss miss, final long startTime
+    ) {
+        final CompletableFuture<Optional<? extends Content>> promise = new CompletableFuture<>();
+        this.remote.response(line, Headers.EMPTY, Content.EMPTY)
+            .thenApply(
+                response -> {
+                    final long duration = System.currentTimeMillis() - startTime;
+                    final CompletableFuture<Void> term = new CompletableFuture<>();
+                    rshdr.set(response.headers());
+
+                    if (response.status().success()) {
+                        this.recordProxyMetric("success", duration);
+                        final java.util.concurrent.atomic.AtomicLong totalSize =
+                            new java.util.concurrent.atomic.AtomicLong(0);
+                        final Flowable<ByteBuffer> body = Flowable.fromPublisher(response.body())
+                            .doOnNext(buf -> totalSize.addAndGet(buf.remaining()))
+                            .doOnError(term::completeExceptionally)
+                            .doOnTerminate(() -> term.complete(null));
+
+                        if (replay) {
+                            unstored.set(new Content.From(body));
+                            promise.complete(Optional.empty());
+                        } else {
+                            // A miss that will store: free the key's
+                            // directory first, then let the cache save.
+                            this.removeBlockingParents(key).whenComplete(
+                                (nothing, err) -> promise.complete(
+                                    Optional.of(new Content.From(body))
+                                )
+                            );
+                        }
+
+                        if (this.events.isPresent() && !replay) {
+                            final String finalArtifact = key.string();
+                            term.thenRun(() -> {
+                                final long size = totalSize.get();
+                                String relative = finalArtifact;
+                                // Exclude repo name prefix if present
+                                if (this.rname != null && !this.rname.isEmpty()
+                                    && relative.startsWith(this.rname + "/")) {
+                                    relative =
+                                        relative.substring(this.rname.length() + 1);
+                                }
+                                // Replace folder separators with dots. The real
+                                // key is kept as the event's pathPrefix — a dotted
+                                // name cannot be reversed into a path.
+                                final String aname = relative.replace('/', '.');
+                                this.events.get().add(
+                                    new ArtifactEvent(
+                                        FileProxySlice.REPO_TYPE, this.rname, user,
+                                        aname,
+                                        RepositoryEvents.detectFileVersion(
+                                            FileProxySlice.REPO_TYPE, aname
+                                        ),
+                                        size, System.currentTimeMillis(), null,
+                                        relative
+                                    )
+                                );
+                            });
+                        }
+                    } else {
+                        missed.set(
+                            miss.answered(
+                                response.status().code(), response.headers()
+                            )
+                        );
+                        // CRITICAL: Consume body to prevent Vert.x request leak
+                        response.body().asBytesFuture().whenComplete((ignored, error) -> {
+                            final String metricResult = response.status().code() == 404 ? "not_found" :
+                                (response.status().code() >= 500 ? "error" : "client_error");
+                            this.recordProxyMetric(metricResult, duration);
+                            if (response.status().code() >= 500) {
+                                this.recordUpstreamErrorMetric(new RuntimeException("HTTP " + response.status().code()));
+                            }
+                            promise.complete(Optional.empty());
+                            term.complete(null);
+                        });
+                    }
+                    return term;
+                })
+            .exceptionally(error -> {
+                final long duration = System.currentTimeMillis() - startTime;
+                missed.set(miss.failed(error, "File upstream fetch failed"));
+                this.recordProxyMetric("exception", duration);
+                this.recordUpstreamErrorMetric(error);
+                promise.complete(Optional.empty());
+                return null;
+            });
+        return promise;
     }
 
     /**

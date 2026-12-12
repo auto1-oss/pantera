@@ -454,6 +454,12 @@ public final class VertxMain {
         com.auto1.pantera.adapters.docker.DockerTagRefreshSettingsLoader.install(
             sharedDs.map(ds -> new com.auto1.pantera.db.dao.AuthSettingsDao(ds)).orElse(null)
         );
+        // Metadata paths of file-proxy repositories and the age of their copy
+        // that starts a background refresh (file_proxy_metadata_*): same
+        // lifecycle, and the loader feeds files-adapter's registry.
+        com.auto1.pantera.settings.FileProxyMetadataSettingsLoader.install(
+            sharedDs.map(ds -> new com.auto1.pantera.db.dao.AuthSettingsDao(ds)).orElse(null)
+        );
         if (sharedDs.isPresent()) {
             // auth_settings sends no change notification: each node re-reads
             // the age every 30 s, so a change saved on one node reaches the
@@ -465,6 +471,16 @@ public final class VertxMain {
                         com.auto1.pantera.adapters.docker.DockerTagRefreshSettingsLoader.installed()
                     ).ifPresent(
                         com.auto1.pantera.adapters.docker.DockerTagRefreshSettingsLoader::refresh
+                    )
+                )
+            );
+            this.vertx.getDelegate().setPeriodic(
+                java.time.Duration.ofSeconds(30).toMillis(),
+                id -> java.util.concurrent.CompletableFuture.runAsync(
+                    () -> java.util.Optional.ofNullable(
+                        com.auto1.pantera.settings.FileProxyMetadataSettingsLoader.installed()
+                    ).ifPresent(
+                        com.auto1.pantera.settings.FileProxyMetadataSettingsLoader::refresh
                     )
                 )
             );

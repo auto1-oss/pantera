@@ -325,6 +325,17 @@ How long a `docker-proxy` repository serves a cached image **tag** (e.g. `latest
 |-----|------|---------|-------------|
 | `docker_tag_refresh_seconds` | integer (0-31536000) | `3600` | Seconds a cached tag is served from the cache, counted per node from the moment that node last fetched or checked the tag. When a cached tag is older, Pantera asks the upstream for the tag's digest with a `HEAD` request (Docker Hub does not count a `HEAD` against its pull limit): the same digest serves the cached manifest; a new digest fetches and stores the new manifest -- when cooldown allows it; while cooldown blocks the new image, clients keep getting the cached one; an unreachable upstream serves the cached manifest. `0` checks the tag on every request. A digest reference (`@sha256:...`) is never checked again: it cannot change. The age is held in memory, so after a restart each tag is checked once on its first request. A `PUT` with any other key, or a value that is not a JSON integer in range, answers `400` and writes nothing. |
 
+#### File proxy metadata refresh (auth_settings table)
+
+Which paths of a `file-proxy` repository are refreshed in the background and how old their cached copy may get first (stale-while-revalidate; see [Generic Files](user-guide/repositories/generic-files.md#metadata-files-refreshed-in-the-background)). Editable in the admin UI (System Settings → *File proxy metadata*) or through `GET`/`PUT /api/v1/admin/file-proxy-metadata-settings` (see the [REST API reference](rest-api-reference.md#get-apiv1adminfile-proxy-metadata-settings)). Each key resolves **DB row → environment variable → default**; a value that is not valid is skipped. A `PUT` applies to the next request of the node that served it, without a restart; every other node of a cluster re-reads the rows every 30 seconds. A repository overrides the values with its own [`metadata_paths` and `metadata_max_age`](#23-proxy-repository).
+
+| Key | Type | Default | Environment fallback | Description |
+|-----|------|---------|----------------------|-------------|
+| `file_proxy_metadata_paths` | JSON array of strings | `["**/index.json"]` | `PANTERA_FILE_PROXY_METADATA_PATHS` (a JSON array) | Globs (`java.nio.file.PathMatcher` syntax) relative to the repository root, without a leading slash. A glob that starts with `**/` also matches at the root. `[]` refreshes nothing. |
+| `file_proxy_metadata_max_age` | ISO-8601 duration | `PT2H` | `PANTERA_FILE_PROXY_METADATA_MAX_AGE` | Age of the cached copy (its modification time in the repository storage) after which a request starts a background refresh. Must be positive. |
+
+A metadata path is not blocked by cooldown, on a first fetch or on a refresh. A `PUT` with an unknown key, a glob that does not compile, a blank glob or a duration that is not ISO-8601 and positive answers `400` and writes nothing; every update is audited (`FILE_PROXY_METADATA_SETTINGS`).
+
 ---
 
 ### 1.5 meta.metrics
@@ -1020,6 +1031,9 @@ A proxy repository caches artifacts from one or more remote upstream servers.
 | `url` | string | No | -- | Client-facing base URL for this repository -- same optionality and derivation as [2.2](#22-local-repository); proxy adapters that support the derivation (including `npm-proxy`) never hard-require it |
 | `path` | string | No | -- | URL path segment override |
 | `tag_refresh_seconds` | int | No | global `docker_tag_refresh_seconds` (`3600`) | `docker-proxy` only. Seconds this repository serves a cached image tag before it asks the upstream for the tag's digest again; `0` checks on every request. An integer from `0` to `31536000`; the repository API and UI refuse any other value with `400`, and a value in a YAML file that is not one is ignored with a `WARN` (`event.action=repository_config_invalid`), so the global setting applies. Leave it out to use the global setting -- see [Docker proxy tag refresh](#docker-proxy-tag-refresh-auth_settings-table) for what the check does. |
+
+| `metadata_paths` | list of strings | No | global `file_proxy_metadata_paths` (`["**/index.json"]`) | `file-proxy` only. Globs (`PathMatcher` syntax, relative to the repository root, no leading slash) of the files refreshed in the background once their cached copy is older than `metadata_max_age`; `**/index.json` matches `index.json` and `a/b/index.json`. The repository API and UI refuse a glob that does not compile with `400`; in a YAML file an invalid value is ignored with a `WARN` (`event.action=repository_config_invalid`) and the global setting applies. See [File proxy metadata refresh](#file-proxy-metadata-refresh-auth_settings-table). |
+| `metadata_max_age` | ISO-8601 duration | No | global `file_proxy_metadata_max_age` (`PT2H`) | `file-proxy` only. Age of the cached copy of a metadata path that starts a background refresh, for example `PT30M` or `P1D`. Must be positive; invalid values are handled as for `metadata_paths`. |
 
 Each entry in `remotes`:
 

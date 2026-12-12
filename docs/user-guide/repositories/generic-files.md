@@ -107,6 +107,19 @@ Every file the upstream answers with 2xx is cached, with or without a `Last-Modi
 
 A path ending with `/` is a listing, and a file proxy listing shows what the cache holds: it never asks the upstream, so a directory that was not fetched yet is not listed. A browser gets the HTML directory index, any other client the plain-text list described under [Directory Browsing](#directory-browsing). A listing of the upstream that an earlier version stored as a file (for example `consul` for `/consul/`) blocked the files below it; it is removed when a file below it is stored.
 
+### Metadata Files Refreshed in the Background
+
+A file that changes upstream under the same path, such as the `index.json` of a release directory, would otherwise stay as it was the first time it was cached. A path that matches one of the repository's **metadata patterns** is therefore refreshed in the background once its cached copy is older than the **refresh period** (stale-while-revalidate):
+
+- the cached copy is served at once, without waiting for the upstream;
+- the upstream is asked after the answer is sent, one request at a time per file, and a 2xx answer replaces the cached copy;
+- a failed refresh (an error status, an unreachable upstream) keeps the cached copy and is logged as `WARN` with `event.action=file_proxy_metadata_refresh`; the next request tries again;
+- a copy younger than the period causes no upstream request, and a path that matches no pattern is fetched once and never refreshed.
+
+The defaults come from the administrator's System Settings (*File proxy metadata*): the pattern `**/index.json` and the period `PT2H` (two hours). A pattern is a glob relative to the repository root, without a leading slash (`**/index.json` matches `index.json` as well as `a/b/index.json`). A repository can set its own with `metadata_paths` and `metadata_max_age`; see the proxy repository example at the end of this page.
+
+A metadata path is not blocked by cooldown, neither when it is first fetched nor when it is refreshed: its upstream `Last-Modified` moves with every release, so a cooldown window would refuse it most of the time. The files a metadata file lists are still checked by cooldown when they are downloaded.
+
 ---
 
 ## Directory Browsing
@@ -168,6 +181,13 @@ repo:
     path: /var/pantera/data
   remotes:
     - url: https://releases.example.com
+  # Optional: files refreshed in the background once their cached copy is
+  # older than metadata_max_age (ISO-8601). Absent: the global settings
+  # (default **/index.json and PT2H) apply.
+  metadata_paths:
+    - "**/index.json"
+    - "**/versions.json"
+  metadata_max_age: PT30M
 ```
 
 **Group repository:**
