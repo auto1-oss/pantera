@@ -47,4 +47,26 @@ final class InMemoryFailedLoginStoreTest extends FailedLoginStoreContract {
             seen.now(), new IsEqual<>(Instant.parse("2026-01-01T00:00:10Z"))
         );
     }
+
+    @Test
+    void failureForgottenByTimeDoesNotCountTowardsTheFullLock() {
+        final AtomicReference<Instant> clock =
+            new AtomicReference<>(Instant.parse("2026-01-01T00:00:00Z"));
+        final FailedLoginStore store = new InMemoryFailedLoginStore(clock::get);
+        final FailedLoginsConfig policy = new FailedLoginsConfig(
+            0, 1, 60, 3, 0, 30, false, true, 5, 15, true, 3
+        );
+        final LoginOrigin origin = new LoginOrigin("192.0.2.7", "curl", "repository", "password");
+        store.fail("alice", "A", policy, origin);
+        clock.set(Instant.parse("2026-01-01T00:31:00Z"));
+        store.fail("alice", "B", policy, origin);
+        MatcherAssert.assertThat(
+            "the failure of 31 minutes ago is forgotten, two addresses are left",
+            store.fail("alice", "C", policy, origin).fullLock(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "a third address within the forget time completes the set",
+            store.fail("alice", "D", policy, origin).fullLock(), new IsEqual<>(true)
+        );
+    }
 }

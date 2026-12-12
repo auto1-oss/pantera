@@ -84,6 +84,11 @@ public record FailedLoginsConfig(
     public static final int DEFAULT_FULL_LOCK_ADDRESSES = 3;
 
     /**
+     * Most addresses a setting may name.
+     */
+    public static final int MAX_FULL_LOCK_ADDRESSES = 100;
+
+    /**
      * Fewest addresses a setting may name.
      */
     public static final int MIN_FULL_LOCK_ADDRESSES = 2;
@@ -203,7 +208,8 @@ public record FailedLoginsConfig(
         );
         FailedLoginsConfig.inRange(
             "failed_logins_full_lock_addresses", fullLockAddresses,
-            FailedLoginsConfig.MIN_FULL_LOCK_ADDRESSES, FailedLoginsConfig.MAX_FAILURES
+            FailedLoginsConfig.MIN_FULL_LOCK_ADDRESSES,
+            FailedLoginsConfig.MAX_FULL_LOCK_ADDRESSES
         );
     }
 

@@ -12,6 +12,7 @@ package com.auto1.pantera.auth.failedlogins;
 
 import com.auto1.pantera.settings.policy.FailedLoginsConfig;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -70,10 +71,13 @@ public interface FailedLoginStore {
      * Count one failed login at a client address. Concurrent failures of
      * one name are each counted.
      *
-     * <p>When the policy has the full lock on and the name has failures, not
-     * forgotten by time, at {@link FailedLoginsConfig#fullLockAddresses()}
-     * addresses or more, the {@link #USER_WIDE} row is locked in the same
-     * transaction. The empty address counts and locks like any address but
+     * <p>When the policy has the full lock and the account lock on and the
+     * name has failures, not forgotten by time, at
+     * {@link FailedLoginsConfig#fullLockAddresses()} addresses or more, the
+     * {@link #USER_WIDE} row is locked in the same transaction. The
+     * {@link #USER_WIDE} row is the lock of the name: every change of a name
+     * takes it first, so that failures, forgetting and unlocking never wait
+     * for each other in a circle. The empty address counts and locks like any address but
      * does not count towards the full lock.</p>
      *
      * @param name User name
@@ -104,7 +108,7 @@ public interface FailedLoginStore {
      *
      * @param name User name
      * @return The state that was there, the rows combined
-     *  (see {@link #combined(java.util.Collection)})
+     *  (see {@link #combined(Collection)})
      */
     LoginState forget(String name);
 
@@ -163,23 +167,44 @@ public interface FailedLoginStore {
     }
 
     /**
-     * The spelling a client address is counted under.
+     * The spelling a client address is counted under. A caller that has an
+     * address taken from a request passes it through here: the address
+     * {@link #USER_WIDE} is not one a client can have, so it becomes the
+     * empty address and never reaches the row of the user.
      *
      * @param raw Address as it was sent, may be null
      * @return Address without surrounding spaces, cut to {@link #MAX_ADDRESS};
-     *  empty when it is missing
+     *  empty when it is missing or is {@link #USER_WIDE}
      */
     static String addressOf(final String raw) {
-        final String res;
-        if (raw == null) {
-            res = "";
-        } else {
+        String res = "";
+        if (raw != null) {
             final String stripped = raw.strip();
-            if (stripped.length() > FailedLoginStore.MAX_ADDRESS) {
-                res = stripped.substring(0, FailedLoginStore.MAX_ADDRESS);
-            } else {
-                res = stripped;
+            if (!FailedLoginStore.USER_WIDE.equals(stripped)) {
+                if (stripped.length() > FailedLoginStore.MAX_ADDRESS) {
+                    res = stripped.substring(0, FailedLoginStore.MAX_ADDRESS);
+                } else {
+                    res = stripped;
+                }
             }
+        }
+        return res;
+    }
+
+    /**
+     * The row an address given to a store names: {@link #USER_WIDE} for
+     * exactly that constant (a caller that means the user), else the address
+     * as {@link #addressOf(String)} spells it.
+     *
+     * @param address Address given to a store method
+     * @return Address of the row
+     */
+    static String rowOf(final String address) {
+        final String res;
+        if (FailedLoginStore.USER_WIDE.equals(address)) {
+            res = FailedLoginStore.USER_WIDE;
+        } else {
+            res = FailedLoginStore.addressOf(address);
         }
         return res;
     }
@@ -192,7 +217,7 @@ public interface FailedLoginStore {
      * @param rows States of the rows
      * @return Combined state, {@link LoginState#NONE} for no rows
      */
-    static LoginState combined(final java.util.Collection<LoginState> rows) {
+    static LoginState combined(final Collection<LoginState> rows) {
         long failures = 0L;
         Instant last = null;
         Instant lock = null;

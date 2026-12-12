@@ -11,6 +11,7 @@
 package com.auto1.pantera.auth.failedlogins;
 
 import com.auto1.pantera.settings.policy.FailedLoginsConfig;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -50,7 +51,8 @@ abstract class FailedLoginStoreContract {
     @Test
     void nameWithoutFailuresHasNoState() {
         MatcherAssert.assertThat(
-            this.store().read("nobody", FailedLoginStore.USER_WIDE).state(), new IsEqual<>(LoginState.NONE)
+            this.store().read("nobody", FailedLoginStore.USER_WIDE).state(),
+                new IsEqual<>(LoginState.NONE)
         );
     }
 
@@ -58,7 +60,8 @@ abstract class FailedLoginStoreContract {
     void failureIsCountedAndKept() {
         final FailedLoginStore store = this.store();
         final LoginState after = store.fail(
-            "alice", FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN
+            "alice", FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY,
+                FailedLoginStoreContract.ORIGIN
         ).state();
         MatcherAssert.assertThat(
             "the failure is counted", after.failures(), new IsEqual<>(1)
@@ -74,7 +77,8 @@ abstract class FailedLoginStoreContract {
         final FailedLoginStore store = this.store();
         FailedLoginStoreContract.fail(store, "alice", 3);
         MatcherAssert.assertThat(
-            "the name is locked", store.read("alice", FailedLoginStore.USER_WIDE).state().locked(), new IsEqual<>(true)
+            "the name is locked", store.read("alice",
+                FailedLoginStore.USER_WIDE).state().locked(), new IsEqual<>(true)
         );
         final List<LockedName> locked = store.locked();
         MatcherAssert.assertThat(
@@ -140,7 +144,8 @@ abstract class FailedLoginStoreContract {
             store.forget("alice").locked(), new IsEqual<>(true)
         );
         MatcherAssert.assertThat(
-            "nothing is left", store.read("alice", FailedLoginStore.USER_WIDE).state(), new IsEqual<>(LoginState.NONE)
+            "nothing is left", store.read("alice", FailedLoginStore.USER_WIDE).state(),
+                new IsEqual<>(LoginState.NONE)
         );
         MatcherAssert.assertThat(
             "and no lock is listed", store.locked().size(), new IsEqual<>(0)
@@ -167,7 +172,8 @@ abstract class FailedLoginStoreContract {
         );
         MatcherAssert.assertThat(
             "both spellings are one account at the directory, and one count here",
-            store.read("ALICE@example.com", FailedLoginStore.USER_WIDE).state().failures(), new IsEqual<>(2)
+            store.read("ALICE@example.com", FailedLoginStore.USER_WIDE).state().failures(),
+                new IsEqual<>(2)
         );
     }
 
@@ -197,12 +203,14 @@ abstract class FailedLoginStoreContract {
         final String name = "a".repeat(256);
         MatcherAssert.assertThat(
             "no failure is counted for it",
-            store.fail(name, FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN)
+            store.fail(name, FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY,
+                FailedLoginStoreContract.ORIGIN)
                 .state(),
             new IsEqual<>(LoginState.NONE)
         );
         MatcherAssert.assertThat(
-            "and none is read", store.read(name, FailedLoginStore.USER_WIDE).state(), new IsEqual<>(LoginState.NONE)
+            "and none is read", store.read(name, FailedLoginStore.USER_WIDE).state(),
+                new IsEqual<>(LoginState.NONE)
         );
     }
 
@@ -211,13 +219,15 @@ abstract class FailedLoginStoreContract {
         final FailedLoginStore store = this.store();
         MatcherAssert.assertThat(
             "no name",
-            store.fail(null, FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN)
+            store.fail(null, FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY,
+                FailedLoginStoreContract.ORIGIN)
                 .state(),
             new IsEqual<>(LoginState.NONE)
         );
         MatcherAssert.assertThat(
             "an empty name",
-            store.fail("  ", FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN)
+            store.fail("  ", FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY,
+                FailedLoginStoreContract.ORIGIN)
                 .state(),
             new IsEqual<>(LoginState.NONE)
         );
@@ -252,7 +262,8 @@ abstract class FailedLoginStoreContract {
                         () -> {
                             start.await();
                             for (int cnt = 0; cnt < each; cnt += 1) {
-                                store.fail("alice", FailedLoginStore.USER_WIDE, nolock, FailedLoginStoreContract.ORIGIN);
+                                store.fail("alice", FailedLoginStore.USER_WIDE, nolock,
+                                    FailedLoginStoreContract.ORIGIN);
                             }
                             return null;
                         }
@@ -267,7 +278,8 @@ abstract class FailedLoginStoreContract {
             pool.shutdownNow();
         }
         MatcherAssert.assertThat(
-            store.read("alice", FailedLoginStore.USER_WIDE).state().failures(), new IsEqual<>(threads * each)
+            store.read("alice", FailedLoginStore.USER_WIDE).state().failures(),
+                new IsEqual<>(threads * each)
         );
     }
 
@@ -299,7 +311,8 @@ abstract class FailedLoginStoreContract {
         final FailedLoginStore store = this.store();
         store.unconfirmed("alice", FailedLoginStoreContract.POLICY);
         MatcherAssert.assertThat(
-            store.fail("alice", FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN)
+            store.fail("alice", FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY,
+                FailedLoginStoreContract.ORIGIN)
                 .state().unconfirmed(),
             new IsEqual<>(1)
         );
@@ -556,13 +569,96 @@ abstract class FailedLoginStoreContract {
         );
     }
 
+    @Test
+    void fullLockOffWhenLocksOff() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig nolock = new FailedLoginsConfig(
+            0, 1, 60, 0, 0, 0, false, true, 5, 15, true, 3
+        );
+        for (final String address : List.of("A", "B", "C", "D")) {
+            store.fail("alice", address, nolock, FailedLoginStoreContract.ORIGIN);
+        }
+        MatcherAssert.assertThat(
+            "with the account lock off nothing is locked, for every address either",
+            store.read("alice", "E").fullLock(), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void starAddressIsNotUserWide() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig lock1 = new FailedLoginsConfig(
+            2, 1, 60, 1, 0, 0, false, true, 5, 15, true, 3
+        );
+        MatcherAssert.assertThat(
+            "an address from a request is never the address of the user",
+            List.of(FailedLoginStore.addressOf("*"), FailedLoginStore.addressOf(" * ")),
+            new IsEqual<>(List.of("", ""))
+        );
+        store.fail(
+            "alice", FailedLoginStore.addressOf("*"), lock1, FailedLoginStoreContract.ORIGIN
+        );
+        MatcherAssert.assertThat(
+            "so such a failure locks that address only",
+            store.read("alice", "B").fullLock(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "and is kept apart from the user-wide row",
+            List.of(
+                store.read("alice", FailedLoginStore.USER_WIDE).state().failures(),
+                store.read("alice", "").state().failures()
+            ),
+            new IsEqual<>(List.of(0, 1))
+        );
+    }
+
+    @Test
+    void forgettingANameHandsBackTheRowsCombined() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig lock2 = new FailedLoginsConfig(
+            0, 1, 60, 2, 0, 0, false, true, 5, 15, true, 3
+        );
+        store.fail("alice", "A", lock2, FailedLoginStoreContract.ORIGIN);
+        for (final String address : List.of("B", "B", "C", "C")) {
+            store.fail("alice", address, lock2, FailedLoginStoreContract.ORIGIN);
+        }
+        final Instant earliest = store.locked().get(0).lockedAt();
+        final LoginState gone = store.forget("alice");
+        MatcherAssert.assertThat(
+            "the failures of the addresses are added up", gone.failures(), new IsEqual<>(5)
+        );
+        MatcherAssert.assertThat(
+            "the earliest lock is the one that is handed back",
+            gone.lockedAt(), new IsEqual<>(earliest)
+        );
+    }
+
+    @Test
+    void addressLongerThanTheColumnIsCutNotRefused() {
+        final FailedLoginStore store = this.store();
+        final String address = "x".repeat(100);
+        final FailedLoginsConfig lock1 = new FailedLoginsConfig(
+            2, 1, 60, 1, 0, 0, false, true, 5, 15, false, 3
+        );
+        store.fail("alice", address, lock1, FailedLoginStoreContract.ORIGIN);
+        MatcherAssert.assertThat(
+            "it counts under its first 64 characters",
+            store.read("alice", address).state().failures(), new IsEqual<>(1)
+        );
+        MatcherAssert.assertThat(
+            "and is listed so",
+            store.locked().get(0).address(), new IsEqual<>("x".repeat(64))
+        );
+    }
+
     private static FailedLoginsConfig policy(final boolean full, final int addresses) {
         return new FailedLoginsConfig(2, 1, 60, 3, 0, 0, false, true, 5, 15, full, addresses);
     }
 
     private static void fail(final FailedLoginStore store, final String name, final int times) {
         for (int idx = 0; idx < times; idx += 1) {
-            store.fail(name, FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN);
+            store.fail(name, FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY,
+                FailedLoginStoreContract.ORIGIN);
         }
     }
 }

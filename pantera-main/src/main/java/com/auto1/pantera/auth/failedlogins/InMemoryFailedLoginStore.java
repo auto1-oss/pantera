@@ -67,7 +67,7 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
 
     @Override
     public Seen read(final String name, final String address) {
-        final String addr = FailedLoginStore.addressOf(address);
+        final String addr = FailedLoginStore.rowOf(address);
         final Optional<String> counted = new Counted(name).name();
         LoginState state = LoginState.NONE;
         boolean full = false;
@@ -87,7 +87,7 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
         final LoginOrigin origin
     ) {
         final Instant now = this.clock.get();
-        final String addr = FailedLoginStore.addressOf(address);
+        final String addr = FailedLoginStore.rowOf(address);
         final Optional<String> counted = new Counted(name).name();
         LoginState state = LoginState.NONE;
         boolean full = false;
@@ -97,6 +97,11 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
                     this.entries.computeIfAbsent(counted.get(), key -> new HashMap<>());
                 final LoginState before =
                     Optional.ofNullable(rows.get(addr)).map(Entry::state).orElse(LoginState.NONE);
+                // The row of the user is there for every name that has a row,
+                // as in the database, where it is the lock of the name.
+                rows.putIfAbsent(
+                    FailedLoginStore.USER_WIDE, new Entry(LoginState.NONE, LoginOrigin.UNKNOWN)
+                );
                 state = before.failed(now, policy);
                 rows.put(addr, new Entry(state, origin));
                 if (FailedLoginStore.USER_WIDE.equals(addr)) {
@@ -159,7 +164,7 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
             synchronized (this.lock) {
                 final Map<String, Entry> rows = this.entries.get(counted.get());
                 if (rows != null) {
-                    final Entry gone = rows.remove(FailedLoginStore.addressOf(address));
+                    final Entry gone = rows.remove(FailedLoginStore.rowOf(address));
                     if (gone != null) {
                         state = gone.state();
                     }
@@ -281,7 +286,8 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
 
     /**
      * Lock the user for every address when the failures came from enough
-     * addresses. Called with the lock held, after the address row is written.
+     * addresses. Called with the lock held, after the address row is written
+     * and the row of the user is there.
      *
      * @param rows Rows of the name
      * @param address Address that failed
@@ -296,17 +302,12 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
         final FailedLoginsConfig policy, final LoginOrigin origin
     ) {
         final Entry wide = rows.get(FailedLoginStore.USER_WIDE);
-        boolean res = wide != null && wide.state().locked();
-        if (policy.fullLockEnabled() && !address.isEmpty()
-            && (wide == null || !res || wide.state().lockExpired(now, policy))
+        boolean res = wide.state().locked();
+        if (policy.fullLockEnabled() && policy.lockAfterFailures() > 0 && !address.isEmpty()
+            && (!res || wide.state().lockExpired(now, policy))
             && InMemoryFailedLoginStore.addresses(rows, now, policy)
                 >= policy.fullLockAddresses()) {
-            final LoginState base;
-            if (wide == null) {
-                base = LoginState.NONE;
-            } else {
-                base = wide.state();
-            }
+            final LoginState base = wide.state();
             rows.put(
                 FailedLoginStore.USER_WIDE,
                 new Entry(

@@ -55,23 +55,17 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     );
 
     /**
-     * Makes sure a name has a row at an address.
-     */
-    private static final String ENSURE = String.join(
-        " ",
-        "INSERT INTO login_failures (username, address) VALUES (?, ?)",
-        "ON CONFLICT (username, address) DO NOTHING"
-    );
-
-    /**
-     * Locks the row of a name at an address and reads it with the database
-     * time.
+     * Creates the row of a name at an address when it is missing, locks it
+     * and reads it with the database time. One statement: a row that a
+     * concurrent forget deletes meanwhile is created again, never missing
+     * after the lock.
      */
     private static final String LOCK = String.join(
         " ",
-        "SELECT clock_timestamp() AS now, failures, last_failure_at, locked_at,",
-        "second_factor_failures, last_second_factor_at",
-        "FROM login_failures WHERE username = ? AND address = ? FOR UPDATE"
+        "INSERT INTO login_failures (username, address) VALUES (?, ?)",
+        "ON CONFLICT (username, address) DO UPDATE SET username = EXCLUDED.username",
+        "RETURNING clock_timestamp() AS now, failures, last_failure_at, locked_at,",
+        "second_factor_failures, last_second_factor_at"
     );
 
     /**
@@ -94,17 +88,41 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     );
 
     /**
-     * Counts the addresses of a name that count towards the full lock:
-     * with failures that are not forgotten by time (a lock is not forgotten
-     * by time), not the empty address and not the user-wide row. The time is
-     * the database's.
+     * Rows of a name that can count towards the full lock: with failures,
+     * not the empty address and not the user-wide row. Whether a failure is
+     * forgotten by time is the rule of {@link LoginState}, applied to what
+     * this returns.
      */
     private static final String ADDRESSES = String.join(
         " ",
-        "SELECT COUNT(*) FROM login_failures",
-        "WHERE username = ? AND address NOT IN ('*', '') AND failures > 0",
-        "AND (locked_at IS NOT NULL OR ? = 0 OR last_failure_at IS NULL",
-        "OR last_failure_at + make_interval(mins => ?) > clock_timestamp())"
+        "SELECT failures, last_failure_at, locked_at,",
+        "second_factor_failures, last_second_factor_at",
+        "FROM login_failures",
+        "WHERE username = ? AND address NOT IN ('*', '') AND failures > 0"
+    );
+
+    /**
+     * Locks the user-wide row of a name, the lock of the name, when it exists.
+     */
+    private static final String NAME_LOCK =
+        "SELECT 1 FROM login_failures WHERE username = ? AND address = '*' FOR UPDATE";
+
+    /**
+     * Names with a locked row, in the order their locks are taken.
+     */
+    private static final String LOCKED_NAMES = String.join(
+        " ",
+        "SELECT DISTINCT username FROM login_failures",
+        "WHERE locked_at IS NOT NULL ORDER BY username"
+    );
+
+    /**
+     * Removes every row of a name, if it still has a locked row.
+     */
+    private static final String UNLOCK = String.join(
+        " ",
+        "DELETE FROM login_failures WHERE username = ? AND EXISTS",
+        "(SELECT 1 FROM login_failures l WHERE l.username = ? AND l.locked_at IS NOT NULL)"
     );
 
     /**
@@ -172,16 +190,6 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     );
 
     /**
-     * Removes every row of every name that has a locked row.
-     */
-    private static final String UNLOCK_ALL = String.join(
-        " ",
-        "DELETE FROM login_failures WHERE username IN",
-        "(SELECT username FROM login_failures WHERE locked_at IS NOT NULL)",
-        "RETURNING username"
-    );
-
-    /**
      * Database.
      */
     private final DataSource source;
@@ -203,7 +211,7 @@ public final class DbFailedLoginStore implements FailedLoginStore {
             PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.READ)) {
             stmt.setString(1, key);
             stmt.setString(2, key);
-            stmt.setString(3, FailedLoginStore.addressOf(address));
+            stmt.setString(3, FailedLoginStore.rowOf(address));
             try (ResultSet res = stmt.executeQuery()) {
                 if (!res.next()) {
                     throw new IllegalStateException("The database did not tell its time");
@@ -224,20 +232,33 @@ public final class DbFailedLoginStore implements FailedLoginStore {
         final Seen res;
         if (counted.isPresent()) {
             final String key = counted.get();
-            final String addr = FailedLoginStore.addressOf(address);
+            final String addr = FailedLoginStore.rowOf(address);
             res = this.transaction(
                 conn -> {
-                    final Seen before = DbFailedLoginStore.lock(conn, key, addr);
+                    // The row of the user is the lock of the name, taken first
+                    // by every change of the name.
+                    final Seen wide = DbFailedLoginStore.lock(
+                        conn, key, FailedLoginStore.USER_WIDE
+                    );
+                    final Seen before;
+                    if (FailedLoginStore.USER_WIDE.equals(addr)) {
+                        before = wide;
+                    } else {
+                        before = DbFailedLoginStore.lock(conn, key, addr);
+                    }
                     final LoginState after = before.state().failed(before.now(), policy);
                     DbFailedLoginStore.write(conn, key, addr, after, origin);
                     final boolean full;
                     if (FailedLoginStore.USER_WIDE.equals(addr)) {
                         full = after.locked();
                     } else {
-                        full = DbFailedLoginStore.fullLock(conn, key, addr, policy, origin);
+                        full = DbFailedLoginStore.fullLock(
+                            conn, key, addr, wide.state(), before.now(), policy, origin
+                        );
                     }
                     return new Seen(after, before.now(), full);
-                }
+                },
+                "Failed to count a failed login"
             );
         } else {
             res = new Seen(
@@ -269,7 +290,8 @@ public final class DbFailedLoginStore implements FailedLoginStore {
                         stmt.executeUpdate();
                     }
                     return new Seen(after, before.now(), after.locked());
-                }
+                },
+                "Failed to count an unconfirmed second factor"
             );
         } else {
             res = new Seen(
@@ -282,23 +304,21 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     @Override
     public LoginState forget(final String name) {
         final Optional<String> counted = new Counted(name).name();
-        final List<LoginState> gone = new ArrayList<>(4);
+        LoginState state = LoginState.NONE;
         if (counted.isPresent()) {
-            try (Connection conn = this.source.getConnection();
-                PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.FORGET)) {
-                stmt.setString(1, counted.get());
-                try (ResultSet res = stmt.executeQuery()) {
-                    while (res.next()) {
-                        gone.add(DbFailedLoginStore.state(res));
-                    }
-                }
-            } catch (final SQLException err) {
-                throw new IllegalStateException(
-                    "Failed to forget the failed logins of a user", err
-                );
-            }
+            state = FailedLoginStore.combined(
+                this.transaction(
+                    conn -> {
+                        DbFailedLoginStore.nameLock(conn, counted.get());
+                        return DbFailedLoginStore.removed(
+                            conn, DbFailedLoginStore.FORGET, counted.get(), null
+                        );
+                    },
+                    "Failed to forget the failed logins of a user"
+                )
+            );
         }
-        return FailedLoginStore.combined(gone);
+        return state;
     }
 
     @Override
@@ -306,20 +326,18 @@ public final class DbFailedLoginStore implements FailedLoginStore {
         final Optional<String> counted = new Counted(name).name();
         LoginState state = LoginState.NONE;
         if (counted.isPresent()) {
-            try (Connection conn = this.source.getConnection();
-                PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.FORGET_ONE)) {
-                stmt.setString(1, counted.get());
-                stmt.setString(2, FailedLoginStore.addressOf(address));
-                try (ResultSet res = stmt.executeQuery()) {
-                    if (res.next()) {
-                        state = DbFailedLoginStore.state(res);
-                    }
-                }
-            } catch (final SQLException err) {
-                throw new IllegalStateException(
-                    "Failed to forget the failed logins of a user at an address", err
-                );
-            }
+            final String addr = FailedLoginStore.rowOf(address);
+            state = FailedLoginStore.combined(
+                this.transaction(
+                    conn -> {
+                        DbFailedLoginStore.nameLock(conn, counted.get());
+                        return DbFailedLoginStore.removed(
+                            conn, DbFailedLoginStore.FORGET_ONE, counted.get(), addr
+                        );
+                    },
+                    "Failed to forget the failed logins of a user at an address"
+                )
+            );
         }
         return state;
     }
@@ -380,31 +398,53 @@ public final class DbFailedLoginStore implements FailedLoginStore {
 
     @Override
     public List<String> unlockAll() {
-        final Set<String> names = new LinkedHashSet<>(16);
+        final List<String> names = new ArrayList<>(16);
         try (Connection conn = this.source.getConnection();
-            PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.UNLOCK_ALL);
+            PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.LOCKED_NAMES);
             ResultSet res = stmt.executeQuery()) {
             while (res.next()) {
                 names.add(res.getString(1));
             }
         } catch (final SQLException err) {
-            throw new IllegalStateException("Failed to unlock the locked users", err);
+            throw new IllegalStateException("Failed to list the locked users", err);
         }
-        return new ArrayList<>(names);
+        final List<String> released = new ArrayList<>(names.size());
+        for (final String name : names) {
+            // One name at a time, in the order of the names, each under its
+            // lock: a name that was forgotten meanwhile is not named.
+            final int rows = this.transaction(
+                conn -> {
+                    DbFailedLoginStore.nameLock(conn, name);
+                    try (PreparedStatement stmt =
+                        conn.prepareStatement(DbFailedLoginStore.UNLOCK)) {
+                        stmt.setString(1, name);
+                        stmt.setString(2, name);
+                        return stmt.executeUpdate();
+                    }
+                },
+                "Failed to unlock a locked user"
+            );
+            if (rows > 0) {
+                released.add(name);
+            }
+        }
+        return released;
     }
 
     /**
      * Run work in one transaction.
      *
      * @param work The work, on the connection of the transaction
+     * @param failure Message when the database fails
+     * @param <T> Type of the result
      * @return What the work returned
      */
-    private Seen transaction(final Work work) {
+    private <T> T transaction(final Work<T> work, final String failure) {
         try (Connection conn = this.source.getConnection()) {
             final boolean auto = conn.getAutoCommit();
             conn.setAutoCommit(false);
             try {
-                final Seen res = work.run(conn);
+                final T res = work.run(conn);
                 conn.commit();
                 return res;
             } catch (final SQLException | RuntimeException err) {
@@ -414,12 +454,13 @@ public final class DbFailedLoginStore implements FailedLoginStore {
                 conn.setAutoCommit(auto);
             }
         } catch (final SQLException err) {
-            throw new IllegalStateException("Failed to count a failed login", err);
+            throw new IllegalStateException(failure, err);
         }
     }
 
     /**
-     * Make sure the row exists, lock it and read it with the database time.
+     * Create the row when it is missing, lock it and read it with the
+     * database time.
      *
      * @param conn Connection of the transaction
      * @param name Counted name
@@ -430,11 +471,6 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     private static Seen lock(
         final Connection conn, final String name, final String address
     ) throws SQLException {
-        try (PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.ENSURE)) {
-            stmt.setString(1, name);
-            stmt.setString(2, address);
-            stmt.executeUpdate();
-        }
         try (PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.LOCK)) {
             stmt.setString(1, name);
             stmt.setString(2, address);
@@ -468,14 +504,59 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     }
 
     /**
+     * Take the lock of a name: its user-wide row, when it has one. Every
+     * change of a name takes it before any other row of the name.
+     *
+     * @param conn Connection of the transaction
+     * @param name Counted name
+     * @throws SQLException When the database fails
+     */
+    private static void nameLock(final Connection conn, final String name) throws SQLException {
+        try (PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.NAME_LOCK)) {
+            stmt.setString(1, name);
+            stmt.executeQuery().close();
+        }
+    }
+
+    /**
+     * Delete rows of a name and read what they held.
+     *
+     * @param conn Connection of the transaction
+     * @param sql Delete statement returning the states
+     * @param name Counted name
+     * @param address Address of the row, null for the statement without one
+     * @return States of the deleted rows
+     * @throws SQLException When the database fails
+     */
+    private static List<LoginState> removed(
+        final Connection conn, final String sql, final String name, final String address
+    ) throws SQLException {
+        final List<LoginState> gone = new ArrayList<>(4);
+        try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, name);
+            if (address != null) {
+                stmt.setString(2, address);
+            }
+            try (ResultSet res = stmt.executeQuery()) {
+                while (res.next()) {
+                    gone.add(DbFailedLoginStore.state(res));
+                }
+            }
+        }
+        return gone;
+    }
+
+    /**
      * Lock the user for every address when the failures came from enough
-     * addresses. The user-wide row is locked first, and the addresses are
-     * counted after that: a failure that committed before is seen, one that
-     * commits later counts for itself.
+     * addresses. Called under the lock of the name, after the failure is
+     * written: a failure that committed before is seen, one that commits
+     * later counts for itself.
      *
      * @param conn Connection of the transaction that wrote the failure
      * @param name Counted name
      * @param address Address that failed
+     * @param wide State of the user-wide row
+     * @param now Time of the failure
      * @param policy Policy
      * @param origin Origin of the failure
      * @return Whether the user is locked for every address
@@ -484,15 +565,16 @@ public final class DbFailedLoginStore implements FailedLoginStore {
      */
     private static boolean fullLock(
         final Connection conn, final String name, final String address,
-        final FailedLoginsConfig policy, final LoginOrigin origin
+        final LoginState wide, final Instant now, final FailedLoginsConfig policy,
+        final LoginOrigin origin
     ) throws SQLException {
-        final Seen wide = DbFailedLoginStore.lock(conn, name, FailedLoginStore.USER_WIDE);
-        boolean res = wide.state().locked();
-        if (policy.fullLockEnabled() && !address.isEmpty()
-            && (!res || wide.state().lockExpired(wide.now(), policy))
-            && DbFailedLoginStore.addresses(conn, name, policy) >= policy.fullLockAddresses()) {
+        boolean res = wide.locked();
+        if (policy.fullLockEnabled() && policy.lockAfterFailures() > 0 && !address.isEmpty()
+            && (!res || wide.lockExpired(now, policy))
+            && DbFailedLoginStore.addresses(conn, name, now, policy)
+                >= policy.fullLockAddresses()) {
             try (PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.FULL_LOCK)) {
-                stmt.setTimestamp(1, Timestamp.from(wide.now()));
+                stmt.setTimestamp(1, Timestamp.from(now));
                 stmt.setString(2, origin.clientIp());
                 stmt.setString(3, origin.userAgent());
                 stmt.setString(4, origin.path());
@@ -506,19 +588,21 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     }
 
     private static int addresses(
-        final Connection conn, final String name, final FailedLoginsConfig policy
+        final Connection conn, final String name, final Instant now,
+        final FailedLoginsConfig policy
     ) throws SQLException {
+        int res = 0;
         try (PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.ADDRESSES)) {
             stmt.setString(1, name);
-            stmt.setInt(2, policy.forgetAfterMinutes());
-            stmt.setInt(3, policy.forgetAfterMinutes());
-            try (ResultSet res = stmt.executeQuery()) {
-                if (!res.next()) {
-                    throw new IllegalStateException("The database did not count the addresses");
+            try (ResultSet rows = stmt.executeQuery()) {
+                while (rows.next()) {
+                    if (!DbFailedLoginStore.state(rows).forgotten(now, policy)) {
+                        res += 1;
+                    }
                 }
-                return res.getInt(1);
             }
         }
+        return res;
     }
 
     private static LockedName named(final ResultSet res) throws SQLException {
@@ -579,17 +663,18 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     /**
      * Work of one transaction.
      *
+     * @param <T> Type of the result
      * @since 2.2.21
      */
     @FunctionalInterface
-    private interface Work {
+    private interface Work<T> {
         /**
          * Run.
          *
          * @param conn Connection of the transaction
-         * @return The state after the work
+         * @return The result of the work
          * @throws SQLException When the database fails
          */
-        Seen run(Connection conn) throws SQLException;
+        T run(Connection conn) throws SQLException;
     }
 }
