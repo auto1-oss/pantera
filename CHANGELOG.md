@@ -4,8 +4,11 @@
 
 ### ⚠️ Breaking changes
 
+- **Locks set before the upgrade become locks at every address.** Failed logins are now counted per user and client address; a lock that existed before 2.2.21 holds at every address until an administrator unlocks the user or the unlock time passes. With several nodes, once a 2.2.21 node has migrated the database (`V154` changes the key of `login_failures`), nodes still on 2.2.20 cannot record failed logins until they are replaced: replace all nodes in one rollout. ([@aydasraf](https://github.com/aydasraf))
+
 ### 🌟 New features
 
+- **Failed logins are counted per user and client address, with a lock at every address.** A delay or lock at one address no longer stops the user signing in from the others; a user with failed logins from 3 distinct addresses (`failed_logins_full_lock_addresses`, 2 to 100; `failed_logins_full_lock_enabled`, `PANTERA_FAILED_LOGINS_FULL_LOCK_*`) is locked at every address (`account_full_lock`). The locked users list shows one row per name and address, with an **All addresses** tag and **Unlock user**; `POST /api/v1/users/:name/unlock` takes an optional `address`. ([@aydasraf](https://github.com/aydasraf))
 - **Open files are metered, and a low limit is warned about.** `process_files_open_files` and `process_files_max_files` are exported and charted on the infrastructure dashboard ("Open files", "Used share"). At start Pantera logs a `WARN` (`event.action: file_descriptor_limit_low`) when the limit is below 65536. A failure with `Too many open files` or `No file descriptors available` carries the reason `file_descriptors_exhausted`; an npm cache entry that could not be read for that reason is logged as `ERROR` instead of a `cache_read_race` warning. ([@aydasraf](https://github.com/aydasraf))
 
 ### 🔧 Bug fixes

@@ -218,6 +218,8 @@ const failedLoginsUnlockAfterMinutes = ref(0)
 const failedLoginsForgetAfterMinutes = ref(0)
 const failedLoginsCountRejectedKeys = ref(false)
 const failedLoginsLockAllCredentials = ref(true)
+const failedLoginsFullLockEnabled = ref(true)
+const failedLoginsFullLockAddresses = ref<number | null>(3)
 const failedLoginsSecondFactorLimit = ref(5)
 const failedLoginsSecondFactorPauseMinutes = ref(15)
 // Sign-in report (2.2.15): whether Pantera notes who fails to sign in, and
@@ -448,6 +450,9 @@ onMounted(async () => {
         failedLoginsCountRejectedKeys.value = s.failed_logins_count_rejected_keys === 'true'
         // On unless the server says off: a missing value must not read as the weaker lock.
         failedLoginsLockAllCredentials.value = s.failed_logins_lock_all_credentials !== 'false'
+        // On unless the server says off, like the credential scope above.
+        failedLoginsFullLockEnabled.value = s.failed_logins_full_lock_enabled !== 'false'
+        failedLoginsFullLockAddresses.value = parseInt(s.failed_logins_full_lock_addresses ?? '3')
         failedLoginsSecondFactorLimit.value = parseInt(s.failed_logins_second_factor_limit ?? '5')
         failedLoginsSecondFactorPauseMinutes.value =
           parseInt(s.failed_logins_second_factor_pause_minutes ?? '15')
@@ -734,6 +739,7 @@ const FAILED_LOGINS_RANGES = {
   lockAfter: { label: 'Lock after failed logins', min: 0, max: 100 },
   unlockAfterMinutes: { label: 'Unlock automatically after (minutes)', min: 0, max: 1440 },
   forgetAfterMinutes: { label: 'Forget failures after (minutes)', min: 0, max: 43200 },
+  fullLockAddresses: { label: 'After failures from this many addresses', min: 2, max: 100 },
   secondFactorLimit: { label: 'Pause after unconfirmed sign-ins', min: 0, max: 100 },
   secondFactorPauseMinutes: { label: 'Pause (minutes)', min: 1, max: 1440 },
 }
@@ -751,6 +757,7 @@ const failedLoginsProblem = computed<string | null>(() => {
     ['lockAfter', failedLoginsLockAfter.value],
     ['unlockAfterMinutes', failedLoginsUnlockAfterMinutes.value],
     ['forgetAfterMinutes', failedLoginsForgetAfterMinutes.value],
+    ['fullLockAddresses', failedLoginsFullLockAddresses.value],
     ['secondFactorLimit', failedLoginsSecondFactorLimit.value],
     ['secondFactorPauseMinutes', failedLoginsSecondFactorPauseMinutes.value],
   ]
@@ -789,6 +796,8 @@ async function saveFailedLoginsSettings(): Promise<boolean> {
       failed_logins_forget_after_minutes: String(failedLoginsForgetAfterMinutes.value),
       failed_logins_count_rejected_keys: String(failedLoginsCountRejectedKeys.value),
       failed_logins_lock_all_credentials: String(failedLoginsLockAllCredentials.value),
+      failed_logins_full_lock_enabled: String(failedLoginsFullLockEnabled.value),
+      failed_logins_full_lock_addresses: String(failedLoginsFullLockAddresses.value),
       failed_logins_second_factor_limit: String(failedLoginsSecondFactorLimit.value),
       failed_logins_second_factor_pause_minutes: String(failedLoginsSecondFactorPauseMinutes.value),
     })
@@ -1080,6 +1089,8 @@ const TRACKED = {
   failedLoginsForgetAfterMinutes,
   failedLoginsCountRejectedKeys,
   failedLoginsLockAllCredentials,
+  failedLoginsFullLockEnabled,
+  failedLoginsFullLockAddresses,
   failedLoginsSecondFactorLimit,
   failedLoginsSecondFactorPauseMinutes,
   signInReportEnabled,
@@ -1140,6 +1151,7 @@ const SECTION_FIELDS: Record<Exclude<SectionId, 'bulkhead'>, BaselineKey[]> = {
     'failedLoginsMaxDelaySeconds', 'failedLoginsLockAfter',
     'failedLoginsUnlockAfterMinutes', 'failedLoginsForgetAfterMinutes',
     'failedLoginsCountRejectedKeys', 'failedLoginsLockAllCredentials',
+    'failedLoginsFullLockEnabled', 'failedLoginsFullLockAddresses',
     'failedLoginsSecondFactorLimit', 'failedLoginsSecondFactorPauseMinutes',
   ],
   sign_in_report: ['signInReportEnabled', 'signInReportRetentionDays'],
@@ -2054,6 +2066,33 @@ const SectionHeader = (props: { id: SectionId; dirty: boolean }) => {
                     button; off = password sign-in only.
                   </div>
                 </div>
+              </div>
+              <div class="flex items-center gap-3">
+                <InputSwitch v-model="failedLoginsFullLockEnabled" />
+                <div>
+                  <div class="text-sm">Lock the user everywhere</div>
+                  <div class="text-xs text-gray-400">
+                    Default: on. Failed logins are counted per user and client address,
+                    and a lock holds for that address. On = a user who fails from enough
+                    different addresses is locked at every address; off = only the
+                    addresses that failed are locked. Turning it off does not unlock
+                    users who are already locked everywhere.
+                  </div>
+                </div>
+              </div>
+              <div class="max-w-xs">
+                <label class="text-sm text-gray-500 block mb-1">After failures from this many addresses</label>
+                <InputNumber
+                  v-model="failedLoginsFullLockAddresses"
+                  :min="2"
+                  :max="100"
+                  :disabled="!failedLoginsFullLockEnabled"
+                  class="w-full"
+                />
+                <span class="text-xs text-gray-400">
+                  Default: 3, from 2 to 100. Distinct client addresses with a lock that
+                  set the lock everywhere.
+                </span>
               </div>
             </section>
 

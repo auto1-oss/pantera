@@ -180,10 +180,19 @@ export interface User {
 export interface FailedLogins {
   name: string
   locked: boolean
+  /** In `GET /users/:name/failed-logins` only: locked at every address. */
+  fully_locked?: boolean
   failures: number
   locked_at?: string | null
   last_failure_at?: string | null
   client_ip?: string | null
+  /**
+   * The address the lock is for (in `GET /locked-users` only): a client
+   * address, or `*` for a lock at every address.
+   */
+  address?: string
+  /** `all` for a full lock (address `*`), else `address`. */
+  scope?: 'address' | 'all'
   user_agent?: string | null
   /** Where the login came in: the sign-in form, the API, a repository client. */
   path?: string | null

@@ -3468,6 +3468,8 @@ Retrieve the policy of failed sign-ins (2.2.15): the delay and the lock after wr
   "failed_logins_forget_after_minutes": "0",
   "failed_logins_count_rejected_keys": "false",
   "failed_logins_lock_all_credentials": "true",
+  "failed_logins_full_lock_enabled": "true",
+  "failed_logins_full_lock_addresses": "3",
   "failed_logins_second_factor_limit": "5",
   "failed_logins_second_factor_pause_minutes": "15"
 }
@@ -3484,7 +3486,7 @@ curl http://localhost:8086/api/v1/admin/failed-logins-settings \
 
 ### PUT /api/v1/admin/failed-logins-settings
 
-Partial updates are accepted; omitted keys keep their current values. The merged policy is validated: a value outside its range, or a longest delay below the first delay, answers `400` and writes nothing. The change applies to the next login on every node. Setting `failed_logins_lock_after` to `0` unlocks every locked user within 15 seconds; setting `failed_logins_second_factor_limit` to `0` switches the pause off.
+Partial updates are accepted; omitted keys keep their current values. The merged policy is validated: a value outside its range, or a longest delay below the first delay, answers `400` and writes nothing. The change applies to the next login on every node. Setting `failed_logins_lock_after` to `0` unlocks every locked user within 15 seconds; setting `failed_logins_second_factor_limit` to `0` switches the pause off. `failed_logins_full_lock_addresses` is 2 to 100; switching `failed_logins_full_lock_enabled` off unlocks nobody who is already locked at every address.
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_admin_permissions:admin`
@@ -3559,7 +3561,7 @@ Partial updates are accepted; omitted keys keep their current values. The change
 
 ### GET /api/v1/locked-users
 
-List the user names locked after failed logins, oldest lock first (2.2.15). A locked name need not be a Pantera user.
+List the locks after failed logins, oldest first (2.2.15): one item per user name and client address, and one for a name locked at every address. A locked name need not be a Pantera user.
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_user_permissions:read`
@@ -3571,11 +3573,13 @@ List the user names locked after failed logins, oldest lock first (2.2.15). A lo
   "items": [
     {
       "name": "alice@example.com",
+      "address": "203.0.113.9",
+      "scope": "address",
       "locked": true,
       "failures": 3,
       "locked_at": "2026-01-01T10:00:04.099Z",
       "last_failure_at": "2026-01-01T10:00:04.099Z",
-      "client_ip": "192.0.2.7",
+      "client_ip": "203.0.113.9",
       "user_agent": "Apache-Maven/3.9.9",
       "path": "repository",
       "credential": "password",
@@ -3587,7 +3591,7 @@ List the user names locked after failed logins, oldest lock first (2.2.15). A lo
 }
 ```
 
-`path` is `repository`, `ui` or `api`; `credential` is `password` or `api_key`.
+`address` is the client address the lock is for: `*` for a lock at every address, empty for the requests whose address is unknown. `scope` is `address`, or `all` for the lock at every address (`address` `*`) (2.2.21). `path` is `repository`, `ui` or `api`; `credential` is `password` or `api_key`.
 
 `account_status` says whether the name is a Pantera user (2.2.19): `enabled` or `disabled` for a user, `none` for a name no user has, `unknown` when the installation keeps no users or the lookup failed. A name matches a user whatever the case of either. `account_name` is the user's name as it is stored, `null` for anything but a user. The four sign-in failures lists below carry the same two fields for their `user`; there an empty `user` is `none`.
 
@@ -3595,7 +3599,7 @@ List the user names locked after failed logins, oldest lock first (2.2.15). A lo
 
 ### GET /api/v1/users/:name/failed-logins
 
-The failed logins counted for one user name: the count, whether the name is locked, and where the last failed login came from. A name without failed logins answers `{"name": "...", "failures": 0, "locked": false}`.
+The failed logins counted for one user name: the count, whether the name is locked, and where the last failed login came from. A name without failed logins answers `{"name": "...", "failures": 0, "locked": false, "fully_locked": false}`. `locked` is true when the name is locked at one address at least, `fully_locked` when it is locked at every address (2.2.21).
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_user_permissions:read`
@@ -3604,10 +3608,12 @@ The failed logins counted for one user name: the count, whether the name is lock
 
 ### POST /api/v1/users/:name/unlock
 
-Remove the lock and the count of one user name.
+Remove the lock and the count of one user name (2.2.15). Without a query parameter every row of the name is cleared: the locks and counts of every address and the lock at every address. With `address` only that row is cleared: a client address, `*` for the lock at every address alone (the rows of the single addresses stay, so the next failure from a new address can set the full lock again), or an empty value for the requests whose address is unknown.
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_user_permissions:enable`
+
+**Query parameter:** `address` (optional, 2.2.21).
 
 **Response (200):**
 
@@ -3615,7 +3621,12 @@ Remove the lock and the count of one user name.
 { "name": "alice@example.com", "unlocked": true }
 ```
 
-`unlocked` is `false` when the name was not locked.
+With `address` the answer also carries it: `{ "name": "alice@example.com", "unlocked": true, "address": "203.0.113.9" }`. `unlocked` is `false` when nothing was locked.
+
+```bash
+curl -X POST "http://localhost:8086/api/v1/users/alice@example.com/unlock?address=203.0.113.9" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
 
 ---
 

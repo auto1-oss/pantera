@@ -96,6 +96,8 @@ const SERVER_SETTINGS = {
   failed_logins_forget_after_minutes: '60',
   failed_logins_count_rejected_keys: 'true',
   failed_logins_lock_all_credentials: 'false',
+  failed_logins_full_lock_enabled: 'false',
+  failed_logins_full_lock_addresses: '5',
   failed_logins_second_factor_limit: '7',
   failed_logins_second_factor_pause_minutes: '30',
 }
@@ -109,6 +111,8 @@ interface FailedLoginsVm {
   failedLoginsForgetAfterMinutes: number | null
   failedLoginsCountRejectedKeys: boolean
   failedLoginsLockAllCredentials: boolean
+  failedLoginsFullLockEnabled: boolean
+  failedLoginsFullLockAddresses: number | null
   failedLoginsSecondFactorLimit: number | null
   failedLoginsSecondFactorPauseMinutes: number | null
   saveAll: () => Promise<void>
@@ -164,7 +168,7 @@ afterEach(() => {
 })
 
 describe('SettingsView: Failed logins card, the policy', () => {
-  it('loads the ten values of the server into the card', async () => {
+  it('loads the twelve values of the server into the card', async () => {
     const w = await mountView()
     const vm = vmOf(w)
 
@@ -177,10 +181,13 @@ describe('SettingsView: Failed logins card, the policy', () => {
       forget: vm.failedLoginsForgetAfterMinutes,
       keys: vm.failedLoginsCountRejectedKeys,
       all: vm.failedLoginsLockAllCredentials,
+      fullLock: vm.failedLoginsFullLockEnabled,
+      fullLockAddresses: vm.failedLoginsFullLockAddresses,
       secondFactorLimit: vm.failedLoginsSecondFactorLimit,
       pause: vm.failedLoginsSecondFactorPauseMinutes,
     }, 'numbers and switches from the strings of the server').toEqual({
       from: 4, first: 2, max: 120, lock: 5, unlock: 30, forget: 60, keys: true, all: false,
+      fullLock: false, fullLockAddresses: 5,
       secondFactorLimit: 7, pause: 30,
     })
     expect(
@@ -203,6 +210,8 @@ describe('SettingsView: Failed logins card, the policy', () => {
       'Forget failures after (minutes)',
       'Count rejected API keys',
       'A lock blocks every credential',
+      'Lock the user everywhere',
+      'After failures from this many addresses',
       'Pause after unconfirmed sign-ins',
       'Pause (minutes)',
     ]) {
@@ -339,6 +348,8 @@ describe('SettingsView: Failed logins card, the policy', () => {
     vm.failedLoginsForgetAfterMinutes = 43200
     vm.failedLoginsCountRejectedKeys = false
     vm.failedLoginsLockAllCredentials = true
+    vm.failedLoginsFullLockEnabled = true
+    vm.failedLoginsFullLockAddresses = 100
     vm.failedLoginsSecondFactorLimit = 0
     vm.failedLoginsSecondFactorPauseMinutes = 1440
     await flushPromises()
@@ -356,6 +367,8 @@ describe('SettingsView: Failed logins card, the policy', () => {
       failed_logins_forget_after_minutes: '43200',
       failed_logins_count_rejected_keys: 'false',
       failed_logins_lock_all_credentials: 'true',
+      failed_logins_full_lock_enabled: 'true',
+      failed_logins_full_lock_addresses: '100',
       failed_logins_second_factor_limit: '0',
       failed_logins_second_factor_pause_minutes: '1440',
     })
@@ -363,6 +376,42 @@ describe('SettingsView: Failed logins card, the policy', () => {
       w.find('[data-testid="settings-save-bar"]').exists(),
       'the saved values are the new baseline',
     ).toBe(false)
+  })
+
+  it('fullLockSettingsRoundTrip: sends the full-lock switch and the address count', async () => {
+    const w = await mountView()
+    const vm = vmOf(w)
+    vm.failedLoginsFullLockEnabled = true
+    vm.failedLoginsFullLockAddresses = 7
+    await flushPromises()
+
+    await vm.saveAll()
+    await flushPromises()
+
+    const sent = updateFailedLoginsSettingsMock.mock.calls[0][0]
+    expect(sent.failed_logins_full_lock_enabled, 'the switch, as a string').toBe('true')
+    expect(sent.failed_logins_full_lock_addresses, 'the number, as a string').toBe('7')
+  })
+
+  it('does not save a full-lock address count outside 2 to 100', async () => {
+    const w = await mountView()
+    const vm = vmOf(w)
+    vm.failedLoginsFullLockAddresses = 1
+    await flushPromises()
+
+    await vm.saveAll()
+    await flushPromises()
+
+    expect(updateFailedLoginsSettingsMock, 'nothing is sent').not.toHaveBeenCalled()
+    expect(w.find('[data-testid="failed-logins-problem"]').text()).toContain('from 2 to 100')
+  })
+
+  it('reads a missing full-lock value as the default: on, 3 addresses', async () => {
+    const { failed_logins_full_lock_enabled: _a, failed_logins_full_lock_addresses: _b, ...old } = SERVER_SETTINGS
+    getFailedLoginsSettingsMock.mockResolvedValue(old)
+    const vm = vmOf(await mountView())
+    expect(vm.failedLoginsFullLockEnabled).toBe(true)
+    expect(vm.failedLoginsFullLockAddresses).toBe(3)
   })
 
   it('does not save a longest delay below the first delay', async () => {

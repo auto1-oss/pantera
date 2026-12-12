@@ -3,9 +3,11 @@ import { computed, onMounted, ref } from 'vue'
 import DataTable from 'primevue/datatable'
 import Column from 'primevue/column'
 import Button from 'primevue/button'
+import Tag from 'primevue/tag'
 import InputText from 'primevue/inputtext'
 import { useAuthStore } from '@/stores/auth'
-import { useLockedUsers } from '@/composables/useLockedUsers'
+import { rowKey, useLockedUsers } from '@/composables/useLockedUsers'
+import type { FailedLogins } from '@/types'
 import { localDateTime, relativeTime } from '@/utils/relativeTime'
 import ReportUserName from './ReportUserName.vue'
 import UnlockAllDialog from './UnlockAllDialog.vue'
@@ -35,15 +37,28 @@ const filter = ref('')
 const shown = computed(() => {
   const part = filter.value.trim().toLowerCase()
   if (!part) return locked.value
-  return locked.value.filter(entry => [entry.name, entry.client_ip, entry.user_agent]
+  return locked.value.filter(entry => [entry.name, entry.address, entry.client_ip, entry.user_agent]
     .some(value => (value ?? '').toLowerCase().includes(part)))
 })
+
+/** The rows, each with the key of its name and address. */
+const rows = computed(() => shown.value.map(entry => ({
+  ...entry, rowId: rowKey(entry.name, entry.address),
+})))
 
 /** A name, or every name, was unlocked: other lists of the page show the lock too. */
 const emit = defineEmits<{ unlocked: [] }>()
 
-async function unlockOne(name: string) {
-  if (await unlock(name)) {
+/**
+ * A full lock is unlocked as a user, at every address; any other row at its
+ * own address. The requests without a known address are the row with the
+ * empty address, which must be sent as it is.
+ */
+async function unlockOne(entry: FailedLogins) {
+  const done = entry.scope === 'all' || entry.address === undefined
+    ? await unlock(entry.name)
+    : await unlock(entry.name, entry.address)
+  if (done) {
     emit('unlocked')
   }
 }
@@ -76,8 +91,10 @@ defineExpose({ reload })
           <span v-if="locked.length > 0" class="text-gray-400 font-normal" data-testid="locked-users-count">({{ locked.length }})</span>
         </div>
         <div class="text-xs text-gray-500">
-          Names locked after failed logins, oldest lock first, with where their
-          last failed login came from. A name need not belong to a Pantera user.
+          Names locked after failed logins, oldest lock first, one row per name
+          and client address, with where the last failed login came from. A name
+          failing at several addresses is locked at every address.
+          A name need not belong to a Pantera user.
         </div>
       </div>
       <div v-if="canRead" class="flex gap-2 shrink-0">
@@ -133,8 +150,8 @@ defineExpose({ reload })
       />
       <div class="overflow-x-auto">
         <DataTable
-          :value="shown"
-          data-key="name"
+          :value="rows"
+          data-key="rowId"
           size="small"
           striped-rows
           class="text-sm"
@@ -161,8 +178,17 @@ defineExpose({ reload })
             </template>
           </Column>
           <Column field="failures" header="Failed logins" sortable />
-          <Column field="client_ip" header="Client address" sortable>
-            <template #body="{ data }">{{ data.client_ip || '—' }}</template>
+          <Column field="address" header="Client address" sortable>
+            <template #body="{ data }">
+              <Tag
+                v-if="data.scope === 'all'"
+                value="All addresses"
+                severity="danger"
+                data-testid="locked-user-all-addresses"
+              />
+              <span v-else-if="data.address === ''">Unknown address</span>
+              <span v-else>{{ data.address ?? data.client_ip ?? '—' }}</span>
+            </template>
           </Column>
           <Column field="user_agent" header="Client program" sortable>
             <template #body="{ data }">
@@ -178,15 +204,15 @@ defineExpose({ reload })
           <Column v-if="canUnlock" header="Actions">
             <template #body="{ data }">
               <Button
-                label="Unlock"
+                :label="data.scope === 'all' ? 'Unlock user' : 'Unlock'"
                 icon="pi pi-lock-open"
                 size="small"
                 text
                 severity="warn"
-                :loading="unlocking === data.name"
+                :loading="unlocking === rowKey(data.name, data.scope === 'all' ? '*' : data.address)"
                 :disabled="unlockingAll"
                 data-testid="locked-user-unlock"
-                @click="unlockOne(data.name)"
+                @click="unlockOne(data)"
               />
             </template>
           </Column>
