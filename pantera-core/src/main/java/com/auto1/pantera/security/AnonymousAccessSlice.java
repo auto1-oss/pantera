@@ -23,10 +23,13 @@ import com.auto1.pantera.http.log.LogSanitizer;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.http.rt.RtRule;
+import com.auto1.pantera.http.slice.EcsLoggingSlice;
 
+import java.util.ArrayList;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.Collectors;
 
 /**
  * Decorator that enforces per-repo anonymous-access policy. T-S07 of
@@ -37,8 +40,12 @@ import java.util.concurrent.CompletableFuture;
  *
  * <ul>
  *   <li>Requests that carry any {@code Authorization} header are passed
- *     through unchanged — the downstream auth slice will validate the
- *     credentials and respond appropriately.</li>
+ *     through without a {@link #GRANT} — the downstream auth slice will
+ *     validate the credentials and respond appropriately.</li>
+ *   <li>A read without an {@code Authorization} header that a group hands
+ *     its member (it carries {@link #GRANT} and
+ *     {@link EcsLoggingSlice#INTERNAL_ROUTING_HEADER}) passes without this
+ *     repository's policy: the group's {@code anonymous_read} decided.</li>
  *   <li>Requests that carry NO {@code Authorization} header hit the
  *     {@link Policy}:
  *     <ul>
@@ -51,7 +58,9 @@ import java.util.concurrent.CompletableFuture;
  *       <li>If the request method is write-like (anything else) and
  *         {@link Policy#anonymousWrite()} is {@code false}, same
  *         {@code 401 Unauthorized} treatment.</li>
- *       <li>Otherwise, fall through unchanged.</li>
+ *       <li>Otherwise, pass on with {@link #GRANT} set to this repository's
+ *         name, so the authorization slices below serve the request as
+ *         {@code anonymous} instead of challenging it.</li>
  *     </ul>
  *   </li>
  * </ul>
@@ -69,6 +78,17 @@ import java.util.concurrent.CompletableFuture;
  * @since 2.2.0
  */
 public final class AnonymousAccessSlice implements Slice {
+
+    /**
+     * Internal request header that lets a request without credentials be
+     * served as {@code anonymous}: its value names the repository whose
+     * anonymous-access flag allowed it. Only this slice sets it, on a
+     * request without an {@code Authorization} header; the authorization
+     * slices ({@code AuthzSlice}, {@code CombinedAuthzSlice}) honour it
+     * through {@link #granted(Headers)} instead of answering {@code 401}.
+     * {@code EcsLoggingSlice} drops one a client sends.
+     */
+    public static final String GRANT = "X-Pantera-Anonymous";
 
     /**
      * Per-repo policy: whether anonymous (no Authorization header)
@@ -191,13 +211,28 @@ public final class AnonymousAccessSlice implements Slice {
         final RequestLine line, final Headers headers, final Content body
     ) {
         if (hasAuthorization(headers) || this.selfAuthenticating.apply(line, headers)) {
-            return this.origin.response(line, headers, body);
+            // Credentials are checked below; they are never served as anonymous.
+            final Headers checked;
+            if (headers.find(AnonymousAccessSlice.GRANT).isEmpty()) {
+                checked = headers;
+            } else {
+                checked = AnonymousAccessSlice.withoutGrant(headers);
+            }
+            return this.origin.response(line, checked, body);
         }
         final boolean isRead = isRead(line);
+        if (isRead && AnonymousAccessSlice.memberCallGrant(headers)) {
+            // A group's read of its member: the group's flag decided.
+            return this.origin.response(line, headers, body);
+        }
         final boolean allowed = isRead ? this.policy.anonymousRead()
             : this.policy.anonymousWrite();
         if (allowed) {
-            return this.origin.response(line, headers, body);
+            return this.origin.response(
+                line,
+                AnonymousAccessSlice.withoutGrant(headers).add(AnonymousAccessSlice.GRANT, this.repoName),
+                body
+            );
         }
         EcsLogger.info("com.auto1.pantera.security")
             .message(
@@ -225,6 +260,45 @@ public final class AnonymousAccessSlice implements Slice {
             ResponseBuilder.unauthorized()
                 .header(new WwwAuthenticate(CHALLENGE))
                 .build()
+        );
+    }
+
+    /**
+     * Whether a request without credentials may be served as
+     * {@code anonymous}: it carries {@link #GRANT} and no
+     * {@code Authorization} header.
+     *
+     * @param headers Request headers
+     * @return True when the request is granted
+     */
+    public static boolean granted(final Headers headers) {
+        return !headers.find(AnonymousAccessSlice.GRANT).isEmpty()
+            && !hasAuthorization(headers);
+    }
+
+    /**
+     * Whether the request is a group's call of its member that carries the
+     * group's grant.
+     *
+     * @param headers Request headers
+     * @return True for a granted member call
+     */
+    private static boolean memberCallGrant(final Headers headers) {
+        return !headers.find(AnonymousAccessSlice.GRANT).isEmpty()
+            && !headers.find(EcsLoggingSlice.INTERNAL_ROUTING_HEADER).isEmpty();
+    }
+
+    /**
+     * The headers without {@link #GRANT} (compared ignoring case).
+     *
+     * @param headers Request headers
+     * @return Mutable copy without the grant
+     */
+    private static Headers withoutGrant(final Headers headers) {
+        return new Headers(
+            headers.stream()
+                .filter(hdr -> !AnonymousAccessSlice.GRANT.equalsIgnoreCase(hdr.getKey()))
+                .collect(Collectors.toCollection(ArrayList::new))
         );
     }
 

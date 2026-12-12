@@ -16,6 +16,7 @@ import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.headers.ClientBaseUrlSettings;
 import com.auto1.pantera.http.headers.ClientBaseUrlSettingsRegistry;
 import com.auto1.pantera.http.rq.RequestLine;
+import com.auto1.pantera.security.AnonymousAccessSlice;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
@@ -101,6 +102,30 @@ final class EcsLoggingSliceContextHeadersTest {
         MatcherAssert.assertThat(
             "the forged trace id does not reach downstream slices",
             traces.get(0), new IsNot<>(new IsEqual<>("forged-trace"))
+        );
+    }
+
+    @Test
+    void clientCannotForgeAnonymousGrant() {
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        new EcsLoggingSlice(
+            (line, headers, body) -> {
+                seen.set(headers);
+                return CompletableFuture.completedFuture(ResponseBuilder.ok().build());
+            },
+            "10.0.0.7"
+        ).response(
+            RequestLine.from("GET /private/a.jar HTTP/1.1"),
+            new Headers()
+                .add("x-pantera-anonymous", "public-repo")
+                .add(AnonymousAccessSlice.GRANT, "public-repo")
+                .add(EcsLoggingSlice.INTERNAL_ROUTING_HEADER, "true"),
+            Content.EMPTY
+        ).join();
+        MDC.clear();
+        MatcherAssert.assertThat(
+            seen.get().find(AnonymousAccessSlice.GRANT).isEmpty(),
+            new IsEqual<>(true)
         );
     }
 

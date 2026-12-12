@@ -71,6 +71,7 @@ final class UpstreamPassthroughSlice implements Slice {
                 if ("host".equals(name)
                     || "authorization".equals(name)
                     || "pantera_login".equals(name)
+                    || name.startsWith("x-pantera-")
                     || name.startsWith("x-real")
                     || name.startsWith("x-forwarded")
                     || name.startsWith("x-fullpath")

@@ -33,6 +33,7 @@ import com.auto1.pantera.http.log.LogSanitizer;
 import com.auto1.pantera.http.observability.StructuredLogger;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.trace.SpanContext;
+import com.auto1.pantera.security.AnonymousAccessSlice;
 import org.apache.logging.log4j.ThreadContext;
 import org.slf4j.MDC;
 
@@ -56,7 +57,8 @@ import java.util.stream.Collectors;
  *
  * <p>This slice is the client-facing entry point: it drops every internal
  * header a client sends ({@link #INTERNAL_ROUTING_HEADER}, {@code pantera_login},
- * {@link #CTX_TRACE_ID_HEADER}, {@link #CTX_CLIENT_IP_HEADER}) and stamps the
+ * {@link #CTX_TRACE_ID_HEADER}, {@link #CTX_CLIENT_IP_HEADER},
+ * {@link AnonymousAccessSlice#GRANT}) and stamps the
  * server-derived request context. GroupResolver dispatches to members
  * in-process, below this slice, so every request that reaches it is a client
  * request and gets an access-log record.
@@ -304,7 +306,9 @@ public final class EcsLoggingSlice implements Slice {
         // - the X-Pantera-Ctx-* headers feed client.ip / trace.id of audit
         //   records, so only the server-derived values below may carry them;
         // - the reason slot names where the cause of a non-2xx answer is
-        //   noted, and only ReasonSlice may set it.
+        //   noted, and only ReasonSlice may set it;
+        // - X-Pantera-Anonymous lets a request without credentials be served
+        //   as anonymous, and only AnonymousAccessSlice may set it.
         // The context headers thread trace.id + client.ip forward so slices
         // and async package-processors that build ArtifactEvents can read
         // them WITHOUT relying on per-thread MDC, which is dropped on every
@@ -314,7 +318,8 @@ public final class EcsLoggingSlice implements Slice {
             CTX_TRACE_ID_HEADER, CTX_CLIENT_IP_HEADER,
             BaseCachedProxySlice.CACHE_ONLY_HEADER,
             RequestReasons.SLOT_HEADER, AnswerReason.HEADER, RequestTrace.HEADER,
-            AnsweringRepository.NAME_HEADER, AnsweringRepository.TYPE_HEADER
+            AnsweringRepository.NAME_HEADER, AnsweringRepository.TYPE_HEADER,
+            AnonymousAccessSlice.GRANT
         );
         if (span.traceId() != null && !span.traceId().isEmpty()) {
             downstreamHeaders.add(new Header(CTX_TRACE_ID_HEADER, span.traceId()));

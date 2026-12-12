@@ -21,6 +21,7 @@ import com.auto1.pantera.http.log.EcsMdc;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqHeaders;
+import com.auto1.pantera.security.AnonymousAccessSlice;
 import org.slf4j.MDC;
 
 import java.util.ArrayList;
@@ -130,6 +131,13 @@ public final class CombinedAuthzSlice implements Slice {
             );
         }
         if (result.status() == AuthScheme.AuthStatus.NO_CREDENTIALS) {
+            if (AnonymousAccessSlice.granted(headers)) {
+                // The repository's anonymous-access flag allowed this request
+                // without credentials: serve it as anonymous.
+                return this.origin.response(
+                    line, CombinedAuthzSlice.withLogin(headers, AuthUser.ANONYMOUS.name()), body
+                );
+            }
             try {
                 final String challenge = result.challenge();
                 if (challenge != null && !challenge.isBlank()) {
