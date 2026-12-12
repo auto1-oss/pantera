@@ -52,6 +52,10 @@ package com.auto1.pantera.settings.policy;
  *  sign-in is never a failed login: it neither delays nor locks
  * @param secondFactorPauseMinutes Minutes the pause lasts; unconfirmed
  *  sign-ins count while each comes within this time of the previous one
+ * @param fullLockEnabled Whether failures from several client addresses lock
+ *  the user for every address
+ * @param fullLockAddresses Distinct client addresses with failures after which
+ *  the user is locked for every address (2 to 100)
  * @since 2.2.15
  */
 public record FailedLoginsConfig(
@@ -64,8 +68,25 @@ public record FailedLoginsConfig(
     boolean countRejectedKeys,
     boolean lockAllCredentials,
     int secondFactorLimit,
-    int secondFactorPauseMinutes
+    int secondFactorPauseMinutes,
+    boolean fullLockEnabled,
+    int fullLockAddresses
 ) {
+
+    /**
+     * Default for locking a user for every address.
+     */
+    public static final boolean DEFAULT_FULL_LOCK = true;
+
+    /**
+     * Default number of addresses that lock a user for every address.
+     */
+    public static final int DEFAULT_FULL_LOCK_ADDRESSES = 3;
+
+    /**
+     * Fewest addresses a setting may name.
+     */
+    public static final int MIN_FULL_LOCK_ADDRESSES = 2;
 
     /**
      * Default failure number from which logins are delayed.
@@ -180,6 +201,41 @@ public record FailedLoginsConfig(
             "failed_logins_second_factor_pause_minutes", secondFactorPauseMinutes, 1,
             FailedLoginsConfig.MAX_SECOND_FACTOR_PAUSE
         );
+        FailedLoginsConfig.inRange(
+            "failed_logins_full_lock_addresses", fullLockAddresses,
+            FailedLoginsConfig.MIN_FULL_LOCK_ADDRESSES, FailedLoginsConfig.MAX_FAILURES
+        );
+    }
+
+    /**
+     * Policy that locks a user for every address after the default number
+     * of addresses.
+     *
+     * @param delayFromFailure Failure number from which logins are delayed
+     * @param firstDelaySeconds Unit of the delay, in seconds
+     * @param maxDelaySeconds Longest delay, in seconds
+     * @param lockAfterFailures Failures after which the user is locked
+     * @param unlockAfterMinutes Minutes after which a lock ends by itself
+     * @param forgetAfterMinutes Minutes after which failures are forgotten
+     * @param countRejectedKeys Whether a rejected API key counts
+     * @param lockAllCredentials Whether a lock blocks every credential
+     * @param secondFactorLimit Unconfirmed second factors that pause sign-in
+     * @param secondFactorPauseMinutes Minutes the pause lasts
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    public FailedLoginsConfig(
+        final int delayFromFailure, final int firstDelaySeconds, final int maxDelaySeconds,
+        final int lockAfterFailures, final int unlockAfterMinutes,
+        final int forgetAfterMinutes, final boolean countRejectedKeys,
+        final boolean lockAllCredentials, final int secondFactorLimit,
+        final int secondFactorPauseMinutes
+    ) {
+        this(
+            delayFromFailure, firstDelaySeconds, maxDelaySeconds, lockAfterFailures,
+            unlockAfterMinutes, forgetAfterMinutes, countRejectedKeys, lockAllCredentials,
+            secondFactorLimit, secondFactorPauseMinutes,
+            FailedLoginsConfig.DEFAULT_FULL_LOCK, FailedLoginsConfig.DEFAULT_FULL_LOCK_ADDRESSES
+        );
     }
 
     /**
@@ -205,7 +261,8 @@ public record FailedLoginsConfig(
             delayFromFailure, firstDelaySeconds, maxDelaySeconds, lockAfterFailures,
             unlockAfterMinutes, forgetAfterMinutes, countRejectedKeys, lockAllCredentials,
             FailedLoginsConfig.DEFAULT_SECOND_FACTOR_LIMIT,
-            FailedLoginsConfig.DEFAULT_SECOND_FACTOR_PAUSE
+            FailedLoginsConfig.DEFAULT_SECOND_FACTOR_PAUSE,
+            FailedLoginsConfig.DEFAULT_FULL_LOCK, FailedLoginsConfig.DEFAULT_FULL_LOCK_ADDRESSES
         );
     }
 
@@ -247,7 +304,8 @@ public record FailedLoginsConfig(
             FailedLoginsConfig.DEFAULT_MAX_DELAY, FailedLoginsConfig.DEFAULT_LOCK_AFTER,
             FailedLoginsConfig.DEFAULT_UNLOCK_AFTER, FailedLoginsConfig.DEFAULT_FORGET_AFTER,
             false, true, FailedLoginsConfig.DEFAULT_SECOND_FACTOR_LIMIT,
-            FailedLoginsConfig.DEFAULT_SECOND_FACTOR_PAUSE
+            FailedLoginsConfig.DEFAULT_SECOND_FACTOR_PAUSE,
+            FailedLoginsConfig.DEFAULT_FULL_LOCK, FailedLoginsConfig.DEFAULT_FULL_LOCK_ADDRESSES
         );
     }
 
@@ -262,7 +320,8 @@ public record FailedLoginsConfig(
         return new FailedLoginsConfig(
             this.delayFromFailure, this.firstDelaySeconds, this.maxDelaySeconds,
             this.lockAfterFailures, this.unlockAfterMinutes, this.forgetAfterMinutes,
-            this.countRejectedKeys, this.lockAllCredentials, limit, pause
+            this.countRejectedKeys, this.lockAllCredentials, limit, pause,
+            this.fullLockEnabled, this.fullLockAddresses
         );
     }
 

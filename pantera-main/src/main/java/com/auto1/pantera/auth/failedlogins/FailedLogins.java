@@ -165,7 +165,7 @@ public final class FailedLogins {
      * @return State
      */
     public LoginState state(final String name) {
-        return this.store.read(name).state();
+        return this.store.read(name, FailedLoginStore.USER_WIDE).state();
     }
 
     /**
@@ -177,7 +177,7 @@ public final class FailedLogins {
      * @return Admission
      */
     public Admission admission(final String name) {
-        final FailedLoginStore.Seen seen = this.store.read(name);
+        final FailedLoginStore.Seen seen = this.store.read(name, FailedLoginStore.USER_WIDE);
         final FailedLoginsConfig policy = this.config.get();
         if (seen.state().lockExpired(seen.now(), policy)) {
             this.store.forget(name);
@@ -207,7 +207,8 @@ public final class FailedLogins {
      */
     public Admission failed(final String name, final LoginOrigin origin) {
         final FailedLoginsConfig policy = this.config.get();
-        final FailedLoginStore.Seen seen = this.store.fail(name, policy, origin);
+        final FailedLoginStore.Seen seen =
+            this.store.fail(name, FailedLoginStore.USER_WIDE, policy, origin);
         final LoginState state = seen.state();
         if (state.failures() > 0) {
             this.count(name, true);
@@ -325,7 +326,7 @@ public final class FailedLogins {
      * @param name User name
      */
     public void succeeded(final String name) {
-        final LoginState state = this.store.read(name).state();
+        final LoginState state = this.store.read(name, FailedLoginStore.USER_WIDE).state();
         if (state.failures() > 0 || state.unconfirmed() > 0) {
             this.store.forget(name);
             this.mark(name, false);
@@ -382,7 +383,7 @@ public final class FailedLogins {
      */
     public List<LockedName> lockedNames() {
         final FailedLoginsConfig policy = this.config.get();
-        final Instant now = this.store.read("").now();
+        final Instant now = this.store.read("", FailedLoginStore.USER_WIDE).now();
         final List<LockedName> res = new ArrayList<>(16);
         for (final LockedName one : this.store.locked()) {
             final LoginState state =
@@ -507,7 +508,7 @@ public final class FailedLogins {
         if (noted != null) {
             if (admission.kind() == Admission.Kind.PAUSED) {
                 final FailedLoginsConfig policy = this.config.get();
-                final LoginState state = this.store.read(name).state();
+                final LoginState state = this.store.read(name, FailedLoginStore.USER_WIDE).state();
                 noted.refusedPaused(
                     name, LoginSource.current(), state.unconfirmed(), state.pausedUntil(policy)
                 );

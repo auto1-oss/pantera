@@ -33,11 +33,11 @@ final class InMemoryFailedLoginStoreTest extends FailedLoginStoreContract {
             new AtomicReference<>(Instant.parse("2026-01-01T00:00:00Z"));
         final FailedLoginStore store = new InMemoryFailedLoginStore(clock::get);
         store.fail(
-            "alice", FailedLoginsConfig.defaults(),
+            "alice", FailedLoginStore.USER_WIDE, FailedLoginsConfig.defaults(),
             new LoginOrigin("192.0.2.7", "curl", "repository", "password")
         );
         clock.set(Instant.parse("2026-01-01T00:00:10Z"));
-        final FailedLoginStore.Seen seen = store.read("alice");
+        final FailedLoginStore.Seen seen = store.read("alice", FailedLoginStore.USER_WIDE);
         MatcherAssert.assertThat(
             "the failure carries the time it happened",
             seen.state().lastFailure(), new IsEqual<>(Instant.parse("2026-01-01T00:00:00Z"))

@@ -50,7 +50,7 @@ abstract class FailedLoginStoreContract {
     @Test
     void nameWithoutFailuresHasNoState() {
         MatcherAssert.assertThat(
-            this.store().read("nobody").state(), new IsEqual<>(LoginState.NONE)
+            this.store().read("nobody", FailedLoginStore.USER_WIDE).state(), new IsEqual<>(LoginState.NONE)
         );
     }
 
@@ -58,14 +58,14 @@ abstract class FailedLoginStoreContract {
     void failureIsCountedAndKept() {
         final FailedLoginStore store = this.store();
         final LoginState after = store.fail(
-            "alice", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN
+            "alice", FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN
         ).state();
         MatcherAssert.assertThat(
             "the failure is counted", after.failures(), new IsEqual<>(1)
         );
         MatcherAssert.assertThat(
             "and read back as it was written",
-            store.read("alice").state(), new IsEqual<>(after)
+            store.read("alice", FailedLoginStore.USER_WIDE).state(), new IsEqual<>(after)
         );
     }
 
@@ -74,7 +74,7 @@ abstract class FailedLoginStoreContract {
         final FailedLoginStore store = this.store();
         FailedLoginStoreContract.fail(store, "alice", 3);
         MatcherAssert.assertThat(
-            "the name is locked", store.read("alice").state().locked(), new IsEqual<>(true)
+            "the name is locked", store.read("alice", FailedLoginStore.USER_WIDE).state().locked(), new IsEqual<>(true)
         );
         final List<LockedName> locked = store.locked();
         MatcherAssert.assertThat(
@@ -140,7 +140,7 @@ abstract class FailedLoginStoreContract {
             store.forget("alice").locked(), new IsEqual<>(true)
         );
         MatcherAssert.assertThat(
-            "nothing is left", store.read("alice").state(), new IsEqual<>(LoginState.NONE)
+            "nothing is left", store.read("alice", FailedLoginStore.USER_WIDE).state(), new IsEqual<>(LoginState.NONE)
         );
         MatcherAssert.assertThat(
             "and no lock is listed", store.locked().size(), new IsEqual<>(0)
@@ -158,16 +158,16 @@ abstract class FailedLoginStoreContract {
     void lettersCaseAndSurroundingSpacesDoNotMakeAnotherName() {
         final FailedLoginStore store = this.store();
         store.fail(
-            "Alice@Example.COM", FailedLoginStoreContract.POLICY,
+            "Alice@Example.COM", FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY,
             FailedLoginStoreContract.ORIGIN
         );
         store.fail(
-            " alice@example.com ", FailedLoginStoreContract.POLICY,
+            " alice@example.com ", FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY,
             FailedLoginStoreContract.ORIGIN
         );
         MatcherAssert.assertThat(
             "both spellings are one account at the directory, and one count here",
-            store.read("ALICE@example.com").state().failures(), new IsEqual<>(2)
+            store.read("ALICE@example.com", FailedLoginStore.USER_WIDE).state().failures(), new IsEqual<>(2)
         );
     }
 
@@ -187,7 +187,7 @@ abstract class FailedLoginStoreContract {
         );
         MatcherAssert.assertThat(
             "a name that was not locked keeps its count",
-            store.read("carol").state().failures(), new IsEqual<>(1)
+            store.read("carol", FailedLoginStore.USER_WIDE).state().failures(), new IsEqual<>(1)
         );
     }
 
@@ -197,12 +197,12 @@ abstract class FailedLoginStoreContract {
         final String name = "a".repeat(256);
         MatcherAssert.assertThat(
             "no failure is counted for it",
-            store.fail(name, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN)
+            store.fail(name, FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN)
                 .state(),
             new IsEqual<>(LoginState.NONE)
         );
         MatcherAssert.assertThat(
-            "and none is read", store.read(name).state(), new IsEqual<>(LoginState.NONE)
+            "and none is read", store.read(name, FailedLoginStore.USER_WIDE).state(), new IsEqual<>(LoginState.NONE)
         );
     }
 
@@ -211,13 +211,13 @@ abstract class FailedLoginStoreContract {
         final FailedLoginStore store = this.store();
         MatcherAssert.assertThat(
             "no name",
-            store.fail(null, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN)
+            store.fail(null, FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN)
                 .state(),
             new IsEqual<>(LoginState.NONE)
         );
         MatcherAssert.assertThat(
             "an empty name",
-            store.fail("  ", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN)
+            store.fail("  ", FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN)
                 .state(),
             new IsEqual<>(LoginState.NONE)
         );
@@ -227,7 +227,7 @@ abstract class FailedLoginStoreContract {
     void overlongOriginIsCutNotRefused() {
         final FailedLoginStore store = this.store();
         store.fail(
-            "alice", new FailedLoginsConfig(2, 1, 60, 1, 0, 0, false),
+            "alice", FailedLoginStore.USER_WIDE, new FailedLoginsConfig(2, 1, 60, 1, 0, 0, false),
             new LoginOrigin("192.0.2.7", "x".repeat(5000), "repository", "password")
         );
         MatcherAssert.assertThat(
@@ -252,7 +252,7 @@ abstract class FailedLoginStoreContract {
                         () -> {
                             start.await();
                             for (int cnt = 0; cnt < each; cnt += 1) {
-                                store.fail("alice", nolock, FailedLoginStoreContract.ORIGIN);
+                                store.fail("alice", FailedLoginStore.USER_WIDE, nolock, FailedLoginStoreContract.ORIGIN);
                             }
                             return null;
                         }
@@ -267,7 +267,7 @@ abstract class FailedLoginStoreContract {
             pool.shutdownNow();
         }
         MatcherAssert.assertThat(
-            store.read("alice").state().failures(), new IsEqual<>(threads * each)
+            store.read("alice", FailedLoginStore.USER_WIDE).state().failures(), new IsEqual<>(threads * each)
         );
     }
 
@@ -282,8 +282,8 @@ abstract class FailedLoginStoreContract {
             "two unconfirmed second factors beside one failed login, kept as read",
             java.util.List.of(
                 state.failures(), state.unconfirmed(),
-                store.read("alice").state().unconfirmed(),
-                store.read("alice").state().failures()
+                store.read("alice", FailedLoginStore.USER_WIDE).state().unconfirmed(),
+                store.read("alice", FailedLoginStore.USER_WIDE).state().failures()
             ),
             new IsEqual<>(java.util.List.of(1, 2, 2, 1))
         );
@@ -299,7 +299,7 @@ abstract class FailedLoginStoreContract {
         final FailedLoginStore store = this.store();
         store.unconfirmed("alice", FailedLoginStoreContract.POLICY);
         MatcherAssert.assertThat(
-            store.fail("alice", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN)
+            store.fail("alice", FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN)
                 .state().unconfirmed(),
             new IsEqual<>(1)
         );
@@ -322,13 +322,247 @@ abstract class FailedLoginStoreContract {
         store.unconfirmed("alice", FailedLoginStoreContract.POLICY);
         store.forget("alice");
         MatcherAssert.assertThat(
-            store.read("alice").state(), new IsEqual<>(LoginState.NONE)
+            store.read("alice", FailedLoginStore.USER_WIDE).state(), new IsEqual<>(LoginState.NONE)
         );
+    }
+
+    @Test
+    void failuresCountPerAddress() {
+        final FailedLoginStore store = this.store();
+        for (int idx = 0; idx < 3; idx += 1) {
+            store.fail(
+                "alice", "A", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN
+            );
+        }
+        MatcherAssert.assertThat(
+            "the address that failed has the count",
+            store.read("alice", "A").state().failures(), new IsEqual<>(3)
+        );
+        MatcherAssert.assertThat(
+            "another address of the name starts at zero",
+            store.read("alice", "B").state().failures(), new IsEqual<>(0)
+        );
+        MatcherAssert.assertThat(
+            "and is not locked", store.read("alice", "B").state().locked(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "the address that failed three times is locked",
+            store.read("alice", "A").state().locked(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void fullLockAfterNAddresses() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(true, 3);
+        MatcherAssert.assertThat(
+            "two addresses are not enough",
+            store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN).fullLock(),
+            new IsEqual<>(false)
+        );
+        store.fail("alice", "B", policy, FailedLoginStoreContract.ORIGIN);
+        MatcherAssert.assertThat(
+            "the third address locks the user",
+            store.fail("alice", "C", policy, FailedLoginStoreContract.ORIGIN).fullLock(),
+            new IsEqual<>(true)
+        );
+        final FailedLoginStore.Seen other = store.read("alice", "D");
+        MatcherAssert.assertThat(
+            "an address that never failed is locked out", other.fullLock(), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "with a count of its own", other.state(), new IsEqual<>(LoginState.NONE)
+        );
+        MatcherAssert.assertThat(
+            "another user is not affected",
+            store.read("bob", "D").fullLock(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "the lock of the user is listed once, on the user-wide row",
+            store.locked().stream().map(LockedName::address).toList(),
+            new IsEqual<>(List.of(FailedLoginStore.USER_WIDE))
+        );
+    }
+
+    @Test
+    void fullLockOffLocksOnlyAddresses() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(false, 3);
+        for (final String address : List.of("A", "B", "C", "D")) {
+            store.fail("alice", address, policy, FailedLoginStoreContract.ORIGIN);
+        }
+        MatcherAssert.assertThat(
+            "no full lock", store.read("alice", "E").fullLock(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "nothing is locked", store.locked().size(), new IsEqual<>(0)
+        );
+    }
+
+    @Test
+    void forgetNameClearsAllAddresses() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(true, 2);
+        store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "B", policy, FailedLoginStoreContract.ORIGIN);
+        store.unconfirmed("alice", policy);
+        MatcherAssert.assertThat(
+            "the user is fully locked before", store.read("alice", "C").fullLock(),
+            new IsEqual<>(true)
+        );
+        store.forget("alice");
+        MatcherAssert.assertThat(
+            "address A is gone", store.read("alice", "A").state(), new IsEqual<>(LoginState.NONE)
+        );
+        MatcherAssert.assertThat(
+            "address B is gone", store.read("alice", "B").state(), new IsEqual<>(LoginState.NONE)
+        );
+        MatcherAssert.assertThat(
+            "the user-wide row is gone",
+            store.read("alice", FailedLoginStore.USER_WIDE).state(), new IsEqual<>(LoginState.NONE)
+        );
+        MatcherAssert.assertThat(
+            "and so is the full lock", store.read("alice", "C").fullLock(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "nothing is counted or locked",
+            List.of(store.counted().size(), store.locked().size()),
+            new IsEqual<>(List.of(0, 0))
+        );
+    }
+
+    @Test
+    void forgetOneAddressKeepsTheOthers() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(true, 3);
+        store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "B", policy, FailedLoginStoreContract.ORIGIN);
+        MatcherAssert.assertThat(
+            "the state that was there is handed back",
+            store.forget("alice", "A").failures(), new IsEqual<>(1)
+        );
+        MatcherAssert.assertThat(
+            "that address starts again",
+            store.read("alice", "A").state(), new IsEqual<>(LoginState.NONE)
+        );
+        MatcherAssert.assertThat(
+            "the other address keeps its count",
+            store.read("alice", "B").state().failures(), new IsEqual<>(1)
+        );
+    }
+
+    @Test
+    void existingUserWideLockStillLocks() {
+        final FailedLoginStore store = this.store();
+        store.fail(
+            "alice", FailedLoginStore.USER_WIDE, FailedLoginStoreContract.policy(true, 3),
+            FailedLoginStoreContract.ORIGIN
+        );
+        final FailedLoginsConfig lock1 = new FailedLoginsConfig(
+            2, 1, 60, 1, 0, 0, false, true, 5, 15, true, 3
+        );
+        store.fail("bob", FailedLoginStore.USER_WIDE, lock1, FailedLoginStoreContract.ORIGIN);
+        final FailedLoginStore.Seen seen = store.read("bob", "A");
+        MatcherAssert.assertThat(
+            "a lock recorded for the user holds for any address",
+            seen.fullLock(), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the address has no count", seen.state(), new IsEqual<>(LoginState.NONE)
+        );
+        MatcherAssert.assertThat(
+            "a user without a lock stays open",
+            store.read("alice", "A").fullLock(), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void secondFactorStaysUserWide() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(true, 3);
+        store.unconfirmed("alice", policy);
+        store.unconfirmed("alice", policy);
+        MatcherAssert.assertThat(
+            "both count on the user-wide row",
+            store.read("alice", FailedLoginStore.USER_WIDE).state().unconfirmed(),
+            new IsEqual<>(2)
+        );
+        MatcherAssert.assertThat(
+            "no address has one",
+            store.read("alice", "A").state().unconfirmed(), new IsEqual<>(0)
+        );
+    }
+
+    @Test
+    void emptyAddressIsOwnBucketAndNotCountedForFullLock() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(true, 3);
+        store.fail("alice", "", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", null, policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "B", policy, FailedLoginStoreContract.ORIGIN);
+        MatcherAssert.assertThat(
+            "an empty address does not count towards the full lock",
+            store.read("alice", "C").fullLock(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "null and empty are one bucket that counts like an address",
+            store.read("alice", "").state().failures(), new IsEqual<>(2)
+        );
+        MatcherAssert.assertThat(
+            "and locks like one",
+            store.fail("alice", null, policy, FailedLoginStoreContract.ORIGIN).state().locked(),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "without a full lock", store.read("alice", "C").fullLock(), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void unlockingAllRemovesEveryRowOfALockedName() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(true, 2);
+        store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "B", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("bob", "A", policy, FailedLoginStoreContract.ORIGIN);
+        MatcherAssert.assertThat(
+            "the name is handed back once", store.unlockAll(), new IsEqual<>(List.of("alice"))
+        );
+        MatcherAssert.assertThat(
+            "its address rows are gone too",
+            store.read("alice", "A").state(), new IsEqual<>(LoginState.NONE)
+        );
+        MatcherAssert.assertThat(
+            "a name that was not locked keeps its count",
+            store.read("bob", "A").state().failures(), new IsEqual<>(1)
+        );
+    }
+
+    @Test
+    void lockOfAnAddressIsListedWithTheAddress() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig lock1 = new FailedLoginsConfig(
+            2, 1, 60, 1, 0, 0, false, true, 5, 15, false, 3
+        );
+        store.fail("alice", "A", lock1, FailedLoginStoreContract.ORIGIN);
+        MatcherAssert.assertThat(
+            "the lock names its address",
+            store.locked().stream().map(LockedName::address).toList(), new IsEqual<>(List.of("A"))
+        );
+        MatcherAssert.assertThat(
+            "and the user is not locked on other addresses",
+            store.read("alice", "B").fullLock(), new IsEqual<>(false)
+        );
+    }
+
+    private static FailedLoginsConfig policy(final boolean full, final int addresses) {
+        return new FailedLoginsConfig(2, 1, 60, 3, 0, 0, false, true, 5, 15, full, addresses);
     }
 
     private static void fail(final FailedLoginStore store, final String name, final int times) {
         for (int idx = 0; idx < times; idx += 1) {
-            store.fail(name, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN);
+            store.fail(name, FailedLoginStore.USER_WIDE, FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN);
         }
     }
 }

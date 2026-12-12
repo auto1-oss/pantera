@@ -14,10 +14,12 @@ import com.auto1.pantera.settings.policy.FailedLoginsConfig;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -29,9 +31,16 @@ import java.util.function.Supplier;
 public final class InMemoryFailedLoginStore implements FailedLoginStore {
 
     /**
-     * Counted names.
+     * Rows of the counted names, by name and then by address. Every access
+     * holds {@link #lock}: a failure changes an address and the user-wide
+     * row together.
      */
-    private final Map<String, Entry> entries;
+    private final Map<String, Map<String, Entry>> entries;
+
+    /**
+     * Guards {@link #entries}.
+     */
+    private final Object lock;
 
     /**
      * Clock.
@@ -51,39 +60,53 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
      * @param clock Clock
      */
     public InMemoryFailedLoginStore(final Supplier<Instant> clock) {
-        this.entries = new ConcurrentHashMap<>();
+        this.entries = new HashMap<>();
+        this.lock = new Object();
         this.clock = clock;
     }
 
     @Override
-    public Seen read(final String name) {
-        final LoginState state = new Counted(name).name()
-            .map(this.entries::get)
-            .map(Entry::state)
-            .orElse(LoginState.NONE);
-        return new Seen(state, this.clock.get());
+    public Seen read(final String name, final String address) {
+        final String addr = FailedLoginStore.addressOf(address);
+        final Optional<String> counted = new Counted(name).name();
+        LoginState state = LoginState.NONE;
+        boolean full = false;
+        if (counted.isPresent()) {
+            synchronized (this.lock) {
+                state = this.row(counted.get(), addr).map(Entry::state).orElse(LoginState.NONE);
+                full = this.row(counted.get(), FailedLoginStore.USER_WIDE)
+                    .map(held -> held.state().locked()).orElse(false);
+            }
+        }
+        return new Seen(state, this.clock.get(), full);
     }
 
     @Override
-    public Seen fail(final String name, final FailedLoginsConfig policy, final LoginOrigin origin) {
+    public Seen fail(
+        final String name, final String address, final FailedLoginsConfig policy,
+        final LoginOrigin origin
+    ) {
         final Instant now = this.clock.get();
+        final String addr = FailedLoginStore.addressOf(address);
         final Optional<String> counted = new Counted(name).name();
         LoginState state = LoginState.NONE;
+        boolean full = false;
         if (counted.isPresent()) {
-            state = this.entries.compute(
-                counted.get(),
-                (key, held) -> {
-                    final LoginState before;
-                    if (held == null) {
-                        before = LoginState.NONE;
-                    } else {
-                        before = held.state();
-                    }
-                    return new Entry(before.failed(now, policy), origin);
+            synchronized (this.lock) {
+                final Map<String, Entry> rows =
+                    this.entries.computeIfAbsent(counted.get(), key -> new HashMap<>());
+                final LoginState before =
+                    Optional.ofNullable(rows.get(addr)).map(Entry::state).orElse(LoginState.NONE);
+                state = before.failed(now, policy);
+                rows.put(addr, new Entry(state, origin));
+                if (FailedLoginStore.USER_WIDE.equals(addr)) {
+                    full = state.locked();
+                } else {
+                    full = this.fullLock(rows, addr, now, policy, origin);
                 }
-            ).state();
+            }
         }
-        return new Seen(state, now);
+        return new Seen(state, now, full);
     }
 
     @Override
@@ -92,98 +115,245 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
         final Optional<String> counted = new Counted(name).name();
         LoginState state = LoginState.NONE;
         if (counted.isPresent()) {
-            state = this.entries.compute(
-                counted.get(),
-                (key, held) -> {
-                    final Entry res;
-                    if (held == null) {
-                        res = new Entry(
-                            LoginState.NONE.unconfirmed(now, policy), LoginOrigin.UNKNOWN
-                        );
-                    } else {
-                        res = new Entry(held.state().unconfirmed(now, policy), held.origin());
-                    }
-                    return res;
+            synchronized (this.lock) {
+                final Map<String, Entry> rows =
+                    this.entries.computeIfAbsent(counted.get(), key -> new HashMap<>());
+                final Entry held = rows.get(FailedLoginStore.USER_WIDE);
+                final Entry res;
+                if (held == null) {
+                    res = new Entry(
+                        LoginState.NONE.unconfirmed(now, policy), LoginOrigin.UNKNOWN
+                    );
+                } else {
+                    res = new Entry(held.state().unconfirmed(now, policy), held.origin());
                 }
-            ).state();
+                rows.put(FailedLoginStore.USER_WIDE, res);
+                state = res.state();
+            }
         }
-        return new Seen(state, now);
+        return new Seen(state, now, state.locked());
     }
 
     @Override
     public LoginState forget(final String name) {
-        return new Counted(name).name()
-            .map(this.entries::remove)
-            .map(Entry::state)
-            .orElse(LoginState.NONE);
+        final Optional<String> counted = new Counted(name).name();
+        final List<LoginState> gone = new ArrayList<>(4);
+        if (counted.isPresent()) {
+            synchronized (this.lock) {
+                final Map<String, Entry> rows = this.entries.remove(counted.get());
+                if (rows != null) {
+                    for (final Entry row : rows.values()) {
+                        gone.add(row.state());
+                    }
+                }
+            }
+        }
+        return FailedLoginStore.combined(gone);
+    }
+
+    @Override
+    public LoginState forget(final String name, final String address) {
+        final Optional<String> counted = new Counted(name).name();
+        LoginState state = LoginState.NONE;
+        if (counted.isPresent()) {
+            synchronized (this.lock) {
+                final Map<String, Entry> rows = this.entries.get(counted.get());
+                if (rows != null) {
+                    final Entry gone = rows.remove(FailedLoginStore.addressOf(address));
+                    if (gone != null) {
+                        state = gone.state();
+                    }
+                    if (rows.isEmpty()) {
+                        this.entries.remove(counted.get());
+                    }
+                }
+            }
+        }
+        return state;
     }
 
     @Override
     public Optional<LockedName> entry(final String name) {
-        return new Counted(name).name().flatMap(
-            counted -> Optional.ofNullable(this.entries.get(counted)).map(
-                held -> new LockedName(
-                    counted, held.state().lockedAt(), held.state().failures(),
-                    held.state().lastFailure(), held.origin()
-                )
-            )
-        );
+        final Optional<String> counted = new Counted(name).name();
+        Optional<LockedName> res = Optional.empty();
+        if (counted.isPresent()) {
+            synchronized (this.lock) {
+                final Map<String, Entry> rows = this.entries.get(counted.get());
+                if (rows != null) {
+                    res = rows.entrySet().stream()
+                        .map(one -> InMemoryFailedLoginStore.named(counted.get(), one))
+                        .min(
+                            Comparator.comparing(
+                                (LockedName one) -> one.lockedAt() == null
+                            ).thenComparing(
+                                LockedName::lockedAt,
+                                Comparator.nullsLast(Comparator.naturalOrder())
+                            ).thenComparing(
+                                LockedName::lastFailure,
+                                Comparator.nullsLast(Comparator.reverseOrder())
+                            ).thenComparing(LockedName::address)
+                        );
+                }
+            }
+        }
+        return res;
     }
 
     @Override
     public List<LockedName> locked() {
-        final List<LockedName> res = new ArrayList<>(this.entries.size());
-        for (final Map.Entry<String, Entry> one : this.entries.entrySet()) {
-            final LoginState state = one.getValue().state();
-            if (state.locked()) {
-                res.add(
-                    new LockedName(
-                        one.getKey(), state.lockedAt(), state.failures(),
-                        state.lastFailure(), one.getValue().origin()
-                    )
-                );
+        final List<LockedName> res = new ArrayList<>(16);
+        synchronized (this.lock) {
+            for (final Map.Entry<String, Map<String, Entry>> name : this.entries.entrySet()) {
+                for (final Map.Entry<String, Entry> row : name.getValue().entrySet()) {
+                    if (row.getValue().state().locked()) {
+                        res.add(InMemoryFailedLoginStore.named(name.getKey(), row));
+                    }
+                }
             }
         }
-        res.sort(Comparator.comparing(LockedName::lockedAt).thenComparing(LockedName::name));
+        res.sort(
+            Comparator.comparing(LockedName::lockedAt).thenComparing(LockedName::name)
+                .thenComparing(LockedName::address)
+        );
         return res;
     }
 
     @Override
     public List<String> counted() {
-        final List<Map.Entry<String, Entry>> failed = new ArrayList<>(this.entries.size());
-        for (final Map.Entry<String, Entry> one : this.entries.entrySet()) {
-            if (one.getValue().state().failures() > 0) {
-                failed.add(one);
+        final Map<String, Instant> last = new HashMap<>(16);
+        synchronized (this.lock) {
+            for (final Map.Entry<String, Map<String, Entry>> name : this.entries.entrySet()) {
+                for (final Entry row : name.getValue().values()) {
+                    if (row.state().failures() > 0) {
+                        last.merge(
+                            name.getKey(), row.state().lastFailure(),
+                            (one, two) -> {
+                                final Instant res;
+                                if (one.isAfter(two)) {
+                                    res = one;
+                                } else {
+                                    res = two;
+                                }
+                                return res;
+                            }
+                        );
+                    }
+                }
             }
         }
-        failed.sort(
-            Comparator.comparing(
-                (Map.Entry<String, Entry> one) -> one.getValue().state().lastFailure()
-            ).reversed().thenComparing(Map.Entry::getKey)
+        final List<String> names = new ArrayList<>(last.keySet());
+        names.sort(
+            Comparator.comparing((String one) -> last.get(one)).reversed()
+                .thenComparing(Comparator.naturalOrder())
         );
-        final List<String> res = new ArrayList<>(failed.size());
-        for (final Map.Entry<String, Entry> one : failed) {
-            if (res.size() == FailedLoginStore.MAX_COUNTED) {
-                break;
-            }
-            res.add(one.getKey());
-        }
-        return res;
+        return new ArrayList<>(
+            names.subList(0, Math.min(names.size(), FailedLoginStore.MAX_COUNTED))
+        );
     }
 
     @Override
     public List<String> unlockAll() {
-        final List<String> res = new ArrayList<>(this.entries.size());
-        for (final LockedName one : this.locked()) {
-            if (this.entries.remove(one.name()) != null) {
-                res.add(one.name());
+        final List<String> res = new ArrayList<>(16);
+        synchronized (this.lock) {
+            final Set<String> names = new HashSet<>(16);
+            for (final LockedName one : this.locked()) {
+                names.add(one.name());
             }
+            for (final String name : names) {
+                this.entries.remove(name);
+                res.add(name);
+            }
+        }
+        res.sort(Comparator.naturalOrder());
+        return res;
+    }
+
+    /**
+     * One row.
+     *
+     * @param name Counted name
+     * @param address Counted address
+     * @return The row, if there is one
+     */
+    private Optional<Entry> row(final String name, final String address) {
+        return Optional.ofNullable(this.entries.get(name)).map(rows -> rows.get(address));
+    }
+
+    /**
+     * Lock the user for every address when the failures came from enough
+     * addresses. Called with the lock held, after the address row is written.
+     *
+     * @param rows Rows of the name
+     * @param address Address that failed
+     * @param now Time of the failure
+     * @param policy Policy
+     * @param origin Origin of the failure
+     * @return Whether the user is locked for every address
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    private boolean fullLock(
+        final Map<String, Entry> rows, final String address, final Instant now,
+        final FailedLoginsConfig policy, final LoginOrigin origin
+    ) {
+        final Entry wide = rows.get(FailedLoginStore.USER_WIDE);
+        boolean res = wide != null && wide.state().locked();
+        if (policy.fullLockEnabled() && !address.isEmpty()
+            && (wide == null || !res || wide.state().lockExpired(now, policy))
+            && InMemoryFailedLoginStore.addresses(rows, now, policy)
+                >= policy.fullLockAddresses()) {
+            final LoginState base;
+            if (wide == null) {
+                base = LoginState.NONE;
+            } else {
+                base = wide.state();
+            }
+            rows.put(
+                FailedLoginStore.USER_WIDE,
+                new Entry(
+                    new LoginState(
+                        base.failures(), base.lastFailure(), now,
+                        base.unconfirmed(), base.lastUnconfirmed()
+                    ),
+                    origin
+                )
+            );
+            res = true;
         }
         return res;
     }
 
     /**
-     * State of a name with the origin of its last failure.
+     * Addresses with failures that count towards the full lock.
+     *
+     * @param rows Rows of the name
+     * @param now Current time
+     * @param policy Policy
+     * @return Number of addresses, without the empty one and the user-wide row
+     */
+    private static int addresses(
+        final Map<String, Entry> rows, final Instant now, final FailedLoginsConfig policy
+    ) {
+        int res = 0;
+        for (final Map.Entry<String, Entry> row : rows.entrySet()) {
+            final LoginState state = row.getValue().state();
+            if (!row.getKey().isEmpty() && !FailedLoginStore.USER_WIDE.equals(row.getKey())
+                && state.failures() > 0 && !state.forgotten(now, policy)) {
+                res += 1;
+            }
+        }
+        return res;
+    }
+
+    private static LockedName named(final String name, final Map.Entry<String, Entry> row) {
+        final LoginState state = row.getValue().state();
+        return new LockedName(
+            name, row.getKey(), state.lockedAt(), state.failures(), state.lastFailure(),
+            row.getValue().origin()
+        );
+    }
+
+    /**
+     * State of a row with the origin of its last failure.
      *
      * @param state State
      * @param origin Origin of the last failed login

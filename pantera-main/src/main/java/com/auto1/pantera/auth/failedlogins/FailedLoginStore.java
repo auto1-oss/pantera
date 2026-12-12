@@ -38,33 +38,57 @@ public interface FailedLoginStore {
     int MAX_NAME = 255;
 
     /**
+     * Longest client address that is stored.
+     */
+    int MAX_ADDRESS = 64;
+
+    /**
+     * The address of the row that holds the user as a whole: the second
+     * factors that were not confirmed, and the lock for every address.
+     */
+    String USER_WIDE = "*";
+
+    /**
      * Most names {@link #counted()} returns.
      */
     int MAX_COUNTED = 10_000;
 
     /**
-     * State of a name.
+     * State of a name at a client address.
      *
      * @param name User name
-     * @return The state, {@link LoginState#NONE} for an unknown name, with
-     *  the store's time
+     * @param address Client address, {@link #USER_WIDE} for the row of the
+     *  user as a whole; null or empty is the bucket of requests without a
+     *  known address
+     * @return The state of that row, {@link LoginState#NONE} for an unknown
+     *  name or address, with the store's time; {@link Seen#fullLock()} tells
+     *  whether the user is locked for every address
      */
-    Seen read(String name);
+    Seen read(String name, String address);
 
     /**
-     * Count one failed login. Concurrent failures of one name are each
-     * counted.
+     * Count one failed login at a client address. Concurrent failures of
+     * one name are each counted.
+     *
+     * <p>When the policy has the full lock on and the name has failures, not
+     * forgotten by time, at {@link FailedLoginsConfig#fullLockAddresses()}
+     * addresses or more, the {@link #USER_WIDE} row is locked in the same
+     * transaction. The empty address counts and locks like any address but
+     * does not count towards the full lock.</p>
      *
      * @param name User name
+     * @param address Client address, {@link #USER_WIDE} for the user as a whole
      * @param policy Policy the failure is counted under
      * @param origin Where the login came from
-     * @return The state after the failure, with the store's time
+     * @return The state of the address after the failure, with the store's
+     *  time and whether the user is locked for every address
      */
-    Seen fail(String name, FailedLoginsConfig policy, LoginOrigin origin);
+    Seen fail(String name, String address, FailedLoginsConfig policy, LoginOrigin origin);
 
     /**
      * Count one sign-in whose password was accepted but whose second factor
-     * was not confirmed. The failed logins and the lock of the name, and
+     * was not confirmed. It is counted on the {@link #USER_WIDE} row,
+     * whatever the address. The failed logins and the lock of the name, and
      * the origin of its last failed login, stay as they are. Concurrent
      * ones of one name are each counted.
      *
@@ -75,17 +99,28 @@ public interface FailedLoginStore {
     Seen unconfirmed(String name, FailedLoginsConfig policy);
 
     /**
-     * Forget the failures, the unconfirmed second factors and the lock of a
-     * name.
+     * Forget the failures, the unconfirmed second factors and the locks of a
+     * name: every row of it, the full lock too.
      *
      * @param name User name
-     * @return The state that was there
+     * @return The state that was there, the rows combined
+     *  (see {@link #combined(java.util.Collection)})
      */
     LoginState forget(String name);
 
     /**
+     * Forget the row of a name at one address.
+     *
+     * @param name User name
+     * @param address Client address, {@link #USER_WIDE} for the row of the user
+     * @return The state that was there
+     */
+    LoginState forget(String name, String address);
+
+    /**
      * What is kept for a name: its count, its lock and where its last
-     * failed login came from.
+     * failed login came from. Of several rows it is the locked one that was
+     * locked first, else the one with the latest failure.
      *
      * @param name User name
      * @return The entry, empty for a name without failures
@@ -93,16 +128,17 @@ public interface FailedLoginStore {
     Optional<LockedName> entry(String name);
 
     /**
-     * Names with a recorded lock, oldest lock first.
+     * Rows with a recorded lock, oldest lock first: one entry per locked
+     * address, and one for the user-wide lock.
      *
-     * @return Locked names
+     * @return Locked rows
      */
     List<LockedName> locked();
 
     /**
-     * Forget the failures and the lock of every locked name.
+     * Forget every row of every name that has a locked row.
      *
-     * @return The names that were locked
+     * @return The names that were locked, each once
      */
     List<String> unlockAll();
 
@@ -119,9 +155,68 @@ public interface FailedLoginStore {
      *
      * @param state State of the name
      * @param now The store's current time
+     * @param fullLock Whether the user is locked for every address: the
+     *  {@link #USER_WIDE} row has a recorded lock (it may have expired)
      * @since 2.2.15
      */
-    record Seen(LoginState state, Instant now) {
+    record Seen(LoginState state, Instant now, boolean fullLock) {
+    }
+
+    /**
+     * The spelling a client address is counted under.
+     *
+     * @param raw Address as it was sent, may be null
+     * @return Address without surrounding spaces, cut to {@link #MAX_ADDRESS};
+     *  empty when it is missing
+     */
+    static String addressOf(final String raw) {
+        final String res;
+        if (raw == null) {
+            res = "";
+        } else {
+            final String stripped = raw.strip();
+            if (stripped.length() > FailedLoginStore.MAX_ADDRESS) {
+                res = stripped.substring(0, FailedLoginStore.MAX_ADDRESS);
+            } else {
+                res = stripped;
+            }
+        }
+        return res;
+    }
+
+    /**
+     * The state of a name that is kept in several rows, seen as one: the
+     * failures added up, the earliest lock, the latest failure, the most
+     * unconfirmed second factors.
+     *
+     * @param rows States of the rows
+     * @return Combined state, {@link LoginState#NONE} for no rows
+     */
+    static LoginState combined(final java.util.Collection<LoginState> rows) {
+        long failures = 0L;
+        Instant last = null;
+        Instant lock = null;
+        int unconfirmed = 0;
+        Instant lastUnconfirmed = null;
+        for (final LoginState row : rows) {
+            failures += row.failures();
+            if (row.lastFailure() != null && (last == null || row.lastFailure().isAfter(last))) {
+                last = row.lastFailure();
+            }
+            if (row.lockedAt() != null && (lock == null || row.lockedAt().isBefore(lock))) {
+                lock = row.lockedAt();
+            }
+            if (row.unconfirmed() > unconfirmed) {
+                unconfirmed = row.unconfirmed();
+            }
+            if (row.lastUnconfirmed() != null
+                && (lastUnconfirmed == null || row.lastUnconfirmed().isAfter(lastUnconfirmed))) {
+                lastUnconfirmed = row.lastUnconfirmed();
+            }
+        }
+        return new LoginState(
+            (int) Math.min(failures, Integer.MAX_VALUE), last, lock, unconfirmed, lastUnconfirmed
+        );
     }
 
     /**

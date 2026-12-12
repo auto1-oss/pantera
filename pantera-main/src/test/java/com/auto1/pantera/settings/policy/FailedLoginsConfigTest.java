@@ -164,6 +164,50 @@ final class FailedLoginsConfigTest {
         );
     }
 
+    @ParameterizedTest
+    @CsvSource({"1", "0", "101"})
+    void fullLockAddressesOutsideTheirRangeAreRejected(final int addresses) {
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () -> new FailedLoginsConfig(
+                2, 1, 60, 3, 0, 0, false, true, 5, 15, true, addresses
+            )
+        );
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2", "3", "100"})
+    void fullLockAddressesAtTheEndsOfTheirRangeAreAccepted(final int addresses) {
+        Assertions.assertDoesNotThrow(
+            () -> new FailedLoginsConfig(
+                2, 1, 60, 3, 0, 0, false, true, 5, 15, true, addresses
+            )
+        );
+    }
+
+    @Test
+    void fullLockIsOnForThreeAddressesByDefault() {
+        MatcherAssert.assertThat(
+            "the defaults",
+            java.util.List.of(
+                FailedLoginsConfig.defaults().fullLockEnabled(),
+                FailedLoginsConfig.defaults().fullLockAddresses()
+            ),
+            new IsEqual<>(java.util.List.of(true, 3))
+        );
+        MatcherAssert.assertThat(
+            "a policy built without them has them",
+            new FailedLoginsConfig(2, 1, 60, 3, 0, 0, false),
+            new IsEqual<>(FailedLoginsConfig.defaults())
+        );
+        MatcherAssert.assertThat(
+            "and keeps its own when the second factor changes",
+            new FailedLoginsConfig(2, 1, 60, 3, 0, 0, false, true, 5, 15, false, 7)
+                .withSecondFactor(1, 1).fullLockAddresses(),
+            new IsEqual<>(7)
+        );
+    }
+
     @Test
     void defaultsPauseAfterFiveUnconfirmedSecondFactorsForFifteenMinutes() {
         final FailedLoginsConfig def = FailedLoginsConfig.defaults();
