@@ -38,13 +38,24 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.message.MapMessage;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.BeforeEach;
@@ -144,6 +155,7 @@ final class FileProxySliceMetadataRefreshTest {
             "served from the cache",
             FileProxySliceMetadataRefreshTest.text(rsp), new IsEqual<>("old")
         );
+        FileProxySliceMetadataRefreshTest.settle();
         MatcherAssert.assertThat(
             "a copy younger than the period is not refreshed",
             upstream.calls.get(), new IsEqual<>(0)
@@ -190,6 +202,7 @@ final class FileProxySliceMetadataRefreshTest {
             "served from the cache",
             FileProxySliceMetadataRefreshTest.text(rsp), new IsEqual<>("zip")
         );
+        FileProxySliceMetadataRefreshTest.settle();
         MatcherAssert.assertThat(
             "a content file is stored once and never asked for again",
             upstream.calls.get(), new IsEqual<>(0)
@@ -197,7 +210,7 @@ final class FileProxySliceMetadataRefreshTest {
     }
 
     @Test
-    void refreshFailureKeepsOldCopy(@TempDir final Path dir) throws Exception {
+    void refreshFailureKeepsOldCopyAndBacksOff(@TempDir final Path dir) throws Exception {
         final Storage storage = new FileStorage(dir);
         FileProxySliceMetadataRefreshTest.store(dir, storage, META, "old", Duration.ofHours(3));
         final Upstream upstream = new Upstream("new");
@@ -205,26 +218,165 @@ final class FileProxySliceMetadataRefreshTest {
         final Slice slice = FileProxySliceMetadataRefreshTest.proxy(
             storage, upstream, NoopCooldownService.INSTANCE
         );
+        try (Capture capture = Capture.of("com.auto1.pantera.files")) {
+            MatcherAssert.assertThat(
+                "the stored copy is served",
+                FileProxySliceMetadataRefreshTest.text(
+                    FileProxySliceMetadataRefreshTest.get(slice, "/tool/index.json", Headers.EMPTY)
+                ),
+                new IsEqual<>("old")
+            );
+            FileProxySliceMetadataRefreshTest.awaitCalls(upstream, 1);
+            for (int idx = 0; idx < 400
+                && capture.action("file_proxy_metadata_refresh").isEmpty(); idx += 1) {
+                TimeUnit.MILLISECONDS.sleep(25L);
+            }
+            MatcherAssert.assertThat(
+                "a second stale hit within the pause is served and asks nothing",
+                FileProxySliceMetadataRefreshTest.text(
+                    FileProxySliceMetadataRefreshTest.get(slice, "/tool/index.json", Headers.EMPTY)
+                ),
+                new IsEqual<>("old")
+            );
+            FileProxySliceMetadataRefreshTest.settle();
+            MatcherAssert.assertThat(
+                "one upstream call: the key is left alone after a failure",
+                upstream.calls.get(), new IsEqual<>(1)
+            );
+            MatcherAssert.assertThat(
+                "the failure is logged once, as a WARN",
+                capture.action("file_proxy_metadata_refresh").size(), new IsEqual<>(1)
+            );
+            MatcherAssert.assertThat(
+                "outcome",
+                capture.action("file_proxy_metadata_refresh").get(0).get("event.outcome"),
+                new IsEqual<>("failure")
+            );
+        }
         MatcherAssert.assertThat(
-            "the stored copy is served",
-            FileProxySliceMetadataRefreshTest.text(
-                FileProxySliceMetadataRefreshTest.get(slice, "/tool/index.json", Headers.EMPTY)
-            ),
-            new IsEqual<>("old")
-        );
-        FileProxySliceMetadataRefreshTest.awaitCalls(upstream, 1);
-        upstream.fail(true);
-        FileProxySliceMetadataRefreshTest.awaitIdle(slice, upstream, 2);
-        MatcherAssert.assertThat(
-            "an upstream error and a failed call both keep the stored copy",
+            "the stored copy is the old one",
             FileProxySliceMetadataRefreshTest.stored(storage, META), new IsEqual<>("old")
         );
+    }
+
+    @Test
+    void failedCallKeepsOldCopy(@TempDir final Path dir) throws Exception {
+        final Storage storage = new FileStorage(dir);
+        FileProxySliceMetadataRefreshTest.store(dir, storage, META, "old", Duration.ofHours(3));
+        final Upstream upstream = new Upstream("new");
+        upstream.fail(true);
+        final Slice slice = FileProxySliceMetadataRefreshTest.proxy(
+            storage, upstream, NoopCooldownService.INSTANCE
+        );
+        FileProxySliceMetadataRefreshTest.text(
+            FileProxySliceMetadataRefreshTest.get(slice, "/tool/index.json", Headers.EMPTY)
+        );
+        FileProxySliceMetadataRefreshTest.awaitCalls(upstream, 1);
+        FileProxySliceMetadataRefreshTest.settle();
         MatcherAssert.assertThat(
-            "and it is still served",
+            FileProxySliceMetadataRefreshTest.stored(storage, META), new IsEqual<>("old")
+        );
+    }
+
+    @Test
+    void refreshedCopyIsFreshOnTheNextHit(@TempDir final Path dir) throws Exception {
+        final Storage storage = new FileStorage(dir);
+        FileProxySliceMetadataRefreshTest.store(dir, storage, META, "old", Duration.ofHours(3));
+        final Upstream upstream = new Upstream("new");
+        final Slice slice = FileProxySliceMetadataRefreshTest.proxy(
+            storage, upstream, NoopCooldownService.INSTANCE
+        );
+        FileProxySliceMetadataRefreshTest.text(
+            FileProxySliceMetadataRefreshTest.get(slice, "/tool/index.json", Headers.EMPTY)
+        );
+        FileProxySliceMetadataRefreshTest.awaitText(storage, META, "new");
+        FileProxySliceMetadataRefreshTest.settle();
+        MatcherAssert.assertThat(
+            "the next hit serves the refreshed copy",
             FileProxySliceMetadataRefreshTest.text(
                 FileProxySliceMetadataRefreshTest.get(slice, "/tool/index.json", Headers.EMPTY)
             ),
-            new IsEqual<>("old")
+            new IsEqual<>("new")
+        );
+        FileProxySliceMetadataRefreshTest.settle();
+        MatcherAssert.assertThat(
+            "and asks the upstream no more",
+            upstream.calls.get(), new IsEqual<>(1)
+        );
+    }
+
+    @Test
+    void headOnStaleMetadataNeverStoresAnEmptyCopy(@TempDir final Path dir) throws Exception {
+        final Storage storage = new FileStorage(dir);
+        FileProxySliceMetadataRefreshTest.store(dir, storage, META, "old", Duration.ofHours(3));
+        final Upstream upstream = new Upstream("new");
+        upstream.headEmpty(true);
+        final Slice slice = FileProxySliceMetadataRefreshTest.proxy(
+            storage, upstream, NoopCooldownService.INSTANCE
+        );
+        final Response rsp = slice.response(
+            new RequestLine(RqMethod.HEAD, "/tool/index.json"), Headers.EMPTY, Content.EMPTY
+        ).get(30, TimeUnit.SECONDS);
+        FileProxySliceMetadataRefreshTest.text(rsp);
+        MatcherAssert.assertThat("a HEAD hit is answered", rsp.status(), new IsEqual<>(RsStatus.OK));
+        FileProxySliceMetadataRefreshTest.awaitText(storage, META, "new");
+        MatcherAssert.assertThat(
+            "the refresh asked with GET and stored its body, not the empty HEAD answer",
+            FileProxySliceMetadataRefreshTest.stored(storage, META), new IsEqual<>("new")
+        );
+    }
+
+    @Test
+    void headMissStoresNothing(@TempDir final Path dir) throws Exception {
+        final Storage storage = new FileStorage(dir);
+        final Upstream upstream = new Upstream("real");
+        upstream.headEmpty(true);
+        final Slice slice = FileProxySliceMetadataRefreshTest.proxy(
+            storage, upstream, NoopCooldownService.INSTANCE
+        );
+        final Response head = slice.response(
+            new RequestLine(RqMethod.HEAD, "/a/b.zip"), Headers.EMPTY, Content.EMPTY
+        ).get(30, TimeUnit.SECONDS);
+        FileProxySliceMetadataRefreshTest.text(head);
+        FileProxySliceMetadataRefreshTest.settle();
+        MatcherAssert.assertThat("HEAD answered", head.status(), new IsEqual<>(RsStatus.OK));
+        MatcherAssert.assertThat(
+            "a HEAD miss stores nothing",
+            storage.exists(new Key.From("a/b.zip")).join(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "a following GET serves the real body",
+            FileProxySliceMetadataRefreshTest.text(
+                FileProxySliceMetadataRefreshTest.get(slice, "/a/b.zip", Headers.EMPTY)
+            ),
+            new IsEqual<>("real")
+        );
+        FileProxySliceMetadataRefreshTest.awaitText(storage, new Key.From("a/b.zip"), "real");
+        MatcherAssert.assertThat(
+            "and stores it",
+            FileProxySliceMetadataRefreshTest.stored(storage, new Key.From("a/b.zip")),
+            new IsEqual<>("real")
+        );
+    }
+
+    @Test
+    void emptyBodyWithDeclaredLengthIsNotStored(@TempDir final Path dir) throws Exception {
+        final Storage storage = new FileStorage(dir);
+        final Upstream upstream = new Upstream("real");
+        upstream.emptyDeclared(true);
+        final Slice slice = FileProxySliceMetadataRefreshTest.proxy(
+            storage, upstream, NoopCooldownService.INSTANCE
+        );
+        final Response rsp = FileProxySliceMetadataRefreshTest.get(slice, "/a/b.zip", Headers.EMPTY);
+        try {
+            rsp.body().asBytesFuture().get(30, TimeUnit.SECONDS);
+        } catch (final java.util.concurrent.ExecutionException ignored) {
+            // the broken body fails the read, which is the point
+        }
+        FileProxySliceMetadataRefreshTest.settle();
+        MatcherAssert.assertThat(
+            "an empty body where a length was declared is never stored",
+            storage.exists(new Key.From("a/b.zip")).join(), new IsEqual<>(false)
         );
     }
 
@@ -248,6 +400,7 @@ final class FileProxySliceMetadataRefreshTest {
         } finally {
             RequestTrace.instance().close(trace);
         }
+        FileProxySliceMetadataRefreshTest.settle();
         MatcherAssert.assertThat(
             "a replay starts no refresh",
             upstream.calls.get(), new IsEqual<>(0)
@@ -332,19 +485,10 @@ final class FileProxySliceMetadataRefreshTest {
     }
 
     /**
-     * Hit again until the upstream has been asked the given number of times:
-     * a refresh still in flight when the hit comes joins it, so a hit may
-     * not start a new one at once.
+     * Let a refresh that was started finish before a test asserts that none was.
      */
-    private static void awaitIdle(final Slice slice, final Upstream upstream, final int calls)
-        throws Exception {
-        for (int idx = 0; idx < 400 && upstream.calls.get() < calls; idx += 1) {
-            FileProxySliceMetadataRefreshTest.text(
-                FileProxySliceMetadataRefreshTest.get(slice, "/tool/index.json", Headers.EMPTY)
-            );
-            TimeUnit.MILLISECONDS.sleep(25L);
-        }
-        TimeUnit.MILLISECONDS.sleep(200L);
+    private static void settle() throws Exception {
+        TimeUnit.MILLISECONDS.sleep(300L);
     }
 
     private static Slice proxy(
@@ -387,6 +531,10 @@ final class FileProxySliceMetadataRefreshTest {
 
         private volatile boolean failing;
 
+        private volatile boolean headEmpty;
+
+        private volatile boolean emptyDeclared;
+
         Upstream(final String body) {
             this.body = body;
         }
@@ -397,6 +545,14 @@ final class FileProxySliceMetadataRefreshTest {
 
         void status(final RsStatus code) {
             this.status.set(code);
+        }
+
+        void headEmpty(final boolean value) {
+            this.headEmpty = value;
+        }
+
+        void emptyDeclared(final boolean value) {
+            this.emptyDeclared = value;
         }
 
         void fail(final boolean value) {
@@ -413,6 +569,19 @@ final class FileProxySliceMetadataRefreshTest {
                     final CompletableFuture<Response> res;
                     if (this.failing) {
                         res = CompletableFuture.failedFuture(new IllegalStateException("down"));
+                    } else if (this.headEmpty && line.method() == RqMethod.HEAD) {
+                        // A real upstream answers HEAD with the headers of the file, no body.
+                        res = CompletableFuture.completedFuture(
+                            ResponseBuilder.from(this.status.get())
+                                .header("Content-Length", String.valueOf(this.body.length()))
+                                .build()
+                        );
+                    } else if (this.emptyDeclared) {
+                        res = CompletableFuture.completedFuture(
+                            ResponseBuilder.from(this.status.get())
+                                .header("Content-Length", String.valueOf(this.body.length()))
+                                .build()
+                        );
                     } else {
                         res = CompletableFuture.completedFuture(
                             ResponseBuilder.from(this.status.get())
@@ -510,6 +679,58 @@ final class FileProxySliceMetadataRefreshTest {
         public CompletableFuture<Void> delete(final Key key) {
             this.others.incrementAndGet();
             return super.delete(key);
+        }
+    }
+
+    /**
+     * Log records of one logger.
+     */
+    private static final class Capture extends AbstractAppender implements AutoCloseable {
+
+        private final List<Map<String, Object>> events =
+            Collections.synchronizedList(new ArrayList<>());
+
+        private final Logger logger;
+
+        private Capture(final Logger logger) {
+            super("FileProxySliceMetadataRefreshTest", null, null, true, Property.EMPTY_ARRAY);
+            this.logger = logger;
+        }
+
+        static Capture of(final String name) {
+            final Capture capture = new Capture((Logger) LogManager.getLogger(name));
+            capture.start();
+            capture.logger.addAppender(capture);
+            capture.logger.setLevel(Level.DEBUG);
+            return capture;
+        }
+
+        List<Map<String, Object>> action(final String action) {
+            final List<Map<String, Object>> out = new ArrayList<>();
+            synchronized (this.events) {
+                for (final Map<String, Object> event : this.events) {
+                    if (action.equals(String.valueOf(event.get("event.action")))
+                        && "failure".equals(String.valueOf(event.get("event.outcome")))) {
+                        out.add(event);
+                    }
+                }
+            }
+            return out;
+        }
+
+        @Override
+        public void append(final LogEvent event) {
+            if (event.getMessage() instanceof MapMessage<?, ?> map) {
+                final Map<String, Object> data = new HashMap<>();
+                map.getData().forEach((key, value) -> data.put(String.valueOf(key), value));
+                this.events.add(data);
+            }
+        }
+
+        @Override
+        public void close() {
+            this.logger.removeAppender(this);
+            this.stop();
         }
     }
 }

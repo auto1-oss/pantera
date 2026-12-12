@@ -146,7 +146,7 @@ public record MetadataFreshness(List<String> globs, Duration maxAge) {
      * @return True when older than the period, or when its time is unknown
      */
     public boolean stale(final Optional<Instant> storedAt, final Instant now) {
-        return storedAt.map(at -> at.plus(this.maxAge).isBefore(now)).orElse(true);
+        return storedAt.map(at -> Duration.between(at, now).compareTo(this.maxAge) > 0).orElse(true);
     }
 
     /**

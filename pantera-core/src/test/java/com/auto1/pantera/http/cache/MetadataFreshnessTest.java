@@ -107,6 +107,18 @@ final class MetadataFreshnessTest {
     }
 
     @Test
+    void hugePeriodDoesNotOverflow() {
+        final MetadataFreshness huge = new MetadataFreshness(
+            List.of("**/index.json"), MetadataFreshness.parsePeriod("P1000000000000D")
+        );
+        MatcherAssert.assertThat(
+            "a period beyond the end of time is never reached",
+            huge.stale(Optional.of(Instant.now().minus(Duration.ofDays(365))), Instant.now()),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
     void periodParsesIso8601() {
         MatcherAssert.assertThat(
             MetadataFreshness.parsePeriod("PT2H"), new IsEqual<>(Duration.ofHours(2))

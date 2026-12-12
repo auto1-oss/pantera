@@ -562,7 +562,6 @@ Create a new repository or update an existing one. If the repository exists, the
 | `repo.storage` | string | Yes      | Storage alias name (e.g. `default`)                    |
 | `repo.immutable` | boolean | No     | Local repositories except `docker`: when `true` (the default when the key is absent) a stored artifact is never overwritten; `false` lets users with `write` overwrite. See [Immutable artifacts](configuration-reference.md#immutable-artifacts) |
 | `repo.tag_refresh_seconds` | integer | No | `docker-proxy` only: seconds a cached image tag is served before the upstream is asked for its digest again, `0` (every request) to `31536000`. Absent: the global `docker_tag_refresh_seconds` applies (see [`/admin/docker-settings`](#get-apiv1admindocker-settings)) |
-
 | `repo.metadata_paths` | array of strings | No | `file-proxy` only: globs (relative to the repository root) of the files refreshed in the background once their cached copy is older than `repo.metadata_max_age`. Absent: the global `file_proxy_metadata_paths` applies (see [`/admin/file-proxy-metadata-settings`](#get-apiv1adminfile-proxy-metadata-settings)) |
 | `repo.metadata_max_age` | string | No | `file-proxy` only: ISO-8601 duration (e.g. `PT30M`). Absent: the global `file_proxy_metadata_max_age` applies |
 

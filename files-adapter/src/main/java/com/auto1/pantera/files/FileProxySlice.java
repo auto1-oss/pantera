@@ -40,6 +40,7 @@ import com.auto1.pantera.http.client.auth.AuthClientSlice;
 import com.auto1.pantera.http.client.auth.Authenticator;
 import com.auto1.pantera.http.headers.Login;
 import com.auto1.pantera.http.rq.RequestLine;
+import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.http.slice.EcsLoggingSlice;
 import com.auto1.pantera.http.slice.KeyFromPath;
 import com.auto1.pantera.http.slice.PlainDirectorySlice;
@@ -77,6 +78,19 @@ import java.util.function.Supplier;
  * handed on without being stored, and no artifact event is written.</p>
  */
 public final class FileProxySlice implements Slice {
+
+    /**
+     * How long a key is left alone after a failed refresh at most; bounded,
+     * per node, in memory.
+     */
+    private static final Duration BACKOFF = Duration.ofMinutes(5);
+
+    /**
+     * When the last refresh of a key failed, by {@code repository:key}.
+     */
+    private static final com.github.benmanes.caffeine.cache.Cache<String, Instant> FAILED =
+        com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+            .maximumSize(10_000).expireAfterWrite(BACKOFF).build();
 
     /**
      * Background refreshes in flight, one per repository and key. Shared by
@@ -574,7 +588,10 @@ public final class FileProxySlice implements Slice {
                 // gave nothing: it reads its storage as for a client and has
                 // nothing to write. The upstream's body is kept here and
                 // handed to the caller as it is.
-                final boolean replay = RequestTrace.instance().traced(headers);
+                // A HEAD miss is forwarded the same way: its answer has no body, and
+                // an empty body must never be stored as the file.
+                final boolean replay = RequestTrace.instance().traced(headers)
+                    || line.method() == RqMethod.HEAD;
                 final AtomicReference<Content> unstored = new AtomicReference<>();
                 return this.cache.load(key,
                 new Remote.WithErrorHandling(
@@ -650,10 +667,10 @@ public final class FileProxySlice implements Slice {
     }
 
     /**
-     * Fetch a metadata file again and store it through the cache, as a miss
-     * does (the stored parent files of the key are removed first), one fetch
-     * per key at a time. Nobody waits for it: a failure leaves the stored copy
-     * in place and is logged.
+     * Fetch a metadata file again and store it, as a miss does (the stored
+     * parent files of the key are removed first), one fetch per key at a time
+     * and not again for a while after a failure. Nobody waits for it: a failure
+     * leaves the stored copy in place and is logged once.
      *
      * @param line Request line
      * @param key Cache key
@@ -661,11 +678,23 @@ public final class FileProxySlice implements Slice {
      */
     private void refresh(final RequestLine line, final KeyFromPath key, final String user) {
         final String flight = String.format("%s:%s", this.rname, key.string());
+        final Duration pause = this.metadata.get().maxAge().compareTo(FileProxySlice.BACKOFF) < 0
+            ? this.metadata.get().maxAge() : FileProxySlice.BACKOFF;
+        final Instant failed = FileProxySlice.FAILED.getIfPresent(flight);
+        if (failed != null && Duration.between(failed, Instant.now()).compareTo(pause) < 0) {
+            return;
+        }
+        // A refresh always asks with GET: the client's request may be a HEAD,
+        // whose answer has no body.
+        final RequestLine get = new RequestLine(
+            RqMethod.GET, line.uri(), line.version()
+        );
         FileProxySlice.REFRESHES.load(
-            flight, () -> this.fetchAgain(line, key, user)
+            flight, () -> this.fetchAgain(get, key, user)
         ).whenComplete(
             (done, err) -> {
                 if (err == null) {
+                    FileProxySlice.FAILED.invalidate(flight);
                     EcsLogger.info("com.auto1.pantera.files")
                         .message("Metadata file refreshed from the upstream")
                         .eventCategory("file")
@@ -676,6 +705,7 @@ public final class FileProxySlice implements Slice {
                         .field("log.source", "application")
                         .log();
                 } else {
+                    FileProxySlice.FAILED.put(flight, Instant.now());
                     EcsLogger.warn("com.auto1.pantera.files")
                         .message(
                             "Metadata file refresh failed, the stored copy stays: "
@@ -694,14 +724,16 @@ public final class FileProxySlice implements Slice {
     }
 
     /**
-     * The fetch of a refresh: the cache is asked to ignore its stored copy, so
-     * it loads from the upstream and stores what it gets; the body is read to
-     * its end here, which is what commits the copy.
+     * The fetch of a refresh: the upstream is asked as for a miss (parent
+     * cleanup, metrics, artifact event) and the body is saved straight into the
+     * storage, streamed and never held in memory. The returned future
+     * completes when the save has, so the single-flight slot is held until
+     * the copy is durable.
      *
-     * @param line Request line
+     * @param line Request line (GET)
      * @param key Cache key
      * @param user User name
-     * @return Completion; fails when the upstream gave no content
+     * @return Completion; fails when the upstream gave no content or the save failed
      */
     private CompletableFuture<Void> fetchAgain(
         final RequestLine line, final KeyFromPath key, final String user
@@ -713,19 +745,15 @@ public final class FileProxySlice implements Slice {
         final UpstreamMiss miss = new UpstreamMiss(
             "com.auto1.pantera.files", this.rname, key.string(), Headers.EMPTY
         );
-        return this.cache.load(
-            key,
-            new Remote.WithErrorHandling(
-                () -> this.fetchUpstream(
-                    line, key, user, false, rshdr, missed, unstored, miss, started
-                )
-            ),
-            CacheControl.Standard.NO_CACHE
-        ).toCompletableFuture().thenCompose(
+        return new Remote.WithErrorHandling(
+            () -> this.fetchUpstream(
+                line, key, user, false, rshdr, missed, unstored, miss, started
+            )
+        ).get().toCompletableFuture().thenCompose(
             content -> {
                 final CompletableFuture<Void> res;
                 if (content.isPresent()) {
-                    res = content.get().asBytesFuture().thenAccept(ignored -> { });
+                    res = this.storage.orElseThrow().save(key, content.get());
                 } else {
                     final Response answer = missed.get();
                     res = CompletableFuture.failedFuture(
@@ -778,7 +806,19 @@ public final class FileProxySlice implements Slice {
                         this.recordProxyMetric("success", duration);
                         final java.util.concurrent.atomic.AtomicLong totalSize =
                             new java.util.concurrent.atomic.AtomicLong(0);
-                        final Flowable<ByteBuffer> body = Flowable.fromPublisher(response.body())
+                        Flowable<ByteBuffer> raw = Flowable.fromPublisher(response.body());
+                        if (!replay && FileProxySlice.declaresBody(response.headers())) {
+                            // An empty body where the upstream declared one is
+                            // not the file: fail it, so nothing is stored.
+                            raw = raw.switchIfEmpty(
+                                Flowable.error(
+                                    new IllegalStateException(
+                                        "the upstream declared a body and sent none"
+                                    )
+                                )
+                            );
+                        }
+                        final Flowable<ByteBuffer> body = raw
                             .doOnNext(buf -> totalSize.addAndGet(buf.remaining()))
                             .doOnError(term::completeExceptionally)
                             .doOnTerminate(() -> term.complete(null));
@@ -853,6 +893,24 @@ public final class FileProxySlice implements Slice {
                 return null;
             });
         return promise;
+    }
+
+    /**
+     * Whether response headers declare a body: a {@code Content-Length} above 0.
+     *
+     * @param headers Response headers
+     * @return True when a body is declared
+     */
+    private static boolean declaresBody(final Headers headers) {
+        boolean res = false;
+        for (final String value : headers.values("Content-Length")) {
+            try {
+                res = res || Long.parseLong(value.trim()) > 0L;
+            } catch (final NumberFormatException ignored) {
+                res = false;
+            }
+        }
+        return res;
     }
 
     /**

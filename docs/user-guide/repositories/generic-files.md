@@ -112,13 +112,15 @@ A path ending with `/` is a listing, and a file proxy listing shows what the cac
 A file that changes upstream under the same path, such as the `index.json` of a release directory, would otherwise stay as it was the first time it was cached. A path that matches one of the repository's **metadata patterns** is therefore refreshed in the background once its cached copy is older than the **refresh period** (stale-while-revalidate):
 
 - the cached copy is served at once, without waiting for the upstream;
-- the upstream is asked after the answer is sent, one request at a time per file, and a 2xx answer replaces the cached copy;
-- a failed refresh (an error status, an unreachable upstream) keeps the cached copy and is logged as `WARN` with `event.action=file_proxy_metadata_refresh`; the next request tries again;
+- the upstream is asked in the background, without waiting for it: the answer does not wait for the refresh. One request at a time per file and per node (each node refreshes on its own), always with `GET`, and a 2xx answer with a body replaces the cached copy;
+- a failed refresh (an error status, an unreachable upstream) keeps the cached copy and is logged as `WARN` with `event.action=file_proxy_metadata_refresh`, and the file is left alone for the shorter of the period and five minutes before the next try;
 - a copy younger than the period causes no upstream request, and a path that matches no pattern is fetched once and never refreshed.
 
-The defaults come from the administrator's System Settings (*File proxy metadata*): the pattern `**/index.json` and the period `PT2H` (two hours). A pattern is a glob relative to the repository root, without a leading slash (`**/index.json` matches `index.json` as well as `a/b/index.json`). A repository can set its own with `metadata_paths` and `metadata_max_age`; see the proxy repository example at the end of this page.
+The defaults come from the administrator's System Settings (*File proxy metadata*): the pattern `**/index.json` and the period `PT2H` (two hours). A pattern is a glob relative to the repository root, without a leading slash (`**/index.json` matches `index.json` as well as `a/b/index.json`). A repository can set its own with `metadata_paths` and `metadata_max_age`; see the proxy repository example at the end of this page. The repository form cannot express an empty list (an empty field means "use the global setting"); to refresh nothing for one repository set `metadata_paths: []` in the YAML file or through the repository API.
 
 A metadata path is not blocked by cooldown, neither when it is first fetched nor when it is refreshed: its upstream `Last-Modified` moves with every release, so a cooldown window would refuse it most of the time. The files a metadata file lists are still checked by cooldown when they are downloaded.
+
+> **Warning:** patterns should match only small files that really change upstream. A matched file skips cooldown and is fetched again every period. A `HEAD` request never stores a file: on a cache miss it is passed to the upstream and nothing is cached.
 
 ---
 

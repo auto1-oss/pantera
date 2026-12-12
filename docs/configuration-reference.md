@@ -336,6 +336,8 @@ Which paths of a `file-proxy` repository are refreshed in the background and how
 
 A metadata path is not blocked by cooldown, on a first fetch or on a refresh. A `PUT` with an unknown key, a glob that does not compile, a blank glob or a duration that is not ISO-8601 and positive answers `400` and writes nothing; every update is audited (`FILE_PROXY_METADATA_SETTINGS`).
 
+> **Choose patterns carefully.** A pattern should match only small files that really change upstream. A matched file is not held by cooldown and is fetched again every period, by every node on its own. `repo.metadata_paths` cannot be set to the empty list in the UI form (an empty field means "use the global setting"); to refresh nothing for one repository set `metadata_paths: []` in the YAML file or through the repository API.
+
 ---
 
 ### 1.5 meta.metrics
@@ -1031,7 +1033,6 @@ A proxy repository caches artifacts from one or more remote upstream servers.
 | `url` | string | No | -- | Client-facing base URL for this repository -- same optionality and derivation as [2.2](#22-local-repository); proxy adapters that support the derivation (including `npm-proxy`) never hard-require it |
 | `path` | string | No | -- | URL path segment override |
 | `tag_refresh_seconds` | int | No | global `docker_tag_refresh_seconds` (`3600`) | `docker-proxy` only. Seconds this repository serves a cached image tag before it asks the upstream for the tag's digest again; `0` checks on every request. An integer from `0` to `31536000`; the repository API and UI refuse any other value with `400`, and a value in a YAML file that is not one is ignored with a `WARN` (`event.action=repository_config_invalid`), so the global setting applies. Leave it out to use the global setting -- see [Docker proxy tag refresh](#docker-proxy-tag-refresh-auth_settings-table) for what the check does. |
-
 | `metadata_paths` | list of strings | No | global `file_proxy_metadata_paths` (`["**/index.json"]`) | `file-proxy` only. Globs (`PathMatcher` syntax, relative to the repository root, no leading slash) of the files refreshed in the background once their cached copy is older than `metadata_max_age`; `**/index.json` matches `index.json` and `a/b/index.json`. The repository API and UI refuse a glob that does not compile with `400`; in a YAML file an invalid value is ignored with a `WARN` (`event.action=repository_config_invalid`) and the global setting applies. See [File proxy metadata refresh](#file-proxy-metadata-refresh-auth_settings-table). |
 | `metadata_max_age` | ISO-8601 duration | No | global `file_proxy_metadata_max_age` (`PT2H`) | `file-proxy` only. Age of the cached copy of a metadata path that starts a background refresh, for example `PT30M` or `P1D`. Must be positive; invalid values are handled as for `metadata_paths`. |
 
