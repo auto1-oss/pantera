@@ -13,6 +13,7 @@ package com.auto1.pantera.http.slice;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.ResponseBuilder;
+import com.auto1.pantera.http.headers.ClientBaseUrlSettings;
 import com.auto1.pantera.http.headers.ClientBaseUrlSettingsRegistry;
 import com.auto1.pantera.http.rq.RequestLine;
 import java.util.List;
@@ -146,6 +147,54 @@ final class EcsLoggingSliceContextHeadersTest {
         MatcherAssert.assertThat(
             seen.get().find(EcsLoggingSlice.CTX_CLIENT_IP_HEADER).isEmpty(),
             new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void peerOnlyIgnoresForwardedForWithTrustOn() {
+        ClientBaseUrlSettingsRegistry.install(
+            () -> new ClientBaseUrlSettings(true, List.of(), "", "auto")
+        );
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        new EcsLoggingSlice(
+            (line, headers, body) -> {
+                seen.set(headers);
+                return CompletableFuture.completedFuture(ResponseBuilder.ok().build());
+            },
+            null, null, true
+        ).response(
+            RequestLine.from("GET /repo/a.jar HTTP/1.1"),
+            new Headers().add("X-Forwarded-For", "203.0.113.99").add("X-Real-IP", "203.0.113.98"),
+            Content.EMPTY
+        ).join();
+        MDC.clear();
+        MatcherAssert.assertThat(
+            seen.get().find(EcsLoggingSlice.CTX_CLIENT_IP_HEADER).isEmpty(),
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void trustedListenerTakesRightMostEntry() {
+        ClientBaseUrlSettingsRegistry.install(
+            () -> new ClientBaseUrlSettings(true, List.of(), "", "auto")
+        );
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        new EcsLoggingSlice(
+            (line, headers, body) -> {
+                seen.set(headers);
+                return CompletableFuture.completedFuture(ResponseBuilder.ok().build());
+            },
+            "10.0.0.2", null, false
+        ).response(
+            RequestLine.from("GET /repo/a.jar HTTP/1.1"),
+            new Headers().add("X-Forwarded-For", "203.0.113.99, 198.51.100.7"),
+            Content.EMPTY
+        ).join();
+        MDC.clear();
+        MatcherAssert.assertThat(
+            seen.get().values(EcsLoggingSlice.CTX_CLIENT_IP_HEADER),
+            new IsEqual<>(List.of("198.51.100.7"))
         );
     }
 }

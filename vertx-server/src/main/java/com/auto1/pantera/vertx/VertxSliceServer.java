@@ -1839,12 +1839,12 @@ public final class VertxSliceServer implements Closeable {
 
         static RequestLogContext from(
             final HttpServerRequest req, final Headers headers, final String trace,
-            final boolean proxyProtocol
+            final boolean ignoreForwarded
         ) {
             final io.vertx.reactivex.core.net.SocketAddress remote = req.remoteAddress();
             final String host = remote == null ? null : remote.host();
             final int port = remote == null ? -1 : remote.port();
-            final String clientIp = ClientAddress.of(headers, host, proxyProtocol);
+            final String clientIp = ClientAddress.of(headers, host, ignoreForwarded);
             // Try MDC first (set by auth middleware), then fall back to header extraction
             final String mdcUser = org.slf4j.MDC.get(com.auto1.pantera.http.log.EcsMdc.USER_NAME);
             final Optional<String> username = (mdcUser != null && !mdcUser.isEmpty())

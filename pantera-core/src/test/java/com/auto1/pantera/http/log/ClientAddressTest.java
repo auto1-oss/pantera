@@ -99,6 +99,46 @@ final class ClientAddressTest {
         );
     }
 
+    @Test
+    void trustedTakesIpv6RightMostEntry() {
+        ClientAddressTest.trust(true);
+        MatcherAssert.assertThat(
+            ClientAddress.of(ClientAddressTest.xff("203.0.113.9, 2001:db8::1"), "10.0.0.2", false),
+            new IsEqual<>("2001:db8::1")
+        );
+    }
+
+    @Test
+    void trustedSingleEntryWithoutComma() {
+        ClientAddressTest.trust(true);
+        MatcherAssert.assertThat(
+            ClientAddress.of(ClientAddressTest.xff("203.0.113.9"), "10.0.0.2", false),
+            new IsEqual<>("203.0.113.9")
+        );
+    }
+
+    @Test
+    void trustedLastHeaderLineWins() {
+        ClientAddressTest.trust(true);
+        MatcherAssert.assertThat(
+            ClientAddress.of(
+                new Headers().add("X-Forwarded-For", "1.1.1.1, 2.2.2.2")
+                    .add("X-Forwarded-For", "3.3.3.3, 198.51.100.7"),
+                "10.0.0.2", false
+            ),
+            new IsEqual<>("198.51.100.7")
+        );
+    }
+
+    @Test
+    void proxyProtocolIgnoresRealIp() {
+        ClientAddressTest.trust(true);
+        MatcherAssert.assertThat(
+            ClientAddress.of(new Headers().add("X-Real-IP", "203.0.113.9"), "198.51.100.7", true),
+            new IsEqual<>("198.51.100.7")
+        );
+    }
+
     private static Headers xff(final String value) {
         return new Headers().add("X-Forwarded-For", value);
     }

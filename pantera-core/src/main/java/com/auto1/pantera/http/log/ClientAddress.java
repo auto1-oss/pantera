@@ -17,7 +17,8 @@ import java.util.List;
 /**
  * Client address of a repository request that a client cannot choose.
  *
- * <p>A listener with the proxy protocol takes the address the load balancer
+ * <p>A listener that ignores forwarding headers (the proxy protocol, or HTTP/3)
+ * takes the address the load balancer
  * reports as the peer and ignores forwarding headers. Otherwise forwarding
  * headers count only while {@code trust_forwarded_headers} is on (read at call
  * time): the right-most {@code X-Forwarded-For} entry, the one the nearest
@@ -34,14 +35,15 @@ public final class ClientAddress {
      * Resolve the client address.
      * @param headers Request headers
      * @param peer Address of the connection peer, may be null
-     * @param proxyProtocol Whether the listener receives the proxy protocol
+     * @param ignoreForwarded Whether forwarding headers are ignored (proxy-protocol
+     *  or peer-only listener)
      * @return Address, or null when nothing is known
      */
     public static String of(
-        final Headers headers, final String peer, final boolean proxyProtocol
+        final Headers headers, final String peer, final boolean ignoreForwarded
     ) {
         String found = null;
-        if (!proxyProtocol && ClientBaseUrlSettingsRegistry.active().trustForwardedHeaders()) {
+        if (!ignoreForwarded && ClientBaseUrlSettingsRegistry.active().trustForwardedHeaders()) {
             found = ClientAddress.rightMost(headers.values("x-forwarded-for"));
             if (found == null) {
                 found = ClientAddress.rightMost(headers.values("x-real-ip"));

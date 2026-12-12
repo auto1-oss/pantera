@@ -1566,7 +1566,9 @@ public final class VertxMain {
                                     // VertxSliceServer. Without it the dedicated HTTP/3
                                     // listener would honour those forged headers.
                                     final Http3Server server = new Http3Server(
-                                        new EcsLoggingSlice(new LoggingSlice(slice)), prt,
+                                        new EcsLoggingSlice(
+                                            new LoggingSlice(slice), null, null, true
+                                        ), prt,
                                         new SslFactoryFromYaml(repo.repoYaml()).build()
                                     );
                                     server.start();
@@ -1660,7 +1662,9 @@ public final class VertxMain {
                             // wrapper that strips client-sent internal headers and
                             // re-stamps request context, matching the HTTP/1.1/2 path.
                             final Http3Server server = new Http3Server(
-                                new EcsLoggingSlice(new LoggingSlice(slice)), prt,
+                                new EcsLoggingSlice(
+                                    new LoggingSlice(slice), null, null, true
+                                ), prt,
                                 new SslFactoryFromYaml(cfg.repoYaml()).build()
                             );
                             server.start();

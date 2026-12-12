@@ -122,9 +122,9 @@ public final class EcsLoggingSlice implements Slice {
     private final String remoteAddress;
 
     /**
-     * Whether the listener receives the proxy protocol.
+     * Whether forwarding headers are ignored (peer-only listener).
      */
-    private final boolean proxyProtocol;
+    private final boolean ignoreForwarded;
 
     /**
      * Repository name (nullable, for MDC propagation to audit logger).
@@ -184,16 +184,18 @@ public final class EcsLoggingSlice implements Slice {
     }
 
     /**
-     * Ctor for a listener that knows whether it receives the proxy protocol,
-     * in which case forwarding headers never decide the client address.
+     * Ctor for a listener where forwarding headers may never decide the client
+     * address: a proxy-protocol listener, or one with no trusted proxy such
+     * as HTTP/3.
      * @param origin Origin slice
      * @param remoteAddress Remote client address
      * @param span Trace context of the request
-     * @param proxyProtocol Whether the listener receives the proxy protocol
+     * @param ignoreForwarded Whether forwarding headers are ignored: the client address is then
+     *  the peer, or null without one
      */
     public EcsLoggingSlice(final Slice origin, final String remoteAddress,
-        final SpanContext span, final boolean proxyProtocol) {
-        this(origin, remoteAddress, null, null, span, proxyProtocol);
+        final SpanContext span, final boolean ignoreForwarded) {
+        this(origin, remoteAddress, null, null, span, ignoreForwarded);
     }
 
     /**
@@ -204,13 +206,14 @@ public final class EcsLoggingSlice implements Slice {
      * @param repoType Repository type (nullable)
      * @param span Trace context of the request, or null to derive it from
      *  the request headers
-     * @param proxyProtocol Whether the listener receives the proxy protocol
+     * @param ignoreForwarded Whether forwarding headers are ignored: the client address is then
+     *  the peer, or null without one
      * @checkstyle ParameterNumberCheck (5 lines)
      */
     private EcsLoggingSlice(final Slice origin, final String remoteAddress,
         final String repoName, final String repoType, final SpanContext span,
-        final boolean proxyProtocol) {
-        this.proxyProtocol = proxyProtocol;
+        final boolean ignoreForwarded) {
+        this.ignoreForwarded = ignoreForwarded;
         this.origin = origin;
         this.remoteAddress = remoteAddress;
         this.repoName = repoName;
@@ -255,7 +258,7 @@ public final class EcsLoggingSlice implements Slice {
 
         // TRACE CONTEXT: Set MDC values at request start for propagation to all downstream logging
         // This enables auth, cooldown, and other services to log with request context
-        final String clientIp = ClientAddress.of(headers, this.remoteAddress, this.proxyProtocol);
+        final String clientIp = ClientAddress.of(headers, this.remoteAddress, this.ignoreForwarded);
         // user.name is NOT taken from the raw Authorization header: that is
         // an unverified claim (B55 — a failed Basic login was logged under
         // the claimed name, every Bearer client as "anonymous"). The authz
