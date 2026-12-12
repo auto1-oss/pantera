@@ -12,6 +12,8 @@
 
 ### 🔒 Security
 
+- **The client address of a repository request is no longer taken from a client-sent `X-Forwarded-For`.** Repository listeners now follow `trust_forwarded_headers`: with it on, the right-most `X-Forwarded-For` entry is the client address; with it off, the connection peer. A listener with `proxy_protocol` on always uses the address the load balancer reports, and repository ports created at runtime now honour `proxy_protocol` too. HTTP/3 listeners record no client address. ([@aydasraf](https://github.com/aydasraf))
+
 ## Version 2.2.20
 
 ### ⚠️ Breaking changes

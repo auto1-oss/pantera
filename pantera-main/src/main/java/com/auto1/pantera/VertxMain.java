@@ -1674,7 +1674,8 @@ public final class VertxMain {
                         if (!exists) {
                             this.listenOn(
                                 slice, prt, this.vertx, settings.metrics(),
-                                settings.httpServerRequestTimeout()
+                                settings.httpServerRequestTimeout(),
+                                settings.proxyProtocol()
                             );
                         }
                     }

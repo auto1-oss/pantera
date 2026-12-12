@@ -20,6 +20,7 @@ import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.headers.ReasonPhrase;
 import com.auto1.pantera.http.server.SecurityHeadersSlice;
+import com.auto1.pantera.http.log.ClientAddress;
 import com.auto1.pantera.http.log.EcsLogEvent;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.misc.ConfigDefaults;
@@ -1098,8 +1099,12 @@ public final class VertxSliceServer implements Closeable {
         // One trace context per request: the access slice and every record
         // this server writes for the exchange use the same trace.id.
         final SpanContext span = SpanContext.extract(requestHeaders);
-        final RequestLogContext ctx = RequestLogContext.from(req, requestHeaders, span.traceId());
-        final Slice loggedSlice = new EcsLoggingSlice(this.served, ctx.remoteHost(), span);
+        final RequestLogContext ctx = RequestLogContext.from(
+            req, requestHeaders, span.traceId(), this.options.isUseProxyProtocol()
+        );
+        final Slice loggedSlice = new EcsLoggingSlice(
+            this.served, ctx.remoteHost(), span, this.options.isUseProxyProtocol()
+        );
 
         // Cancel hook installed by the response subscription (see accept()).
         // Fired when the client closes the connection, the response write fails,
@@ -1237,8 +1242,12 @@ public final class VertxSliceServer implements Closeable {
         // One trace context per request: the access slice and every record
         // this server writes for the exchange use the same trace.id.
         final SpanContext span = SpanContext.extract(requestHeaders);
-        final RequestLogContext ctx = RequestLogContext.from(req, requestHeaders, span.traceId());
-        final Slice loggedSlice = new EcsLoggingSlice(this.served, ctx.remoteHost(), span);
+        final RequestLogContext ctx = RequestLogContext.from(
+            req, requestHeaders, span.traceId(), this.options.isUseProxyProtocol()
+        );
+        final Slice loggedSlice = new EcsLoggingSlice(
+            this.served, ctx.remoteHost(), span, this.options.isUseProxyProtocol()
+        );
 
         // Cancel hook installed by the response subscription (see accept()).
         // Fired when the client closes the connection, the response write fails,
@@ -1360,8 +1369,12 @@ public final class VertxSliceServer implements Closeable {
         // One trace context per request: the access slice and every record
         // this server writes for the exchange use the same trace.id.
         final SpanContext span = SpanContext.extract(requestHeaders);
-        final RequestLogContext ctx = RequestLogContext.from(req, requestHeaders, span.traceId());
-        final Slice loggedSlice = new EcsLoggingSlice(this.served, ctx.remoteHost(), span);
+        final RequestLogContext ctx = RequestLogContext.from(
+            req, requestHeaders, span.traceId(), this.options.isUseProxyProtocol()
+        );
+        final Slice loggedSlice = new EcsLoggingSlice(
+            this.served, ctx.remoteHost(), span, this.options.isUseProxyProtocol()
+        );
 
         // Cancel hook installed by the response subscription (see accept()).
         // Fired when the client closes the connection or the response write fails.
@@ -1488,7 +1501,8 @@ public final class VertxSliceServer implements Closeable {
             final Throwable cause = unwrapCompletionCause(error);
             if (cause instanceof RequestTimeoutException timeout) {
                 final RequestLogContext timeoutCtx = RequestLogContext.from(
-                    req, VertxSliceServer.requestHeaders(req), null
+                    req, VertxSliceServer.requestHeaders(req), null,
+                    this.options.isUseProxyProtocol()
                 );
                 addRequestContext(
                     EcsLogger.warn("com.auto1.pantera.vertx")
@@ -1824,12 +1838,13 @@ public final class VertxSliceServer implements Closeable {
         }
 
         static RequestLogContext from(
-            final HttpServerRequest req, final Headers headers, final String trace
+            final HttpServerRequest req, final Headers headers, final String trace,
+            final boolean proxyProtocol
         ) {
             final io.vertx.reactivex.core.net.SocketAddress remote = req.remoteAddress();
             final String host = remote == null ? null : remote.host();
             final int port = remote == null ? -1 : remote.port();
-            final String clientIp = EcsLogEvent.extractClientIp(headers, host);
+            final String clientIp = ClientAddress.of(headers, host, proxyProtocol);
             // Try MDC first (set by auth middleware), then fall back to header extraction
             final String mdcUser = org.slf4j.MDC.get(com.auto1.pantera.http.log.EcsMdc.USER_NAME);
             final Optional<String> username = (mdcUser != null && !mdcUser.isEmpty())

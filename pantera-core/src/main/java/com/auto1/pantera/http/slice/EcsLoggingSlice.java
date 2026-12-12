@@ -23,6 +23,7 @@ import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.log.EcsMdc;
 import com.auto1.pantera.http.log.AnswerReason;
 import com.auto1.pantera.http.log.AnsweringRepository;
+import com.auto1.pantera.http.log.ClientAddress;
 import com.auto1.pantera.http.log.EcsLogEvent;
 import com.auto1.pantera.http.log.FailureCause;
 import com.auto1.pantera.http.log.RequestReasons;
@@ -121,6 +122,11 @@ public final class EcsLoggingSlice implements Slice {
     private final String remoteAddress;
 
     /**
+     * Whether the listener receives the proxy protocol.
+     */
+    private final boolean proxyProtocol;
+
+    /**
      * Repository name (nullable, for MDC propagation to audit logger).
      */
     private final String repoName;
@@ -140,7 +146,7 @@ public final class EcsLoggingSlice implements Slice {
      * @param origin Origin slice
      */
     public EcsLoggingSlice(final Slice origin) {
-        this(origin, null, null, null);
+        this(origin, null, null, null, null, false);
     }
 
     /**
@@ -149,7 +155,7 @@ public final class EcsLoggingSlice implements Slice {
      * @param remoteAddress Remote client address
      */
     public EcsLoggingSlice(final Slice origin, final String remoteAddress) {
-        this(origin, remoteAddress, null, null);
+        this(origin, remoteAddress, null, null, null, false);
     }
 
     /**
@@ -161,7 +167,7 @@ public final class EcsLoggingSlice implements Slice {
      */
     public EcsLoggingSlice(final Slice origin, final String remoteAddress,
         final String repoName, final String repoType) {
-        this(origin, remoteAddress, repoName, repoType, null);
+        this(origin, remoteAddress, repoName, repoType, null, false);
     }
 
     /**
@@ -174,7 +180,20 @@ public final class EcsLoggingSlice implements Slice {
      */
     public EcsLoggingSlice(final Slice origin, final String remoteAddress,
         final SpanContext span) {
-        this(origin, remoteAddress, null, null, span);
+        this(origin, remoteAddress, null, null, span, false);
+    }
+
+    /**
+     * Ctor for a listener that knows whether it receives the proxy protocol,
+     * in which case forwarding headers never decide the client address.
+     * @param origin Origin slice
+     * @param remoteAddress Remote client address
+     * @param span Trace context of the request
+     * @param proxyProtocol Whether the listener receives the proxy protocol
+     */
+    public EcsLoggingSlice(final Slice origin, final String remoteAddress,
+        final SpanContext span, final boolean proxyProtocol) {
+        this(origin, remoteAddress, null, null, span, proxyProtocol);
     }
 
     /**
@@ -185,9 +204,13 @@ public final class EcsLoggingSlice implements Slice {
      * @param repoType Repository type (nullable)
      * @param span Trace context of the request, or null to derive it from
      *  the request headers
+     * @param proxyProtocol Whether the listener receives the proxy protocol
+     * @checkstyle ParameterNumberCheck (5 lines)
      */
     private EcsLoggingSlice(final Slice origin, final String remoteAddress,
-        final String repoName, final String repoType, final SpanContext span) {
+        final String repoName, final String repoType, final SpanContext span,
+        final boolean proxyProtocol) {
+        this.proxyProtocol = proxyProtocol;
         this.origin = origin;
         this.remoteAddress = remoteAddress;
         this.repoName = repoName;
@@ -232,7 +255,7 @@ public final class EcsLoggingSlice implements Slice {
 
         // TRACE CONTEXT: Set MDC values at request start for propagation to all downstream logging
         // This enables auth, cooldown, and other services to log with request context
-        final String clientIp = EcsLogEvent.extractClientIp(headers, this.remoteAddress);
+        final String clientIp = ClientAddress.of(headers, this.remoteAddress, this.proxyProtocol);
         // user.name is NOT taken from the raw Authorization header: that is
         // an unverified claim (B55 — a failed Basic login was logged under
         // the claimed name, every Bearer client as "anonymous"). The authz
