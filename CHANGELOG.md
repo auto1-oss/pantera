@@ -6,6 +6,8 @@
 
 ### 🌟 New features
 
+- **Open files are metered, and a low limit is warned about.** `process_files_open_files` and `process_files_max_files` are exported and charted on the infrastructure dashboard ("Open files", "Used share"). At start Pantera logs a `WARN` (`event.action: file_descriptor_limit_low`) when the limit is below 65536. A failure with `Too many open files` or `No file descriptors available` carries the reason `file_descriptors_exhausted`; an npm cache entry that could not be read for that reason is logged as `ERROR` instead of a `cache_read_race` warning. ([@aydasraf](https://github.com/aydasraf))
+
 ### 🔧 Bug fixes
 
 ### 🔒 Security

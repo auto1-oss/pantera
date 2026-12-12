@@ -1487,6 +1487,7 @@ public final class VertxMain {
             .eventOutcome("success")
             .field("log.source", "application")
             .log();
+        VertxMain.checkFileLimit();
         final VertxMain app = new VertxMain(config, port);
 
         // Register shutdown hook to ensure proper cleanup on JVM exit
@@ -1905,6 +1906,7 @@ public final class VertxMain {
                 registry = apm;
             }
             VertxMain.configureMeters(registry);
+            VertxMain.bindProcessMeters(registry);
             options.setMetricsOptions(micrometer);
             res = Vertx.vertx(options);
 
@@ -1941,6 +1943,56 @@ public final class VertxMain {
             .log();
 
         return res;
+    }
+
+    /**
+     * Binds the open and maximum file descriptor meters
+     * ({@code process.files.open}, {@code process.files.max}). The JVM
+     * binders Vert.x registers do not include them.
+     *
+     * @param registry Registry
+     */
+    static void bindProcessMeters(final MeterRegistry registry) {
+        new io.micrometer.core.instrument.binder.system.FileDescriptorMetrics()
+            .bindTo(registry);
+    }
+
+    /**
+     * Whether a file descriptor limit is too low for a busy registry.
+     *
+     * @param max Limit, negative when unknown
+     * @return True when the limit is known and below 65536
+     */
+    static boolean fileLimitLow(final long max) {
+        return max > 0 && max < 65_536L;
+    }
+
+    /**
+     * Reads the file descriptor limit of the process and warns when it is low.
+     */
+    static void checkFileLimit() {
+        long max = -1L;
+        if (java.lang.management.ManagementFactory.getOperatingSystemMXBean()
+            instanceof com.sun.management.UnixOperatingSystemMXBean) {
+            max = ((com.sun.management.UnixOperatingSystemMXBean)
+                java.lang.management.ManagementFactory.getOperatingSystemMXBean())
+                .getMaxFileDescriptorCount();
+        }
+        if (VertxMain.fileLimitLow(max)) {
+            EcsLogger.warn("com.auto1.pantera")
+                .message(
+                    String.format(
+                        "File descriptor limit is %d, below the recommended 65536; "
+                        + "raise nofile in the container definition",
+                        max
+                    )
+                )
+                .eventCategory("host")
+                .eventAction("file_descriptor_limit_low")
+                .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+        }
     }
 
     /**

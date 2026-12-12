@@ -101,6 +101,9 @@ public final class FailureCause {
         final String reason;
         if (err instanceof UpstreamCircuitOpenException) {
             reason = "circuit_open";
+        } else if (msg.contains("too many open files")
+            || msg.contains("no file descriptors available")) {
+            reason = "file_descriptors_exhausted";
         } else if (name.endsWith("EgressDeniedException")) {
             reason = "egress_denied";
         } else if (err instanceof java.net.UnknownHostException
