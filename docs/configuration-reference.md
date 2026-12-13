@@ -860,6 +860,8 @@ A local repository stores artifacts directly in the configured storage backend.
 | `url` | string | No | -- | Client-facing base URL for this repository (see note below); still required for some types -- [2.5](#25-type-specific-settings) |
 | `port` | int | No | -- | Dedicated port (conan only) |
 | `immutable` | boolean | No | `true` | Whether a stored artifact can be overwritten -- see [Immutable artifacts](#immutable-artifacts) below. Not used by `docker` |
+| `anonymous_read` | boolean | No | `false` | Serve `GET`/`HEAD`/`OPTIONS` without an `Authorization` header as the user `anonymous`; wrong credentials still get `401` -- see [Anonymous access](admin-guide/authorization.md#anonymous-access) |
+| `anonymous_write` | boolean | No | `false` | Serve uploads without credentials (hosted repositories only; never a delete) |
 | `settings` | map | No | -- | Type-specific settings |
 
 `url` is optional for most local repository types. When set, it is used
@@ -1032,6 +1034,8 @@ A proxy repository caches artifacts from one or more remote upstream servers.
 | `remotes` | list | Yes | -- | Ordered list of upstream servers |
 | `url` | string | No | -- | Client-facing base URL for this repository -- same optionality and derivation as [2.2](#22-local-repository); proxy adapters that support the derivation (including `npm-proxy`) never hard-require it |
 | `path` | string | No | -- | URL path segment override |
+| `anonymous_read` | boolean | No | `false` | Serve `GET`/`HEAD`/`OPTIONS` without an `Authorization` header as the user `anonymous`; wrong credentials still get `401` -- see [Anonymous access](admin-guide/authorization.md#anonymous-access) |
+| `anonymous_write` | boolean | No | `false` | Not allowed on a proxy: the API answers `400` (`anonymous_write is allowed on hosted repositories only`); a stored `true` is ignored with a `WARN` (`anonymous_write_not_hosted`) |
 | `tag_refresh_seconds` | int | No | global `docker_tag_refresh_seconds` (`3600`) | `docker-proxy` only. Seconds this repository serves a cached image tag before it asks the upstream for the tag's digest again; `0` checks on every request. An integer from `0` to `31536000`; the repository API and UI refuse any other value with `400`, and a value in a YAML file that is not one is ignored with a `WARN` (`event.action=repository_config_invalid`), so the global setting applies. Leave it out to use the global setting -- see [Docker proxy tag refresh](#docker-proxy-tag-refresh-auth_settings-table) for what the check does. |
 | `metadata_paths` | list of strings | No | global `file_proxy_metadata_paths` (`["**/index.json"]`) | `file-proxy` only. Globs (`PathMatcher` syntax, relative to the repository root, no leading slash) of the files refreshed in the background once their cached copy is older than `metadata_max_age`; `**/index.json` matches `index.json` and `a/b/index.json`. The repository API and UI refuse a glob that does not compile with `400`; in a YAML file an invalid value is ignored with a `WARN` (`event.action=repository_config_invalid`) and the global setting applies. See [File proxy metadata refresh](#file-proxy-metadata-refresh-auth_settings-table). |
 | `metadata_max_age` | ISO-8601 duration | No | global `file_proxy_metadata_max_age` (`PT2H`) | `file-proxy` only. Age of the cached copy of a metadata path that starts a background refresh, for example `PT30M` or `P1D`. Must be positive; invalid values are handled as for `metadata_paths`. |
@@ -1108,6 +1112,8 @@ other groups). Requests are resolved against members in order; the first match w
 |-----|------|----------|---------|-------------|
 | `type` | string | Yes | -- | Must end in `-group` (e.g., `maven-group`) |
 | `members` | list | Yes | -- | Ordered list of member repository names |
+| `anonymous_read` | boolean | No | `false` | Serve reads without credentials through this group. The group's flag decides for everything read through it; the members' own flags do not matter for reads through the group |
+| `anonymous_write` | boolean | No | `false` | Not allowed on a group: the API answers `400` (`anonymous_write is allowed on hosted repositories only`); a stored `true` is ignored with a `WARN` (`anonymous_write_not_hosted`) |
 | `url` | string | No | -- | Client-facing base URL for the group itself -- same optionality and derivation as [2.2](#22-local-repository) |
 | `routing` | list | No | -- | Rules that limit a member to the paths it can have, see [Routing rules](#routing-rules) |
 

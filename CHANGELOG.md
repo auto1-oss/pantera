@@ -14,6 +14,8 @@
 
 - **A `file-proxy` refreshes metadata files in the background.** A file whose path matches a metadata pattern (default `**/index.json`) is served from the cache and, once its cached copy is older than the refresh period (default `PT2H`), fetched again in the background, without waiting for it, by each node on its own; a failed refresh keeps the cached copy and the file is left alone for up to five minutes (`WARN`, `event.action: file_proxy_metadata_refresh`). A `HEAD` miss no longer stores an empty file. Metadata paths are not blocked by cooldown. Set the defaults in System Settings (*File proxy metadata*, `GET`/`PUT /api/v1/admin/file-proxy-metadata-settings`, `PANTERA_FILE_PROXY_METADATA_PATHS` / `_MAX_AGE`) and override them per repository with `metadata_paths` and `metadata_max_age`. ([@aydasraf](https://github.com/aydasraf))
 
+- **The admin UI asks before anonymous read is turned on for a group.** A group's `anonymous_read` decides for everything read through it, so the repository form and the bulk **Anonymous access…** dialog list the group's members and ask for a confirmation; **Cancel** leaves the setting off. The anonymous upload checkbox is shown for local repositories only. ([@aydasraf](https://github.com/aydasraf))
+
 ### 🔧 Bug fixes
 
 - **A `file-proxy` listing shows the cache and is never fetched from the upstream.** A path ending with `/` (the root `/` included) was passed to the upstream, and the answer was stored as a file at the key of the directory (`/consul/` as `consul`); nothing below `consul/` could be stored after that. A listing is now answered from the repository's storage: a browser gets the HTML index, any other client the plain-text list of a hosted `file` repository. ([@aydasraf](https://github.com/aydasraf))

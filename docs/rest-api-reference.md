@@ -560,6 +560,8 @@ Create a new repository or update an existing one. If the repository exists, the
 |----------------|--------|----------|--------------------------------------------------------|
 | `repo.type`    | string | Yes      | Repository type (e.g. `maven`, `npm`, `docker-proxy`)  |
 | `repo.storage` | string | Yes      | Storage alias name (e.g. `default`)                    |
+| `repo.anonymous_read` | boolean | No | When `true`, a `GET`/`HEAD`/`OPTIONS` without credentials is served as `anonymous`. Default `false` for every type. On a group it decides for everything read through the group |
+| `repo.anonymous_write` | boolean | No | When `true`, uploads without credentials are served (never a delete). Hosted repositories only. Default `false` |
 | `repo.immutable` | boolean | No     | Local repositories except `docker`: when `true` (the default when the key is absent) a stored artifact is never overwritten; `false` lets users with `write` overwrite. See [Immutable artifacts](configuration-reference.md#immutable-artifacts) |
 | `repo.tag_refresh_seconds` | integer | No | `docker-proxy` only: seconds a cached image tag is served before the upstream is asked for its digest again, `0` (every request) to `31536000`. Absent: the global `docker_tag_refresh_seconds` applies (see [`/admin/docker-settings`](#get-apiv1admindocker-settings)) |
 | `repo.metadata_paths` | array of strings | No | `file-proxy` only: globs (relative to the repository root) of the files refreshed in the background once their cached copy is older than `repo.metadata_max_age`. Absent: the global `file_proxy_metadata_paths` applies (see [`/admin/file-proxy-metadata-settings`](#get-apiv1adminfile-proxy-metadata-settings)) |
@@ -569,7 +571,7 @@ Supported `repo.type` values: `file`, `file-proxy`, `file-group`, `maven`, `mave
 
 **Response (200):** Empty body on success.
 
-**Response (400):** Invalid body, including a `repo.type` that is not supported (the message lists the supported types), a `repo.immutable` that is not a JSON boolean (`immutable must be a boolean`; the string `"false"` is refused too), or a `repo.tag_refresh_seconds` that is not a JSON integer from 0 to 31536000 (`tag_refresh_seconds must be an integer from 0 to 31536000`; a string such as `"600"` is refused too). A `repo.metadata_paths` that is not an array of valid globs (`metadata_paths must be a list of valid globs: ...`) or a `repo.metadata_max_age` that is not a positive ISO-8601 duration (`metadata_max_age must be a positive ISO-8601 duration such as PT2H`) is refused too.
+**Response (400):** Invalid body, including `repo.anonymous_write: true` on a proxy or a group (`anonymous_write is allowed on hosted repositories only`; a full-body `PUT` that echoes a stored legacy `true` on a proxy gets the same `400` until it is set to `false`), a `repo.type` that is not supported (the message lists the supported types), a `repo.immutable` that is not a JSON boolean (`immutable must be a boolean`; the string `"false"` is refused too), or a `repo.tag_refresh_seconds` that is not a JSON integer from 0 to 31536000 (`tag_refresh_seconds must be an integer from 0 to 31536000`; a string such as `"600"` is refused too). A `repo.metadata_paths` that is not an array of valid globs (`metadata_paths must be a list of valid globs: ...`) or a `repo.metadata_max_age` that is not a positive ISO-8601 duration (`metadata_max_age must be a positive ISO-8601 duration such as PT2H`) is refused too.
 
 For a group, `repo.routing` is checked (v2.2.15+): `Invalid routing rules: rule 2: 'jboss' is not a member of the group; rule 3: pattern is not a valid regular expression: ...`. Rules are numbered from 1 in the order sent. A rule is refused when it is not an object, names no `member`, names a repository that is not in `repo.members`, names a member that is a group, has neither `prefix` nor `pattern` or both, has a `pattern` that is not a valid regular expression, or repeats an earlier rule. Nothing is saved when one rule is refused. See [Routing rules](configuration-reference.md#routing-rules).
 
@@ -975,6 +977,65 @@ curl -X POST http://localhost:8086/api/v1/repositories/libs-release/routing/test
   -H "Content-Type: application/json" \
   -d '{"path": "com/acme/app/1.0/app-1.0.pom"}'
 ```
+
+### POST /api/v1/repositories/access-policy/bulk
+
+Set `anonymous_read` and/or `anonymous_write` on many repositories in one request. Each repository is saved on its own: one that cannot be changed is reported in `skipped` and the rest continue.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_repository_permissions:update`
+
+**Request Body:**
+
+```json
+{
+  "selector": { "type": "proxy", "names": ["npm-proxy", "pypi-proxy"] },
+  "anonymous_read": true
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `selector.type` | string | Yes | `hosted`, `proxy`, `group` or `all` |
+| `selector.names` | array of strings | No | Narrows the selection to these repositories |
+| `anonymous_read` | boolean | One of the two | New value of `anonymous_read` |
+| `anonymous_write` | boolean | One of the two | New value of `anonymous_write` |
+
+A flag that is left out keeps each repository's current value. An unset `anonymous_read` reads as `false` for every kind.
+
+With `anonymous_write: true`, a repository that is not hosted is skipped entirely: its `anonymous_read` change in the same request is not applied either, and it is reported in `skipped` with the reason `anonymous_write_not_hosted`.
+
+**Response (200):**
+
+```json
+{
+  "updated": [
+    {
+      "name": "npm-proxy",
+      "previous": { "anonymous_read": false, "anonymous_write": false },
+      "current":  { "anonymous_read": true,  "anonymous_write": false }
+    }
+  ],
+  "skipped": [
+    { "name": "pypi-proxy", "reason": "no_change" }
+  ]
+}
+```
+
+`skipped[].reason` is `not_found`, `no_change`, `anonymous_write_not_hosted` or `save_failed: <message>`.
+
+**Response (400):** a missing or invalid `selector`, a flag that is not a boolean, or neither flag given (`at least one of anonymous_read or anonymous_write must be set`).
+
+**curl example:**
+
+```bash
+curl -X POST http://localhost:8086/api/v1/repositories/access-policy/bulk \
+  -H "Authorization: Bearer eyJhbGciOi..." \
+  -H "Content-Type: application/json" \
+  -d '{"selector": {"type": "hosted"}, "anonymous_write": false}'
+```
+
+---
 
 ---
 

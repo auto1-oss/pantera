@@ -95,6 +95,31 @@ Use this only for admin roles. It is equivalent to a superuser.
 
 ---
 
+## Anonymous access
+
+A request without an `Authorization` header is refused with `401` and a `WWW-Authenticate: Basic realm="pantera"` challenge unless the repository allows it. Anonymous access is set **per repository** and is **off by default** for every repository type.
+
+| Flag | Effect when `true` |
+|------|--------------------|
+| `anonymous_read` | A `GET`, `HEAD` or `OPTIONS` without an `Authorization` header is served as the user `anonymous`, with no challenge. |
+| `anonymous_write` | Uploads without credentials are served. Hosted repositories only. |
+
+Rules:
+
+- **Wrong credentials still get `401`.** The flags apply only to requests that send no credentials.
+- **Delete is never granted.** A `DELETE` without credentials is refused with `401` whatever the flags say; deleting needs a user with the delete permission.
+- **A group's flag decides for everything read through it.** The `anonymous_read` of a group is the only one that counts for a read through the group; the members' own flags do not matter for reads through the group. Turning it on for a group opens the content of every member to anyone without credentials, so the UI asks for a confirmation that lists the members. Reading a member directly still follows the member's own flag.
+- **`anonymous_write` is for hosted repositories only.** It grants uploads, never a delete. That covers overwriting an upload on a repository that is not immutable, npm unpublish through a `PUT` of the packument, and docker tag moves. The repository API answers `400` with `anonymous_write is allowed on hosted repositories only` for a proxy or a group; a full-body `PUT` that echoes a stored legacy `true` on a proxy gets the same `400` until the flag is set to `false`. A configuration that already has it on a proxy or a group is loaded with the flag ignored and one `WARN` (`event.action: repository_config_invalid`, `event.reason: anonymous_write_not_hosted`).
+- **Bulk changes.** `POST /api/v1/repositories/access-policy/bulk` changes the flags of many repositories at once; see the [REST API reference](../rest-api-reference.md#post-apiv1repositoriesaccess-policybulk).
+- **The Terraform proxy type requires anonymous read.** Terraform clients cannot send credentials to the registry endpoints, so a `terraform-proxy` repository needs `anonymous_read: true`.
+
+### Package manager notes
+
+- **npm.** `npm audit` (`POST /-/npm/v1/security/advisories/bulk`, `/-/npm/v1/security/audits` and `/-/npm/v1/security/audits/quick`) works where `anonymous_read` is on, including through a flagged npm group. `npm whoami` and `GET /-/npm/v1/user` answer `401` for an anonymous caller.
+- **Docker.** The `/v2/` ping always asks for credentials, so classic docker clients need `docker login` even on a repository with `anonymous_read: true`; anonymous pulls for them would need a token endpoint, which Pantera does not provide. Manifests, blobs and tags of a flagged repository are served without credentials to clients that do not depend on the ping.
+
+---
+
 ## API Permission Domains
 
 When a user authenticates to the REST API, Pantera resolves the following API permission domains from their roles. These control access to the management API endpoints.

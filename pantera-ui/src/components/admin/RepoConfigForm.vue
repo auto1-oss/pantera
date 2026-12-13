@@ -343,6 +343,31 @@ function metadataPatternList(): string[] {
 // Computed type flags
 const isProxy = computed(() => repoType.value.endsWith('-proxy'))
 const isGroup = computed(() => repoType.value.endsWith('-group'))
+// `anonymous_write` is allowed on hosted repositories only; the server answers
+// 400 for a proxy or a group.
+const isHosted = computed(() => !isProxy.value && !isGroup.value)
+
+// Anonymous read on a group decides for everything read through it, whatever
+// the members' own flags say. Turning it on asks first, listing the members.
+const anonReadGroupVisible = ref(false)
+
+function onAnonymousReadChange(value: boolean) {
+  if (value && isGroup.value) {
+    anonReadGroupVisible.value = true
+    return
+  }
+  anonymousRead.value = value
+}
+
+function confirmAnonymousReadGroup() {
+  anonReadGroupVisible.value = false
+  anonymousRead.value = true
+}
+
+function cancelAnonymousReadGroup() {
+  anonReadGroupVisible.value = false
+  anonymousRead.value = false
+}
 
 // `immutable` governs published artifacts of hosted repositories only. Proxies
 // and groups never accept uploads, and docker tag moves are governed by the
@@ -659,7 +684,7 @@ function buildConfig(): RepoConfigEnvelope {
   // silently close down anonymous reads). Emitting the current resolved
   // values makes the operator's intent persistent.
   repo.anonymous_read  = anonymousRead.value
-  repo.anonymous_write = anonymousWrite.value
+  repo.anonymous_write = isHosted.value && anonymousWrite.value
 
   // Emitted explicitly for every type it governs, so the operator's choice is
   // persisted rather than left to the server default. For proxy/group/docker
@@ -1284,17 +1309,29 @@ defineExpose({
     <template #content>
       <div class="space-y-3">
         <div class="flex items-center gap-2">
-          <Checkbox v-model="anonymousRead" :binary="true" input-id="anonRead" />
+          <Checkbox
+            :model-value="anonymousRead"
+            :binary="true"
+            input-id="anonRead"
+            @update:model-value="onAnonymousReadChange"
+          />
           <label for="anonRead" class="text-sm cursor-pointer">
             Allow anonymous reads (no Authorization header)
           </label>
         </div>
-        <div class="flex items-center gap-2">
+        <div v-if="isHosted" class="flex items-center gap-2">
           <Checkbox v-model="anonymousWrite" :binary="true" input-id="anonWrite" />
           <label for="anonWrite" class="text-sm cursor-pointer">
-            Allow anonymous writes (uploads, deletes, …)
+            Allow anonymous uploads (never deletes)
           </label>
         </div>
+        <p v-else class="text-xs text-gray-400">
+          Anonymous uploads are allowed on hosted repositories only.
+        </p>
+        <p v-if="isGroup" class="text-xs text-gray-400">
+          On a group this setting decides for everything read through it; the
+          members' own settings do not matter for reads through the group.
+        </p>
         <p class="text-xs text-gray-400">
           When disabled, unauthenticated requests get
           <code>401 Unauthorized</code> with
@@ -1304,4 +1341,37 @@ defineExpose({
       </div>
     </template>
   </Card>
+
+  <Dialog
+    v-model:visible="anonReadGroupVisible"
+    header="Allow anonymous reads on this group"
+    modal
+    :style="{ width: '30rem' }"
+  >
+    <div class="space-y-2 text-sm" data-testid="anon-read-group-dialog">
+      <p>
+        Anyone without credentials will be able to read everything served
+        through this group, including the content of these members, whatever
+        their own anonymous read settings are:
+      </p>
+      <ul class="list-disc pl-5 font-mono">
+        <li v-for="m in memberNames" :key="m">{{ m }}</li>
+      </ul>
+    </div>
+    <template #footer>
+      <Button
+        label="Cancel"
+        severity="secondary"
+        text
+        data-testid="anon-read-group-cancel"
+        @click="cancelAnonymousReadGroup"
+      />
+      <Button
+        label="Allow anonymous reads"
+        severity="danger"
+        data-testid="anon-read-group-confirm"
+        @click="confirmAnonymousReadGroup"
+      />
+    </template>
+  </Dialog>
 </template>

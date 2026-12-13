@@ -109,19 +109,16 @@ must terminate with `tlsv1 alert protocol version` or equivalent.
 
 # Anonymous Access Controls (v2.2.0+)
 
-Every repo carries two independent flags that decide whether unauthenticated
-requests get a `401` challenge or pass through to downstream auth:
+Every repository carries two independent flags that decide whether a request
+without an `Authorization` header is served or challenged:
 
-| Flag             | Default for proxy repos | Default for hosted repos |
-|------------------|------------------------|--------------------------|
-| `anonymous_read` | `true`                 | `false`                  |
-| `anonymous_write`| `false`                | `false`                  |
+| Flag             | Default for every type (proxy, hosted, group) |
+|------------------|-----------------------------------------------|
+| `anonymous_read` | `false`                                       |
+| `anonymous_write`| `false` (hosted repositories only)            |
 
-The defaults match the Artifactory / Nexus convention — proxy repos stay
-curlable for OSS mirrors, hosted repos require credentials on every method.
-
-When a request arrives with **no** `Authorization` header and the matching
-flag is `false`, `AnonymousAccessSlice` returns:
+Access is denied by default for every repository type. A request with **no**
+`Authorization` header to a repository whose matching flag is `false` gets:
 
 ```
 HTTP/1.1 401 Unauthorized
@@ -132,6 +129,13 @@ The `WWW-Authenticate` challenge makes every package manager (mvn, npm, pip,
 docker login, ...) prompt for credentials instead of silently failing the
 request.
 
+With `anonymous_read: true`, a `GET`, `HEAD` or `OPTIONS` without credentials is
+served as the user `anonymous`, with no challenge. A request that carries wrong
+credentials is still refused with `401`. `anonymous_write: true` lets anonymous
+callers upload to a hosted repository; a delete is never granted anonymously.
+See [Anonymous access](../admin-guide/authorization.md#anonymous-access) for the
+full rules (groups, docker, npm audit).
+
 YAML overrides per repo:
 
 ```yaml
@@ -140,10 +144,10 @@ repo:
   anonymous_write: false
 ```
 
-The slice is the outermost wrap on every per-repo chain (wired by
+The check is the outermost wrap on every per-repo chain (wired by
 `RepositorySlices.wrapIntoCommonSlices`), so the flags apply uniformly across
-all 15 adapter types. When the header is present the slice passes through
-unconditionally — real credential validation stays the downstream auth
+all adapter types. When the header is present the slice passes through
+unconditionally: real credential validation stays the downstream auth
 slice's job.
 
 ---
