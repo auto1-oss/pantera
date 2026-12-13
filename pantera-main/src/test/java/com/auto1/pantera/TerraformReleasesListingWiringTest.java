@@ -49,12 +49,15 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A listing under {@code /releases/} of a {@code terraform-proxy} repository,
  * through the real {@link RepositorySlices} wiring, shows what the repository
  * stores and never asks an upstream: a browser gets the HTML index, any other
- * client the plain-text listing, as for a {@code file-proxy}.
+ * client the plain-text listing, as for a {@code file-proxy}. Outside
+ * {@code /releases/} a browser gets the registry routes' own 404.
  *
  * @since 2.2.21
  */
@@ -122,10 +125,16 @@ final class TerraformReleasesListingWiringTest {
             }
         );
         this.registry.start();
-        new FileStorage(this.tmp).save(
-            new Key.From(TerraformReleasesListingWiringTest.REPO, TerraformReleasesListingWiringTest.SUMS),
-            new Content.From("sums".getBytes(StandardCharsets.UTF_8))
-        ).get(30, TimeUnit.SECONDS);
+        for (final String key : List.of(
+            TerraformReleasesListingWiringTest.SUMS,
+            "providers/hashicorp/aws/5.0.0/terraform-provider-aws_5.0.0_SHA256SUMS",
+            "modules/hashicorp/consul/aws/0.1.0.tar.gz"
+        )) {
+            new FileStorage(this.tmp).save(
+                new Key.From(TerraformReleasesListingWiringTest.REPO, key),
+                new Content.From("cached".getBytes(StandardCharsets.UTF_8))
+            ).get(30, TimeUnit.SECONDS);
+        }
     }
 
     @AfterEach
@@ -149,6 +158,19 @@ final class TerraformReleasesListingWiringTest {
         MatcherAssert.assertThat("upstream not asked", this.asked.get(), new IsEqual<>(0));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "/my-tf/providers/", "/my-tf/providers/hashicorp/aws/5.0.0", "/my-tf/modules/"
+    })
+    void browserGetsPlain404OutsideReleases(final String path) throws Exception {
+        final Response rsp = this.get(path, TerraformReleasesListingWiringTest.BROWSER);
+        MatcherAssert.assertThat(
+            "a registry path answers its own 404, never a listing of what is cached",
+            rsp.status(), new IsEqual<>(RsStatus.NOT_FOUND)
+        );
+        MatcherAssert.assertThat("upstream not asked", this.asked.get(), new IsEqual<>(0));
+    }
+
     @Test
     void curlGetsPlainListingOfCache() throws Exception {
         final Response rsp = this.get(null);
@@ -166,6 +188,10 @@ final class TerraformReleasesListingWiringTest {
     }
 
     private Response get(final String accept) throws Exception {
+        return this.get("/my-tf/releases/terraform/", accept);
+    }
+
+    private Response get(final String path, final String accept) throws Exception {
         final Headers headers = Headers.from(new Authorization.Bearer(this.jwt));
         if (accept != null) {
             headers.add("Accept", accept);
@@ -194,9 +220,7 @@ final class TerraformReleasesListingWiringTest {
         );
         return new RepositorySlices(new TestSettings(), new Single(cfg), this.tokens)
             .slice(new Key.From(TerraformReleasesListingWiringTest.REPO), 8080)
-            .response(
-                new RequestLine(RqMethod.GET, "/my-tf/releases/terraform/"), headers, Content.EMPTY
-            )
+            .response(new RequestLine(RqMethod.GET, path), headers, Content.EMPTY)
             .get(30, TimeUnit.SECONDS);
     }
 

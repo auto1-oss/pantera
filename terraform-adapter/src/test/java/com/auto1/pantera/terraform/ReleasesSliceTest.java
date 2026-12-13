@@ -29,6 +29,8 @@ import com.auto1.pantera.scheduling.ArtifactEvent;
 import com.auto1.pantera.security.pgp.ScopedKeyring;
 import com.auto1.pantera.security.pgp.TestPgpKeys;
 import io.reactivex.Flowable;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -52,6 +54,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import javax.json.Json;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.hamcrest.core.StringContains;
@@ -81,9 +84,15 @@ final class ReleasesSliceTest {
     private static final Instant NOW = Instant.parse("2026-06-10T00:00:00Z");
 
     /**
-     * Scope of HashiCorp's keys.
+     * Scope of HashiCorp's keys for releases: its own, never the one of the
+     * registry's {@code hashicorp} namespace.
      */
-    private static final String SCOPE = "terraform:registry.terraform.io/hashicorp";
+    private static final String SCOPE = "releases:releases.hashicorp.com";
+
+    /**
+     * Scope the registry's {@code hashicorp} providers pin their key in.
+     */
+    private static final String PROVIDERS = "terraform:registry.terraform.io/hashicorp";
 
     /**
      * Directory of the release under the repository.
@@ -128,7 +137,8 @@ final class ReleasesSliceTest {
     /**
      * What a refusal for a missing key tells the admin.
      */
-    private static final String PRESEED = "pre-seed HashiCorp's key in the PGP keyring";
+    private static final String PRESEED =
+        "pre-seed HashiCorp's key in the PGP keyring under scope releases:releases.hashicorp.com";
 
     /**
      * HashiCorp's key.
@@ -185,8 +195,8 @@ final class ReleasesSliceTest {
             fix.cooldown.judged(), new IsEqual<>(List.of(NOW.minus(Duration.ofDays(30))))
         );
         MatcherAssert.assertThat(
-            "under the release's cooldown name",
-            fix.cooldown.evaluated(), new IsEqual<>(List.of("releases/terraform 1.6.6"))
+            "under the name of its search row",
+            fix.cooldown.evaluated(), new IsEqual<>(List.of("terraform 1.6.6"))
         );
         final ArtifactEvent event = fix.awaitEvent();
         MatcherAssert.assertThat(
@@ -310,6 +320,148 @@ final class ReleasesSliceTest {
     }
 
     @Test
+    void providerPinDoesNotTrustReleases() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.registry = URI.create("https://registry.terraform.io");
+        fix.window = Duration.ZERO;
+        final String dir = "/terraform-provider-demo/1.0.0/";
+        final String zip = "terraform-provider-demo_1.0.0_linux_amd64.zip";
+        final String sums = "terraform-provider-demo_1.0.0_SHA256SUMS";
+        final String sum = ProviderPackageSliceTest.Fixture.sha(Fixture.content(zip));
+        final byte[] listed = (sum + "  " + zip + "\n").getBytes(StandardCharsets.US_ASCII);
+        fix.paths.put(dir + sums, () -> ResponseBuilder.ok().body(listed).build());
+        fix.paths.put(
+            dir + sums + ".sig",
+            () -> ResponseBuilder.ok().body(ReleasesSliceTest.hashicorp.sign(listed)).build()
+        );
+        final String files = "https://releases.hashicorp.com" + dir;
+        fix.hosts.serve(
+            "registry.terraform.io",
+            (line, headers, body) -> CompletableFuture.completedFuture(
+                "/v1/providers/hashicorp/demo/1.0.0/download/linux/amd64".equals(
+                    line.uri().getPath()
+                ) ? ResponseBuilder.ok().jsonBody(
+                    Json.createObjectBuilder()
+                        .add("protocols", Json.createArrayBuilder().add("5.0"))
+                        .add("os", "linux")
+                        .add("arch", "amd64")
+                        .add("filename", zip)
+                        .add("download_url", files + zip)
+                        .add("shasums_url", files + sums)
+                        .add("shasums_signature_url", files + sums + ".sig")
+                        .add("shasum", sum)
+                        .add(
+                            "signing_keys",
+                            Json.createObjectBuilder().add(
+                                "gpg_public_keys",
+                                Json.createArrayBuilder().add(
+                                    Json.createObjectBuilder()
+                                        .add("key_id", ReleasesSliceTest.hashicorp.keyIdHex())
+                                        .add(
+                                            "ascii_armor",
+                                            new String(
+                                                ReleasesSliceTest.hashicorp.armored(),
+                                                StandardCharsets.US_ASCII
+                                            )
+                                        )
+                                )
+                            )
+                        ).build()
+                ).build() : ResponseBuilder.notFound().build()
+            )
+        );
+        MatcherAssert.assertThat(
+            "a provider of the hashicorp namespace is served",
+            fix.askPath("/v1/providers/hashicorp/demo/1.0.0/download/linux/amd64").status(),
+            new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat(
+            "and HashiCorp's key is pinned on first use in the provider scope",
+            fix.keyring.trustedKeys(PROVIDERS).size(), new IsEqual<>(1)
+        );
+        final ProviderPackageSliceTest.Answer release = fix.ask(SUMS);
+        MatcherAssert.assertThat(
+            "the pin does not trust releases", release.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "why", release.reason(), new IsEqual<>(Optional.of("untrusted_key"))
+        );
+        MatcherAssert.assertThat("what to do", release.text(), new StringContains(PRESEED));
+        MatcherAssert.assertThat(
+            "nothing reached the releases scope",
+            fix.keyring.trustedKeys(SCOPE), new IsEqual<>(List.of())
+        );
+        fix.preseed();
+        MatcherAssert.assertThat(
+            "served once an admin pre-seeds the releases scope",
+            fix.ask(SUMS).status(), new IsEqual<>(RsStatus.OK)
+        );
+    }
+
+    @Test
+    void droppedKeyRefusesWhatIsNotCached() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.preseed();
+        fix.ask(ZIP);
+        fix.awaitStored(ZIP);
+        fix.keyring.drop(SCOPE, ReleasesSliceTest.hashicorp.keyIdHex(), "admin");
+        final int asked = fix.hosts.asked().size();
+        final ProviderPackageSliceTest.Answer mac = fix.ask(MAC_ZIP);
+        MatcherAssert.assertThat(
+            "the stored sums are checked again", mac.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "why", mac.reason(), new IsEqual<>(Optional.of("untrusted_key"))
+        );
+        MatcherAssert.assertThat(
+            "the package is never fetched", fix.hosts.count(UPSTREAM + MAC_ZIP), new IsEqual<>(0L)
+        );
+        MatcherAssert.assertThat(
+            "nothing is asked upstream", fix.hosts.asked().size(), new IsEqual<>(asked)
+        );
+        final ProviderPackageSliceTest.Answer zip = fix.ask(ZIP);
+        MatcherAssert.assertThat(
+            "a stored package was checked when it was stored",
+            zip.status(), new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat(
+            "its bytes", zip.text(), new IsEqual<>(Fixture.content(ZIP))
+        );
+    }
+
+    @Test
+    void unreadableStoredShasums503() throws Exception {
+        final Fixture fix = this.fixture(
+            new Storage.Wrap(new FileStorage(this.dir)) {
+                @Override
+                public CompletableFuture<Content> value(final Key key) {
+                    final CompletableFuture<Content> res;
+                    if (key.string().endsWith(SUMS)) {
+                        res = CompletableFuture.failedFuture(
+                            new UncheckedIOException(new IOException("the disk is gone"))
+                        );
+                    } else {
+                        res = super.value(key);
+                    }
+                    return res;
+                }
+            }
+        );
+        fix.preseed();
+        final ProviderPackageSliceTest.Answer res = fix.ask(ZIP);
+        MatcherAssert.assertThat(
+            "the cache cannot be read", res.status(), new IsEqual<>(RsStatus.SERVICE_UNAVAILABLE)
+        );
+        MatcherAssert.assertThat(
+            "why", res.reason(), new IsEqual<>(Optional.of("storage_unavailable"))
+        );
+        MatcherAssert.assertThat(
+            "the upstream is not blamed nor asked",
+            fix.hosts.asked(), new IsEqual<>(List.of())
+        );
+    }
+
+    @Test
     void pendingKeyNeverCreated() throws Exception {
         final Fixture fix = this.fixture();
         for (final String file : List.of(ZIP, SUMS, SIG, KEYED)) {
@@ -406,8 +558,8 @@ final class ReleasesSliceTest {
             res.response().headers().values("X-Pantera-Cooldown"), new IsEqual<>(List.of("blocked"))
         );
         MatcherAssert.assertThat(
-            "under the release's cooldown name",
-            fix.cooldown.evaluated(), new IsEqual<>(List.of("releases/terraform 1.6.6"))
+            "under the name of its search row",
+            fix.cooldown.evaluated(), new IsEqual<>(List.of("terraform 1.6.6"))
         );
         MatcherAssert.assertThat(
             "the package is never fetched", fix.hosts.count(UPSTREAM + ZIP), new IsEqual<>(0L)
@@ -801,6 +953,22 @@ final class ReleasesSliceTest {
         Set<String> allowed = Set.of("releases.hashicorp.com");
 
         /**
+         * The repository's registry.
+         */
+        URI registry = URI.create("https://registry.example.com");
+
+        /**
+         * Cooldown window in force.
+         */
+        Duration window = Duration.ofDays(7);
+
+        /**
+         * What releases.hashicorp.com answers for a path, before anything
+         * else.
+         */
+        final Map<String, Supplier<Response>> paths = new ConcurrentHashMap<>();
+
+        /**
          * Key that signs the sums; none means no signature is published.
          */
         TestPgpKeys signer = ReleasesSliceTest.hashicorp;
@@ -978,10 +1146,11 @@ final class ReleasesSliceTest {
 
         Slice slice() {
             if (this.built == null) {
+                final Duration span = this.window;
                 this.built = new TerraformProxySlice(
-                    this.hosts, URI.create("https://registry.example.com"), this.storage, "tf",
+                    this.hosts, this.registry, this.storage, "tf",
                     this.cooldown, this.keyring, new InMemoryShasumPins(), this.allowed,
-                    Optional.of(this.events), () -> Duration.ofDays(7)
+                    Optional.of(this.events), () -> span
                 );
             }
             return this.built;
@@ -1052,7 +1221,9 @@ final class ReleasesSliceTest {
             final String dir = "/terraform/1.6.6/";
             final byte[] sums = this.sums().getBytes(StandardCharsets.US_ASCII);
             final Response res;
-            if (path.endsWith("/index.json")) {
+            if (this.paths.containsKey(path)) {
+                res = this.paths.get(path).get();
+            } else if (path.endsWith("/index.json")) {
                 res = ResponseBuilder.ok().textBody(this.index.get()).build();
             } else if (path.equals(dir + SUMS)) {
                 final ResponseBuilder ok = ResponseBuilder.ok().body(sums);

@@ -14,12 +14,15 @@ A key is trusted for one **scope**, never globally:
 |-------|----------|
 | `maven` | Maven `.asc` signatures, in every Maven repository with signature verification on. |
 | `terraform:<registry host>/<namespace>` | Packages of one namespace of one Terraform registry, e.g. `terraform:registry.example.com/example`. |
+| `releases:releases.hashicorp.com` | HashiCorp's releases under `/releases/` of a `terraform-proxy` repository (`terraform`, `consul`, `vault`, ...). |
 
 Scope names are lower case; any spelling you type is stored in lower case. A blank scope is refused. Keys of one scope never verify packages of another, so a key trusted for one publisher cannot vouch for a different publisher on the same registry.
 
 ## Pin on first use
 
 A Terraform namespace has no key until a package of it is fetched. The first key the registry advertises for the namespace is **pinned on first use**: it becomes `trusted` (shown as added by `first-use`) and verifies everything after it.
+
+The `releases:releases.hashicorp.com` scope is never pinned on first use, and nothing is ever stored pending in it: releases.hashicorp.com advertises no key, so only a key an admin adds counts. Until one is added, every file of `/releases/` that is not cached yet is refused with `403 untrusted_key`. A key pinned for HashiCorp's providers (`terraform:registry.terraform.io/hashicorp`) does not count for releases: the two scopes are separate even when they hold the same key.
 
 The risk: the first key wins. Whoever the registry (or someone between Pantera and the registry) names first is trusted from then on. Pre-seed the keys of publishers you rely on (see [Pre-seeding](#pre-seeding-a-publishers-key)) so the first fetch is checked against a key you chose.
 
@@ -66,7 +69,7 @@ To replace a key that leaked or was revoked:
 1. **Add key** (or approve the pending key) for the replacement, in the same scope.
 2. **Drop** the leaked key.
 
-Do it in this order. In a scope other than `maven`, dropping the **last trusted key** is refused by the API with `409 last_trusted_key`. The page then asks you to confirm: without a trusted key the scope is pinned on first use again, and the next key the registry advertises would be trusted automatically. Confirm only to re-pin on purpose; the page then repeats the call with `force=true`. Drop the keys of one scope one at a time.
+Do it in this order. In a scope other than `maven`, dropping the **last trusted key** is refused by the API with `409 last_trusted_key`. The page then asks you to confirm: without a trusted key the scope is pinned on first use again, and the next key the registry advertises would be trusted automatically. Confirm only to re-pin on purpose; the page then repeats the call with `force=true`. Drop the keys of one scope one at a time. In `releases:releases.hashicorp.com` nothing is pinned again: without a trusted key, releases that are not cached yet are refused until you add one.
 
 ## Pre-seeding a publisher's key
 
@@ -76,15 +79,19 @@ To make the first fetch of a namespace verify against a key you chose, add the k
 2. On the PGP Keyring page choose **Add key**, set the scope, paste the armored key and save. For HashiCorp's providers the scope is `terraform:registry.terraform.io/hashicorp`.
 3. Check the key under **Trusted keys**: its fingerprint must match the one you compared.
 
-The same with the API:
+HashiCorp's releases under `/releases/` need the key in their own scope, `releases:releases.hashicorp.com`, and are refused until it is there. HashiCorp signs its providers and its releases with the same key, so to serve both add the key twice, once per scope:
 
 ```bash
-jq -n --arg key "$(cat publisher-public-key.asc)" \
-  '{scope: "terraform:registry.terraform.io/hashicorp", public_key_armored: $key, description: "HashiCorp release signing key"}' \
-| curl -X POST http://localhost:8086/api/v1/admin/pgp-keys \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H "Content-Type: application/json" -d @-
+for scope in terraform:registry.terraform.io/hashicorp releases:releases.hashicorp.com; do
+  jq -n --arg key "$(cat hashicorp-public-key.asc)" --arg scope "$scope" \
+    '{scope: $scope, public_key_armored: $key, description: "HashiCorp release signing key"}' \
+  | curl -X POST http://localhost:8086/api/v1/admin/pgp-keys \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" -d @-
+done
 ```
+
+For one scope, give that scope alone in the same call.
 
 The key must be one OpenPGP v4 public key (a primary key with its subkeys), at most 64 KiB.
 

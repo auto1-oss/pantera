@@ -32,8 +32,9 @@ import java.util.function.Supplier;
  * stored is fetched.
  *
  * <p>While cooldown applies to the repository and the release (named
- * {@code releases/<product>}), the release date is the {@code Last-Modified}
- * releases.hashicorp.com gives its {@code SHA256SUMS}. No date: 403
+ * {@code <product>}, as its row in the search index), the release date is
+ * the {@code Last-Modified} releases.hashicorp.com gives its
+ * {@code SHA256SUMS}. No date: 403
  * {@code undated}. A blocked release, with or without the block's details:
  * 403 {@code cooldown_active}. A failed evaluation: 403
  * {@code cooldown_active} (fails closed). A date that cannot be asked for is

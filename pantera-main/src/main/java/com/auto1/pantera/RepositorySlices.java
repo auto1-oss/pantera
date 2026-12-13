@@ -1108,7 +1108,8 @@ public class RepositorySlices {
                 // upstream: ReleasesSlice lists the storage in plain text and
                 // answers a browser 404, so BrowsableSlice renders its HTML index
                 // of the same storage, behind the same credentials (as file-proxy).
-                slice = browsableTrimPathSlice(
+                // Only /releases is browsable: the registry routes keep their 404s.
+                slice = trimPathSlice(this.releasesBrowsable(
                     this.proxyEvict(
                         cfg,
                         new CombinedAuthzSliceWrap(
@@ -1131,7 +1132,7 @@ public class RepositorySlices {
                         )
                     ),
                     cfg
-                );
+                ));
                 break;
             case "npm":
                 // `url:` is OPTIONAL for hosted npm since 2.2.6: when absent the
@@ -2573,10 +2574,24 @@ public class RepositorySlices {
      * (e.g., "/" instead of "/reponame") when generating directory listings.
      *
      * @param origin Origin slice (the adapter slice)
-     * @param storage Repository storage for directory listings
+     * @param cfg Repository config: its storage and name
      * @return Slice chain: TrimPathSlice(BrowsableSlice(origin))
      */
     private Slice browsableTrimPathSlice(final Slice origin, final RepoConfig cfg) {
+        return trimPathSlice(this.browsable(origin, cfg));
+    }
+
+    /**
+     * A slice that renders the HTML directory listing of the repository
+     * storage for a browser whose request the origin answers 404, behind the
+     * repository's credential check. It sees the path as the origin does, so
+     * it goes inside the {@link TrimPathSlice}.
+     *
+     * @param origin Origin slice (the adapter slice)
+     * @param cfg Repository config: its storage and name
+     * @return BrowsableSlice(origin)
+     */
+    private Slice browsable(final Slice origin, final RepoConfig cfg) {
         // SECURITY (2.2.9): the directory listing is a repository READ and
         // must be served only after credential VALIDATION — BrowsableSlice
         // used to infer "auth passed" from an origin 404, which an
@@ -2591,9 +2606,31 @@ public class RepositorySlices {
                     new AdapterBasicPermission(cfg.name(), Action.Standard.READ)
                 )
             );
-        return trimPathSlice(
-            new com.auto1.pantera.http.slice.BrowsableSlice(origin, cfg.storage(), gate)
-        );
+        return new com.auto1.pantera.http.slice.BrowsableSlice(origin, cfg.storage(), gate);
+    }
+
+    /**
+     * A terraform-proxy behind the browse page for its {@code /releases}
+     * tree only: a browser gets the HTML listing of the cached releases, and
+     * every registry route (providers, modules, the {@code v1} API) keeps its
+     * own answers, a 404 included.
+     *
+     * @param terraform The repository's slice, its path trimmed
+     * @param cfg Repository config
+     * @return Slice
+     */
+    private Slice releasesBrowsable(final Slice terraform, final RepoConfig cfg) {
+        final Slice browse = this.browsable(terraform, cfg);
+        return (line, headers, body) -> {
+            final String path = line.uri().getPath();
+            final Slice target;
+            if ("/releases".equals(path) || path.startsWith("/releases/")) {
+                target = browse;
+            } else {
+                target = terraform;
+            }
+            return target.response(line, headers, body);
+        };
     }
 
     /**

@@ -36,6 +36,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -51,7 +52,10 @@ import java.util.function.Supplier;
  *   <li>No signature published: 403 {@code unsigned}, whatever the scope
  *   allows for providers: a release is never served unsigned.</li>
  *   <li>The signature must be made by a key an admin pre-seeded in the scope
- *   {@value #SCOPE}. The check only reads the keyring
+ *   {@value #SCOPE}, a scope of its own: no provider scope
+ *   ({@code terraform:<registry host>/<namespace>}) counts, so a key pinned
+ *   on first use for HashiCorp's providers never trusts a release. The check
+ *   only reads the keyring
  *   ({@link ProviderTrust#readOnly()}): no key is offered, pinned or stored
  *   pending, and no scope is marked. No trusted key, or a signature by
  *   another key: 403 {@code untrusted_key}, telling the admin to pre-seed
@@ -68,15 +72,18 @@ import java.util.function.Supplier;
 final class ReleaseSums {
 
     /**
-     * Scope of HashiCorp's keys: the one of the registry's {@code hashicorp}
-     * namespace, so one pre-seeded key serves both.
+     * Scope of HashiCorp's keys for releases, as the keyring keeps it (lower
+     * case). Only an admin puts a key in it: providers offer and pin keys in
+     * {@code terraform:<registry host>/<namespace>} scopes only, and releases
+     * only read this one.
      */
-    static final String SCOPE = "terraform:registry.terraform.io/hashicorp";
+    static final String SCOPE = "releases:releases.hashicorp.com";
 
     /**
      * What an admin has to do when no key verifies a release.
      */
-    static final String PRESEED = "pre-seed HashiCorp's key in the PGP keyring";
+    static final String PRESEED =
+        "pre-seed HashiCorp's key in the PGP keyring under scope " + ReleaseSums.SCOPE;
 
     /**
      * Logger name.
@@ -152,23 +159,19 @@ final class ReleaseSums {
             this.load(sums.key(), ProviderShasums.MAX_SUMS);
         final CompletableFuture<Optional<byte[]>> signed =
             this.load(signature.key(), ProviderShasums.MAX_SIGNATURE);
-        return stored.thenCombine(signed, Material::new).thenCompose(
-            mat -> {
-                final CompletableFuture<Fetched> file = mat.sums()
-                    .map(bytes -> CompletableFuture.completedFuture(Fetched.stored(bytes)))
-                    .orElseGet(
-                        () -> this.fetch(sums.upstream(), ProviderShasums.MAX_SUMS, false)
+        return stored.thenCombine(signed, Material::new).handle(
+            (mat, err) -> {
+                final CompletableFuture<Outcome> res;
+                if (err == null) {
+                    res = this.completed(mat, new Asked(sums, signature, headers, caller));
+                } else {
+                    res = CompletableFuture.completedFuture(
+                        this.unreadable(sums, headers, err)
                     );
-                final CompletableFuture<Fetched> sig = mat.signature()
-                    .map(bytes -> CompletableFuture.completedFuture(Fetched.stored(bytes)))
-                    .orElseGet(
-                        () -> this.fetch(signature.upstream(), ProviderShasums.MAX_SIGNATURE, true)
-                    );
-                return file.thenCombine(sig, (one, two) -> new Pair(one, two));
+                }
+                return res;
             }
-        ).thenCompose(
-            pair -> this.verified(new Asked(sums, signature, headers, caller), pair)
-        ).exceptionally(err -> this.failed(sums, headers, err));
+        ).thenCompose(Function.identity());
     }
 
     /**
@@ -249,6 +252,56 @@ final class ReleaseSums {
             );
         }
         return res;
+    }
+
+    /**
+     * Fetch what is not stored, then check it.
+     *
+     * @param mat The stored copies
+     * @param asked What was asked
+     * @return Outcome; never fails
+     */
+    private CompletableFuture<Outcome> completed(final Material mat, final Asked asked) {
+        final CompletableFuture<Fetched> file = mat.sums()
+            .map(bytes -> CompletableFuture.completedFuture(Fetched.stored(bytes)))
+            .orElseGet(
+                () -> this.fetch(asked.sums().upstream(), ProviderShasums.MAX_SUMS, false)
+            );
+        final CompletableFuture<Fetched> sig = mat.signature()
+            .map(bytes -> CompletableFuture.completedFuture(Fetched.stored(bytes)))
+            .orElseGet(
+                () -> this.fetch(asked.signature().upstream(), ProviderShasums.MAX_SIGNATURE, true)
+            );
+        return file.thenCombine(sig, Pair::new)
+            .thenCompose(pair -> this.verified(asked, pair))
+            .exceptionally(err -> this.failed(asked.sums(), asked.headers(), err));
+    }
+
+    /**
+     * The answer when a stored {@code SHA256SUMS} or signature cannot be read:
+     * the cache fails, not releases.hashicorp.com, and nothing is fetched in
+     * its place.
+     *
+     * @param sums The {@code SHA256SUMS}
+     * @param headers Request headers
+     * @param err Failure
+     * @return Refusal, 503 {@code storage_unavailable}
+     */
+    private Outcome unreadable(final ReleasePath sums, final Headers headers, final Throwable err) {
+        new ServerErrorLog(ReleaseSums.LOGGER, "cache_read", headers)
+            .repository(this.rname)
+            .path(sums.path())
+            .status(RsStatus.SERVICE_UNAVAILABLE.code())
+            .reason("storage_unavailable")
+            .failure(err)
+            .error("The stored SHA256SUMS of a HashiCorp release, or its signature, cannot be read");
+        RequestReasons.instance().note(headers, "storage_unavailable");
+        return new Refused(
+            ResponseBuilder.unavailable()
+                .jsonBody(ModuleCooldown.errors("The cache of this repository cannot be read now"))
+                .build(),
+            "storage_unavailable"
+        );
     }
 
     /**
@@ -448,7 +501,8 @@ final class ReleaseSums {
      *
      * @param key Key
      * @param limit Most bytes
-     * @return Bytes; empty when not stored
+     * @return Bytes; empty when not stored; fails when the stored file cannot
+     *  be read
      */
     private CompletableFuture<Optional<byte[]>> load(final Key key, final int limit) {
         return this.storage.value(key)
@@ -548,9 +602,8 @@ final class ReleaseSums {
         final String res;
         if (ProviderTrust.UNTRUSTED.equals(reason)) {
             res = String.format(
-                "%s is not signed by a key this repository trusts for HashiCorp releases (scope"
-                    + " %s); %s",
-                asked.what(), ReleaseSums.SCOPE, ReleaseSums.PRESEED
+                "%s is not signed by a key this repository trusts for HashiCorp releases; %s",
+                asked.what(), ReleaseSums.PRESEED
             );
         } else if (ProviderTrust.TAMPERED.equals(reason)) {
             res = String.format(

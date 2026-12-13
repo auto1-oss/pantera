@@ -145,12 +145,13 @@ record ReleasePath(ReleasePath.Kind kind, String product, String version, String
     }
 
     /**
-     * Name of the release for cooldown: blocks and unblocks.
+     * Name of the release for cooldown blocks and unblocks: the name of its
+     * row in the search index, so an unblock from the row lifts the block.
      *
-     * @return {@code releases/<product>}
+     * @return {@code <product>}
      */
     String artifact() {
-        return "releases/" + this.product;
+        return this.product;
     }
 
     /**

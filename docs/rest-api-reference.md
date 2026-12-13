@@ -4011,7 +4011,7 @@ Partial updates are accepted. `sign_in_report_enabled` is `true` or `false`; `si
 
 ## 14. Admin: PGP Keyring
 
-Trusted OpenPGP public keys, kept per scope (2.2.21). A scope is `maven` (the keys that verify Maven `.asc` signatures) or `terraform:<registry host>/<namespace>` (a Terraform registry namespace, e.g. `terraform:registry.terraform.io/hashicorp`). Scope names are case-insensitive: every route takes a scope in any spelling and answers it in lower case; a blank scope answers `400`.
+Trusted OpenPGP public keys, kept per scope (2.2.21). A scope is `maven` (the keys that verify Maven `.asc` signatures), `terraform:<registry host>/<namespace>` (a Terraform registry namespace, e.g. `terraform:registry.terraform.io/hashicorp`) or `releases:releases.hashicorp.com` (HashiCorp's releases under `/releases/` of a `terraform-proxy`; only an admin adds keys to it, nothing is offered or pinned there). Scope names are case-insensitive: every route takes a scope in any spelling and answers it in lower case; a blank scope answers `400`.
 
 A key reaches a scope in two ways: an admin adds it (`POST /api/v1/admin/pgp-keys`), or it is offered when a package signed with it is fetched. An offered key is pinned on first use (state `trusted`, `uploaded_by: first-use`) when the scope has no trusted key; a different key offered later is stored `pending` until an admin approves or drops it. A key that verifies nothing (its primary key is revoked, or neither the primary key nor any subkey may sign data) is never pinned: it is stored `pending` and logged (`event.action: pgp_key_unusable`).
 
