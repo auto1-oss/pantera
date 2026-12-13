@@ -18,10 +18,14 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Instant;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
 
+import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
@@ -102,5 +106,27 @@ final class MavenCentralSourceTest {
     void emptyForUnsplittableName() throws Exception {
         final var src = new MavenCentralSource(client, "http://localhost:" + WM.getPort());
         assertEquals(Optional.empty(), src.fetch("nodot", "1.0").get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {404, 410})
+    void emptyWhenNotFound(final int status) throws Exception {
+        WM.stubFor(get(urlPathEqualTo("/solrsearch/select"))
+            .willReturn(aResponse().withStatus(status)));
+        final var src = new MavenCentralSource(client, "http://localhost:" + WM.getPort());
+        assertEquals(Optional.empty(), src.fetch("com.example.artifact", "1.0").get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 401, 403, 429})
+    void failsOnAnswerThatIsNotNotFound(final int status) {
+        WM.stubFor(get(urlPathEqualTo("/solrsearch/select"))
+            .willReturn(aResponse().withStatus(status)));
+        final var src = new MavenCentralSource(client, "http://localhost:" + WM.getPort());
+        assertThrows(
+            ExecutionException.class,
+            () -> src.fetch("com.example.artifact", "1.0").get(),
+            "a " + status + " is a failed lookup, not 'no date'"
+        );
     }
 }

@@ -81,18 +81,16 @@ public final class GoProxySource implements PublishDateSource {
                     return;
                 }
                 final var resp = ar.result();
-                if (resp.statusCode() == 404 || resp.statusCode() == 410) {
+                if (SourceStatus.notFound(resp.statusCode())) {
                     out.complete(Optional.empty());
                     return;
                 }
-                if (resp.statusCode() >= 500) {
+                if (SourceStatus.failed(resp.statusCode())) {
                     out.completeExceptionally(
-                        new RuntimeException("Go proxy 5xx: " + resp.statusCode())
+                        new IllegalStateException(
+                            "Go proxy answered " + resp.statusCode() + " for " + path
+                        )
                     );
-                    return;
-                }
-                if (resp.statusCode() >= 400) {
-                    out.complete(Optional.empty());
                     return;
                 }
                 try {

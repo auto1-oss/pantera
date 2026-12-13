@@ -92,20 +92,16 @@ public final class JFrogStorageApiSource implements PublishDateSource {
                 }
                 final var resp = ar.result();
                 final int status = resp.statusCode();
-                if (status == 404) {
+                if (SourceStatus.notFound(status)) {
                     out.complete(Optional.empty());
                     return;
                 }
-                if (status >= 500) {
+                if (SourceStatus.failed(status)) {
                     out.completeExceptionally(
-                        new RuntimeException(
-                            "JFrog storage API 5xx: " + status + " for " + path
+                        new IllegalStateException(
+                            "JFrog storage API answered " + status + " for " + path
                         )
                     );
-                    return;
-                }
-                if (status >= 400) {
-                    out.complete(Optional.empty());
                     return;
                 }
                 try {

@@ -80,14 +80,14 @@ public final class MavenCentralSource implements PublishDateSource {
                     return;
                 }
                 final var resp = ar.result();
-                if (resp.statusCode() >= 500) {
-                    out.completeExceptionally(
-                        new RuntimeException("Solr 5xx: " + resp.statusCode())
-                    );
+                if (SourceStatus.notFound(resp.statusCode())) {
+                    out.complete(Optional.empty());
                     return;
                 }
-                if (resp.statusCode() >= 400) {
-                    out.complete(Optional.empty());
+                if (SourceStatus.failed(resp.statusCode())) {
+                    out.completeExceptionally(
+                        new IllegalStateException("Solr answered " + resp.statusCode())
+                    );
                     return;
                 }
                 try {

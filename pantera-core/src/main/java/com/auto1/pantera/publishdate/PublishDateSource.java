@@ -23,9 +23,14 @@ import java.util.concurrent.CompletableFuture;
  * <ul>
  *   <li>Be safe for concurrent use</li>
  *   <li>Apply a per-call timeout (≤ 5s recommended)</li>
- *   <li>Return {@code Optional.empty()} for "not found in registry" — never throw</li>
- *   <li>Complete the future exceptionally only on transient errors (network,
- *       5xx) so callers can distinguish "definitively absent" from "try again"</li>
+ *   <li>Return {@code Optional.empty()} only when the registry answered
+ *       definitively that it has no date: the version is not there
+ *       ({@code 404}, {@code 410}) or its answer carries no date</li>
+ *   <li>Complete the future exceptionally on every other failure: network
+ *       error, timeout, {@code 429}, any other {@code 4xx}, {@code 5xx}.
+ *       Cooldown cannot check a version whose lookup failed, and allows one
+ *       that has no date, so a failure read as "no date" lets a version
+ *       through unchecked</li>
  * </ul>
  */
 public interface PublishDateSource {
@@ -42,7 +47,7 @@ public interface PublishDateSource {
      * @param version Artifact version
      * @return future of {@code Optional.of(instant)} if registry has it,
      *         {@code Optional.empty()} if registry confirms absence,
-     *         exceptionally completed on transient errors.
+     *         exceptionally completed when the lookup failed.
      */
     CompletableFuture<Optional<Instant>> fetch(String name, String version);
 }

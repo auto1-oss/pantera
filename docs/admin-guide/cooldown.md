@@ -20,7 +20,7 @@ Cooldown decisions use artifact metadata (publish date, version) extracted from 
 A Maven or Gradle proxy dates an artifact when it first fetches it:
 
 - **The upstream is Maven Central** (`repo1.maven.org`, `repo.maven.apache.org`): the `Last-Modified` of the upstream's response is the day the artifact was released.
-- **Any other upstream** (v2.2.15+): the date is looked up at Maven Central, once per version, and kept in the publish-date table. When Maven Central does not have the artifact, the upstream's own `Last-Modified` is used. When the lookup fails (Maven Central or the publish-date table cannot be read), cooldown cannot check the version: see [When Cooldown Cannot Check](#when-cooldown-cannot-check) (up to 2.2.20 the upstream's date was used).
+- **Any other upstream** (v2.2.15+): the date is looked up at Maven Central, once per version, and kept in the publish-date table. When Maven Central does not have the artifact (it answers `404` or `410`), the upstream's own `Last-Modified` is used. When the lookup fails (Maven Central answers `429`, another `4xx` or a `5xx`, times out or cannot be reached, or the publish-date table cannot be read), cooldown cannot check the version: see [When Cooldown Cannot Check](#when-cooldown-cannot-check) (up to 2.2.20 a failed or rate-limited lookup read as "not there" and the upstream's date was used).
 
 The date that is kept with the artifact (in the search index and, for good, in the publish-date table) is the one cooldown decided with. An upstream's own date is kept only for Maven Central, or when Maven Central was asked and does not have the artifact; a date that was only a guess (cooldown is off for the repository, so nobody asked) is not kept.
 
