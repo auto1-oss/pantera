@@ -4,6 +4,7 @@
 
 ### ⚠️ Breaking changes
 
+- **`anonymous_write` is allowed on hosted repositories only.** The repository API refuses `anonymous_write: true` on a proxy or a group with `400`, and the bulk access policy skips them (`anonymous_write_not_hosted`). A config that already has it on a proxy or a group is loaded with the flag ignored and one `WARN` (`event.action: repository_config_invalid`, `event.reason: anonymous_write_not_hosted`). The flag covers uploads, never delete. An unset `anonymous_read` reads as `false` for every kind in the bulk policy. ([@aydasraf](https://github.com/aydasraf))
 - **Locks set before the upgrade become locks at every address.** Failed logins are now counted per user and client address; a lock that existed before 2.2.21 holds at every address until an administrator unlocks the user or the unlock time passes. With several nodes, once a 2.2.21 node has migrated the database (`V154` changes the key of `login_failures`), nodes still on 2.2.20 cannot record failed logins until they are replaced: replace all nodes in one rollout. ([@aydasraf](https://github.com/aydasraf))
 
 ### 🌟 New features

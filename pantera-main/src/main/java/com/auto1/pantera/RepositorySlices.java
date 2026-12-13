@@ -1893,9 +1893,8 @@ public class RepositorySlices {
         // T-S07: outermost anonymous-access gate. Sits OUTSIDE the
         // adapter's own auth (filters / metrics / content-length) so
         // unauthenticated reads/writes are rejected with 401 before
-        // any per-adapter logic runs. Policy defaults: proxies allow
-        // anon read (curlable maven/npm clients); hosted repos require
-        // auth for both directions.
+        // any per-adapter logic runs. Policy defaults: both flags are off
+        // everywhere; anonymous_write counts on hosted repositories only.
         // A few client requests cannot carry an Authorization header and
         // are validated downstream instead (see credentialBootstrap); a few
         // are never served as anonymous (see neverGranted).
@@ -1994,8 +1993,10 @@ public class RepositorySlices {
      * {@code anonymous_read} and {@code anonymous_write} default to
      * {@code false} (deny-by-default). An admin must explicitly opt in
      * via the per-repo YAML to allow unauthenticated reads (typical for
-     * curlable OSS-mirror proxy repos) or unauthenticated writes
-     * (rare; usually wrong).
+     * curlable OSS-mirror proxy repos) or unauthenticated uploads
+     * (rare; usually wrong). {@code anonymous_write} is for hosted
+     * repositories only: on a proxy or a group it is ignored with one WARN
+     * ({@link RepoConfig#anonymousWrite()}).
      *
      * <p>This is the more secure default — it matches the deny-by-default
      * stance that Artifactory's hosted-default and Nexus's
@@ -2006,7 +2007,7 @@ public class RepositorySlices {
      * repo:
      *   type: maven-proxy
      *   anonymous_read: true     # allow curl / mvn without credentials
-     *   anonymous_write: false   # uploads still require auth (default)
+     *   anonymous_write: false   # hosted repositories only; uploads still need auth (default)
      * }</pre>
      *
      * <p><b>Breaking change vs prior 2.2.0 behaviour</b>: proxy repos
@@ -2022,10 +2023,8 @@ public class RepositorySlices {
      */
     private static AnonymousAccessSlice.Policy anonymousPolicy(final RepoConfig cfg) {
         final String readYaml = cfg.repoYaml().string("anonymous_read");
-        final String writeYaml = cfg.repoYaml().string("anonymous_write");
         final boolean read = readYaml != null && Boolean.parseBoolean(readYaml);
-        final boolean write = writeYaml != null && Boolean.parseBoolean(writeYaml);
-        return new AnonymousAccessSlice.Policy(read, write);
+        return new AnonymousAccessSlice.Policy(read, cfg.anonymousWrite());
     }
 
     /**

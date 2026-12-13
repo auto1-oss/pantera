@@ -40,9 +40,9 @@ export interface RepoConfig {
   /** Routing rules of a group, in their order; missing ⇒ every member is asked for every path. */
   routing?: RoutingRule[]
   cooldown?: RepoCooldown
-  /** Allow unauthenticated reads. Default true for proxy/group, false for hosted. */
+  /** Allow unauthenticated reads. Default false for every kind. */
   anonymous_read?: boolean
-  /** Allow unauthenticated writes. Default false everywhere. */
+  /** Allow unauthenticated uploads (never delete). Hosted repositories only: the API refuses it on proxy and group. Default false. */
   anonymous_write?: boolean
   /**
    * Published artifacts cannot be overwritten (re-upload of an existing

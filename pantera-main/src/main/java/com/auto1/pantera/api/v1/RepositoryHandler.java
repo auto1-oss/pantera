@@ -610,6 +610,12 @@ public final class RepositoryHandler {
                     "anonymous_write must be a boolean");
                 return;
             }
+            if (vt == javax.json.JsonValue.ValueType.TRUE
+                && RepoKind.of(repo) != RepoKind.HOSTED) {
+                ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                    "anonymous_write is allowed on hosted repositories only");
+                return;
+            }
         }
         if (repo.containsKey("immutable")) {
             final javax.json.JsonValue.ValueType vt = repo.get("immutable").getValueType();

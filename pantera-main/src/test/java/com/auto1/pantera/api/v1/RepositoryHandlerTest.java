@@ -813,6 +813,60 @@ public final class RepositoryHandlerTest extends AsyncApiTestBase {
     }
 
     @Test
+    void putProxyWithAnonymousWriteTrueReturns400(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        this.request(
+            vertx, ctx,
+            HttpMethod.PUT, "/api/v1/repositories/anon-write-proxy",
+            RepositoryHandlerTest.anonymousWriteBody("maven-proxy", true),
+            res -> {
+                Assertions.assertEquals(400, res.statusCode(), "a proxy is refused");
+                Assertions.assertEquals(
+                    "anonymous_write is allowed on hosted repositories only",
+                    res.bodyAsJsonObject().getString("message"),
+                    "with the reason"
+                );
+            }
+        );
+    }
+
+    @Test
+    void putProxyWithAnonymousWriteFalseIsAccepted(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        this.request(
+            vertx, ctx,
+            HttpMethod.PUT, "/api/v1/repositories/anon-write-proxy-off",
+            RepositoryHandlerTest.anonymousWriteBody("maven-proxy", false),
+            res -> Assertions.assertEquals(200, res.statusCode(), "false is no grant")
+        );
+    }
+
+    @Test
+    void putHostedWithAnonymousWriteTrueIsAccepted(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        this.request(
+            vertx, ctx,
+            HttpMethod.PUT, "/api/v1/repositories/anon-write-hosted",
+            RepositoryHandlerTest.anonymousWriteBody("maven", true),
+            res -> Assertions.assertEquals(200, res.statusCode(), "a hosted repository may")
+        );
+    }
+
+    private static JsonObject anonymousWriteBody(final String type, final boolean write) {
+        return new JsonObject()
+            .put(
+                "repo",
+                new JsonObject()
+                    .put("type", type)
+                    .put("storage", new JsonObject().put("type", "fs").put("path", "/tmp"))
+                    .put("anonymous_write", write)
+            );
+    }
+
+    @Test
     void putWithNonBooleanImmutableReturns400(
         final Vertx vertx, final VertxTestContext ctx
     ) throws Exception {
