@@ -55,9 +55,11 @@ import java.util.regex.Pattern;
  *
  * <p>Member answers follow {@code GroupResolver}: 200, 401/403 and a
  * cooldown verdict are authoritative and relayed; 404 falls through; a
- * member failure (5xx, exception) is remembered, and a walk that ends
- * without an answer after a failure is 503 + {@code Retry-After}, never
- * 404 (see {@link ComposerMemberWalk}).</p>
+ * member whose cooldown could not check ({@code X-Pantera-Cooldown:
+ * unavailable}) falls through too, its refusal kept as the answer of a
+ * walk no member serves; a member failure (5xx, exception) is remembered,
+ * and a walk that ends without an answer after a failure is 503 +
+ * {@code Retry-After}, never 404 (see {@link ComposerMemberWalk}).</p>
  *
  * <p><b>v2.2.0 BREAKING:</b> previously this slice fanned out to ALL members
  * in parallel and merged every member's {@code packages.json} into a
@@ -226,7 +228,8 @@ public final class ComposerGroupSlice implements Slice {
      * 404) is authoritative, as in {@code GroupResolver}: it ends the walk
      * and is relayed verbatim -- status, marker and reason body -- instead
      * of being discarded for a bare 404 or, worse, letting a later member
-     * serve the blocked versions.</p>
+     * serve the blocked versions. The refusal of a member whose cooldown could
+ * not check is not: a later member that holds the package serves it.</p>
      *
      * @param line Group request line
      * @param headers Sanitised request headers
