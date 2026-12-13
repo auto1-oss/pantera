@@ -600,16 +600,23 @@ public class RepositorySlices {
      * Member slice that serves through the repository's CURRENT slice,
      * resolved on every request, so a group embedding it follows the
      * repository's config changes. Its requests are marked as a group's
-     * member calls ({@link com.auto1.pantera.group.MemberCallSlice}).
+     * member calls ({@link com.auto1.pantera.group.MemberCallSlice}) that
+     * carry the calling group's anonymous-read decision.
      *
      * @param name Repository name
      * @param port Server port
+     * @param group Calling group's anonymous-access policy
+     * @param groupName Calling group's name
      * @return Delegating slice
      */
-    private Slice currentSlice(final String name, final int port) {
+    private Slice currentSlice(
+        final String name, final int port,
+        final AnonymousAccessSlice.Policy group, final String groupName
+    ) {
         final Key key = new Key.From(name);
         return new com.auto1.pantera.group.MemberCallSlice(
-            (line, headers, body) -> this.slice(key, port, 0).response(line, headers, body)
+            (line, headers, body) -> this.slice(key, port, 0).response(line, headers, body),
+            group, groupName
         );
     }
 
@@ -1387,7 +1394,7 @@ public class RepositorySlices {
                 // The same member list backs the merged keys and search routes.
                 final java.util.List<String> auditMemberNames = cfg.members();
                 final java.util.List<Slice> auditMemberSlices = auditMemberNames.stream()
-                    .map(name -> this.currentSlice(name, port))
+                    .map(name -> this.currentSlice(name, port, anonymousPolicy(cfg), cfg.name()))
                     .collect(java.util.stream.Collectors.toList());
                 final Slice npmGroupAuditSlice = new com.auto1.pantera.npm.http.audit.GroupAuditSlice(
                     auditMemberNames, auditMemberSlices
@@ -2495,7 +2502,8 @@ public class RepositorySlices {
      * a member that has rules is asked only for the paths they match. Every
      * member slice it gives marks its requests as a group's member calls
      * ({@link com.auto1.pantera.group.MemberCallSlice}), so a member does not
-     * count them as requests of clients.
+     * count them as requests of clients, and carry the group's anonymous-read
+     * decision for reads.
      * @param cfg Group configuration
      * @return Resolver of member slices
      */
@@ -2508,8 +2516,9 @@ public class RepositorySlices {
         } else {
             members = new com.auto1.pantera.group.RoutedMembers(this::slice, rules);
         }
+        final AnonymousAccessSlice.Policy policy = anonymousPolicy(cfg);
         return (name, port, depth) -> new com.auto1.pantera.group.MemberCallSlice(
-            members.slice(name, port, depth)
+            members.slice(name, port, depth), policy, cfg.name()
         );
     }
 
