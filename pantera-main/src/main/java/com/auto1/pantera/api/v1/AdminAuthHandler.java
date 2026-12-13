@@ -193,6 +193,12 @@ public final class AdminAuthHandler {
     private static final String MAVEN = "maven";
 
     /**
+     * Prefix of the scopes that pin a key on first use: the providers of a
+     * registry namespace.
+     */
+    private static final String FIRST_USE = "terraform:";
+
+    /**
      * A 64-bit key id as the keyring routes take it.
      */
     private static final Pattern KEY_ID = Pattern.compile("[0-9A-Fa-f]{16}");
@@ -419,9 +425,11 @@ public final class AdminAuthHandler {
     /**
      * DELETE /api/v1/admin/pgp-keys/:keyId?scope=[&force=true] — drop a key,
      * trusted or pending. 404 when the scope holds no such key; 409
-     * {@code last_trusted_key} for the last trusted key of a scope other than
-     * {@code maven} unless {@code force=true}: without a trusted key, the
-     * next key offered for the scope is pinned on first use.
+     * {@code last_trusted_key} for the last trusted key of a
+     * {@code terraform:} scope unless {@code force=true}: without a trusted
+     * key, the next key offered for the scope is pinned on first use. The
+     * scopes that pin nothing on first use ({@code maven},
+     * {@code releases:…}) never answer it.
      * @param ctx Routing context
      */
     private void dropPgpKey(final RoutingContext ctx) {
@@ -445,7 +453,7 @@ public final class AdminAuthHandler {
                 final KeyChange res;
                 if (row.isEmpty()) {
                     res = KeyChange.NOT_FOUND;
-                } else if (!force && !AdminAuthHandler.MAVEN.equals(scope.get())
+                } else if (!force && scope.get().startsWith(AdminAuthHandler.FIRST_USE)
                     && ScopeSnapshot.TRUSTED.equals(row.get().state())
                     && rows.stream().filter(key -> ScopeSnapshot.TRUSTED.equals(key.state()))
                         .count() == 1L) {
