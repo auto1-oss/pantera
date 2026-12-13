@@ -21,6 +21,16 @@ import java.net.URI;
 public interface ClientSlices {
 
     /**
+     * Request header that makes a client slice hand a redirect back to its
+     * caller instead of following it, whatever the client's
+     * {@code follow_redirects} setting says. The header itself is never sent
+     * upstream. A caller that must check every hop of a redirect (the host
+     * allowlist of a download) sends it and follows the {@code Location}
+     * itself.
+     */
+    String NO_REDIRECTS = "X-Pantera-No-Redirects";
+
+    /**
      * Create {@code Slice} form a URL string.
      * <p>The URL string can be just a host name, for example, `registry-1.docker.io`.
      * In that case, it will be used `https` schema and default port 443.
