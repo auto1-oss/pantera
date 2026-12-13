@@ -1,0 +1,208 @@
+/*
+ * Copyright (c) 2025-2026 Auto1 Group
+ * Maintainers: Auto1 DevOps Team
+ * Lead Maintainer: Ayd Asraf
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License v3.0.
+ *
+ * Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
+ */
+package com.auto1.pantera.security.pgp;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+
+/**
+ * A {@link ScopedKeyring} in memory, for tests and for an installation
+ * without a database: what it pins is forgotten when the process stops.
+ * Every method takes the lock of the keyring, so a first use is decided once.
+ *
+ * @since 2.2.21
+ */
+public final class InMemoryScopedKeyring implements ScopedKeyring {
+
+    /**
+     * Uploader of a key pinned on first use.
+     */
+    private static final String FIRST_USE = "first-use";
+
+    /**
+     * Stored keys by scope, then by primary key id.
+     */
+    private final Map<String, Map<String, ScopedKey>> keys = new HashMap<>();
+
+    /**
+     * Marks by scope.
+     */
+    private final Map<String, Mark> marks = new HashMap<>();
+
+    /**
+     * Snapshots of scopes read since the last change.
+     */
+    private final Map<String, ScopeSnapshot> views = new HashMap<>();
+
+    @Override
+    public KeyringStore trusted(final String scope) {
+        final String name = ScopedKeyring.scope(scope);
+        return keyId -> this.view(name).trustedKey(keyId);
+    }
+
+    @Override
+    public List<ScopedKey> trustedKeys(final String scope) {
+        return this.view(ScopedKeyring.scope(scope)).trustedKeys();
+    }
+
+    @Override
+    public Trust trust(final String scope, final long keyId) {
+        return this.view(ScopedKeyring.scope(scope)).trust(keyId);
+    }
+
+    @Override
+    public synchronized Trust offer(
+        final String scope, final byte[] armored, final String requestedFor
+    ) {
+        final String name = ScopedKeyring.scope(scope);
+        final ArmoredKey key = ArmoredKey.parse(armored);
+        final Map<String, ScopedKey> scoped = this.keys.computeIfAbsent(name, any -> new TreeMap<>());
+        ScopedKey stored = scoped.get(key.keyIdHex());
+        if (stored == null) {
+            final boolean pinned = scoped.values().stream()
+                .anyMatch(row -> ScopeSnapshot.TRUSTED.equals(row.state()));
+            final String state;
+            if (pinned) {
+                state = ScopeSnapshot.PENDING;
+            } else {
+                state = ScopeSnapshot.TRUSTED;
+            }
+            stored = new ScopedKey(
+                name, key.keyIdHex(), key.fingerprint(), key.armored(), state,
+                requestedFor, InMemoryScopedKeyring.FIRST_USE, Instant.now()
+            );
+            scoped.put(key.keyIdHex(), stored);
+            this.views.clear();
+        }
+        return ScopeSnapshot.offered(stored.state(), stored.fingerprint(), key);
+    }
+
+    @Override
+    public synchronized Mark mark(final String scope) {
+        return this.marks.getOrDefault(ScopedKeyring.scope(scope), Mark.NONE);
+    }
+
+    @Override
+    public synchronized void unsignedWaiting(final String scope, final String requestedFor) {
+        if (this.marks.putIfAbsent(ScopedKeyring.scope(scope), Mark.UNSIGNED_WAITING) == null) {
+            this.views.clear();
+        }
+    }
+
+    @Override
+    public synchronized List<ScopedKey> all() {
+        final List<ScopedKey> all = new ArrayList<>();
+        this.keys.values().forEach(scoped -> all.addAll(scoped.values()));
+        all.sort(
+            Comparator.comparing(ScopedKey::scope).thenComparing(ScopedKey::keyIdHex)
+        );
+        return all;
+    }
+
+    @Override
+    public synchronized void add(
+        final String scope, final byte[] armored, final String description, final String actor
+    ) {
+        final String name = ScopedKeyring.scope(scope);
+        final ArmoredKey key = ArmoredKey.parse(armored);
+        final Map<String, ScopedKey> scoped = this.keys.computeIfAbsent(name, any -> new TreeMap<>());
+        final ScopedKey before = scoped.get(key.keyIdHex());
+        final String asked;
+        if (before == null) {
+            asked = null;
+        } else {
+            asked = before.requestedFor();
+        }
+        scoped.put(
+            key.keyIdHex(),
+            new ScopedKey(
+                name, key.keyIdHex(), key.fingerprint(), key.armored(), ScopeSnapshot.TRUSTED,
+                asked, actor, Instant.now()
+            )
+        );
+        this.views.clear();
+    }
+
+    @Override
+    public synchronized boolean approve(
+        final String scope, final String keyIdHex, final String actor
+    ) {
+        final Map<String, ScopedKey> scoped = this.keys.get(ScopedKeyring.scope(scope));
+        final String id = ScopedKeyring.keyIdHex(keyIdHex);
+        boolean res = false;
+        if (scoped != null) {
+            final ScopedKey row = scoped.get(id);
+            if (row != null && ScopeSnapshot.PENDING.equals(row.state())) {
+                scoped.put(
+                    id,
+                    new ScopedKey(
+                        row.scope(), row.keyIdHex(), row.fingerprint(), row.armored(),
+                        ScopeSnapshot.TRUSTED, row.requestedFor(), row.uploadedBy(),
+                        row.uploadedAt()
+                    )
+                );
+                this.views.clear();
+                res = true;
+            }
+        }
+        return res;
+    }
+
+    @Override
+    public synchronized boolean drop(
+        final String scope, final String keyIdHex, final String actor
+    ) {
+        final Map<String, ScopedKey> scoped = this.keys.get(ScopedKeyring.scope(scope));
+        boolean res = false;
+        if (scoped != null && scoped.remove(ScopedKeyring.keyIdHex(keyIdHex)) != null) {
+            this.views.clear();
+            res = true;
+        }
+        return res;
+    }
+
+    @Override
+    public synchronized void setMark(final String scope, final Mark mark, final String actor) {
+        final String name = ScopedKeyring.scope(scope);
+        if (mark == Mark.NONE) {
+            this.marks.remove(name);
+        } else {
+            this.marks.put(name, mark);
+        }
+        this.views.clear();
+    }
+
+    @Override
+    public synchronized void invalidate() {
+        this.views.clear();
+    }
+
+    /**
+     * What a scope holds now.
+     *
+     * @param scope Scope, in lower case
+     * @return Snapshot of the scope
+     */
+    private synchronized ScopeSnapshot view(final String scope) {
+        return this.views.computeIfAbsent(
+            scope,
+            name -> new ScopeSnapshot(
+                new ArrayList<>(this.keys.getOrDefault(name, Map.of()).values()),
+                this.marks.getOrDefault(name, Mark.NONE)
+            )
+        );
+    }
+}

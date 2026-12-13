@@ -193,6 +193,22 @@
               <goal>test-jar</goal>
             </goals>
           </execution>
+          <!-- The keyring contract alone, for pantera-main's database keyring
+               test: the whole test jar would bring this module's
+               log4j2-test.xml onto pantera-main's test classpath. -->
+          <execution>
+            <id>pgp-contract</id>
+            <goals>
+              <goal>test-jar</goal>
+            </goals>
+            <configuration>
+              <classifier>pgp-contract</classifier>
+              <includes>
+                <include>com/auto1/pantera/security/pgp/ScopedKeyringContract*.class</include>
+                <include>com/auto1/pantera/security/pgp/TestPgpKeys*.class</include>
+              </includes>
+            </configuration>
+          </execution>
         </executions>
       </plugin>
     </plugins>

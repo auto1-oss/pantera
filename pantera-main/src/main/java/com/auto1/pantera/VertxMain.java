@@ -258,6 +258,14 @@ public final class VertxMain {
                 new com.auto1.pantera.security.pgp.JdbcKeyringStore(ds)
             )
         );
+        // Keys per scope with trust on first use: shared by every node through
+        // the database; without one they are kept in memory and a restart
+        // forgets what was pinned.
+        com.auto1.pantera.security.pgp.ScopedKeyrings.install(
+            sharedDs.<com.auto1.pantera.security.pgp.ScopedKeyring>map(
+                com.auto1.pantera.db.dao.JdbcScopedKeyring::new
+            ).orElseGet(com.auto1.pantera.security.pgp.InMemoryScopedKeyring::new)
+        );
         this.settings = new SettingsFromPath(this.config).find(quartz, sharedDs, writeDs);
         // Apply logging configuration from YAML settings
         if (settings.logging().configured()) {

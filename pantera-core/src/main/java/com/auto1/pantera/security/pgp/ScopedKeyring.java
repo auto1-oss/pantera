@@ -1,0 +1,243 @@
+/*
+ * Copyright (c) 2025-2026 Auto1 Group
+ * Maintainers: Auto1 DevOps Team
+ * Lead Maintainer: Ayd Asraf
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License v3.0.
+ *
+ * Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
+ */
+package com.auto1.pantera.security.pgp;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+
+/**
+ * Trusted OpenPGP public keys kept per scope, with trust on first use.
+ *
+ * <p>A scope is a namespace of publishers: {@code maven} for the global
+ * Maven keyring, {@code terraform:<registry host>/<namespace>} for a
+ * Terraform registry namespace. The first key offered for a scope that has no
+ * trusted key is pinned as trusted; a different key offered later is stored
+ * as pending until an admin approves or drops it. A scope can also carry a
+ * mark that says whether packages without a signature are allowed.</p>
+ *
+ * <p>Scope names are compared in lower case: every method puts its scope
+ * through {@link #scope(String)}, so two spellings of one namespace are one
+ * scope. A key is stored under the 64-bit id of its primary key; a lookup by
+ * key id also finds the key by the id of any of its subkeys, since publishers
+ * sign with subkeys.</p>
+ *
+ * <p>Implementations may read the database: call them from a worker thread,
+ * never from an event loop. A store that cannot be read throws
+ * {@link IllegalStateException}; it never answers as if a key were unknown.</p>
+ *
+ * @since 2.2.21
+ */
+public interface ScopedKeyring {
+
+    /**
+     * The longest scope name the store keeps ({@code VARCHAR(255)}).
+     */
+    int MAX_SCOPE = 255;
+
+    /**
+     * What a scope says about a key.
+     */
+    enum Trust {
+        /**
+         * The key is trusted in the scope.
+         */
+        TRUSTED,
+
+        /**
+         * The key is stored and waits for an admin.
+         */
+        PENDING,
+
+        /**
+         * The scope does not hold the key.
+         */
+        UNKNOWN
+    }
+
+    /**
+     * Whether a scope allows packages without a signature.
+     */
+    enum Mark {
+        /**
+         * No mark: a signature is expected.
+         */
+        NONE,
+
+        /**
+         * An unsigned package was asked for; an admin has not decided.
+         */
+        UNSIGNED_WAITING,
+
+        /**
+         * An admin allows unsigned packages in the scope.
+         */
+        UNSIGNED_ALLOWED
+    }
+
+    /**
+     * A stored key.
+     *
+     * @param scope Scope, in lower case
+     * @param keyIdHex 64-bit id of the primary key, 16 upper-case hex digits
+     * @param fingerprint Fingerprint of the primary key, 40 upper-case hex digits
+     * @param armored ASCII-armored public key
+     * @param state {@code trusted} or {@code pending}
+     * @param requestedFor What asked for the key on first use, or null
+     * @param uploadedBy Who stored the key: an admin, or {@code first-use}
+     * @param uploadedAt When the key was stored
+     */
+    record ScopedKey(String scope, String keyIdHex, String fingerprint, String armored, String state,
+                     String requestedFor, String uploadedBy, Instant uploadedAt) { }
+
+    /**
+     * The trusted keys of a scope, as a {@link KeyringStore} for
+     * {@link PgpVerifier}. The view reads the keyring on every lookup, so it
+     * follows changes of the scope.
+     *
+     * @param scope Scope
+     * @return Trusted keys of the scope, by the id of a key or subkey
+     */
+    KeyringStore trusted(String scope);
+
+    /**
+     * The trusted keys of a scope.
+     *
+     * @param scope Scope
+     * @return Trusted keys, ordered by key id
+     */
+    List<ScopedKey> trustedKeys(String scope);
+
+    /**
+     * What a scope says about a key.
+     *
+     * @param scope Scope
+     * @param keyId 64-bit id of the key or of one of its subkeys
+     * @return Trust of the key in the scope
+     */
+    Trust trust(String scope, long keyId);
+
+    /**
+     * Pins armored as trusted when the scope has no trusted key, else stores it pending. Returns the resulting state.
+     *
+     * <p>A key the scope already holds keeps its state. The key is stored as
+     * uploaded by {@code first-use}. A different key under the id of a stored
+     * one (a 64-bit id collision) is not stored and is {@link Trust#PENDING}:
+     * only the stored key is ever trusted under its id.</p>
+     *
+     * @param scope Scope
+     * @param armored One OpenPGP public key, ASCII-armored or binary
+     * @param requestedFor What asked for the key, for the admin
+     * @return {@link Trust#TRUSTED} or {@link Trust#PENDING}
+     * @throws IllegalArgumentException When armored is not one public key
+     */
+    Trust offer(String scope, byte[] armored, String requestedFor);
+
+    /**
+     * The mark of a scope.
+     *
+     * @param scope Scope
+     * @return Mark, {@link Mark#NONE} when the scope has none
+     */
+    Mark mark(String scope);
+
+    /**
+     * Note that an unsigned package was asked for in a scope: marks the scope
+     * {@link Mark#UNSIGNED_WAITING} unless it already has a mark.
+     *
+     * @param scope Scope
+     * @param requestedFor What asked for the package, for the admin
+     */
+    void unsignedWaiting(String scope, String requestedFor);
+
+    /**
+     * Every stored key, of every scope and state.
+     *
+     * @return Keys, ordered by scope and key id
+     */
+    List<ScopedKey> all();
+
+    /**
+     * Store a key as trusted, whatever else the scope holds. A key the scope
+     * already holds becomes trusted and takes the new data.
+     *
+     * @param scope Scope
+     * @param armored One OpenPGP public key, ASCII-armored or binary
+     * @param description Description for the admin, or null
+     * @param actor Admin who adds the key
+     * @throws IllegalArgumentException When armored is not one public key
+     */
+    void add(String scope, byte[] armored, String description, String actor);
+
+    /**
+     * Trust a pending key.
+     *
+     * @param scope Scope
+     * @param keyIdHex Id of the primary key, 16 hex digits
+     * @param actor Admin who approves
+     * @return Whether the scope held the key as pending
+     */
+    boolean approve(String scope, String keyIdHex, String actor);
+
+    /**
+     * Remove a key from a scope, trusted or pending.
+     *
+     * @param scope Scope
+     * @param keyIdHex Id of the primary key, 16 hex digits
+     * @param actor Admin who drops the key
+     * @return Whether the scope held the key
+     */
+    boolean drop(String scope, String keyIdHex, String actor);
+
+    /**
+     * Set the mark of a scope; {@link Mark#NONE} removes it.
+     *
+     * @param scope Scope
+     * @param mark Mark
+     * @param actor Admin who sets the mark
+     */
+    void setMark(String scope, Mark mark, String actor);
+
+    /**
+     * Forget every cached lookup, so the next one reads the store.
+     */
+    void invalidate();
+
+    /**
+     * The name of a scope as the keyring keeps it: in lower case, since
+     * registry namespaces are case-insensitive and two spellings of one
+     * namespace must never be two scopes.
+     *
+     * @param scope Scope as given
+     * @return Scope in lower case
+     * @throws IllegalArgumentException When the scope is blank or too long
+     */
+    static String scope(final String scope) {
+        Objects.requireNonNull(scope, "scope");
+        if (scope.isBlank() || scope.length() > ScopedKeyring.MAX_SCOPE) {
+            throw new IllegalArgumentException(
+                "A key scope is 1 to " + ScopedKeyring.MAX_SCOPE + " characters: " + scope
+            );
+        }
+        return scope.toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * A primary key id as the keyring keeps it.
+     *
+     * @param keyIdHex Key id as given
+     * @return Key id in upper case
+     */
+    static String keyIdHex(final String keyIdHex) {
+        return Objects.requireNonNull(keyIdHex, "keyIdHex").toUpperCase(Locale.ROOT);
+    }
+}

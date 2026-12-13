@@ -26,7 +26,8 @@ import org.bouncycastle.openpgp.PGPPublicKey;
 
 /**
  * JDBC-backed {@link KeyringStore} reading admin-uploaded ASCII-armored
- * public keys from the {@code pgp_keyring} table (V131).
+ * public keys from the {@code pgp_keyring} table (V131): the trusted keys of
+ * scope {@code maven} (V155), never a pending key or a key of another scope.
  *
  * <p>Lookups are L1-cached in a small Caffeine cache (TTL 5 min, 256
  * entries) so repeated verifications of the same artifact don't hit
@@ -41,8 +42,11 @@ public final class JdbcKeyringStore implements KeyringStore {
     private static final String LOGGER = "com.auto1.pantera.security.pgp";
 
     /** Long-key-id is stored hex-encoded so the SQL stays type-stable. */
-    private static final String LOOKUP =
-        "SELECT public_key_armored FROM pgp_keyring WHERE key_id_hex = ?";
+    private static final String LOOKUP = String.join(
+        " ",
+        "SELECT public_key_armored FROM pgp_keyring",
+        "WHERE key_id_hex = ? AND scope = 'maven' AND state = 'trusted'"
+    );
 
     /** Underlying connection pool. */
     private final DataSource source;
