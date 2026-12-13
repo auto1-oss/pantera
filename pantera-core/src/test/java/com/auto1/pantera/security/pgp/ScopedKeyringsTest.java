@@ -75,6 +75,11 @@ final class ScopedKeyringsTest {
             keyring.all(),
             new IsEqual<>(List.of())
         );
+        MatcherAssert.assertThat(
+            "no scope is marked",
+            keyring.marks(),
+            new IsEqual<>(List.of())
+        );
     }
 
     @Test

@@ -173,6 +173,66 @@ public final class ScopeSnapshot {
     }
 
     /**
+     * Log that an offered key that may not sign was stored as pending: it is
+     * never pinned on first use, and only an admin can trust it.
+     *
+     * @param scope Scope, in lower case
+     * @param key The offered key
+     * @param requestedFor What asked for the key
+     */
+    public static void unusable(
+        final String scope, final ArmoredKey key, final String requestedFor
+    ) {
+        EcsLogger.warn("com.auto1.pantera.security.pgp")
+            .message(
+                "An offered PGP key has no key that may sign (revoked, or no signing key)"
+                    + " and is stored as pending, never pinned: scope " + scope
+                    + ", key " + key.keyIdHex() + ", fingerprint " + key.fingerprint()
+                    + ", requested for " + requestedFor
+            )
+            .eventCategory("configuration")
+            .eventAction("pgp_key_unusable")
+            .eventOutcome("failure")
+            .field("log.source", "application")
+            .log();
+    }
+
+    /**
+     * Log that a stored key took what a copy offered later adds to it: a new
+     * subkey, a later expiry or a revocation. A key that may no longer sign
+     * after it is logged as unusable.
+     *
+     * @param scope Scope, in lower case
+     * @param key The stored key as it is now
+     * @param state State of the stored key, which the refresh keeps
+     */
+    public static void refreshed(final String scope, final ArmoredKey key, final String state) {
+        final String what = "scope " + scope + ", key " + key.keyIdHex() + ", state " + state;
+        if (key.usable()) {
+            EcsLogger.info("com.auto1.pantera.security.pgp")
+                .message(
+                    "A stored PGP key took the certifications of a copy offered later: " + what
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_refresh")
+                .eventOutcome("success")
+                .field("log.source", "application")
+                .log();
+        } else {
+            EcsLogger.warn("com.auto1.pantera.security.pgp")
+                .message(
+                    "A stored PGP key took the certifications of a copy offered later and has"
+                        + " no key that may sign any more (revoked): " + what
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_unusable")
+                .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+        }
+    }
+
+    /**
      * Keys and subkeys of a stored key. A stored key that cannot be read
      * stands for no key: it is logged and verifies nothing.
      *

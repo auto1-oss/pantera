@@ -17,12 +17,14 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import org.bouncycastle.bcpg.ArmoredOutputStream;
 import org.bouncycastle.bcpg.SignatureSubpacketTags;
 import org.bouncycastle.bcpg.sig.KeyFlags;
@@ -38,7 +40,11 @@ import org.bouncycastle.openpgp.operator.bc.BcPGPContentVerifierBuilderProvider;
 /**
  * One OpenPGP public key (a primary key with its subkeys) as the scoped
  * keyring stores it: the id and fingerprint of the primary key, and the key
- * armored again from what was parsed.
+ * armored again from what was parsed. Two copies of one key (the same primary
+ * key) can be joined: what a publisher adds later, a new subkey, a later
+ * expiry or a revocation, reaches the stored copy. Whether what a copy adds
+ * is valid is checked when the key is used ({@link #keys(String)}), so a
+ * subkey or revocation that its primary key did not sign changes nothing.
  *
  * @since 2.2.21
  */
@@ -131,6 +137,28 @@ public final class ArmoredKey {
     }
 
     /**
+     * Whether stored armored keys hold a key that may sign: see
+     * {@link #usable()}.
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @return Whether one of the keys may sign
+     * @throws IllegalArgumentException When armored cannot be read
+     */
+    public static boolean usable(final String armored) {
+        boolean res = false;
+        try {
+            final Iterator<PGPPublicKeyRing> rings =
+                ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8)).iterator();
+            while (!res && rings.hasNext()) {
+                res = ArmoredKey.usable(rings.next());
+            }
+        } catch (final IOException | PGPException | RuntimeException err) {
+            throw new IllegalArgumentException("Stored OpenPGP key cannot be read", err);
+        }
+        return res;
+    }
+
+    /**
      * A 64-bit key id as 16 upper-case hex digits.
      *
      * @param keyId Key id
@@ -176,6 +204,222 @@ public final class ArmoredKey {
             throw new UncheckedIOException(err);
         }
         return bytes.toString(StandardCharsets.US_ASCII);
+    }
+
+    /**
+     * Whether the key may sign anything: its primary key did not revoke
+     * itself, and the primary key may sign data or binds a subkey for
+     * signing ({@link #keys(String)}). The primary key may sign data unless
+     * its newest valid self-signature states key flags without
+     * {@code SIGN_DATA}. A key that may not sign verifies nothing and is
+     * never pinned on first use.
+     *
+     * @return Whether the key may sign
+     */
+    public boolean usable() {
+        return ArmoredKey.usable(this.ring);
+    }
+
+    /**
+     * The stored copy of this key with what this copy adds to it: the
+     * certifications, subkeys and revocations this copy has and the stored
+     * one does not.
+     *
+     * @param stored ASCII-armored stored copy
+     * @return The joined key; empty when the stored copy is not one key with
+     *  the same primary key, or already has everything this copy has
+     * @throws IllegalArgumentException When the copies cannot be joined
+     */
+    public Optional<ArmoredKey> refreshes(final String stored) {
+        return ArmoredKey.copy(stored, this.ring).flatMap(
+            before -> {
+                final PGPPublicKeyRing joined = ArmoredKey.join(before, this.ring);
+                final Optional<ArmoredKey> res;
+                if (Arrays.equals(ArmoredKey.encoded(joined), ArmoredKey.encoded(before))) {
+                    res = Optional.empty();
+                } else {
+                    res = Optional.of(new ArmoredKey(joined));
+                }
+                return res;
+            }
+        );
+    }
+
+    /**
+     * This key as it is to be stored in the place of a stored copy: joined
+     * with it when it is the same key, so nothing the stored copy carries,
+     * a revocation above all, is lost; this key as it is otherwise.
+     *
+     * @param stored ASCII-armored stored copy
+     * @return The key to store
+     * @throws IllegalArgumentException When the copies cannot be joined
+     */
+    public ArmoredKey over(final String stored) {
+        return ArmoredKey.copy(stored, this.ring)
+            .map(before -> new ArmoredKey(ArmoredKey.join(before, this.ring)))
+            .orElse(this);
+    }
+
+    /**
+     * Whether a key may sign: see {@link #usable()}.
+     *
+     * @param ring The key
+     * @return Whether it may sign
+     */
+    private static boolean usable(final PGPPublicKeyRing ring) {
+        final PGPPublicKey primary = ring.getPublicKey();
+        boolean res = false;
+        if (!ArmoredKey.revoked(primary)) {
+            res = ArmoredKey.signsData(primary);
+            final Iterator<PGPPublicKey> iter = ring.getPublicKeys();
+            while (!res && iter.hasNext()) {
+                final PGPPublicKey key = iter.next();
+                res = key.getKeyID() != primary.getKeyID() && ArmoredKey.signs(primary, key);
+            }
+        }
+        return res;
+    }
+
+    /**
+     * Whether a primary key may sign data: no valid self-signature states
+     * key flags, or the newest one that does includes {@code SIGN_DATA}.
+     *
+     * @param primary Primary key
+     * @return Whether it may sign data
+     */
+    private static boolean signsData(final PGPPublicKey primary) {
+        PGPSignature newest = null;
+        final Iterator<PGPSignature> direct = primary.getSignaturesOfType(PGPSignature.DIRECT_KEY);
+        while (direct.hasNext()) {
+            final PGPSignature sig = direct.next();
+            if (ArmoredKey.flagged(sig, primary) && ArmoredKey.verifies(sig, primary, null)) {
+                newest = ArmoredKey.newer(newest, sig);
+            }
+        }
+        final Iterator<byte[]> ids = primary.getRawUserIDs();
+        while (ids.hasNext()) {
+            final byte[] id = ids.next();
+            final Iterator<PGPSignature> certs = primary.getSignaturesForID(id);
+            while (certs.hasNext()) {
+                final PGPSignature sig = certs.next();
+                if (PGPSignature.isCertification(sig.getSignatureType())
+                    && ArmoredKey.flagged(sig, primary) && ArmoredKey.certifies(sig, id, primary)) {
+                    newest = ArmoredKey.newer(newest, sig);
+                }
+            }
+        }
+        return newest == null
+            || (newest.getHashedSubPackets().getKeyFlags() & KeyFlags.SIGN_DATA) != 0;
+    }
+
+    /**
+     * Whether a signature is made by a primary key and states key flags.
+     *
+     * @param sig Signature
+     * @param primary Primary key
+     * @return Whether it is a self-signature with key flags
+     */
+    private static boolean flagged(final PGPSignature sig, final PGPPublicKey primary) {
+        final PGPSignatureSubpacketVector hashed = sig.getHashedSubPackets();
+        return sig.getKeyID() == primary.getKeyID()
+            && hashed != null && hashed.hasSubpacket(SignatureSubpacketTags.KEY_FLAGS);
+    }
+
+    /**
+     * The newer of two signatures.
+     *
+     * @param known Newest signature so far, or null
+     * @param sig Another signature
+     * @return The newer one
+     */
+    private static PGPSignature newer(final PGPSignature known, final PGPSignature sig) {
+        final PGPSignature res;
+        if (known == null || sig.getCreationTime().after(known.getCreationTime())) {
+            res = sig;
+        } else {
+            res = known;
+        }
+        return res;
+    }
+
+    /**
+     * Whether a certification of a user id by a primary key verifies.
+     *
+     * @param sig Certification
+     * @param id User id, as stored
+     * @param primary Primary key, which made it
+     * @return Whether it verifies
+     */
+    private static boolean certifies(
+        final PGPSignature sig, final byte[] id, final PGPPublicKey primary
+    ) {
+        boolean res;
+        try {
+            sig.init(new BcPGPContentVerifierBuilderProvider(), primary);
+            res = sig.verifyCertification(id, primary);
+        } catch (final PGPException | RuntimeException err) {
+            res = false;
+        }
+        return res;
+    }
+
+    /**
+     * A stored copy of a key.
+     *
+     * @param stored ASCII-armored stored copy
+     * @param ring The key
+     * @return The stored copy, when it is one key with the same primary key
+     */
+    private static Optional<PGPPublicKeyRing> copy(
+        final String stored, final PGPPublicKeyRing ring
+    ) {
+        Optional<PGPPublicKeyRing> res;
+        try {
+            res = Optional.of(ArmoredKey.parse(stored.getBytes(StandardCharsets.UTF_8)).ring)
+                .filter(
+                    before -> Arrays.equals(
+                        before.getPublicKey().getFingerprint(), ring.getPublicKey().getFingerprint()
+                    )
+                );
+        } catch (final IllegalArgumentException err) {
+            res = Optional.empty();
+        }
+        return res;
+    }
+
+    /**
+     * Two copies of one key joined: every certification, subkey and
+     * revocation of either.
+     *
+     * @param stored Stored copy
+     * @param offered Other copy
+     * @return Joined key
+     * @throws IllegalArgumentException When the copies cannot be joined
+     */
+    private static PGPPublicKeyRing join(
+        final PGPPublicKeyRing stored, final PGPPublicKeyRing offered
+    ) {
+        try {
+            return PGPPublicKeyRing.join(stored, offered);
+        } catch (final PGPException | RuntimeException err) {
+            throw new IllegalArgumentException(
+                "The OpenPGP key cannot be joined with its stored copy", err
+            );
+        }
+    }
+
+    /**
+     * A key, binary.
+     *
+     * @param ring The key
+     * @return Its encoding
+     */
+    private static byte[] encoded(final PGPPublicKeyRing ring) {
+        try {
+            return ring.getEncoded();
+        } catch (final IOException err) {
+            throw new UncheckedIOException(err);
+        }
     }
 
     /**

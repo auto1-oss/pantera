@@ -117,6 +117,11 @@ public final class ScopedKeyrings {
         }
 
         @Override
+        public List<ScopeMark> marks() {
+            return List.of();
+        }
+
+        @Override
         public void add(
             final String scope, final byte[] armored, final String description, final String actor
         ) {

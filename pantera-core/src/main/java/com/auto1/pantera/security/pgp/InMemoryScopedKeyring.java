@@ -16,6 +16,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.TreeMap;
 
 /**
@@ -40,7 +41,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
     /**
      * Marks by scope.
      */
-    private final Map<String, Mark> marks = new HashMap<>();
+    private final Map<String, ScopeMark> marks = new TreeMap<>();
 
     /**
      * Snapshots of scopes read since the last change.
@@ -72,33 +73,59 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
         final Map<String, ScopedKey> scoped = this.keys.computeIfAbsent(name, any -> new TreeMap<>());
         ScopedKey stored = scoped.get(key.keyIdHex());
         if (stored == null) {
+            final boolean usable = key.usable();
             final boolean pinned = scoped.values().stream()
                 .anyMatch(row -> ScopeSnapshot.TRUSTED.equals(row.state()));
             final String state;
-            if (pinned) {
+            if (pinned || !usable) {
                 state = ScopeSnapshot.PENDING;
             } else {
                 state = ScopeSnapshot.TRUSTED;
             }
             stored = new ScopedKey(
                 name, key.keyIdHex(), key.fingerprint(), key.armored(), state,
-                requestedFor, InMemoryScopedKeyring.FIRST_USE, Instant.now()
+                requestedFor, InMemoryScopedKeyring.FIRST_USE, Instant.now(), null
             );
             scoped.put(key.keyIdHex(), stored);
             this.views.remove(name);
+            if (!usable) {
+                ScopeSnapshot.unusable(name, key, requestedFor);
+            }
+        } else if (key.fingerprint().equalsIgnoreCase(stored.fingerprint())) {
+            final Optional<ArmoredKey> fresh = key.refreshes(stored.armored());
+            if (fresh.isPresent()) {
+                stored = new ScopedKey(
+                    stored.scope(), stored.keyIdHex(), stored.fingerprint(),
+                    fresh.get().armored(), stored.state(), stored.requestedFor(),
+                    stored.uploadedBy(), stored.uploadedAt(), stored.description()
+                );
+                scoped.put(key.keyIdHex(), stored);
+                this.views.remove(name);
+                ScopeSnapshot.refreshed(name, fresh.get(), stored.state());
+            }
         }
         return ScopeSnapshot.offered(name, stored.state(), stored.fingerprint(), key);
     }
 
     @Override
     public synchronized Mark mark(final String scope) {
-        return this.marks.getOrDefault(ScopedKeyring.scope(scope), Mark.NONE);
+        final ScopeMark mark = this.marks.get(ScopedKeyring.scope(scope));
+        final Mark res;
+        if (mark == null) {
+            res = Mark.NONE;
+        } else {
+            res = mark.mark();
+        }
+        return res;
     }
 
     @Override
     public synchronized void unsignedWaiting(final String scope, final String requestedFor) {
         final String name = ScopedKeyring.scope(scope);
-        if (this.marks.putIfAbsent(name, Mark.UNSIGNED_WAITING) == null) {
+        if (!this.marks.containsKey(name)) {
+            this.marks.put(
+                name, new ScopeMark(name, Mark.UNSIGNED_WAITING, requestedFor, null, Instant.now())
+            );
             this.views.remove(name);
         }
     }
@@ -114,11 +141,16 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
     }
 
     @Override
+    public synchronized List<ScopeMark> marks() {
+        return List.copyOf(this.marks.values());
+    }
+
+    @Override
     public synchronized void add(
         final String scope, final byte[] armored, final String description, final String actor
     ) {
         final String name = ScopedKeyring.scope(scope);
-        final ArmoredKey key = ArmoredKey.parse(armored);
+        ArmoredKey key = ArmoredKey.parse(armored);
         final Map<String, ScopedKey> scoped = this.keys.computeIfAbsent(name, any -> new TreeMap<>());
         final ScopedKey before = scoped.get(key.keyIdHex());
         final String asked;
@@ -126,12 +158,13 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
             asked = null;
         } else {
             asked = before.requestedFor();
+            key = key.over(before.armored());
         }
         scoped.put(
             key.keyIdHex(),
             new ScopedKey(
                 name, key.keyIdHex(), key.fingerprint(), key.armored(), ScopeSnapshot.TRUSTED,
-                asked, actor, Instant.now()
+                asked, actor, Instant.now(), description
             )
         );
         this.views.remove(name);
@@ -153,7 +186,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
                     new ScopedKey(
                         row.scope(), row.keyIdHex(), row.fingerprint(), row.armored(),
                         ScopeSnapshot.TRUSTED, row.requestedFor(), row.uploadedBy(),
-                        row.uploadedAt()
+                        row.uploadedAt(), row.description()
                     )
                 );
                 this.views.remove(name);
@@ -180,11 +213,15 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
     @Override
     public synchronized void setMark(final String scope, final Mark mark, final String actor) {
         final String name = ScopedKeyring.scope(scope);
-        final Mark before = this.marks.getOrDefault(name, Mark.NONE);
+        final Mark before = this.mark(name);
         if (mark == Mark.NONE) {
             this.marks.remove(name);
         } else {
-            this.marks.put(name, mark);
+            String asked = null;
+            if (this.marks.containsKey(name)) {
+                asked = this.marks.get(name).requestedFor();
+            }
+            this.marks.put(name, new ScopeMark(name, mark, asked, actor, Instant.now()));
         }
         if (before != mark) {
             this.views.remove(name);
@@ -218,7 +255,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
             scope,
             name -> new ScopeSnapshot(
                 new ArrayList<>(this.keys.getOrDefault(name, Map.of()).values()),
-                this.marks.getOrDefault(name, Mark.NONE)
+                this.mark(name)
             )
         );
     }

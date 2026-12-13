@@ -97,9 +97,23 @@ public interface ScopedKeyring {
      * @param requestedFor What asked for the key on first use, or null
      * @param uploadedBy Who stored the key: an admin, or {@code first-use}
      * @param uploadedAt When the key was stored
+     * @param description What an admin wrote about the key, or null
      */
     record ScopedKey(String scope, String keyIdHex, String fingerprint, String armored, String state,
-                     String requestedFor, String uploadedBy, Instant uploadedAt) { }
+                     String requestedFor, String uploadedBy, Instant uploadedAt,
+                     String description) { }
+
+    /**
+     * The mark of a scope.
+     *
+     * @param scope Scope, in lower case
+     * @param mark Mark, never {@link Mark#NONE}
+     * @param requestedFor What asked for an unsigned package, or null
+     * @param markedBy Admin who set the mark, or null while it waits
+     * @param markedAt When the mark was set
+     */
+    record ScopeMark(String scope, Mark mark, String requestedFor, String markedBy,
+                     Instant markedAt) { }
 
     /**
      * The trusted keys of a scope, as a {@link KeyringStore} for
@@ -131,10 +145,21 @@ public interface ScopedKeyring {
     /**
      * Pins armored as trusted when the scope has no trusted key, else stores it pending. Returns the resulting state.
      *
-     * <p>A key the scope already holds keeps its state. The key is stored as
-     * uploaded by {@code first-use}. A different key under the id of a stored
-     * one (a 64-bit id collision) is not stored and is {@link Trust#PENDING}:
-     * only the stored key is ever trusted under its id.</p>
+     * <p>A key that may not sign ({@link ArmoredKey#usable()}: its primary
+     * key is revoked, or it has no key bound for signing) is never pinned:
+     * it is stored pending, even in a scope without a trusted key, and the
+     * offer is logged ({@code pgp_key_unusable}).</p>
+     *
+     * <p>A key the scope already holds keeps its state and takes what this
+     * copy adds to the stored one ({@link ArmoredKey#refreshes(String)}): a
+     * later expiry, a new subkey or a revocation. Whether what it adds is
+     * valid is checked when the key is used, so a subkey another key bound
+     * stays untrusted. A copy that adds nothing changes nothing.</p>
+     *
+     * <p>The key is stored as uploaded by {@code first-use}. A different key
+     * under the id of a stored one (a 64-bit id collision) is not stored and
+     * is {@link Trust#PENDING}: only the stored key is ever trusted under its
+     * id.</p>
      *
      * @param scope Scope
      * @param armored One OpenPGP public key, ASCII-armored or binary
@@ -169,8 +194,17 @@ public interface ScopedKeyring {
     List<ScopedKey> all();
 
     /**
+     * Every scope that has a mark.
+     *
+     * @return Marks, ordered by scope
+     */
+    List<ScopeMark> marks();
+
+    /**
      * Store a key as trusted, whatever else the scope holds. A key the scope
-     * already holds becomes trusted and takes the new data.
+     * already holds becomes trusted and takes the new data; when the stored
+     * copy is the same key, the two copies are joined, so a revocation the
+     * stored copy carries is kept ({@link ArmoredKey#over(String)}).
      *
      * @param scope Scope
      * @param armored One OpenPGP public key, ASCII-armored or binary

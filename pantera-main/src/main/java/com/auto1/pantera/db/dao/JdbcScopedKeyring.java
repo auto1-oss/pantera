@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -38,7 +39,9 @@ import javax.sql.DataSource;
  * advisory lock of the scope ({@code pg_advisory_xact_lock(hashtext(scope))}),
  * so two nodes offering different keys for a new scope at once pin one and
  * keep the other pending: the second insert starts after the first commits and
- * sees its trusted key.</p>
+ * sees its trusted key. Under the same lock, a stored key offered or added
+ * again takes what the new copy adds (a subkey, a later expiry, a
+ * revocation), so the stored copy is read and written in one transaction.</p>
  *
  * <p>Lookups read a scope at once, keys and mark, and keep that snapshot for
  * 30 seconds. The read runs outside any lock of the cache, so an invalidation
@@ -71,23 +74,37 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     private static final String LOCK = "SELECT pg_advisory_xact_lock(hashtext(?))";
 
     /**
-     * Stores an offered key: trusted when the scope has no trusted key,
-     * pending otherwise; a key the scope holds is left as it is.
+     * Stores an offered key: trusted when the scope has no trusted key and
+     * the key may sign, pending otherwise; a key the scope holds is left as
+     * it is.
      */
     private static final String OFFER = String.join(
         " ",
         "INSERT INTO pgp_keyring (scope, key_id_hex, fingerprint, public_key_armored,",
         "uploaded_by, requested_for, state) VALUES (?, ?, ?, ?, 'first-use', ?,",
-        "CASE WHEN EXISTS (SELECT 1 FROM pgp_keyring WHERE scope = ? AND state = 'trusted')",
+        "CASE WHEN CAST(? AS BOOLEAN) OR EXISTS",
+        "(SELECT 1 FROM pgp_keyring WHERE scope = ? AND state = 'trusted')",
         "THEN 'pending' ELSE 'trusted' END)",
         "ON CONFLICT (scope, key_id_hex) DO NOTHING"
     );
 
     /**
-     * Reads the state and the fingerprint of a key.
+     * Reads the state, the fingerprint and the armored copy of a key.
      */
-    private static final String STATE =
-        "SELECT state, fingerprint FROM pgp_keyring WHERE scope = ? AND key_id_hex = ?";
+    private static final String STORED = String.join(
+        " ",
+        "SELECT state, fingerprint, public_key_armored FROM pgp_keyring",
+        "WHERE scope = ? AND key_id_hex = ?"
+    );
+
+    /**
+     * Replaces the armored copy of a key, keeping everything else.
+     */
+    private static final String REFRESH = String.join(
+        " ",
+        "UPDATE pgp_keyring SET public_key_armored = ?",
+        "WHERE scope = ? AND key_id_hex = ?"
+    );
 
     /**
      * Stores a key an admin adds, as trusted.
@@ -123,7 +140,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     private static final String COLUMNS = String.join(
         " ",
         "scope, key_id_hex, fingerprint, public_key_armored, state,",
-        "requested_for, uploaded_by, uploaded_at"
+        "requested_for, uploaded_by, uploaded_at, description"
     );
 
     /**
@@ -144,6 +161,15 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
      * Reads the mark of a scope.
      */
     private static final String MARK = "SELECT mark FROM pgp_scope_marks WHERE scope = ?";
+
+    /**
+     * Reads every mark.
+     */
+    private static final String MARKS = String.join(
+        " ",
+        "SELECT scope, mark, requested_for, marked_by, marked_at FROM pgp_scope_marks",
+        "ORDER BY scope"
+    );
 
     /**
      * Marks a scope as waiting unless it has a mark.
@@ -234,39 +260,45 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
         final Offered res = this.transaction(
             name,
             conn -> {
-                final boolean stored;
-                try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.OFFER)) {
-                    stmt.setString(1, name);
-                    stmt.setString(2, key.keyIdHex());
-                    stmt.setString(3, key.fingerprint());
-                    stmt.setString(4, key.armored());
-                    stmt.setString(5, requestedFor);
-                    stmt.setString(6, name);
-                    stored = stmt.executeUpdate() > 0;
-                }
-                try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.STATE)) {
-                    stmt.setString(1, name);
-                    stmt.setString(2, key.keyIdHex());
-                    try (ResultSet rows = stmt.executeQuery()) {
-                        if (!rows.next()) {
-                            throw new IllegalStateException(
-                                "The offered key vanished from scope " + name
-                            );
+                final Stored stored = JdbcScopedKeyring.stored(conn, name, key.keyIdHex());
+                final Offered out;
+                if (stored == null) {
+                    out = JdbcScopedKeyring.insert(conn, name, key, requestedFor);
+                } else if (key.fingerprint().equalsIgnoreCase(stored.fingerprint())) {
+                    final Optional<ArmoredKey> fresh = key.refreshes(stored.armored());
+                    if (fresh.isPresent()) {
+                        try (PreparedStatement stmt =
+                            conn.prepareStatement(JdbcScopedKeyring.REFRESH)) {
+                            stmt.setString(1, fresh.get().armored());
+                            stmt.setString(2, name);
+                            stmt.setString(3, key.keyIdHex());
+                            stmt.executeUpdate();
                         }
-                        return new Offered(
-                            stored,
-                            ScopeSnapshot.offered(
-                                name, rows.getString("state"), rows.getString("fingerprint"),
-                                key
-                            )
-                        );
                     }
+                    out = new Offered(
+                        fresh.isPresent(),
+                        ScopeSnapshot.offered(name, stored.state(), stored.fingerprint(), key),
+                        stored.state(), fresh.orElse(null), false
+                    );
+                } else {
+                    out = new Offered(
+                        false,
+                        ScopeSnapshot.offered(name, stored.state(), stored.fingerprint(), key),
+                        stored.state(), null, false
+                    );
                 }
+                return out;
             },
             "Failed to offer a PGP key"
         );
-        if (res.stored()) {
+        if (res.changed()) {
             this.changed(name);
+        }
+        if (res.unusable()) {
+            ScopeSnapshot.unusable(name, key, requestedFor);
+        }
+        if (res.refreshed() != null) {
+            ScopeSnapshot.refreshed(name, res.refreshed(), res.state());
         }
         return res.trust();
     }
@@ -303,14 +335,45 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     }
 
     @Override
+    public List<ScopeMark> marks() {
+        try (Connection conn = this.source.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.MARKS);
+            ResultSet rows = stmt.executeQuery()) {
+            final List<ScopeMark> marks = new ArrayList<>();
+            while (rows.next()) {
+                final Mark mark = JdbcScopedKeyring.markOf(rows.getString("mark"));
+                if (mark != Mark.NONE) {
+                    marks.add(
+                        new ScopeMark(
+                            rows.getString("scope"), mark, rows.getString("requested_for"),
+                            rows.getString("marked_by"),
+                            rows.getTimestamp("marked_at").toInstant()
+                        )
+                    );
+                }
+            }
+            return marks;
+        } catch (final SQLException err) {
+            throw new IllegalStateException("Failed to list the marks of the PGP key scopes", err);
+        }
+    }
+
+    @Override
     public void add(
         final String scope, final byte[] armored, final String description, final String actor
     ) {
         final String name = ScopedKeyring.scope(scope);
-        final ArmoredKey key = ArmoredKey.parse(armored);
+        final ArmoredKey offered = ArmoredKey.parse(armored);
         final int rows = this.transaction(
             name,
             conn -> {
+                final Stored stored = JdbcScopedKeyring.stored(conn, name, offered.keyIdHex());
+                final ArmoredKey key;
+                if (stored == null) {
+                    key = offered;
+                } else {
+                    key = offered.over(stored.armored());
+                }
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.ADD)) {
                     stmt.setString(1, name);
                     stmt.setString(2, key.keyIdHex());
@@ -459,6 +522,70 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     }
 
     /**
+     * A stored key, read in a transaction that holds the lock of its scope.
+     *
+     * @param conn Connection of the transaction
+     * @param scope Scope, in lower case
+     * @param id Id of the primary key
+     * @return The stored key, or null when the scope does not hold it
+     * @throws SQLException On a database failure
+     */
+    private static Stored stored(final Connection conn, final String scope, final String id)
+        throws SQLException {
+        try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.STORED)) {
+            stmt.setString(1, scope);
+            stmt.setString(2, id);
+            try (ResultSet rows = stmt.executeQuery()) {
+                Stored res = null;
+                if (rows.next()) {
+                    res = new Stored(
+                        rows.getString("state"), rows.getString("fingerprint"),
+                        rows.getString("public_key_armored")
+                    );
+                }
+                return res;
+            }
+        }
+    }
+
+    /**
+     * Store an offered key the scope does not hold: pinned when the scope has
+     * no trusted key and the key may sign, pending otherwise.
+     *
+     * @param conn Connection of the transaction
+     * @param scope Scope, in lower case
+     * @param key The offered key
+     * @param requestedFor What asked for the key
+     * @return What the offer came to
+     * @throws SQLException On a database failure
+     */
+    private static Offered insert(
+        final Connection conn, final String scope, final ArmoredKey key, final String requestedFor
+    ) throws SQLException {
+        final boolean usable = key.usable();
+        final boolean inserted;
+        try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.OFFER)) {
+            stmt.setString(1, scope);
+            stmt.setString(2, key.keyIdHex());
+            stmt.setString(3, key.fingerprint());
+            stmt.setString(4, key.armored());
+            stmt.setString(5, requestedFor);
+            stmt.setBoolean(6, !usable);
+            stmt.setString(7, scope);
+            inserted = stmt.executeUpdate() > 0;
+        }
+        final Stored stored = JdbcScopedKeyring.stored(conn, scope, key.keyIdHex());
+        if (stored == null) {
+            throw new IllegalStateException("The offered key vanished from scope " + scope);
+        }
+        return new Offered(
+            inserted,
+            ScopeSnapshot.offered(scope, stored.state(), stored.fingerprint(), key),
+            stored.state(), null, inserted && !usable
+        );
+    }
+
+    /**
      * Approve or drop a key under the lock of its scope.
      *
      * @param scope Scope
@@ -540,7 +667,8 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                     rows.getString("state"),
                     rows.getString("requested_for"),
                     rows.getString("uploaded_by"),
-                    rows.getTimestamp("uploaded_at").toInstant()
+                    rows.getTimestamp("uploaded_at").toInstant(),
+                    rows.getString("description")
                 )
             );
         }
@@ -578,10 +706,25 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     /**
      * What an offer came to.
      *
-     * @param stored Whether the offer stored a row
+     * @param changed Whether the offer stored or changed a row
      * @param trust Trust of the offered key
+     * @param state State of the stored key
+     * @param refreshed The stored key when the offer refreshed it, else null
+     * @param unusable Whether the offer stored a key that may not sign
      */
-    private record Offered(boolean stored, Trust trust) {
+    private record Offered(
+        boolean changed, Trust trust, String state, ArmoredKey refreshed, boolean unusable
+    ) {
+    }
+
+    /**
+     * A stored key, as an offer or an add reads it.
+     *
+     * @param state State
+     * @param fingerprint Fingerprint of the primary key
+     * @param armored ASCII-armored copy
+     */
+    private record Stored(String state, String fingerprint, String armored) {
     }
 
     /**
