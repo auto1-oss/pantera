@@ -280,7 +280,8 @@ public final class FailedLogins {
                 EcsLogger.warn(FailedLogins.LOG)
                     .message(
                         "User locked at every address: failed logins came from "
-                            + policy.fullLockAddresses() + " or more client addresses (last from "
+                            + policy.fullLockAddresses()
+                            + " or more client addresses (the last one "
                             + FailedLogins.where(addr) + ", " + origin.path() + ", "
                             + origin.credential() + ")"
                     )
