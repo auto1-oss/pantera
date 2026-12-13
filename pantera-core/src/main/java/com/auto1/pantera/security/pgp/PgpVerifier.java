@@ -8,7 +8,7 @@
  *
  * Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
  */
-package com.auto1.pantera.maven.security;
+package com.auto1.pantera.security.pgp;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;

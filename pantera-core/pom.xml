@@ -87,6 +87,12 @@
       <version>3.3.1</version>
       <scope>compile</scope>
     </dependency>
+    <!-- PGP keyring and signature verification (com.auto1.pantera.security.pgp) -->
+    <dependency>
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bcpg-lts8on</artifactId>
+      <version>${bouncycastle-lts.version}</version>
+    </dependency>
     <!-- Lettuce: Redis/Valkey client for L2 cache -->
     <dependency>
       <groupId>io.lettuce</groupId>

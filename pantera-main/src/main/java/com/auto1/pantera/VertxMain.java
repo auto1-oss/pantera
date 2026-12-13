@@ -249,6 +249,15 @@ public final class VertxMain {
             writeDs = Optional.empty();
             quartz = new QuartzService();
         }
+        // Install the JDBC-backed PGP keyring store so signature checks consult
+        // admin-uploaded trusted keys. DB-less boots (tests, embedded) never
+        // install anything: KeyringStoreRegistry.active() then degrades to an
+        // always-empty store, which fails closed.
+        sharedDs.ifPresent(ds ->
+            com.auto1.pantera.security.pgp.KeyringStoreRegistry.install(
+                new com.auto1.pantera.security.pgp.JdbcKeyringStore(ds)
+            )
+        );
         this.settings = new SettingsFromPath(this.config).find(quartz, sharedDs, writeDs);
         // Apply logging configuration from YAML settings
         if (settings.logging().configured()) {

@@ -8,7 +8,7 @@
  *
  * Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
  */
-package com.auto1.pantera.maven.security;
+package com.auto1.pantera.security.pgp;
 
 import com.auto1.pantera.http.log.EcsLogger;
 import com.github.benmanes.caffeine.cache.Cache;
@@ -38,7 +38,7 @@ import org.bouncycastle.openpgp.PGPPublicKey;
 public final class JdbcKeyringStore implements KeyringStore {
 
     /** Logger name for warnings on lookup failure. */
-    private static final String LOGGER = "com.auto1.pantera.maven.security";
+    private static final String LOGGER = "com.auto1.pantera.security.pgp";
 
     /** Long-key-id is stored hex-encoded so the SQL stays type-stable. */
     private static final String LOOKUP =
