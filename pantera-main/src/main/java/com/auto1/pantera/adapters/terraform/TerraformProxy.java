@@ -29,12 +29,14 @@ import com.auto1.pantera.settings.repo.RepoConfig;
 import com.auto1.pantera.terraform.InMemoryShasumPins;
 import com.auto1.pantera.terraform.ShasumPins;
 import com.auto1.pantera.terraform.TerraformProxySlice;
+import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -70,11 +72,14 @@ public final class TerraformProxy implements Slice {
      * @param events Artifact events queue
      * @param cooldown Cooldown service
      * @param pins Pins of the package sums
+     * @param window Cooldown window in force for the repository, zero when
+     *  cooldown is off
+     * @checkstyle ParameterNumberCheck (10 lines)
      */
     public TerraformProxy(
         final ClientSlices client, final RepoConfig cfg,
         final Optional<Queue<ArtifactEvent>> events, final CooldownService cooldown,
-        final ShasumPins pins
+        final ShasumPins pins, final Supplier<Duration> window
     ) {
         if (cfg.remotes().size() != 1) {
             throw new IllegalStateException(
@@ -94,7 +99,8 @@ public final class TerraformProxy implements Slice {
                 ScopedKeyrings.active(),
                 pins,
                 TerraformProxy.downloadHosts(cfg.repoYaml()),
-                events
+                events,
+                window
             )
         );
     }
@@ -106,12 +112,15 @@ public final class TerraformProxy implements Slice {
      * @param cfg Repository configuration
      * @param events Artifact events queue
      * @param cooldown Cooldown service
+     * @param window Cooldown window in force for the repository, zero when
+     *  cooldown is off
      */
     public TerraformProxy(
         final ClientSlices client, final RepoConfig cfg,
-        final Optional<Queue<ArtifactEvent>> events, final CooldownService cooldown
+        final Optional<Queue<ArtifactEvent>> events, final CooldownService cooldown,
+        final Supplier<Duration> window
     ) {
-        this(client, cfg, events, cooldown, new InMemoryShasumPins());
+        this(client, cfg, events, cooldown, new InMemoryShasumPins(), window);
     }
 
     @Override

@@ -67,6 +67,15 @@ import javax.json.JsonValue;
 public final class RegistryClient {
 
     /**
+     * A versions list: the registry's JSON answer and its parsed versions.
+     * @param body The answer as received
+     * @param versions Versions in the registry's order, dated where known
+     * @param <T> Version type
+     * @since 2.2.21
+     */
+    public record Listing<T>(JsonObject body, List<T> versions) { }
+
+    /**
      * Largest JSON body read from a registry.
      */
     static final int MAX_JSON = 16 * 1024 * 1024;
@@ -169,6 +178,19 @@ public final class RegistryClient {
     public CompletableFuture<List<ProviderVersion>> providerVersions(
         final String ns, final String type
     ) {
+        return this.providerListing(ns, type).thenApply(Listing::versions);
+    }
+
+    /**
+     * Versions list of a provider as the registry answered it, with the
+     * parsed and dated versions.
+     * @param ns Namespace
+     * @param type Type
+     * @return The answer and its versions in the registry's order
+     */
+    public CompletableFuture<Listing<ProviderVersion>> providerListing(
+        final String ns, final String type
+    ) {
         RegistryClient.name(ns);
         RegistryClient.name(type);
         final String path = String.format("/v1/providers/%s/%s/versions", ns, type);
@@ -192,7 +214,7 @@ public final class RegistryClient {
                         ).toList()
                     );
                 }
-                return result;
+                return result.thenApply(list -> new Listing<>(body, list));
             }
         );
     }
@@ -230,6 +252,20 @@ public final class RegistryClient {
      * @return Versions in the registry's order
      */
     public CompletableFuture<List<ModuleVersion>> moduleVersions(
+        final String ns, final String name, final String provider
+    ) {
+        return this.moduleListing(ns, name, provider).thenApply(Listing::versions);
+    }
+
+    /**
+     * Versions list of a module as the registry answered it, with the parsed
+     * and dated versions.
+     * @param ns Namespace
+     * @param name Name
+     * @param provider Provider
+     * @return The answer and its versions in the registry's order
+     */
+    public CompletableFuture<Listing<ModuleVersion>> moduleListing(
         final String ns, final String name, final String provider
     ) {
         RegistryClient.name(ns);
@@ -274,7 +310,7 @@ public final class RegistryClient {
                         ).toList()
                     );
                 }
-                return result;
+                return result.thenApply(list -> new Listing<>(body, list));
             }
         );
     }

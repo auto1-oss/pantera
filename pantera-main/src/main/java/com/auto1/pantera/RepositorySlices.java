@@ -42,6 +42,7 @@ import com.auto1.pantera.docker.http.DockerSlice;
 import com.auto1.pantera.docker.http.OciErrorsSlice;
 import com.auto1.pantera.docker.http.TrimmedDocker;
 import com.auto1.pantera.cooldown.api.CooldownService;
+import com.auto1.pantera.cooldown.config.CooldownSettings;
 import com.auto1.pantera.cooldown.CooldownSupport;
 import com.auto1.pantera.cooldown.RepoConfigCooldownOverrides;
 import com.auto1.pantera.files.FilesSlice;
@@ -114,6 +115,7 @@ import org.eclipse.jetty.client.AbstractConnectionPool;
 import org.eclipse.jetty.client.Destination;
 
 import java.net.URI;
+import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -985,6 +987,24 @@ public class RepositorySlices {
         return this.cooldown;
     }
 
+    /**
+     * Cooldown window of a terraform-proxy repository, read on every
+     * request so a change of the settings applies at once.
+     *
+     * @param name Repository name
+     * @return The window; zero when cooldown is off for the repository
+     */
+    private Duration terraformWindow(final String name) {
+        final CooldownSettings cds = this.settings == null ? null : this.settings.cooldown();
+        final Duration window;
+        if (cds == null || !cds.effectiveEnabled("terraform-proxy", name)) {
+            window = Duration.ZERO;
+        } else {
+            window = cds.effectiveMinimumAllowedAge("terraform-proxy", name);
+        }
+        return window;
+    }
+
     private Optional<Queue<ArtifactEvent>> artifactEvents() {
         return this.settings.artifactMetadata()
             .map(MetadataEventQueues::eventQueue);
@@ -1063,7 +1083,8 @@ public class RepositorySlices {
                         new CombinedAuthzSliceWrap(
                             new TimeoutSlice(
                                 new com.auto1.pantera.adapters.terraform.TerraformProxy(
-                                    clientSlices, cfg, artifactEvents(), this.cooldown
+                                    clientSlices, cfg, artifactEvents(), this.cooldown,
+                                    () -> terraformWindow(cfg.name())
                                 ),
                                 settings.httpClientSettings().proxyTimeout()
                             ),

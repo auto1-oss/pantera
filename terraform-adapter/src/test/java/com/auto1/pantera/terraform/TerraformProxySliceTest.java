@@ -17,12 +17,15 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.RsStatus;
+import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.client.ClientSlices;
 import com.auto1.pantera.http.log.RequestReasons;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.security.pgp.ScopedKeyrings;
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -160,13 +163,67 @@ final class TerraformProxySliceTest {
                 (ClientSlices) null, URI.create("https://registry.terraform.io"),
                 new InMemoryStorage(), "tf", NoopCooldownService.INSTANCE,
                 ScopedKeyrings.active(), new InMemoryShasumPins(),
-                TerraformProxySlice.DEFAULT_DOWNLOAD_HOSTS, Optional.empty()
+                TerraformProxySlice.DEFAULT_DOWNLOAD_HOSTS, Optional.empty(),
+                () -> java.time.Duration.ofDays(7)
             ).response(
-                new RequestLine(RqMethod.GET, "/v1/providers/hashicorp/aws/versions"),
+                new RequestLine(
+                    RqMethod.GET, "/v1/providers/hashicorp/aws/1.0.0/download/linux/amd64"
+                ),
                 Headers.EMPTY,
                 Content.EMPTY
             ).get().status(),
             new IsEqual<>(RsStatus.NOT_FOUND)
+        );
+    }
+
+    @Test
+    void clientUsesRepoRemoteAsBase() throws Exception {
+        final List<String> hosts = new ArrayList<>(0);
+        final ClientSlices clients = new ClientSlices() {
+            @Override
+            public Slice http(final String host) {
+                return this.http(host, -1);
+            }
+
+            @Override
+            public Slice http(final String host, final int port) {
+                return this.record(host);
+            }
+
+            @Override
+            public Slice https(final String host) {
+                return this.record(host);
+            }
+
+            @Override
+            public Slice https(final String host, final int port) {
+                return this.record(host);
+            }
+
+            private Slice record(final String host) {
+                return (line, headers, body) -> {
+                    hosts.add(host + line.uri().getPath());
+                    return java.util.concurrent.CompletableFuture.completedFuture(
+                        com.auto1.pantera.http.ResponseBuilder.ok()
+                            .body("{\"versions\":[]}".getBytes()).build()
+                    );
+                };
+            }
+        };
+        new TerraformProxySlice(
+            clients, URI.create("https://registry.opentofu.org"),
+            new InMemoryStorage(), "tofu", NoopCooldownService.INSTANCE,
+            ScopedKeyrings.active(), new InMemoryShasumPins(),
+            TerraformProxySlice.DEFAULT_DOWNLOAD_HOSTS, Optional.empty(),
+            () -> java.time.Duration.ofDays(7)
+        ).response(
+            new RequestLine(RqMethod.GET, "/v1/providers/example/demo/versions"),
+            Headers.EMPTY, Content.EMPTY
+        ).get();
+        MatcherAssert.assertThat(
+            "the repository's own remote is asked, not registry.terraform.io",
+            hosts,
+            new IsEqual<>(List.of("registry.opentofu.org/v1/providers/example/demo/versions"))
         );
     }
 

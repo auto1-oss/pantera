@@ -123,7 +123,10 @@ final class TerraformProxyTest {
         );
         final IllegalStateException err = Assertions.assertThrows(
             IllegalStateException.class,
-            () -> new TerraformProxy(null, cfg, Optional.empty(), NoopCooldownService.INSTANCE)
+            () -> new TerraformProxy(
+                null, cfg, Optional.empty(), NoopCooldownService.INSTANCE,
+                () -> java.time.Duration.ZERO
+            )
         );
         Assertions.assertTrue(
             err.getMessage().contains("exactly one remote"), err.getMessage()

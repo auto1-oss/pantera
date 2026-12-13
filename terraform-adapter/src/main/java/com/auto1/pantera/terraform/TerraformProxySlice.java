@@ -18,6 +18,7 @@ import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.client.ClientSlices;
+import com.auto1.pantera.http.client.UriClientSlice;
 import com.auto1.pantera.http.log.RequestReasons;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rt.MethodRule;
@@ -28,16 +29,20 @@ import com.auto1.pantera.http.slice.HeadAsGetSlice;
 import com.auto1.pantera.scheduling.ArtifactEvent;
 import com.auto1.pantera.security.pgp.ScopedKeyring;
 import java.net.URI;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 
 /**
  * Terraform and OpenTofu registry proxy: the routes of the registry
  * protocol under a repository. Every read route answers GET and HEAD; the
- * handlers are stubs answering 404 until their tasks land, and any other
- * request is a 404 as well.
+ * versions lists are served by {@link VersionsSlice}, the other handlers are
+ * stubs answering 404 until their tasks land, and any other request is a 404
+ * as well.
  *
  * @since 2.2.21
  */
@@ -106,6 +111,8 @@ public final class TerraformProxySlice extends Slice.Wrap {
      * @param pins Pins of the package sums
      * @param downloadHosts Hosts a download may be fetched from
      * @param events Artifact events queue
+     * @param window Cooldown window in force for the repository, zero when
+     *  cooldown is off
      * @checkstyle ParameterNumberCheck (10 lines)
      */
     @SuppressWarnings("PMD.UnusedFormalParameter")
@@ -113,10 +120,42 @@ public final class TerraformProxySlice extends Slice.Wrap {
         final ClientSlices clients, final URI registry, final Storage storage,
         final String rname, final CooldownService cooldown, final ScopedKeyring keyring,
         final ShasumPins pins, final Set<String> downloadHosts,
-        final Optional<Queue<ArtifactEvent>> events
+        final Optional<Queue<ArtifactEvent>> events, final Supplier<Duration> window
     ) {
-        // The handlers use these once their tasks land; the signature is fixed now.
-        this(TerraformProxySlice.stub());
+        // The other handlers use these once their tasks land.
+        this(
+            new RegistryClient(
+                new UriClientSlice(clients, registry), Clock.systemUTC(), registry
+            ),
+            cooldown, rname, window
+        );
+    }
+
+    /**
+     * Ctor over a registry client.
+     *
+     * @param registry Registry client, built on the repository's own remote
+     * @param cooldown Cooldown service
+     * @param rname Repository name
+     * @param window Cooldown window in force
+     */
+    private TerraformProxySlice(
+        final RegistryClient registry, final CooldownService cooldown, final String rname,
+        final Supplier<Duration> window
+    ) {
+        super(
+            TerraformProxySlice.routes(
+                TerraformProxySlice.stub(),
+                new VersionsSlice(
+                    registry, cooldown, rname, VersionsSlice.Kind.PROVIDER, window,
+                    Clock.systemUTC()
+                ),
+                new VersionsSlice(
+                    registry, cooldown, rname, VersionsSlice.Kind.MODULE, window,
+                    Clock.systemUTC()
+                )
+            )
+        );
     }
 
     /**
@@ -125,7 +164,7 @@ public final class TerraformProxySlice extends Slice.Wrap {
      * @param handler Handler of the read routes
      */
     TerraformProxySlice(final Slice handler) {
-        super(TerraformProxySlice.routes(handler));
+        super(TerraformProxySlice.routes(handler, handler, handler));
     }
 
     /**
@@ -137,8 +176,12 @@ public final class TerraformProxySlice extends Slice.Wrap {
         return (line, headers, body) -> TerraformProxySlice.notFound(headers);
     }
 
-    private static Slice routes(final Slice handler) {
+    private static Slice routes(
+        final Slice handler, final Slice providers, final Slice modules
+    ) {
         final Slice read = new HeadAsGetSlice(handler);
+        final Slice pversions = new HeadAsGetSlice(providers);
+        final Slice mversions = new HeadAsGetSlice(modules);
         final RtRule methods = new RtRule.Any(MethodRule.GET, MethodRule.HEAD);
         return new SliceRoute(
             // Later tasks build storage keys and upstream URLs from the path,
@@ -147,10 +190,10 @@ public final class TerraformProxySlice extends Slice.Wrap {
                 (line, headers) -> TerraformProxySlice.hasDotSegment(line.uri().getPath()),
                 (line, headers, body) -> TerraformProxySlice.notFound(headers)
             ),
-            TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_VERSIONS, read),
+            TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_VERSIONS, pversions),
             TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_DOWNLOAD, read),
             TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_FILE, read),
-            TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_VERSIONS, read),
+            TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_VERSIONS, mversions),
             TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_DOWNLOAD, read),
             TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_ARCHIVE, read),
             TerraformProxySlice.path(methods, TerraformProxySlice.RELEASES, read),
