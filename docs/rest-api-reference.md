@@ -4019,7 +4019,7 @@ Partial updates are accepted. `sign_in_report_enabled` is `true` or `false`; `si
 
 ## 14. Admin: PGP Keyring
 
-Trusted OpenPGP public keys, kept per scope (2.2.21). A scope is `maven` (keys for Maven `.asc` signature verification, which 2.2.x does not perform: they can be managed, nothing is checked against them yet), `terraform:<registry host>/<namespace>` (a Terraform registry namespace, e.g. `terraform:registry.terraform.io/hashicorp`) or `releases:releases.hashicorp.com` (HashiCorp's releases under `/releases/` of a `terraform-proxy`; only an admin adds keys to it, nothing is offered or pinned there). Scope names are case-insensitive: every route takes a scope in any spelling and answers it in lower case; a blank scope answers `400`.
+Trusted OpenPGP public keys, kept per scope (2.2.21). A scope is `maven` (keys for Maven `.asc` signature verification, which 2.2.x does not perform: they can be managed, nothing is checked against them yet), `terraform:<registry host>/<namespace>` (a Terraform registry namespace, e.g. `terraform:registry.terraform.io/hashicorp`); HashiCorp's releases under `/releases/` of a `terraform-proxy` are checked against `terraform:registry.terraform.io/hashicorp`, the scope of its providers (a release never offers or pins a key there). Scope names are case-insensitive: every route takes a scope in any spelling and answers it in lower case; a blank scope answers `400`.
 
 A key reaches a scope in two ways: an admin adds it (`POST /api/v1/admin/pgp-keys`), or it is offered when a package signed with it is fetched. An offered key is pinned on first use (state `trusted`, `uploaded_by: first-use`) when the scope has no trusted key; a different key offered later is stored `pending` until an admin approves or drops it. A key that verifies nothing (its primary key is revoked, or neither the primary key nor any subkey may sign data) is never pinned: it is stored `pending` and logged (`event.action: pgp_key_unusable`).
 
@@ -4212,7 +4212,7 @@ Drop a key, trusted or pending. To replace a leaked key, add or approve its repl
 
 **Response (404):** the scope holds no key with this id.
 
-**Response (409):** the key is the last trusted key of a `terraform:` scope (`maven` and `releases:` scopes pin nothing on first use and never answer 409). Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same. The check reads the scope before the drop: two drops of the two last trusted keys of a scope sent at the same moment can both pass it and leave the scope without a trusted key. Drop keys of one scope one at a time.
+**Response (409):** the key is the last trusted key of a `terraform:` scope (`maven` pins nothing on first use and never answers 409). Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same. The check reads the scope before the drop: two drops of the two last trusted keys of a scope sent at the same moment can both pass it and leave the scope without a trusted key. Drop keys of one scope one at a time.
 
 ```json
 {

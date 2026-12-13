@@ -467,25 +467,6 @@ final class AdminPgpKeyringTest {
     }
 
     @Test
-    void dropLastReleasesKeyAllowed(final Vertx vertx) throws Exception {
-        final String releases = "releases:releases.hashicorp.com";
-        this.keyring.add(releases, first.armored(), "release key", "root");
-        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
-            vertx, this.serve(vertx, Policy.FREE), HttpMethod.DELETE,
-            AdminPgpKeyringTest.key(first.keyIdHex(), releases), null
-        );
-        MatcherAssert.assertThat(
-            "the last key of a releases scope is dropped without force: nothing is pinned on"
-                + " first use there",
-            res.statusCode(), new IsEqual<>(204)
-        );
-        MatcherAssert.assertThat(
-            "the scope has no trusted key",
-            this.keyring.trustedKeys(releases), new IsEqual<>(List.of())
-        );
-    }
-
-    @Test
     void dropLastTrustedKeyWithForce204(final Vertx vertx) throws Exception {
         this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
         final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(

@@ -52,10 +52,9 @@ import java.util.function.Supplier;
  *   <li>No signature published: 403 {@code unsigned}, whatever the scope
  *   allows for providers: a release is never served unsigned.</li>
  *   <li>The signature must be made by a key an admin pre-seeded in the scope
- *   {@value #SCOPE}, a scope of its own: no provider scope
- *   ({@code terraform:<registry host>/<namespace>}) counts, so a key pinned
- *   on first use for HashiCorp's providers never trusts a release. The check
- *   only reads the keyring
+ *   {@value #SCOPE}, the scope of HashiCorp's providers: a key pinned on
+ *   first use by a {@code hashicorp/*} provider download trusts a release as
+ *   well. The check only reads the keyring
  *   ({@link ProviderTrust#readOnly()}): no key is offered, pinned or stored
  *   pending, and no scope is marked. No trusted key, or a signature by
  *   another key: 403 {@code untrusted_key}, telling the admin to pre-seed
@@ -72,12 +71,13 @@ import java.util.function.Supplier;
 final class ReleaseSums {
 
     /**
-     * Scope of HashiCorp's keys for releases, as the keyring keeps it (lower
-     * case). Only an admin puts a key in it: providers offer and pin keys in
-     * {@code terraform:<registry host>/<namespace>} scopes only, and releases
-     * only read this one.
+     * Scope of HashiCorp's keys, as the keyring keeps it (lower case): the
+     * namespace of HashiCorp's providers on registry.terraform.io, whatever
+     * the remote of the repository is, since releases are HashiCorp's. An
+     * admin pre-seeds a key in it, or a {@code hashicorp/*} provider download
+     * pins one on first use; releases only read it.
      */
-    static final String SCOPE = "releases:releases.hashicorp.com";
+    static final String SCOPE = "terraform:registry.terraform.io/hashicorp";
 
     /**
      * What an admin has to do when no key verifies a release.

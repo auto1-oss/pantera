@@ -14,7 +14,6 @@ A key is trusted for one **scope**, never globally:
 |-------|----------|
 | `maven` | Keys for Maven `.asc` signature verification, which 2.2.x does not perform: the keys can be managed now, and no Maven download is checked against them yet. |
 | `terraform:<registry host>/<namespace>` | Packages of one namespace of one Terraform registry, e.g. `terraform:registry.example.com/example`. |
-| `releases:releases.hashicorp.com` | HashiCorp's releases under `/releases/` of a `terraform-proxy` repository (`terraform`, `consul`, `vault`, ...). |
 
 Scope names are lower case; any spelling you type is stored in lower case. A blank scope is refused. Keys of one scope never verify packages of another, so a key trusted for one publisher cannot vouch for a different publisher on the same registry.
 
@@ -22,7 +21,7 @@ Scope names are lower case; any spelling you type is stored in lower case. A bla
 
 A Terraform namespace has no key until a package of it is fetched. The first key the registry advertises for the namespace is **pinned on first use**: it becomes `trusted` (shown as added by `first-use`) and verifies everything after it.
 
-The `releases:releases.hashicorp.com` scope is never pinned on first use, and nothing is ever stored pending in it: releases.hashicorp.com advertises no key, so only a key an admin adds counts. Until one is added, every file of `/releases/` that is not cached yet is refused with `403 untrusted_key`. A key pinned for HashiCorp's providers (`terraform:registry.terraform.io/hashicorp`) does not count for releases: the two scopes are separate even when they hold the same key.
+HashiCorp's releases under `/releases/` of a `terraform-proxy` repository (`terraform`, `consul`, `vault`, ...) are checked against the trusted keys of `terraform:registry.terraform.io/hashicorp`, the scope of HashiCorp's providers, whatever the repository's remote is. A `/releases/` request only reads that scope: it never offers, pins or stores a pending key, because releases.hashicorp.com advertises none. A key pinned on first use by a `hashicorp/*` provider download therefore also covers releases. With no trusted key in the scope, every file of `/releases/` that is not cached yet is refused with `403 untrusted_key` until an admin pre-seeds the key or a provider pins it.
 
 The risk: the first key wins. Whoever the registry (or someone between Pantera and the registry) names first is trusted from then on. Pre-seed the keys of publishers you rely on (see [Pre-seeding](#pre-seeding-a-publishers-key)) so the first fetch is checked against a key you chose.
 
@@ -69,7 +68,7 @@ To replace a key that leaked or was revoked:
 1. **Add key** (or approve the pending key) for the replacement, in the same scope.
 2. **Drop** the leaked key.
 
-Do it in this order. In a `terraform:` scope, dropping the **last trusted key** is refused by the API with `409 last_trusted_key`. The page then asks you to confirm: without a trusted key the scope is pinned on first use again, and the next key the registry advertises would be trusted automatically. Confirm only to re-pin on purpose; the page then repeats the call with `force=true`. Drop the keys of one scope one at a time. In `maven` and `releases:releases.hashicorp.com` nothing is pinned on first use, so the last key is dropped without the confirmation; in the releases scope, releases that are not cached yet are refused until you add a key.
+Do it in this order. In a `terraform:` scope, dropping the **last trusted key** is refused by the API with `409 last_trusted_key`. The page then asks you to confirm: without a trusted key the scope is pinned on first use again, and the next key the registry advertises would be trusted automatically. Confirm only to re-pin on purpose; the page then repeats the call with `force=true`. Drop the keys of one scope one at a time. In `maven` nothing is pinned on first use, so the last key is dropped without the confirmation. Dropping the last key of `terraform:registry.terraform.io/hashicorp` also leaves releases that are not cached yet refused until a key is trusted again.
 
 ## Pre-seeding a publisher's key
 
@@ -79,19 +78,15 @@ To make the first fetch of a namespace verify against a key you chose, add the k
 2. On the PGP Keyring page choose **Add key**, set the scope, paste the armored key and save. For HashiCorp's providers the scope is `terraform:registry.terraform.io/hashicorp`.
 3. Check the key under **Trusted keys**: its fingerprint must match the one you compared.
 
-HashiCorp's releases under `/releases/` need the key in their own scope, `releases:releases.hashicorp.com`, and are refused until it is there. HashiCorp signs its providers and its releases with the same key, so to serve both add the key twice, once per scope:
+HashiCorp's releases under `/releases/` use the same scope, `terraform:registry.terraform.io/hashicorp`: one key there serves HashiCorp's providers and its releases, and releases are refused until the scope holds a trusted key.
 
 ```bash
-for scope in terraform:registry.terraform.io/hashicorp releases:releases.hashicorp.com; do
-  jq -n --arg key "$(cat hashicorp-public-key.asc)" --arg scope "$scope" \
-    '{scope: $scope, public_key_armored: $key, description: "HashiCorp release signing key"}' \
-  | curl -X POST http://localhost:8086/api/v1/admin/pgp-keys \
-    -H "Authorization: Bearer $ADMIN_TOKEN" \
-    -H "Content-Type: application/json" -d @-
-done
+jq -n --arg key "$(cat hashicorp-public-key.asc)" --arg scope "terraform:registry.terraform.io/hashicorp" \
+  '{scope: $scope, public_key_armored: $key, description: "HashiCorp release signing key"}' \
+| curl -X POST http://localhost:8086/api/v1/admin/pgp-keys \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" -d @-
 ```
-
-For one scope, give that scope alone in the same call.
 
 The key must be one OpenPGP v4 public key (a primary key with its subkeys), at most 64 KiB.
 

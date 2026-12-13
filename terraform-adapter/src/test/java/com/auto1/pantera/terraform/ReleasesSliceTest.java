@@ -84,15 +84,10 @@ final class ReleasesSliceTest {
     private static final Instant NOW = Instant.parse("2026-06-10T00:00:00Z");
 
     /**
-     * Scope of HashiCorp's keys for releases: its own, never the one of the
-     * registry's {@code hashicorp} namespace.
+     * Scope of HashiCorp's keys for releases: the one the registry's
+     * {@code hashicorp} providers pin their key in.
      */
-    private static final String SCOPE = "releases:releases.hashicorp.com";
-
-    /**
-     * Scope the registry's {@code hashicorp} providers pin their key in.
-     */
-    private static final String PROVIDERS = "terraform:registry.terraform.io/hashicorp";
+    private static final String SCOPE = "terraform:registry.terraform.io/hashicorp";
 
     /**
      * Directory of the release under the repository.
@@ -138,7 +133,7 @@ final class ReleasesSliceTest {
      * What a refusal for a missing key tells the admin.
      */
     private static final String PRESEED =
-        "pre-seed HashiCorp's key in the PGP keyring under scope releases:releases.hashicorp.com";
+        "pre-seed HashiCorp's key in the PGP keyring under scope terraform:registry.terraform.io/hashicorp";
 
     /**
      * HashiCorp's key.
@@ -320,7 +315,7 @@ final class ReleasesSliceTest {
     }
 
     @Test
-    void providerPinDoesNotTrustReleases() throws Exception {
+    void providerPinTrustsReleases() throws Exception {
         final Fixture fix = this.fixture();
         fix.registry = URI.create("https://registry.terraform.io");
         fix.window = Duration.ZERO;
@@ -377,25 +372,32 @@ final class ReleasesSliceTest {
         );
         MatcherAssert.assertThat(
             "and HashiCorp's key is pinned on first use in the provider scope",
-            fix.keyring.trustedKeys(PROVIDERS).size(), new IsEqual<>(1)
+            fix.keyring.trustedKeys(SCOPE).size(), new IsEqual<>(1)
         );
         final ProviderPackageSliceTest.Answer release = fix.ask(SUMS);
         MatcherAssert.assertThat(
-            "the pin does not trust releases", release.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+            "the pin trusts releases", release.status(), new IsEqual<>(RsStatus.OK)
         );
         MatcherAssert.assertThat(
-            "why", release.reason(), new IsEqual<>(Optional.of("untrusted_key"))
+            "still the one pinned key", fix.keyring.trustedKeys(SCOPE).size(), new IsEqual<>(1)
         );
-        MatcherAssert.assertThat("what to do", release.text(), new StringContains(PRESEED));
+    }
+
+    @Test
+    void releasesNeverPin() throws Exception {
+        final Fixture fix = this.fixture();
+        final ProviderPackageSliceTest.Answer res = fix.ask(SUMS);
+        MatcherAssert.assertThat(res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
         MatcherAssert.assertThat(
-            "nothing reached the releases scope",
-            fix.keyring.trustedKeys(SCOPE), new IsEqual<>(List.of())
+            "why", res.reason(), new IsEqual<>(Optional.of("untrusted_key"))
         );
-        fix.preseed();
+        MatcherAssert.assertThat("what to do", res.text(), new StringContains(PRESEED));
+        MatcherAssert.assertThat("no key offered", fix.keyring.offers(), new IsEqual<>(0));
+        MatcherAssert.assertThat("no key stored", fix.keyring.all(), new IsEqual<>(List.of()));
         MatcherAssert.assertThat(
-            "served once an admin pre-seeds the releases scope",
-            fix.ask(SUMS).status(), new IsEqual<>(RsStatus.OK)
+            "the scope stays empty", fix.keyring.trustedKeys(SCOPE), new IsEqual<>(List.of())
         );
+        MatcherAssert.assertThat("no scope marked", fix.keyring.marks(), new IsEqual<>(List.of()));
     }
 
     @Test

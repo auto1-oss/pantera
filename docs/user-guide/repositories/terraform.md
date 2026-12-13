@@ -118,7 +118,7 @@ curl -fLO https://pantera.example.com/terraform-proxy/releases/terraform/1.6.6/t
 ```
 
 - A release file is served only when it is listed in a `SHA256SUMS` that Pantera has verified. A file the `SHA256SUMS` does not list is `404`, and nothing is fetched for it.
-- The `SHA256SUMS` signature is checked against the **separate** scope `releases:releases.hashicorp.com`. That scope is **never pinned on first use**, and no provider scope stands in for it: an administrator must add HashiCorp's key to it before any release is served (`403 untrusted_key` until then). To serve HashiCorp's providers as well, add the same key to `terraform:registry.terraform.io/hashicorp` too; the two scopes are independent.
+- The `SHA256SUMS` signature is checked against the trusted keys of the scope `terraform:registry.terraform.io/hashicorp`, the scope `hashicorp/*` providers use, whatever the repository's remote is (an OpenTofu repository checks releases against it too). A `/releases/` request never pins a key: an administrator pre-seeds HashiCorp's key in that scope, or a `hashicorp/*` provider download pins it on first use. With no trusted key in the scope, a release is refused with `403 untrusted_key` until one is there.
 - A release without a signature is refused (`unsigned`) whatever a provider scope allows.
 - A listing (a path that ends with `/`) shows what is in the cache and never asks releases.hashicorp.com; a browser sees the repository's browse page. `index.json` files are cached as metadata and refreshed in the background once older than the global metadata period (`file_proxy_metadata_max_age`, `PT2H` by default).
 

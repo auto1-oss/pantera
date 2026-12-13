@@ -93,14 +93,15 @@ afterEach(() => {
 })
 
 describe('PgpKeyringView', () => {
-  it('scopeHintListsThreeForms: the page and the add dialog name maven, terraform and releases scopes', async () => {
+  it('scopeHintListsTwoForms: the page and the add dialog name the maven and terraform scopes and no releases scope', async () => {
     await mountPage([TRUSTED_MAVEN])
-    const forms = ['maven', 'terraform:<registry host>/<namespace>', 'releases:releases.hashicorp.com']
+    const forms = ['maven', 'terraform:<registry host>/<namespace>']
     const page = document.body.textContent ?? ''
     for (const f of forms) expect(page, f).toContain(f)
     await click(q('pgp-add'))
     const dialog = q('pgp-scope')!.parentElement!.textContent ?? ''
     for (const f of forms) expect(dialog, f).toContain(f)
+    expect(page + dialog).not.toContain('releases:releases')
   })
 
 

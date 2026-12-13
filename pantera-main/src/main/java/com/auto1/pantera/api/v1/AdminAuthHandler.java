@@ -428,8 +428,10 @@ public final class AdminAuthHandler {
      * {@code last_trusted_key} for the last trusted key of a
      * {@code terraform:} scope unless {@code force=true}: without a trusted
      * key, the next key offered for the scope is pinned on first use. The
-     * scopes that pin nothing on first use ({@code maven},
-     * {@code releases:…}) never answer it.
+     * scope that pins nothing on first use ({@code maven}) never
+     * answers it. HashiCorp's releases read the scope of its providers
+     * ({@code terraform:registry.terraform.io/hashicorp}), so that scope is
+     * guarded like any other.
      * @param ctx Routing context
      */
     private void dropPgpKey(final RoutingContext ctx) {
