@@ -48,6 +48,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -93,9 +94,9 @@ import org.reactivestreams.Publisher;
  *   (every redirect hop checked) and streamed to the client through a
  *   {@link ProxyCacheWriter}, which stores it only once its SHA-256 is that
  *   sum. A package with another sum is broken off before its last chunk
- *   ({@link CheckedBody}) and not stored; a download host that declares an
- *   empty package is refused before anything is sent (403
- *   {@code tampered}). One request at a time stores a package: a request
+ *   ({@link CheckedBody}) and not stored; a download host whose answer
+ *   declares an empty package ({@code Content-Length: 0}) is refused before
+ *   anything is sent to the client (403 {@code tampered}). One request at a time stores a package: a request
  *   that comes while another one's download of it is under way fetches its
  *   own copy, checked the same way, and hands it on without storing it. No
  *   request waits for another client's download, which runs at that
@@ -647,9 +648,10 @@ public final class ProviderPackageSlice implements Slice {
         );
         final Optional<Long> size = res.body().size();
         final CompletableFuture<Fill> out;
-        if (size.isPresent() && size.get() == 0L) {
+        if (ProviderPackageSlice.declared(res.headers()).filter(len -> len == 0L).isPresent()) {
             // Nothing can be held back of an empty body: its answer would be
-            // whole the moment its head is sent.
+            // whole the moment its head is sent. The HTTP client's bodies
+            // carry no size; the length the host declared is in its head.
             out = res.body().discard().handle((none, err) -> null).thenApply(
                 none -> Fill.done(
                     this.tampered(
@@ -825,6 +827,7 @@ public final class ProviderPackageSlice implements Slice {
             .field("log.source", "application")
             .log();
         this.denied(asked, ProviderTrust.TAMPERED);
+        RequestReasons.instance().note(asked.headers(), ProviderTrust.TAMPERED);
     }
 
     /**
@@ -921,6 +924,25 @@ public final class ProviderPackageSlice implements Slice {
             }
         } else {
             res = ((ShasumsOutcome.Refusal) outcome).response();
+        }
+        return res;
+    }
+
+    /**
+     * Length the download host declared for its body.
+     *
+     * @param headers Headers of its answer
+     * @return Length; empty when not declared or not a number
+     */
+    private static Optional<Long> declared(final Headers headers) {
+        Optional<Long> res = Optional.empty();
+        final List<String> values = headers.values("Content-Length");
+        if (!values.isEmpty()) {
+            try {
+                res = Optional.of(Long.parseLong(values.get(0).trim()));
+            } catch (final NumberFormatException err) {
+                res = Optional.empty();
+            }
         }
         return res;
     }

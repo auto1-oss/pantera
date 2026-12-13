@@ -20,6 +20,7 @@ import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.client.jetty.JettyClientSlices;
+import com.auto1.pantera.http.log.RequestReasons;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.scheduling.ArtifactEvent;
@@ -134,6 +135,11 @@ final class ProviderPackageJettyTest {
      */
     private boolean chunked;
 
+    /**
+     * Whether the download host declares an empty package.
+     */
+    private boolean empty;
+
     @BeforeAll
     static void keys() {
         ProviderPackageJettyTest.publisher = TestPgpKeys.generate("publisher@example.com");
@@ -197,6 +203,27 @@ final class ProviderPackageJettyTest {
         this.chunked = nolength;
         this.served = ProviderPackageJettyTest.bytes(this.genuine.length, 11);
         this.assertBrokenOff();
+        MatcherAssert.assertThat(
+            "nothing stored",
+            this.storage.exists(new Key.From("providers/example/demo/1.0.0/" + ZIP)).join(),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat("no event", this.events.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void emptyPackageRefusedFromItsDeclaredLength() throws Exception {
+        this.empty = true;
+        final String slot = RequestReasons.instance().open();
+        final Response res = this.slice.response(
+            new RequestLine(RqMethod.GET, "/providers/example/demo/1.0.0/" + ZIP),
+            new Headers().add(RequestReasons.SLOT_HEADER, slot), Content.EMPTY
+        ).get(30, TimeUnit.SECONDS);
+        res.body().asBytesFuture().get(30, TimeUnit.SECONDS);
+        MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
+        MatcherAssert.assertThat(
+            "why", RequestReasons.instance().close(slot), new IsEqual<>(Optional.of("tampered"))
+        );
         MatcherAssert.assertThat(
             "nothing stored",
             this.storage.exists(new Key.From("providers/example/demo/1.0.0/" + ZIP)).join(),
@@ -331,6 +358,9 @@ final class ProviderPackageJettyTest {
             ProviderPackageJettyTest.send(exchange, sums, false);
         } else if (path.equals("/files/" + SUMS + ".sig")) {
             ProviderPackageJettyTest.send(exchange, publisher.sign(sums), false);
+        } else if (path.equals("/files/" + ZIP) && this.empty) {
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
         } else if (path.equals("/files/" + ZIP)) {
             ProviderPackageJettyTest.send(exchange, this.served, this.chunked);
         } else {

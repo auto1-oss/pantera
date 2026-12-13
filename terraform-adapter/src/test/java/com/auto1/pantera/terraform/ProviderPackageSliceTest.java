@@ -316,6 +316,61 @@ final class ProviderPackageSliceTest {
     }
 
     @Test
+    void forgedZipNotesTampered() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.answer(ZIP, ProviderPackageSliceTest::forgedWithEmptyEnd);
+        final String slot = RequestReasons.instance().open();
+        final Response res = fix.response(
+            RqMethod.GET, "/" + DIR + ZIP, new Headers().add(RequestReasons.SLOT_HEADER, slot)
+        );
+        Received.of(res.body()).get(10, TimeUnit.SECONDS);
+        MatcherAssert.assertThat(
+            "the access record says why the download broke off",
+            RequestReasons.instance().close(slot), new IsEqual<>(Optional.of("tampered"))
+        );
+    }
+
+    @Test
+    @Timeout(60)
+    void slowDownloadBeingReadKeepsTheWriterSlot() throws Exception {
+        final Fixture fix = this.fixture();
+        final Slice slice = fix.direct(Duration.ofMillis(200L));
+        final CompletableFuture<Void> release = new CompletableFuture<>();
+        final byte[] bytes = Fixture.content(ZIP).getBytes(StandardCharsets.US_ASCII);
+        fix.answer(ZIP, () -> Fixture.held(bytes, release));
+        // The writer's client reads at once, and the download stays slow
+        // past the claim.
+        final CompletableFuture<Received> first = Received.of(
+            slice.response(
+                new RequestLine(RqMethod.GET, "/" + DIR + ZIP), Headers.EMPTY, Content.EMPTY
+            ).get(30, TimeUnit.SECONDS).body()
+        );
+        Thread.sleep(1000L);
+        final CompletableFuture<Received> second = Received.of(
+            slice.response(
+                new RequestLine(RqMethod.GET, "/" + DIR + ZIP), Headers.EMPTY, Content.EMPTY
+            ).get(30, TimeUnit.SECONDS).body()
+        );
+        release.complete(null);
+        MatcherAssert.assertThat(
+            "the writer's client has the package",
+            first.get(30, TimeUnit.SECONDS).hex(), new IsEqual<>(Fixture.sha(bytes))
+        );
+        MatcherAssert.assertThat(
+            "so has the other", second.get(30, TimeUnit.SECONDS).hex(),
+            new IsEqual<>(Fixture.sha(bytes))
+        );
+        fix.awaitStored(ZIP);
+        fix.awaitEvent();
+        Thread.sleep(300L);
+        MatcherAssert.assertThat(
+            "a download that is being read keeps its slot: no second writer",
+            fix.storage.saves(new Key.From(DIR + ZIP)), new IsEqual<>(1)
+        );
+        MatcherAssert.assertThat("one event", fix.events.size(), new IsEqual<>(1));
+    }
+
+    @Test
     void zipHashMismatchStoresNothing() throws Exception {
         final Fixture fix = this.fixture();
         fix.answer(
