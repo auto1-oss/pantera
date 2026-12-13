@@ -117,6 +117,7 @@ describe('PgpKeyringView', () => {
   it('markUnsignedCallsApi: "no signature expected" marks the waiting scope as allowed', async () => {
     await mountPage([], [WAITING])
     await click(q('pgp-mark-allowed'))
+    await click(q('pgp-mark-accept'))
     expect(markPgpScopeMock).toHaveBeenCalledWith(OTHER, 'unsigned_allowed')
   })
 
@@ -177,5 +178,48 @@ describe('PgpKeyringView', () => {
     await click(q('pgp-add-submit'))
     expect(uploadPgpKeyMock).toHaveBeenCalledWith('maven', '-----BEGIN PGP PUBLIC KEY BLOCK-----', '')
     expect(q('pgp-form-error')!.textContent).toMatch(/revoked|may sign/i)
+  })
+
+  it('markUnsignedAsksFirst: the API is called only after the user accepts', async () => {
+    await mountPage([], [WAITING])
+    await click(q('pgp-mark-allowed'))
+    expect(markPgpScopeMock).not.toHaveBeenCalled()
+    expect(q('pgp-mark-dialog')!.textContent).toContain(`Packages of ${OTHER} without a signature will be accepted`)
+    await click(q('pgp-mark-accept'))
+    expect(markPgpScopeMock).toHaveBeenCalledTimes(1)
+    expect(markPgpScopeMock).toHaveBeenCalledWith(OTHER, 'unsigned_allowed')
+  })
+
+  it('markUnsignedAsksFirst: cancel makes no API call', async () => {
+    await mountPage([], [WAITING])
+    await click(q('pgp-mark-allowed'))
+    await click(q('pgp-mark-cancel'))
+    expect(markPgpScopeMock).not.toHaveBeenCalled()
+  })
+
+  it('Dismiss clears the mark of a waiting scope', async () => {
+    await mountPage([], [WAITING])
+    await click(q('pgp-mark-none'))
+    expect(markPgpScopeMock).toHaveBeenCalledWith(OTHER, 'none')
+  })
+
+  it('Expect a signature clears an allowed mark', async () => {
+    await mountPage([], [{ ...WAITING, mark: 'unsigned_allowed', marked_by: 'admin' }])
+    await click(q('pgp-unmark'))
+    expect(markPgpScopeMock).toHaveBeenCalledWith(OTHER, 'none')
+  })
+
+  it('a 400 for an oversized or unparseable key shows the server message in the dialog', async () => {
+    uploadPgpKeyMock.mockRejectedValue({
+      response: { status: 400, data: { message: 'public_key_armored takes more than 64 KiB' } },
+    })
+    await mountPage([])
+    await click(q('pgp-add'))
+    const armor = q('pgp-armor') as HTMLTextAreaElement
+    armor.value = 'garbage'
+    armor.dispatchEvent(new Event('input'))
+    await flushPromises()
+    await click(q('pgp-add-submit'))
+    expect(q('pgp-form-error')!.textContent).toContain('more than 64 KiB')
   })
 })

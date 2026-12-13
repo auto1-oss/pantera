@@ -18,6 +18,8 @@ const notify = useNotificationStore()
 const { visible: delVisible, targetName, confirm: confirmDel, accept: acceptDel, reject: rejectDel } = useConfirmDelete()
 const { visible: forceVisible, targetName: forceTarget, confirm: confirmForce, accept: acceptForce, reject: rejectForce } = useConfirmDelete()
 
+const { visible: markVisible, targetName: markTarget, confirm: confirmMark, accept: acceptMark, reject: rejectMark } = useConfirmDelete()
+
 const keys = ref<PgpKey[]>([])
 const scopes = ref<PgpScopeMark[]>([])
 const loading = ref(false)
@@ -143,6 +145,8 @@ async function handleDrop(key: PgpKey) {
 }
 
 async function handleMark(scopeName: string, mark: 'unsigned_allowed' | 'none') {
+  // Accepting packages without a signature is a security decision: ask first.
+  if (mark === 'unsigned_allowed' && !(await confirmMark(scopeName))) return
   try {
     await markPgpScope(scopeName, mark)
     notify.success(
@@ -219,7 +223,7 @@ onMounted(load)
                 </div>
                 <div v-else class="flex gap-1">
                   <Button label="Mark: no signature expected" size="small" data-testid="pgp-mark-allowed" @click="handleMark(data.scope, 'unsigned_allowed')" />
-                  <Button label="Dismiss" size="small" severity="secondary" text data-testid="pgp-mark-none" @click="handleMark(data.scope, 'none')" />
+                  <Button v-tooltip.top="'Clears the mark. The scope is listed here again on the next request for a package without a signature.'" label="Dismiss" size="small" severity="secondary" text data-testid="pgp-mark-none" @click="handleMark(data.scope, 'none')" />
                 </div>
               </template>
             </Column>
@@ -305,6 +309,18 @@ onMounted(load)
         <template #footer>
           <Button label="Cancel" severity="secondary" text data-testid="pgp-drop-cancel" @click="rejectDel" />
           <Button label="Drop" severity="danger" data-testid="pgp-drop-accept" @click="acceptDel" />
+        </template>
+      </Dialog>
+
+      <!-- Accept packages without a signature -->
+      <Dialog v-model:visible="markVisible" header="No signature expected?" modal class="w-[480px]">
+        <p data-testid="pgp-mark-dialog">
+          Packages of <strong class="font-mono">{{ markTarget }}</strong> without a signature will be accepted.
+          Packages that carry a signature are still verified.
+        </p>
+        <template #footer>
+          <Button label="Cancel" severity="secondary" text data-testid="pgp-mark-cancel" @click="rejectMark" />
+          <Button label="Accept unsigned packages" severity="danger" data-testid="pgp-mark-accept" @click="acceptMark" />
         </template>
       </Dialog>
 

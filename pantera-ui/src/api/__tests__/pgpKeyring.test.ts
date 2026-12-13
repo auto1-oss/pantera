@@ -76,4 +76,13 @@ describe('PGP keyring API wrappers', () => {
     await markPgpScope(SCOPE, 'unsigned_allowed')
     expect(put).toHaveBeenCalledWith('/admin/pgp-scopes/mark', { scope: SCOPE, mark: 'unsigned_allowed' })
   })
+
+  it('encodes the key id in the path', async () => {
+    post.mockResolvedValue({ status: 204 })
+    del.mockResolvedValue({ status: 204 })
+    await approvePgpKey(SCOPE, 'A/B')
+    await deletePgpKey(SCOPE, 'A/B')
+    expect(post.mock.calls[0][0]).toBe('/admin/pgp-keys/A%2FB/approve')
+    expect(del.mock.calls[0][0]).toBe('/admin/pgp-keys/A%2FB')
+  })
 })

@@ -55,6 +55,8 @@ A scope expects a signature by default. When a package without one is requested,
 - **Mark: no signature expected** (`unsigned_allowed`): packages of the scope without a signature are accepted. A package that does carry a signature is still verified.
 - **Dismiss**, or later **Expect a signature** (`none`): removes the mark; a signature is expected again.
 
+The page asks you to confirm the mark. **Dismiss** only clears it: the scope is listed again on the next request for a package without a signature.
+
 Mark a scope only for a namespace whose publisher does not sign its packages. Use `PUT /api/v1/admin/pgp-scopes/mark` for the same from a script.
 
 ## Dropping a leaked key
