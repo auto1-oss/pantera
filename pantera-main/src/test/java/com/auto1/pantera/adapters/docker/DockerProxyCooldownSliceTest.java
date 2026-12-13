@@ -93,6 +93,34 @@ final class DockerProxyCooldownSliceTest {
     }
 
     @Test
+    void processingFailureLeavesNoUndatedVersionBehind() {
+        // No date in the headers, and the manifest cannot be processed (its
+        // config cannot be read): cooldown could not check it. The version
+        // must not be left as a known version without a date, which a later
+        // request would read as "no date" and allow.
+        final DockerProxyCooldownInspector inspector = new DockerProxyCooldownInspector();
+        final Response resp = new DockerProxyCooldownSlice(
+            new UndatedManifest(), "my-docker", "docker-proxy",
+            new Recording(), inspector, null,
+            new CooldownImageName("my-docker", new OfficialImageName(false)),
+            (name, digest) -> CompletableFuture.completedFuture(false)
+        ).response(
+            new RequestLine(RqMethod.GET, "/v2/my-docker/nginx/manifests/" + DIGEST),
+            Headers.EMPTY, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat("not stored: refused", resp.status().code(), new IsEqual<>(403));
+        MatcherAssert.assertThat(
+            "not registered as a known version",
+            inspector.known("nginx", DIGEST), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "its date lookup fails for now, it is not 'no date'",
+            inspector.releaseDate("nginx", DIGEST).isCompletedExceptionally(),
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
     void uncheckedServesAStoredManifestAndRefusesOneNotStored() {
         final Response stored = new DockerProxyCooldownSlice(
             new OneShotManifest(), "my-docker", "docker-proxy",
@@ -156,6 +184,29 @@ final class DockerProxyCooldownSliceTest {
                     .body(new Content.OneTime(
                         new Content.From(MANIFEST.getBytes(StandardCharsets.UTF_8))
                     ))
+                    .build()
+            );
+        }
+    }
+
+    /**
+     * Upstream answering a manifest without a date header.
+     */
+    private static final class UndatedManifest implements Slice {
+        @Override
+        public CompletableFuture<Response> response(
+            final RequestLine line, final Headers headers, final Content body
+        ) {
+            return CompletableFuture.completedFuture(
+                ResponseBuilder.ok()
+                    .headers(Headers.from(
+                        new Header("Docker-Content-Digest", DIGEST),
+                        new Header(
+                            "Content-Type",
+                            "application/vnd.docker.distribution.manifest.v2+json"
+                        )
+                    ))
+                    .body(new Content.From(MANIFEST.getBytes(StandardCharsets.UTF_8)))
                     .build()
             );
         }

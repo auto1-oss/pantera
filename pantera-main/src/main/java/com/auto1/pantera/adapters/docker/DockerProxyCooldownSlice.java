@@ -376,7 +376,10 @@ public final class DockerProxyCooldownSlice implements Slice {
     /**
      * After a processing failure cooldown could not check the manifest:
      * serve the buffered manifest when the cache holds it, refuse it
-     * otherwise; log the failure.
+     * otherwise; log the failure. The version is noted as one whose date
+     * lookup failed, never registered as a known version without a date:
+     * a later request would skip reading its date and read "no date",
+     * which cooldown allows.
      */
     @SuppressWarnings("PMD.ExcessiveParameterList")
     private CompletableFuture<Response> manifestFallback(
@@ -401,7 +404,8 @@ public final class DockerProxyCooldownSlice implements Slice {
             .error(ex)
             .field("log.source", "application")
             .log();
-        this.inspector.register(artifact, version, Optional.empty(), user, this.repoName, digest);
+        this.inspector.recordFailure(artifact, version);
+        digest.ifPresent(dgst -> this.inspector.recordFailure(artifact, dgst));
         return this.unchecked(
             new CooldownRequest(
                 this.repoType, this.repoName, artifact, version, user, Instant.now()
