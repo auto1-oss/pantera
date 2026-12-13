@@ -144,9 +144,13 @@ Precedence (highest first): per-repo-name SNAPSHOT → per-repo-name (non-SNAPSH
   members sorted by key, so it does not depend on whether a full or an
   abbreviated request filled the verdict cache. When cooldown cannot evaluate a
   stored packument, the request answers `502` instead of serving it
-  unfiltered; only a cooldown backend failure (database error, timeout) still
-  falls back to the unfiltered document, so an outage of the cooldown store
-  does not break installs. Ingest and serve parse with the same Jackson size
+  unfiltered. A cooldown that cannot check a version (its database fails, its
+  circuit breaker is open) gives no verdict instead of failing, and the
+  versions are kept or hidden by their release date (see
+  [When Cooldown Cannot Check](admin-guide/cooldown.md#when-cooldown-cannot-check));
+  only a backend failure outside the evaluation (database error, timeout)
+  still falls back to the unfiltered document, so an outage of the cooldown
+  store does not break installs. Ingest and serve parse with the same Jackson size
   limits, and the skeleton keeps only shallow string values (a non-string
   `time` entry keeps its key with an empty-object stub, a non-string
   dist-tag is dropped), so nothing deep reaches the cooldown parser. A

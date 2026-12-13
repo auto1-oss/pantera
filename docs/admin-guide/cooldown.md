@@ -45,7 +45,7 @@ versions are invisible to client resolvers) as of v2.2.0.
 | docker-proxy       | `/v2/{name}/tags/list` filters the tags array; `/v2/{name}/manifests/{tag}` returns `MANIFEST_UNKNOWN` (404) when the tag is blocked or resolves to a blocked digest. |
 | go-proxy           | `/{module}/@v/list` and `/{module}/@latest`. If `@latest` is blocked, the response is rewritten to the highest non-blocked version; 403 if every version is blocked. Of a `@v/list` the newest 50 versions are evaluated; an older version cannot be inside a cooldown window. |
 | php-proxy (Composer) | `/packages/{vendor}/{pkg}.json` and `/p2/{vendor}/{pkg}.json`. The root `/packages.json` / `/repo.json` is served by the proxy itself and points Composer at `/p2/`, where versions are filtered. |
-| terraform-proxy    | Provider and module versions lists (`/v1/providers/{ns}/{type}/versions`, `/v1/modules/{ns}/{name}/{provider}/versions`): a version inside the window, or with no release date, is removed; of the versions inside the window the newest 50 are evaluated and any younger one beyond them is removed without evaluation; 403 with `X-Pantera-Cooldown: all-blocked` when every version is removed. A version asked for directly (download answer, package, module archive, or a file under `/releases/`) is refused with 403 (`cooldown_active`, or `undated` without a date). A failed evaluation refuses (fails closed), and so does a version cooldown could not judge while its circuit breaker is open. |
+| terraform-proxy    | Provider and module versions lists (`/v1/providers/{ns}/{type}/versions`, `/v1/modules/{ns}/{name}/{provider}/versions`): a version inside the window is removed; of the versions inside the window the newest 50 are evaluated and any younger one beyond them is removed without evaluation; a version the registry gives no release date stays, one whose date the registry cannot give now (its v2 API fails) is removed; 403 with `X-Pantera-Cooldown: all-blocked` when every version is removed. A version asked for directly (download answer, package, module archive, or a file under `/releases/`) is refused with 403 `cooldown_active` while it is inside the window, a version without a release date is allowed, and a stored version is judged again by the date the registry gives now. While cooldown cannot check, see [When Cooldown Cannot Check](#when-cooldown-cannot-check). |
 | file-proxy         | **No metadata filtering.** See "file-proxy scope" below. |
 
 ### file-proxy scope: artifact-fetch layer only
@@ -60,6 +60,45 @@ and `X-Pantera-Cooldown: blocked`. An upstream that sends no `Last-Modified`
 cannot be dated, so its files are allowed. Files already in the cache are
 served without evaluation. Everything else (unblock API, admin UI listing,
 retention) works the same as for other adapter types.
+
+### When Cooldown Cannot Check
+
+Cooldown cannot check a version when its circuit breaker is open (after
+repeated database failures, 30 seconds at a time), when the evaluation fails,
+or when the release date of the version cannot be looked up (a lookup that
+answers "no date" is not a failure). Since 2.2.21 every repository type
+follows one rule: **versions already in the cache keep being served; versions
+not cached yet are refused until cooldown works again** (up to 2.2.20 they
+were let through).
+
+- **Downloads** (the files of a version on a cache miss) are refused with
+  `403`, `X-Pantera-Cooldown: unavailable`, `Retry-After: 30` and
+  `event.reason: cooldown_unavailable`; nothing is fetched or stored. A cache
+  hit never reaches cooldown and is served.
+- **Version lists and metadata** are decided by the release date alone: a
+  version released before the window stays, one released inside the window is
+  hidden, one whose date lookup failed is hidden, one with no date at all
+  stays. A list therefore never becomes "all blocked" while it has versions
+  older than the window. A filtered document decided this way is cached for
+  30 seconds only.
+- A block that cooldown decided but could not save in the database still
+  blocks the request; the next request decides again.
+- A version that has no release date at all is allowed, for every type
+  (`terraform-proxy` included).
+
+| Repository type | Refused while cooldown cannot check (not cached yet) | Decided by release date |
+|---|---|---|
+| maven-proxy, gradle-proxy | primary artifacts (`.jar`, `.pom`, `.module`, …) | `maven-metadata.xml` |
+| npm-proxy | tarballs | packument, `/{pkg}/latest` |
+| pypi-proxy | distribution files | `/simple/{pkg}/`, `/pypi/{pkg}/json`, `/pypi/{pkg}/{version}/json` |
+| go-proxy | `.zip`, `.info`, `.mod` | `@v/list`, `@latest` |
+| php-proxy (Composer) | dist archives | `/p2/…`, `/packages/…`, `/packages.json` |
+| docker-proxy | manifests by tag or digest that the cache does not hold (one it holds is served); a manifest a `HEAD` read is not copied into the cache | `/v2/{name}/tags/list` |
+| file-proxy | files | -- |
+| terraform-proxy | download answers, provider packages, module archives and `/releases/` files of a version that is not stored; a provider version whose `SHA256SUMS` is stored, or a module whose archive is stored, was admitted earlier and is served | provider and module versions lists |
+
+When cooldown can check again, a stored `terraform-proxy` version is judged as
+before: one the registry now dates inside the window is refused.
 
 ### Hosted-only adapters (out of scope)
 
