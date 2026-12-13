@@ -1,0 +1,160 @@
+/*
+ * Copyright (c) 2025-2026 Auto1 Group
+ * Maintainers: Auto1 DevOps Team
+ * Lead Maintainer: Ayd Asraf
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License v3.0.
+ *
+ * Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
+ */
+package com.auto1.pantera.terraform;
+
+import com.auto1.pantera.asto.Content;
+import com.auto1.pantera.asto.memory.InMemoryStorage;
+import com.auto1.pantera.cooldown.impl.NoopCooldownService;
+import com.auto1.pantera.http.Headers;
+import com.auto1.pantera.http.Response;
+import com.auto1.pantera.http.ResponseBuilder;
+import com.auto1.pantera.http.RsStatus;
+import com.auto1.pantera.http.client.ClientSlices;
+import com.auto1.pantera.http.log.RequestReasons;
+import com.auto1.pantera.http.rq.RequestLine;
+import com.auto1.pantera.http.rq.RqMethod;
+import com.auto1.pantera.security.pgp.ScopedKeyrings;
+import java.net.URI;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.hamcrest.MatcherAssert;
+import org.hamcrest.core.IsEqual;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * Test for {@link TerraformProxySlice}.
+ *
+ * @since 2.2.21
+ */
+final class TerraformProxySliceTest {
+
+    @Test
+    void unknownPath404() throws Exception {
+        final String slot = RequestReasons.instance().open();
+        final Response res = TerraformProxySliceTest.slice(
+            (line, headers, body) -> CompletableFuture.completedFuture(
+                ResponseBuilder.ok().build()
+            )
+        ).response(
+            new RequestLine(RqMethod.GET, "/v1/unknown/thing"),
+            Headers.from(RequestReasons.SLOT_HEADER, slot),
+            Content.EMPTY
+        ).get();
+        MatcherAssert.assertThat("status", res.status(), new IsEqual<>(RsStatus.NOT_FOUND));
+        MatcherAssert.assertThat(
+            "the reason is noted",
+            RequestReasons.instance().close(slot),
+            new IsEqual<>(Optional.of("not_found"))
+        );
+    }
+
+    @Test
+    void unsupportedMethod404() throws Exception {
+        MatcherAssert.assertThat(
+            "a POST to a known path is not routed",
+            TerraformProxySliceTest.slice(
+                (line, headers, body) -> CompletableFuture.completedFuture(
+                    ResponseBuilder.ok().build()
+                )
+            ).response(
+                new RequestLine(RqMethod.POST, "/v1/providers/hashicorp/aws/versions"),
+                Headers.EMPTY,
+                Content.EMPTY
+            ).get().status(),
+            new IsEqual<>(RsStatus.NOT_FOUND)
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "/v1/providers/hashicorp/aws/versions",
+        "/v1/providers/hashicorp/aws/5.1.0/download/linux/amd64",
+        "/providers/hashicorp/aws/5.1.0/terraform-provider-aws_5.1.0_linux_amd64.zip",
+        "/providers/hashicorp/aws/5.1.0/terraform-provider-aws_5.1.0_SHA256SUMS",
+        "/providers/hashicorp/aws/5.1.0/terraform-provider-aws_5.1.0_SHA256SUMS.sig",
+        "/v1/modules/hashicorp/consul/aws/versions",
+        "/v1/modules/hashicorp/consul/aws/0.1.0/download",
+        "/modules/hashicorp/consul/aws/0.1.0.tar.gz",
+        "/releases/terraform/1.9.0/terraform_1.9.0_linux_amd64.zip",
+        "/releases/terraform/",
+        "/releases/terraform/index.json"
+    })
+    void headAnswersLikeGet(final String path) throws Exception {
+        final AtomicInteger gets = new AtomicInteger();
+        final TerraformProxySlice slice = TerraformProxySliceTest.slice(
+            (line, headers, body) -> {
+                if (line.method() == RqMethod.GET) {
+                    gets.incrementAndGet();
+                }
+                return CompletableFuture.completedFuture(
+                    ResponseBuilder.ok().textBody("payload").build()
+                );
+            }
+        );
+        final Response get = slice.response(
+            new RequestLine(RqMethod.GET, path), Headers.EMPTY, Content.EMPTY
+        ).get();
+        final Response head = slice.response(
+            new RequestLine(RqMethod.HEAD, path), Headers.EMPTY, Content.EMPTY
+        ).get();
+        MatcherAssert.assertThat("GET is routed", get.status(), new IsEqual<>(RsStatus.OK));
+        MatcherAssert.assertThat("HEAD is routed", head.status(), new IsEqual<>(RsStatus.OK));
+        MatcherAssert.assertThat(
+            "HEAD asked the handler as GET",
+            gets.get(),
+            new IsEqual<>(2)
+        );
+        MatcherAssert.assertThat(
+            "HEAD has no body",
+            head.body().asBytesFuture().get().length,
+            new IsEqual<>(0)
+        );
+    }
+
+    @Test
+    void stubHandlersAnswer404() throws Exception {
+        MatcherAssert.assertThat(
+            "a route is a stub until its task lands",
+            new TerraformProxySlice(
+                (ClientSlices) null, URI.create("https://registry.terraform.io"),
+                new InMemoryStorage(), "tf", NoopCooldownService.INSTANCE,
+                ScopedKeyrings.active(), new InMemoryShasumPins(),
+                TerraformProxySlice.DEFAULT_DOWNLOAD_HOSTS, Optional.empty()
+            ).response(
+                new RequestLine(RqMethod.GET, "/v1/providers/hashicorp/aws/versions"),
+                Headers.EMPTY,
+                Content.EMPTY
+            ).get().status(),
+            new IsEqual<>(RsStatus.NOT_FOUND)
+        );
+    }
+
+    private static TerraformProxySlice slice(final com.auto1.pantera.http.Slice handler) {
+        return new TerraformProxySlice(handler);
+    }
+
+    @Test
+    void defaultDownloadHosts() {
+        MatcherAssert.assertThat(
+            TerraformProxySlice.DEFAULT_DOWNLOAD_HOSTS,
+            new IsEqual<>(
+                Set.of(
+                    "releases.hashicorp.com", "github.com", "objects.githubusercontent.com",
+                    "release-assets.githubusercontent.com", "codeload.github.com"
+                )
+            )
+        );
+    }
+}

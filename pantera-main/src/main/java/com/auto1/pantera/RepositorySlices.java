@@ -1050,6 +1050,33 @@ public class RepositorySlices {
                 // HTML index of the same storage, behind the same credentials.
                 slice = browsableTrimPathSlice(this.proxyEvict(cfg, fileProxySlice), cfg);
                 break;
+            case "terraform-proxy":
+                clientLease = jettyClientSlices(cfg); // NOPMD CloseResource - lifecycle owned by clientLease (closed in finally/exception handlers)
+                clientSlices = clientLease.client();
+                // Terraform and OpenTofu CLIs fetch providers anonymously from the
+                // download URLs of the registry answers, so the repository requires
+                // anonymous_read (checked on save); an Authorization header that is
+                // present is still validated, as for every other proxy type.
+                slice = trimPathSlice(
+                    this.proxyEvict(
+                        cfg,
+                        new CombinedAuthzSliceWrap(
+                            new TimeoutSlice(
+                                new com.auto1.pantera.adapters.terraform.TerraformProxy(
+                                    clientSlices, cfg, artifactEvents(), this.cooldown
+                                ),
+                                settings.httpClientSettings().proxyTimeout()
+                            ),
+                            authentication(),
+                            tokens.auth(),
+                            new OperationControl(
+                                securityPolicy(),
+                                new AdapterBasicPermission(cfg.name(), Action.Standard.READ)
+                            )
+                        )
+                    )
+                );
+                break;
             case "npm":
                 // `url:` is OPTIONAL for hosted npm since 2.2.6: when absent the
                 // client-facing base for dist.tarball and the .npmrc registry line

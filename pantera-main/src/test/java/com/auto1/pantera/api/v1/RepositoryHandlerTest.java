@@ -855,6 +855,74 @@ public final class RepositoryHandlerTest extends AsyncApiTestBase {
         );
     }
 
+    @Test
+    void terraformWithoutAnonymousRead400(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        this.request(
+            vertx, ctx,
+            HttpMethod.PUT, "/api/v1/repositories/tf-no-anon",
+            RepositoryHandlerTest.terraformBody(false, "https://registry.terraform.io"),
+            res -> {
+                Assertions.assertEquals(400, res.statusCode(), "refused");
+                Assertions.assertEquals(
+                    "terraform-proxy repositories require anonymous_read: true",
+                    res.bodyAsJsonObject().getString("message"),
+                    "with the reason"
+                );
+            }
+        );
+    }
+
+    @Test
+    void terraformTwoRemotes400(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        this.request(
+            vertx, ctx,
+            HttpMethod.PUT, "/api/v1/repositories/tf-two",
+            RepositoryHandlerTest.terraformBody(
+                true, "https://registry.terraform.io", "https://registry.opentofu.org"
+            ),
+            res -> {
+                Assertions.assertEquals(400, res.statusCode(), "refused");
+                Assertions.assertEquals(
+                    "terraform-proxy repositories require exactly one remote",
+                    res.bodyAsJsonObject().getString("message"),
+                    "with the reason"
+                );
+            }
+        );
+    }
+
+    @Test
+    void terraformWithAnonymousReadAndOneRemoteIsAccepted(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        this.request(
+            vertx, ctx,
+            HttpMethod.PUT, "/api/v1/repositories/tf-ok",
+            RepositoryHandlerTest.terraformBody(true, "https://registry.terraform.io"),
+            res -> Assertions.assertEquals(200, res.statusCode(), "accepted")
+        );
+    }
+
+    private static JsonObject terraformBody(final boolean anonymous, final String... urls) {
+        final io.vertx.core.json.JsonArray remotes = new io.vertx.core.json.JsonArray();
+        for (final String url : urls) {
+            remotes.add(new JsonObject().put("url", url));
+        }
+        return new JsonObject()
+            .put(
+                "repo",
+                new JsonObject()
+                    .put("type", "terraform-proxy")
+                    .put("storage", new JsonObject().put("type", "fs").put("path", "/tmp"))
+                    .put("anonymous_read", anonymous)
+                    .put("remotes", remotes)
+            );
+    }
+
     private static JsonObject anonymousWriteBody(final String type, final boolean write) {
         return new JsonObject()
             .put(

@@ -617,6 +617,25 @@ public final class RepositoryHandler {
                 return;
             }
         }
+        if ("terraform-proxy".equals(repoType)) {
+            // Terraform and OpenTofu fetch providers anonymously from the
+            // download URLs the registry answers with, and one repository
+            // proxies exactly one registry.
+            if (!repo.containsKey("anonymous_read")
+                || repo.get("anonymous_read").getValueType()
+                != javax.json.JsonValue.ValueType.TRUE) {
+                ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                    "terraform-proxy repositories require anonymous_read: true");
+                return;
+            }
+            if (!repo.containsKey("remotes")
+                || repo.get("remotes").getValueType() != javax.json.JsonValue.ValueType.ARRAY
+                || repo.getJsonArray("remotes").size() != 1) {
+                ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                    "terraform-proxy repositories require exactly one remote");
+                return;
+            }
+        }
         if (repo.containsKey("immutable")) {
             final javax.json.JsonValue.ValueType vt = repo.get("immutable").getValueType();
             if (vt != javax.json.JsonValue.ValueType.TRUE
