@@ -25,6 +25,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.sql.DataSource;
 
@@ -39,12 +41,15 @@ import javax.sql.DataSource;
  * sees its trusted key.</p>
  *
  * <p>Lookups read a scope at once, keys and mark, and keep that snapshot for
- * 30 seconds. {@link #invalidate()} forgets every snapshot, including one
- * being read while it is called: a snapshot carries the generation of the
- * cache it was read in and is not used after a newer invalidation. Every
- * change made through this keyring invalidates; a change made on another node
- * reaches this one through {@link #invalidate()} (cluster cache invalidation)
- * or after 30 seconds.</p>
+ * 30 seconds. The read runs outside any lock of the cache, so an invalidation
+ * never waits for the database. A snapshot carries the sequence number at
+ * which its read started; it is not used once its scope was changed or the
+ * whole cache invalidated at a later number, so a read that was under way
+ * during a change is never served after it. A change made through this
+ * keyring forgets its own scope, and only when a row changed: offering a
+ * stored key or marking a marked scope keeps the cache. A change made on
+ * another node reaches this one through {@link #invalidate()} (cluster cache
+ * invalidation) or after 30 seconds.</p>
  *
  * @since 2.2.21
  */
@@ -175,9 +180,20 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     private final Cache<String, Cached> cache;
 
     /**
-     * Generation of the cache, raised by every invalidation.
+     * Sequence of reads and invalidations.
      */
-    private final AtomicLong generation;
+    private final AtomicLong sequence;
+
+    /**
+     * Sequence number of the last invalidation of the whole cache.
+     */
+    private final AtomicLong floor;
+
+    /**
+     * Sequence number of the last change of a scope made here, for scopes
+     * changed since the last invalidation of the whole cache.
+     */
+    private final ConcurrentMap<String, Long> changed;
 
     /**
      * Ctor.
@@ -190,7 +206,9 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
             .maximumSize(JdbcScopedKeyring.MAX_SCOPES)
             .expireAfterWrite(JdbcScopedKeyring.TTL)
             .build();
-        this.generation = new AtomicLong();
+        this.sequence = new AtomicLong();
+        this.floor = new AtomicLong();
+        this.changed = new ConcurrentHashMap<>();
     }
 
     @Override
@@ -213,9 +231,10 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     public Trust offer(final String scope, final byte[] armored, final String requestedFor) {
         final String name = ScopedKeyring.scope(scope);
         final ArmoredKey key = ArmoredKey.parse(armored);
-        final Trust res = this.transaction(
+        final Offered res = this.transaction(
             name,
             conn -> {
+                final boolean stored;
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.OFFER)) {
                     stmt.setString(1, name);
                     stmt.setString(2, key.keyIdHex());
@@ -223,7 +242,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                     stmt.setString(4, key.armored());
                     stmt.setString(5, requestedFor);
                     stmt.setString(6, name);
-                    stmt.executeUpdate();
+                    stored = stmt.executeUpdate() > 0;
                 }
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.STATE)) {
                     stmt.setString(1, name);
@@ -234,15 +253,22 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                                 "The offered key vanished from scope " + name
                             );
                         }
-                        return ScopeSnapshot.offered(
-                            rows.getString("state"), rows.getString("fingerprint"), key
+                        return new Offered(
+                            stored,
+                            ScopeSnapshot.offered(
+                                name, rows.getString("state"), rows.getString("fingerprint"),
+                                key
+                            )
                         );
                     }
                 }
             },
             "Failed to offer a PGP key"
         );
-        return res;
+        if (res.stored()) {
+            this.changed(name);
+        }
+        return res.trust();
     }
 
     @Override
@@ -257,11 +283,11 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
             PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.WAITING)) {
             stmt.setString(1, name);
             stmt.setString(2, requestedFor);
-            stmt.executeUpdate();
+            if (stmt.executeUpdate() > 0) {
+                this.changed(name);
+            }
         } catch (final SQLException err) {
             throw new IllegalStateException("Failed to mark a PGP key scope as waiting", err);
-        } finally {
-            this.invalidate();
         }
     }
 
@@ -282,7 +308,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     ) {
         final String name = ScopedKeyring.scope(scope);
         final ArmoredKey key = ArmoredKey.parse(armored);
-        this.transaction(
+        final int rows = this.transaction(
             name,
             conn -> {
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.ADD)) {
@@ -297,6 +323,9 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
             },
             "Failed to add a PGP key"
         );
+        if (rows > 0) {
+            this.changed(name);
+        }
     }
 
     @Override
@@ -312,61 +341,91 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     @Override
     public void setMark(final String scope, final Mark mark, final String actor) {
         final String name = ScopedKeyring.scope(scope);
+        final int rows;
         try (Connection conn = this.source.getConnection()) {
             if (mark == Mark.NONE) {
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.UNMARK)) {
                     stmt.setString(1, name);
-                    stmt.executeUpdate();
+                    rows = stmt.executeUpdate();
                 }
             } else {
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.SET_MARK)) {
                     stmt.setString(1, name);
                     stmt.setString(2, mark.name().toLowerCase(Locale.ROOT));
                     stmt.setString(3, actor);
-                    stmt.executeUpdate();
+                    rows = stmt.executeUpdate();
                 }
             }
         } catch (final SQLException err) {
             throw new IllegalStateException("Failed to set the mark of a PGP key scope", err);
-        } finally {
-            this.invalidate();
+        }
+        if (rows > 0) {
+            this.changed(name);
         }
     }
 
     @Override
     public void invalidate() {
-        this.generation.incrementAndGet();
+        final long now = this.sequence.incrementAndGet();
+        this.floor.accumulateAndGet(now, Math::max);
+        this.changed.values().removeIf(at -> at <= now);
         this.cache.invalidateAll();
     }
 
     /**
      * What a scope holds: from the cache when it was read after the last
-     * invalidation, else from the database. A failed read is not cached.
+     * change of the scope and the last invalidation, else from the database.
+     * The database is read outside any lock of the cache; a failed read is
+     * not cached.
      *
      * @param scope Scope, in lower case
      * @return Snapshot of the scope
      */
     private ScopeSnapshot view(final String scope) {
-        final long gen = this.generation.get();
         final Cached hit = this.cache.getIfPresent(scope);
         final ScopeSnapshot res;
-        if (hit != null && hit.generation() >= gen) {
+        if (hit != null && this.current(scope, hit.start())) {
             res = hit.snapshot();
         } else {
-            res = this.cache.asMap().compute(
-                scope,
-                (name, old) -> {
-                    final Cached next;
-                    if (old != null && old.generation() >= gen) {
-                        next = old;
+            final long start = this.sequence.get();
+            res = this.load(scope);
+            this.cache.asMap().merge(
+                scope, new Cached(start, res),
+                (old, fresh) -> {
+                    final Cached kept;
+                    if (old.start() >= fresh.start()) {
+                        kept = old;
                     } else {
-                        next = new Cached(gen, this.load(name));
+                        kept = fresh;
                     }
-                    return next;
+                    return kept;
                 }
-            ).snapshot();
+            );
         }
         return res;
+    }
+
+    /**
+     * Whether a read that started at a sequence number shows the scope as it
+     * is: no change of the scope and no invalidation came after it started.
+     *
+     * @param scope Scope, in lower case
+     * @param start Sequence number at which the read started
+     * @return Whether the read is current
+     */
+    private boolean current(final String scope, final long start) {
+        return start >= this.floor.get() && start >= this.changed.getOrDefault(scope, 0L);
+    }
+
+    /**
+     * Forget a scope this keyring changed. Called after the change is
+     * committed, so a read that starts afterwards sees it.
+     *
+     * @param scope Scope, in lower case
+     */
+    private void changed(final String scope) {
+        this.changed.merge(scope, this.sequence.incrementAndGet(), Math::max);
+        this.cache.invalidate(scope);
     }
 
     /**
@@ -413,7 +472,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     ) {
         final String name = ScopedKeyring.scope(scope);
         final String id = ScopedKeyring.keyIdHex(keyIdHex);
-        return this.transaction(
+        final boolean res = this.transaction(
             name,
             conn -> {
                 try (PreparedStatement stmt = conn.prepareStatement(sql)) {
@@ -424,11 +483,14 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
             },
             failure
         ) > 0;
+        if (res) {
+            this.changed(name);
+        }
+        return res;
     }
 
     /**
-     * Run work in one transaction under the lock of a scope, then forget the
-     * cached lookups.
+     * Run work in one transaction under the lock of a scope.
      *
      * @param scope Scope, in lower case
      * @param work Work
@@ -456,8 +518,6 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
             }
         } catch (final SQLException err) {
             throw new IllegalStateException(failure, err);
-        } finally {
-            this.invalidate();
         }
     }
 
@@ -507,12 +567,21 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     }
 
     /**
-     * A scope read from the database in a generation of the cache.
+     * A scope read from the database.
      *
-     * @param generation Generation the read started in
+     * @param start Sequence number at which the read started
      * @param snapshot What the scope held
      */
-    private record Cached(long generation, ScopeSnapshot snapshot) {
+    private record Cached(long start, ScopeSnapshot snapshot) {
+    }
+
+    /**
+     * What an offer came to.
+     *
+     * @param stored Whether the offer stored a row
+     * @param trust Trust of the offered key
+     */
+    private record Offered(boolean stored, Trust trust) {
     }
 
     /**

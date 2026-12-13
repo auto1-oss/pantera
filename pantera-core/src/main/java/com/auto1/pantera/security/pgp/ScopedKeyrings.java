@@ -10,20 +10,24 @@
  */
 package com.auto1.pantera.security.pgp;
 
+import java.util.List;
+import java.util.Optional;
+
 /**
  * The {@link ScopedKeyring} of the process, as {@link KeyringStoreRegistry}
  * is for the Maven keyring. {@code VertxMain} installs the database keyring
- * when a database is configured and an in-memory one otherwise.
+ * when a database is configured and an {@link InMemoryScopedKeyring}
+ * otherwise. Before that, the keyring fails closed: it trusts no key, expects
+ * a signature in every scope, and refuses to store anything.
  *
  * @since 2.2.21
  */
 public final class ScopedKeyrings {
 
     /**
-     * Keyring of a process that installed none: in memory, as without a
-     * database.
+     * Keyring of a process that installed none.
      */
-    private static final ScopedKeyring FALLBACK = new InMemoryScopedKeyring();
+    private static final ScopedKeyring NONE = new NotInstalled();
 
     /**
      * The installed keyring, or null before boot wiring runs.
@@ -55,17 +59,97 @@ public final class ScopedKeyrings {
     /**
      * The keyring of the process.
      *
-     * @return The installed keyring, or an in-memory one when none is
+     * @return The installed keyring, or one that fails closed when none is
      *  installed
      */
     public static ScopedKeyring active() {
         final ScopedKeyring current = ScopedKeyrings.installed;
         final ScopedKeyring res;
         if (current == null) {
-            res = ScopedKeyrings.FALLBACK;
+            res = ScopedKeyrings.NONE;
         } else {
             res = current;
         }
         return res;
+    }
+
+    /**
+     * The keyring before one is installed: nothing is trusted, nothing is
+     * stored.
+     *
+     * @since 2.2.21
+     */
+    private static final class NotInstalled implements ScopedKeyring {
+
+        @Override
+        public KeyringStore trusted(final String scope) {
+            return keyId -> Optional.empty();
+        }
+
+        @Override
+        public List<ScopedKey> trustedKeys(final String scope) {
+            return List.of();
+        }
+
+        @Override
+        public Trust trust(final String scope, final long keyId) {
+            return Trust.UNKNOWN;
+        }
+
+        @Override
+        public Trust offer(final String scope, final byte[] armored, final String requestedFor) {
+            throw NotInstalled.refused();
+        }
+
+        @Override
+        public Mark mark(final String scope) {
+            return Mark.NONE;
+        }
+
+        @Override
+        public void unsignedWaiting(final String scope, final String requestedFor) {
+            throw NotInstalled.refused();
+        }
+
+        @Override
+        public List<ScopedKey> all() {
+            return List.of();
+        }
+
+        @Override
+        public void add(
+            final String scope, final byte[] armored, final String description, final String actor
+        ) {
+            throw NotInstalled.refused();
+        }
+
+        @Override
+        public boolean approve(final String scope, final String keyIdHex, final String actor) {
+            throw NotInstalled.refused();
+        }
+
+        @Override
+        public boolean drop(final String scope, final String keyIdHex, final String actor) {
+            throw NotInstalled.refused();
+        }
+
+        @Override
+        public void setMark(final String scope, final Mark mark, final String actor) {
+            throw NotInstalled.refused();
+        }
+
+        @Override
+        public void invalidate() {
+            // Nothing is cached.
+        }
+
+        /**
+         * The failure of a change.
+         *
+         * @return Exception
+         */
+        private static IllegalStateException refused() {
+            return new IllegalStateException("No PGP keyring is installed");
+        }
     }
 }

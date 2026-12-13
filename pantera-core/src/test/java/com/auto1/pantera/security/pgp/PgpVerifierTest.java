@@ -217,6 +217,29 @@ final class PgpVerifierTest {
         );
     }
 
+    @Test
+    @DisplayName("Expiry: a signature counts against the key's validity at its own creation time")
+    void signatureAfterKeyExpiryIsUntrusted() throws Exception {
+        // Fixed dates, far from now: the verifier reads no clock of its own.
+        final java.time.Instant created = java.time.Instant.parse("2020-01-01T00:00:00Z");
+        final TestPgpKeys key = TestPgpKeys.withExpiringSubkey(
+            "expiring@example.com", created, java.time.Duration.ofDays(1)
+        );
+        final InMemoryKeyringStore store = new InMemoryKeyringStore();
+        store.addAsciiArmored(key.armored());
+        final PgpVerifier verifier = new PgpVerifier(store);
+        MatcherAssert.assertThat(
+            "reason: made while the subkey was valid → VERIFIED",
+            verifier.verify(PAYLOAD, key.sign(PAYLOAD, created.plusSeconds(3600))),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "reason: made after the subkey expired → UNTRUSTED_KEY",
+            verifier.verify(PAYLOAD, key.sign(PAYLOAD, created.plus(java.time.Duration.ofDays(2)))),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
     // ===== fixture helpers =====
 
     /**

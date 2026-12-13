@@ -21,4 +21,9 @@ final class InMemoryScopedKeyringTest extends ScopedKeyringContract {
     protected ScopedKeyring keyring() {
         return new InMemoryScopedKeyring();
     }
+
+    @Override
+    protected void store(final ScopedKeyring keyring, final ScopedKeyring.ScopedKey key) {
+        ((InMemoryScopedKeyring) keyring).store(key);
+    }
 }

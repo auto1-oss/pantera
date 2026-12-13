@@ -28,8 +28,10 @@ import java.util.Objects;
  * <p>Scope names are compared in lower case: every method puts its scope
  * through {@link #scope(String)}, so two spellings of one namespace are one
  * scope. A key is stored under the 64-bit id of its primary key; a lookup by
- * key id also finds the key by the id of any of its subkeys, since publishers
- * sign with subkeys.</p>
+ * key id also finds the key by the id of a subkey, since publishers sign with
+ * subkeys, but only of a subkey its primary key bound for signing and did not
+ * revoke. A primary key that revoked itself gives no key at all
+ * ({@link ArmoredKey#keys(String)}).</p>
  *
  * <p>Implementations may read the database: call them from a worker thread,
  * never from an event loop. A store that cannot be read throws

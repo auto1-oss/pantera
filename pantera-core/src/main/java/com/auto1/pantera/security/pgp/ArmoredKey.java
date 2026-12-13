@@ -24,11 +24,16 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import org.bouncycastle.bcpg.ArmoredOutputStream;
+import org.bouncycastle.bcpg.SignatureSubpacketTags;
+import org.bouncycastle.bcpg.sig.KeyFlags;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPPublicKey;
 import org.bouncycastle.openpgp.PGPPublicKeyRing;
+import org.bouncycastle.openpgp.PGPSignature;
+import org.bouncycastle.openpgp.PGPSignatureSubpacketVector;
 import org.bouncycastle.openpgp.PGPUtil;
 import org.bouncycastle.openpgp.bc.BcPGPPublicKeyRingCollection;
+import org.bouncycastle.openpgp.operator.bc.BcPGPContentVerifierBuilderProvider;
 
 /**
  * One OpenPGP public key (a primary key with its subkeys) as the scoped
@@ -86,10 +91,19 @@ public final class ArmoredKey {
     }
 
     /**
-     * Every key and subkey of stored armored keys, by key id.
+     * The keys of stored armored keys that may verify a signature, by key id.
+     *
+     * <p>A primary key that revoked itself (a {@code KEY_REVOCATION}
+     * signature that verifies) gives none, not even its subkeys. A primary
+     * key that did not gives itself, and each subkey it bound for signing:
+     * a {@code SUBKEY_BINDING} signature that verifies against the primary
+     * key, no {@code SUBKEY_REVOCATION} by the primary key that verifies, and,
+     * when the newest valid binding states key flags, the flag
+     * {@code SIGN_DATA}. Whether a key had expired is a question of the
+     * signature's time, which {@link PgpVerifier} answers.</p>
      *
      * @param armored ASCII-armored public keys as stored
-     * @return Keys and subkeys by their 64-bit id
+     * @return Keys and subkeys fit to verify, by their 64-bit id
      * @throws IllegalArgumentException When armored cannot be read
      */
     public static Map<Long, PGPPublicKey> keys(final String armored) {
@@ -97,10 +111,17 @@ public final class ArmoredKey {
         try {
             for (final PGPPublicKeyRing ring
                 : ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8))) {
+                final PGPPublicKey primary = ring.getPublicKey();
+                if (ArmoredKey.revoked(primary)) {
+                    continue;
+                }
+                keys.put(primary.getKeyID(), primary);
                 final Iterator<PGPPublicKey> iter = ring.getPublicKeys();
                 while (iter.hasNext()) {
                     final PGPPublicKey key = iter.next();
-                    keys.put(key.getKeyID(), key);
+                    if (key.getKeyID() != primary.getKeyID() && ArmoredKey.signs(primary, key)) {
+                        keys.put(key.getKeyID(), key);
+                    }
                 }
             }
         } catch (final IOException | PGPException | RuntimeException err) {
@@ -155,6 +176,83 @@ public final class ArmoredKey {
             throw new UncheckedIOException(err);
         }
         return bytes.toString(StandardCharsets.US_ASCII);
+    }
+
+    /**
+     * Whether a primary key revoked itself.
+     *
+     * @param primary Primary key
+     * @return Whether a key revocation verifies against the key
+     */
+    private static boolean revoked(final PGPPublicKey primary) {
+        final Iterator<PGPSignature> sigs = primary.getSignaturesOfType(PGPSignature.KEY_REVOCATION);
+        boolean res = false;
+        while (!res && sigs.hasNext()) {
+            res = ArmoredKey.verifies(sigs.next(), primary, null);
+        }
+        return res;
+    }
+
+    /**
+     * Whether a subkey is bound by its primary key for signing and not
+     * revoked by it.
+     *
+     * @param primary Primary key
+     * @param subkey Subkey
+     * @return Whether the subkey may verify signatures
+     */
+    private static boolean signs(final PGPPublicKey primary, final PGPPublicKey subkey) {
+        final Iterator<PGPSignature> revocations =
+            subkey.getSignaturesOfType(PGPSignature.SUBKEY_REVOCATION);
+        while (revocations.hasNext()) {
+            if (ArmoredKey.verifies(revocations.next(), primary, subkey)) {
+                return false;
+            }
+        }
+        PGPSignature binding = null;
+        final Iterator<PGPSignature> bindings =
+            subkey.getSignaturesOfType(PGPSignature.SUBKEY_BINDING);
+        while (bindings.hasNext()) {
+            final PGPSignature sig = bindings.next();
+            if (ArmoredKey.verifies(sig, primary, subkey)
+                && (binding == null || sig.getCreationTime().after(binding.getCreationTime()))) {
+                binding = sig;
+            }
+        }
+        final boolean res;
+        if (binding == null) {
+            res = false;
+        } else {
+            final PGPSignatureSubpacketVector hashed = binding.getHashedSubPackets();
+            res = hashed == null || !hashed.hasSubpacket(SignatureSubpacketTags.KEY_FLAGS)
+                || (hashed.getKeyFlags() & KeyFlags.SIGN_DATA) != 0;
+        }
+        return res;
+    }
+
+    /**
+     * Whether a certification by a primary key verifies.
+     *
+     * @param sig Certification
+     * @param primary Primary key, which made it
+     * @param subkey Subkey it certifies, or null for the primary key itself
+     * @return Whether it verifies
+     */
+    private static boolean verifies(
+        final PGPSignature sig, final PGPPublicKey primary, final PGPPublicKey subkey
+    ) {
+        boolean res;
+        try {
+            sig.init(new BcPGPContentVerifierBuilderProvider(), primary);
+            if (subkey == null) {
+                res = sig.verifyCertification(primary);
+            } else {
+                res = sig.verifyCertification(primary, subkey);
+            }
+        } catch (final PGPException | RuntimeException err) {
+            res = false;
+        }
+        return res;
     }
 
     /**

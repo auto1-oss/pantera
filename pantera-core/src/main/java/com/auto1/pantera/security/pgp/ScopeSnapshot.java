@@ -134,8 +134,10 @@ public final class ScopeSnapshot {
     /**
      * What an offer of a key comes to, given the key the scope holds under
      * its id. A different key under the same 64-bit id (a collision) is not
-     * stored and never trusted: only the stored key can be.
+     * stored and never trusted: only the stored key can be. A collision is
+     * logged.
      *
+     * @param scope Scope, in lower case
      * @param state State of the stored key
      * @param fingerprint Fingerprint of the stored key
      * @param offered The offered key
@@ -143,11 +145,26 @@ public final class ScopeSnapshot {
      *  offered one and trusted, {@link ScopedKeyring.Trust#PENDING} otherwise
      */
     public static ScopedKeyring.Trust offered(
-        final String state, final String fingerprint, final ArmoredKey offered
+        final String scope, final String state, final String fingerprint,
+        final ArmoredKey offered
     ) {
+        final boolean same = offered.fingerprint().equalsIgnoreCase(fingerprint);
+        if (!same) {
+            EcsLogger.warn("com.auto1.pantera.security.pgp")
+                .message(
+                    "A different PGP key arrived under the id of a stored key and is not trusted:"
+                        + " scope " + scope + ", key " + offered.keyIdHex()
+                        + ", stored fingerprint " + fingerprint
+                        + ", offered fingerprint " + offered.fingerprint()
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_id_collision")
+                .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+        }
         final ScopedKeyring.Trust res;
-        if (ScopeSnapshot.TRUSTED.equals(state)
-            && offered.fingerprint().equalsIgnoreCase(fingerprint)) {
+        if (same && ScopeSnapshot.TRUSTED.equals(state)) {
             res = ScopedKeyring.Trust.TRUSTED;
         } else {
             res = ScopedKeyring.Trust.PENDING;

@@ -114,6 +114,30 @@ final class JdbcScopedKeyringIT extends ScopedKeyringContract {
         return new JdbcScopedKeyring(JdbcScopedKeyringIT.source);
     }
 
+    @Override
+    protected void store(final ScopedKeyring keyring, final ScopedKeyring.ScopedKey key) {
+        try (Connection conn = JdbcScopedKeyringIT.source.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(
+                String.join(
+                    " ",
+                    "INSERT INTO pgp_keyring (scope, key_id_hex, fingerprint, public_key_armored,",
+                    "state, requested_for, uploaded_by, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                )
+            )) {
+            stmt.setString(1, key.scope());
+            stmt.setString(2, key.keyIdHex());
+            stmt.setString(3, key.fingerprint());
+            stmt.setString(4, key.armored());
+            stmt.setString(5, key.state());
+            stmt.setString(6, key.requestedFor());
+            stmt.setString(7, key.uploadedBy());
+            stmt.setTimestamp(8, java.sql.Timestamp.from(key.uploadedAt()));
+            stmt.executeUpdate();
+        } catch (final SQLException err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
     @Test
     @Timeout(120)
     void concurrentFirstUseTrustsOneKey() throws Exception {
@@ -198,36 +222,65 @@ final class JdbcScopedKeyringIT extends ScopedKeyringContract {
     }
 
     @Test
-    void differentKeyUnderStoredIdIsNotTrusted() throws Exception {
+    void noOpWritesKeepTheCache() {
         final ScopedKeyring keyring = this.keyring();
-        final String scope = "terraform:registry.example.com/collide";
-        // A trusted key stored under alpha's id with another fingerprint, as
-        // a key whose 64-bit id collides with alpha's would be.
-        try (Connection conn = JdbcScopedKeyringIT.source.getConnection();
-            PreparedStatement stmt = conn.prepareStatement(
-                String.join(
-                    " ",
-                    "INSERT INTO pgp_keyring (scope, key_id_hex, fingerprint,",
-                    "public_key_armored, uploaded_by, state) VALUES (?, ?, ?, ?, 'admin', 'trusted')"
-                )
-            )) {
-            stmt.setString(1, scope);
-            stmt.setString(2, JdbcScopedKeyringIT.alpha.keyIdHex());
-            stmt.setString(3, "0123456789ABCDEF0123456789ABCDEF01234567");
-            stmt.setString(
-                4, new String(JdbcScopedKeyringIT.beta.armored(), StandardCharsets.US_ASCII)
-            );
-            stmt.executeUpdate();
-        }
+        final ScopedKeyring other = new JdbcScopedKeyring(JdbcScopedKeyringIT.source);
+        final String scope = "terraform:registry.example.com/noop";
+        keyring.offer(scope, JdbcScopedKeyringIT.alpha.armored(), "this node");
+        keyring.unsignedWaiting(scope, "this node");
         MatcherAssert.assertThat(
-            "a key that is not the stored one is not trusted under its id",
-            keyring.offer(scope, JdbcScopedKeyringIT.alpha.armored(), "collision"),
+            "this node reads the scope: beta is unknown",
+            keyring.trust(scope, JdbcScopedKeyringIT.beta.keyId()),
+            new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
+        );
+        // Another node changes the scope; this node does not hear of it.
+        other.offer(scope, JdbcScopedKeyringIT.beta.armored(), "other node");
+        // Writes that change nothing.
+        MatcherAssert.assertThat(
+            "offering the pinned key again changes nothing",
+            keyring.offer(scope, JdbcScopedKeyringIT.alpha.armored(), "this node"),
+            new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+        );
+        keyring.unsignedWaiting(scope, "this node again");
+        MatcherAssert.assertThat(
+            "so the snapshot this node read is kept",
+            keyring.trust(scope, JdbcScopedKeyringIT.beta.keyId()),
+            new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
+        );
+        keyring.invalidate();
+        MatcherAssert.assertThat(
+            "until the cache is invalidated",
+            keyring.trust(scope, JdbcScopedKeyringIT.beta.keyId()),
             new IsEqual<>(ScopedKeyring.Trust.PENDING)
         );
+    }
+
+    @Test
+    void writeInOneScopeKeepsOthersCached() {
+        final ScopedKeyring keyring = this.keyring();
+        final ScopedKeyring other = new JdbcScopedKeyring(JdbcScopedKeyringIT.source);
+        final String read = "terraform:registry.example.com/read";
+        final String written = "terraform:registry.example.com/written";
         MatcherAssert.assertThat(
-            "and the stored key is kept",
-            keyring.all().get(0).fingerprint(),
-            new IsEqual<>("0123456789ABCDEF0123456789ABCDEF01234567")
+            "this node reads a scope: beta is unknown",
+            keyring.trust(read, JdbcScopedKeyringIT.beta.keyId()),
+            new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
+        );
+        other.offer(read, JdbcScopedKeyringIT.beta.armored(), "other node");
+        MatcherAssert.assertThat(
+            "this node pins a key in another scope",
+            keyring.offer(written, JdbcScopedKeyringIT.alpha.armored(), "this node"),
+            new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+        );
+        MatcherAssert.assertThat(
+            "which it sees at once",
+            keyring.trust(written, JdbcScopedKeyringIT.alpha.keyId()),
+            new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+        );
+        MatcherAssert.assertThat(
+            "while the snapshot of the scope it read is kept",
+            keyring.trust(read, JdbcScopedKeyringIT.beta.keyId()),
+            new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
         );
     }
 

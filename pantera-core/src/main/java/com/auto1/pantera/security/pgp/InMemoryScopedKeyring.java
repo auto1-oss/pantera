@@ -85,9 +85,9 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
                 requestedFor, InMemoryScopedKeyring.FIRST_USE, Instant.now()
             );
             scoped.put(key.keyIdHex(), stored);
-            this.views.clear();
+            this.views.remove(name);
         }
-        return ScopeSnapshot.offered(stored.state(), stored.fingerprint(), key);
+        return ScopeSnapshot.offered(name, stored.state(), stored.fingerprint(), key);
     }
 
     @Override
@@ -97,8 +97,9 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
 
     @Override
     public synchronized void unsignedWaiting(final String scope, final String requestedFor) {
-        if (this.marks.putIfAbsent(ScopedKeyring.scope(scope), Mark.UNSIGNED_WAITING) == null) {
-            this.views.clear();
+        final String name = ScopedKeyring.scope(scope);
+        if (this.marks.putIfAbsent(name, Mark.UNSIGNED_WAITING) == null) {
+            this.views.remove(name);
         }
     }
 
@@ -133,14 +134,15 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
                 asked, actor, Instant.now()
             )
         );
-        this.views.clear();
+        this.views.remove(name);
     }
 
     @Override
     public synchronized boolean approve(
         final String scope, final String keyIdHex, final String actor
     ) {
-        final Map<String, ScopedKey> scoped = this.keys.get(ScopedKeyring.scope(scope));
+        final String name = ScopedKeyring.scope(scope);
+        final Map<String, ScopedKey> scoped = this.keys.get(name);
         final String id = ScopedKeyring.keyIdHex(keyIdHex);
         boolean res = false;
         if (scoped != null) {
@@ -154,7 +156,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
                         row.uploadedAt()
                     )
                 );
-                this.views.clear();
+                this.views.remove(name);
                 res = true;
             }
         }
@@ -165,10 +167,11 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
     public synchronized boolean drop(
         final String scope, final String keyIdHex, final String actor
     ) {
-        final Map<String, ScopedKey> scoped = this.keys.get(ScopedKeyring.scope(scope));
+        final String name = ScopedKeyring.scope(scope);
+        final Map<String, ScopedKey> scoped = this.keys.get(name);
         boolean res = false;
         if (scoped != null && scoped.remove(ScopedKeyring.keyIdHex(keyIdHex)) != null) {
-            this.views.clear();
+            this.views.remove(name);
             res = true;
         }
         return res;
@@ -177,17 +180,31 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
     @Override
     public synchronized void setMark(final String scope, final Mark mark, final String actor) {
         final String name = ScopedKeyring.scope(scope);
+        final Mark before = this.marks.getOrDefault(name, Mark.NONE);
         if (mark == Mark.NONE) {
             this.marks.remove(name);
         } else {
             this.marks.put(name, mark);
         }
-        this.views.clear();
+        if (before != mark) {
+            this.views.remove(name);
+        }
     }
 
     @Override
     public synchronized void invalidate() {
         this.views.clear();
+    }
+
+    /**
+     * Store a key as it is, without parsing or checking it (tests: a key
+     * whose 64-bit id collides with another key's cannot be generated).
+     *
+     * @param key Stored key
+     */
+    synchronized void store(final ScopedKey key) {
+        this.keys.computeIfAbsent(key.scope(), any -> new TreeMap<>()).put(key.keyIdHex(), key);
+        this.views.remove(key.scope());
     }
 
     /**

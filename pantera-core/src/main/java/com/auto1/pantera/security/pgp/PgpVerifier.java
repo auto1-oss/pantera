@@ -86,7 +86,7 @@ public final class PgpVerifier {
             }
             final Optional<PGPPublicKey> key =
                 this.keyring.findByKeyId(signature.getKeyID());
-            if (key.isEmpty()) {
+            if (key.isEmpty() || PgpVerifier.expired(key.get(), signature)) {
                 return Result.UNTRUSTED_KEY;
             }
             signature.init(
@@ -100,6 +100,22 @@ public final class PgpVerifier {
         } catch (final IOException | PGPException ex) {
             return Result.MALFORMED;
         }
+    }
+
+    /**
+     * Whether a key had expired when a signature was made. The signature's
+     * own creation time decides, never the clock of this process: a
+     * signature made while the key was valid stays valid.
+     *
+     * @param key Key that made the signature
+     * @param signature Signature
+     * @return Whether the signature was made after the key expired
+     */
+    private static boolean expired(final PGPPublicKey key, final PGPSignature signature) {
+        final long valid = key.getValidSeconds();
+        return valid > 0L
+            && signature.getCreationTime().getTime()
+                > key.getCreationTime().getTime() + valid * 1000L;
     }
 
     /**
@@ -162,7 +178,10 @@ public final class PgpVerifier {
         /** Signature ASCII-armor present but verify() returned false. */
         TAMPERED,
 
-        /** Signature present but signing key is not in the keyring. */
+        /**
+         * Signature present but signing key is not in the keyring, or the key
+         * had expired when the signature was made.
+         */
         UNTRUSTED_KEY,
 
         /** No signature bytes were supplied. */
