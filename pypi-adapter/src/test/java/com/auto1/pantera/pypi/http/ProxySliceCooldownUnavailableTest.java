@@ -79,6 +79,57 @@ final class ProxySliceCooldownUnavailableTest {
         MatcherAssert.assertThat("upstream not asked", asked.get(), new IsEqual<>(0));
     }
 
+    @Test
+    void servesACachedFileWhenTheDateLookupFails() {
+        final Storage storage = new InMemoryStorage();
+        storage.save(
+            new Key.From(ProxySliceCooldownUnavailableTest.FILE),
+            new Content.From("wheel".getBytes(StandardCharsets.UTF_8))
+        ).join();
+        final Response rsp = new ProxySlice(
+            new NoClients(), Authenticator.ANONYMOUS,
+            (line, headers, body) -> CompletableFuture.completedFuture(
+                ResponseBuilder.notFound().build()
+            ),
+            storage, new FromStorageCache(storage), Optional.empty(), "my-pypi-proxy",
+            "pypi-proxy", new Unchecked(), new FailingDates(),
+            (line, headers, body) -> CompletableFuture.completedFuture(
+                ResponseBuilder.notFound().build()
+            )
+        ).response(
+            new RequestLine(RqMethod.GET, "/" + ProxySliceCooldownUnavailableTest.FILE),
+            Headers.EMPTY, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(rsp.status().code(), new IsEqual<>(200));
+    }
+
+    @Test
+    void failedDateLookupDoesNotFailAnAllowedDownload() {
+        final AtomicInteger asked = new AtomicInteger();
+        final Storage storage = new InMemoryStorage();
+        final Response rsp = new ProxySlice(
+            new NoClients(), Authenticator.ANONYMOUS,
+            (line, headers, body) -> {
+                asked.incrementAndGet();
+                return CompletableFuture.completedFuture(
+                    ResponseBuilder.ok().body("wheel".getBytes(StandardCharsets.UTF_8)).build()
+                );
+            },
+            storage, new FromStorageCache(storage), Optional.empty(), "my-pypi-proxy",
+            "pypi-proxy", new Unchecked(CooldownResult.allowed()), new FailingDates(),
+            (line, headers, body) -> CompletableFuture.completedFuture(
+                ResponseBuilder.notFound().build()
+            )
+        ).response(
+            new RequestLine(RqMethod.GET, "/" + ProxySliceCooldownUnavailableTest.FILE),
+            Headers.EMPTY, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(
+            "the date of the event is only missing", rsp.status().code(), new IsEqual<>(200)
+        );
+        MatcherAssert.assertThat("fetched", asked.get(), new IsEqual<>(1));
+    }
+
     private static Response get(final Storage storage, final AtomicInteger asked) {
         final Slice upstream = (line, headers, body) -> {
             asked.incrementAndGet();
@@ -126,15 +177,28 @@ final class ProxySliceCooldownUnavailableTest {
     }
 
     /**
-     * Cooldown that cannot check anything.
+     * Cooldown that answers one result: by default, it cannot check anything.
      */
     private static final class Unchecked implements CooldownService {
+
+        /**
+         * Result.
+         */
+        private final CooldownResult result;
+
+        Unchecked() {
+            this(CooldownResult.unchecked());
+        }
+
+        Unchecked(final CooldownResult result) {
+            this.result = result;
+        }
 
         @Override
         public CompletableFuture<CooldownResult> evaluate(
             final CooldownRequest request, final CooldownInspector inspector
         ) {
-            return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            return CompletableFuture.completedFuture(this.result);
         }
 
         @Override
@@ -155,6 +219,26 @@ final class ProxySliceCooldownUnavailableTest {
         @Override
         public CompletableFuture<List<CooldownBlock>> activeBlocks(
             final String type, final String name
+        ) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+    }
+
+    /**
+     * Inspector whose lookups fail.
+     */
+    private static final class FailingDates implements CooldownInspector {
+
+        @Override
+        public CompletableFuture<Optional<Instant>> releaseDate(
+            final String artifact, final String version
+        ) {
+            return CompletableFuture.failedFuture(new IllegalStateException("source down"));
+        }
+
+        @Override
+        public CompletableFuture<List<CooldownDependency>> dependencies(
+            final String artifact, final String version
         ) {
             return CompletableFuture.completedFuture(List.of());
         }

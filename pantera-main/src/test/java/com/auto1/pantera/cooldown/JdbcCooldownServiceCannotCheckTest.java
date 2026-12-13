@@ -143,6 +143,48 @@ final class JdbcCooldownServiceCannotCheckTest {
     }
 
     @Test
+    void noReleaseDateIsRememberedBriefly() {
+        PublishDateRegistries.installDefault(
+            (type, name, version) -> CompletableFuture.completedFuture(Optional.empty())
+        );
+        final CooldownCache cache = new CooldownCache(100, Duration.ofHours(24), null);
+        final CooldownRequest request = JdbcCooldownServiceCannotCheckTest.request();
+        final CooldownResult res = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, false), cache, JdbcCooldownServiceCannotCheckTest.closed()
+        ).evaluate(request, new Dated(null)).join();
+        MatcherAssert.assertThat("allowed", res.blocked(), new IsEqual<>(false));
+        MatcherAssert.assertThat(
+            "remembered for a minute at most",
+            cache.expiresIn(request.repoName(), request.artifact(), request.version())
+                .orElseThrow().compareTo(Duration.ofSeconds(60)) <= 0,
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void failedPublishDateLookupCountsAgainstTheBreaker() {
+        PublishDateRegistries.installDefault(
+            (type, name, version) -> CompletableFuture.failedFuture(
+                new IllegalStateException("publish dates unavailable")
+            )
+        );
+        final JdbcCooldownService service = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, false), new CooldownCache(100, Duration.ofHours(24), null),
+            new CooldownCircuitBreaker(1, Duration.ofHours(1), 1)
+        );
+        service.evaluateWithKnownDate(
+            JdbcCooldownServiceCannotCheckTest.request(), Optional.empty()
+        ).join();
+        final CooldownResult res = service.evaluate(
+            new CooldownRequest("npm-proxy", "npm", "other", "1.0.0", "alice", Instant.now()),
+            new Dated(Instant.now().minus(Duration.ofDays(30)))
+        ).join();
+        MatcherAssert.assertThat(
+            "the database failed: the breaker opened", res.evaluated(), new IsEqual<>(false)
+        );
+    }
+
+    @Test
     void failedEvaluationIsNotAVerdict() {
         final CooldownResult res = JdbcCooldownServiceCannotCheckTest.service(
             new Jdbc(true, false)
@@ -176,12 +218,27 @@ final class JdbcCooldownServiceCannotCheckTest {
     }
 
     private static JdbcCooldownService service(final Jdbc jdbc) {
+        return JdbcCooldownServiceCannotCheckTest.service(
+            jdbc, new CooldownCache(), JdbcCooldownServiceCannotCheckTest.closed()
+        );
+    }
+
+    private static JdbcCooldownService service(
+        final Jdbc jdbc, final CooldownCache cache, final CooldownCircuitBreaker breaker
+    ) {
         return new JdbcCooldownService(
             new CooldownSettings(true, JdbcCooldownServiceCannotCheckTest.WINDOW),
             new CooldownRepository(jdbc.source()),
-            ForkJoinPool.commonPool(), new CooldownCache(),
-            new CooldownCircuitBreaker(1000, Duration.ofHours(1), 1)
+            ForkJoinPool.commonPool(), cache, breaker
         );
+    }
+
+    /**
+     * A breaker that stays closed for the test.
+     * @return Breaker
+     */
+    private static CooldownCircuitBreaker closed() {
+        return new CooldownCircuitBreaker(1000, Duration.ofHours(1), 1);
     }
 
     private static CooldownRequest request() {

@@ -357,10 +357,20 @@ public final class DockerProxyCooldownSlice implements Slice {
         if (this.inspector.known(artifact, version)) {
             return CompletableFuture.completedFuture(null);
         }
+        // A date that could not be read is not registered: the version
+        // stays unknown (asked again next time) and its lookup fails for
+        // now, so cooldown cannot check it.
         return this.determineReleaseSync(request.name(), respHeaders, bytes, artifact, version, digest)
-            .thenAccept(release -> this.inspector.register(
-                artifact, version, release, user, this.repoName, digest
-            ));
+            .handle(
+                (release, err) -> {
+                    if (err == null) {
+                        this.inspector.register(
+                            artifact, version, release, user, this.repoName, digest
+                        );
+                    }
+                    return null;
+                }
+            );
     }
 
     /**
@@ -537,7 +547,9 @@ public final class DockerProxyCooldownSlice implements Slice {
      * @param artifact Canonical cooldown artifact name
      * @param version Version/digest
      * @param digest Optional digest
-     * @return CompletableFuture with optional release date
+     * @return CompletableFuture with optional release date (empty when the
+     *  manifest or its config has none); fails when the config could not be
+     *  fetched, which the inspector then answers as a failed lookup
      */
     private CompletableFuture<Optional<Instant>> determineReleaseSync(
         final String name,
@@ -578,19 +590,13 @@ public final class DockerProxyCooldownSlice implements Slice {
                 // Also record by digest
                 digest.ifPresent(d -> this.inspector.recordRelease(artifact, d, release.get()));
             }
-        }).exceptionally(ex -> {
-            EcsLogger.warn("com.auto1.pantera.adapters.docker")
-                .field("repository.name", this.repoName)
-                .message("Exception extracting release date")
-                .eventCategory("web")
-                .eventAction("release_date_extract")
-                .eventOutcome("failure")
-                .field("package.name", artifact)
-                .field("package.version", version)
-                .error(ex)
-                .field("log.source", "application")
-                .log();
-            return Optional.empty();
+        }).whenComplete((release, error) -> {
+            if (error != null) {
+                // Cooldown cannot check the version while its date cannot
+                // be read: not "no date".
+                this.inspector.recordFailure(artifact, version);
+                digest.ifPresent(d -> this.inspector.recordFailure(artifact, d));
+            }
         });
     }
 

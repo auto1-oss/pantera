@@ -451,8 +451,11 @@ final class CachedProxySlice implements Slice {
                         .field("log.source", "application")
                         .log();
                     // Cooldown passed, proceed with fetch
-                    // Get the release date for database event
+                    // Get the release date for database event; a lookup
+                    // that fails leaves the event undated, never the
+                    // download failed.
                     return this.inspector.releaseDate(module, canonical)
+                        .exceptionally(err -> Optional.empty())
                         .thenCompose(releaseDate -> {
                             EcsLogger.debug("com.auto1.pantera.http")
                                 .message("Release date retrieved")

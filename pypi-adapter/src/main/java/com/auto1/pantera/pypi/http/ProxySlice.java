@@ -2033,22 +2033,34 @@ final class ProxySlice implements Slice {
         final Headers remote,
         final boolean remoteSuccess
     ) {
-        return this.inspector.releaseDate(info.artifact(), info.version()).thenCompose(existing -> {
+        return this.dateOf(info).thenCompose(existing -> {
             final boolean known = existing.isPresent();
             if (remoteSuccess) {
                 final Optional<Instant> header = this.releaseInstant(remote);
-                return this.inspector.releaseDate(info.artifact(), info.version())
+                return this.dateOf(info)
                     .thenApply(updated -> new ReleaseContext(
                         updated.or(() -> header),
                         known
                     ));
             }
             if (!known) {
-                return this.inspector.releaseDate(info.artifact(), info.version())
+                return this.dateOf(info)
                     .thenApply(updated -> new ReleaseContext(updated, false));
             }
             return CompletableFuture.completedFuture(new ReleaseContext(existing, true));
         });
+    }
+
+    /**
+     * Release date of an artifact for its event: a lookup that fails leaves
+     * the event undated, never the answer failed.
+     *
+     * @param info Artifact coordinates
+     * @return Date, empty when unknown
+     */
+    private CompletableFuture<Optional<Instant>> dateOf(final ArtifactCoordinates info) {
+        return this.inspector.releaseDate(info.artifact(), info.version())
+            .exceptionally(err -> Optional.empty());
     }
 
     private Optional<Instant> releaseInstant(final Headers headers) {

@@ -441,20 +441,9 @@ public final class MetadataFilterService implements CooldownMetadataService {
                 }
                 
                 // Take all versions from index 0 to cutoffIndex (exclusive) - these are newer than cutoff
-                final List<String> newer = cutoffIndex > 0
+                versionsToEvaluate = cutoffIndex > 0
                     ? sortedVersions.subList(0, cutoffIndex)
                     : Collections.emptyList();
-                // A version whose date lookup failed is evaluated too: its
-                // date is not "none", and when cooldown cannot check it
-                // the list hides it.
-                final List<String> evaluated = new ArrayList<>(newer);
-                for (final String version : allVersions) {
-                    if (datesFailed.contains(version) && !releaseDates.containsKey(version)
-                        && !evaluated.contains(version)) {
-                        evaluated.add(version);
-                    }
-                }
-                versionsToEvaluate = evaluated;
             } else {
                 // FALLBACK: No release dates available, use semver-based limit
                 // This is less accurate but better than nothing
@@ -658,9 +647,20 @@ public final class MetadataFilterService implements CooldownMetadataService {
      * network fetch on the hot path.
      */
     private <T> CompletableFuture<FilteredMetadataCache.CacheEntry> evaluateAndFilter(final FilterContext<T> ctx) {
-        // Step 4: Evaluate cooldown for each version with known release date (no I/O)
-        final List<CompletableFuture<VersionBlockResult>> futures = ctx.versionsToEvaluate.stream()
-            .limit(this.maxVersionsToEvaluate)
+        // Step 4: Evaluate cooldown for each version with known release date (no I/O).
+        // A version whose date lookup failed is evaluated too, beyond the
+        // limit: its date is not "none", and when cooldown cannot check it
+        // the list hides it.
+        final List<String> evaluated = new ArrayList<>(
+            ctx.versionsToEvaluate.stream().limit(this.maxVersionsToEvaluate).toList()
+        );
+        for (final String version : ctx.allVersions) {
+            if (ctx.datesFailed.contains(version) && !ctx.releaseDates.containsKey(version)
+                && !evaluated.contains(version)) {
+                evaluated.add(version);
+            }
+        }
+        final List<CompletableFuture<VersionBlockResult>> futures = evaluated.stream()
             .map(version -> this.evaluateVersion(
                 ctx.repoType, ctx.repoName, ctx.packageName, version,
                 ctx.releaseDates, ctx.datesFailed, ctx.owner

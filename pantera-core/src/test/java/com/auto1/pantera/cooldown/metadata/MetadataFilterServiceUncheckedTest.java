@@ -99,6 +99,26 @@ final class MetadataFilterServiceUncheckedTest {
         );
     }
 
+    @Test
+    void failedDateIsJudgedBeyondTheEvaluationLimit() throws Exception {
+        final List<String> versions = new java.util.ArrayList<>();
+        final Map<String, Instant> dates = new java.util.HashMap<>();
+        for (int idx = 0; idx < 60; idx += 1) {
+            final String version = "5." + idx + ".0";
+            versions.add(version);
+            dates.put(version, Instant.now().minus(Duration.ofHours(idx + 1L)));
+        }
+        versions.add("1.0.0");
+        dates.put("1.0.0", Instant.now().minus(Duration.ofDays(30)));
+        versions.add("4.0.0");
+        final Filter filter = new Filter();
+        MetadataFilterServiceUncheckedTest.service(new Unchecked()).filterMetadata(
+            "npm-proxy", "npm", "left-pad", "raw".getBytes(StandardCharsets.UTF_8),
+            new Parser(versions, dates), filter, new Rewriter()
+        ).get();
+        MatcherAssert.assertThat(filter.hidden.contains("4.0.0"), new IsEqual<>(true));
+    }
+
     private static MetadataFilterService service(final CooldownService cooldown) {
         return new MetadataFilterService(
             cooldown,

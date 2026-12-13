@@ -1240,7 +1240,8 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
      * up where release dates are kept (the publish-date registry, which
      * asks Maven Central once per version and remembers the answer); the
      * upstream's own header is the fallback for an artifact Maven Central
-     * does not have, and when the lookup fails.</p>
+     * does not have. A lookup that fails fails the future: cooldown cannot
+     * check the artifact, and the header is no stand-in for it.</p>
      *
      * @param request Cooldown request of the artifact
      * @param upstreamHeaders Headers of the upstream's response
@@ -1270,7 +1271,9 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
             res = lookup.handle(
                 (found, err) -> {
                     final Dated dated;
-                    if (err != null || found == null) {
+                    if (err != null) {
+                        throw new java.util.concurrent.CompletionException(err);
+                    } else if (found == null) {
                         // The fallback decides this request; it is not kept
                         // as the artifact's date, which would stay for good.
                         dated = new Dated(reported, false);

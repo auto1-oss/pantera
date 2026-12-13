@@ -14,6 +14,7 @@ import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.cooldown.api.CooldownDependency;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.http.Headers;
+import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.rq.RequestLine;
@@ -36,7 +37,10 @@ import java.util.stream.StreamSupport;
  * {@code Last-Modified}, so this inspector asks for it with a {@code HEAD}
  * of the same path. It is only consulted when no cooldown row exists yet,
  * so an existing block answers without an upstream round trip. When the
- * upstream gives no usable date it falls back to the given inspector.</p>
+ * upstream answers without a usable date it falls back to the given
+ * inspector. A {@code HEAD} that fails, or that the upstream answers with a
+ * server error or 429, is a failed lookup: the future fails, and cooldown
+ * cannot check the file.</p>
  *
  * @since 2.2.9
  */
@@ -67,18 +71,26 @@ final class FileProxyCooldownInspector implements CooldownInspector {
     public CompletableFuture<Optional<Instant>> releaseDate(
         final String artifact, final String version
     ) {
-        final CompletableFuture<Optional<Instant>> head;
+        CompletableFuture<Optional<Instant>> head;
         try {
             head = this.remote.response(
                 new RequestLine(RqMethod.HEAD, artifact), Headers.EMPTY, Content.EMPTY
             ).thenCompose(
                 resp -> resp.body().asBytesFuture().thenApply(
-                    ignored -> resp.status().success()
-                        ? lastModified(resp.headers()) : Optional.<Instant>empty()
+                    ignored -> {
+                        if (resp.status().serverError()
+                            || resp.status() == RsStatus.TOO_MANY_REQUESTS) {
+                            throw new IllegalStateException(
+                                "HEAD " + artifact + " answered " + resp.status().code()
+                            );
+                        }
+                        return resp.status().success()
+                            ? lastModified(resp.headers()) : Optional.<Instant>empty();
+                    }
                 )
-            ).exceptionally(err -> Optional.empty());
+            );
         } catch (final RuntimeException err) {
-            return this.fallback.releaseDate(artifact, version);
+            head = CompletableFuture.failedFuture(err);
         }
         return head.thenCompose(
             date -> date.isPresent()

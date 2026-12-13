@@ -74,6 +74,28 @@ final class CachedProxySliceCooldownUnavailableTest {
         MatcherAssert.assertThat("upstream not asked", asked.get(), new IsEqual<>(0));
     }
 
+    @Test
+    void failedDateLookupDoesNotFailAnAllowedDownload() {
+        final Response rsp = new CachedProxySlice(
+            (line, headers, body) -> CompletableFuture.completedFuture(
+                ResponseBuilder.ok().body("zip".getBytes(StandardCharsets.UTF_8)).build()
+            ),
+            new FromStorageCache(new InMemoryStorage()),
+            Optional.empty(),
+            Optional.of(new InMemoryStorage()),
+            "go-proxy-test",
+            "go-proxy",
+            new Unchecked(CooldownResult.allowed()),
+            new FailingDates()
+        ).response(
+            new RequestLine(RqMethod.GET, "/" + CachedProxySliceCooldownUnavailableTest.ZIP),
+            Headers.EMPTY, Content.EMPTY
+        ).join();
+        rsp.body().asBytesFuture().join();
+        // The date of the event is only missing.
+        MatcherAssert.assertThat(rsp.status(), new IsEqual<>(RsStatus.OK));
+    }
+
     private static Response get(final Storage storage, final AtomicInteger asked) {
         final Response rsp = new CachedProxySlice(
             (line, headers, body) -> {
@@ -98,15 +120,28 @@ final class CachedProxySliceCooldownUnavailableTest {
     }
 
     /**
-     * Cooldown that cannot check anything.
+     * Cooldown that answers one result: by default, it cannot check anything.
      */
     private static final class Unchecked implements CooldownService {
+
+        /**
+         * Result.
+         */
+        private final CooldownResult result;
+
+        Unchecked() {
+            this(CooldownResult.unchecked());
+        }
+
+        Unchecked(final CooldownResult result) {
+            this.result = result;
+        }
 
         @Override
         public CompletableFuture<CooldownResult> evaluate(
             final CooldownRequest request, final CooldownInspector inspector
         ) {
-            return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            return CompletableFuture.completedFuture(this.result);
         }
 
         @Override
@@ -127,6 +162,26 @@ final class CachedProxySliceCooldownUnavailableTest {
         @Override
         public CompletableFuture<List<CooldownBlock>> activeBlocks(
             final String type, final String name
+        ) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+    }
+
+    /**
+     * Inspector whose lookups fail.
+     */
+    private static final class FailingDates implements CooldownInspector {
+
+        @Override
+        public CompletableFuture<Optional<Instant>> releaseDate(
+            final String artifact, final String version
+        ) {
+            return CompletableFuture.failedFuture(new IllegalStateException("source down"));
+        }
+
+        @Override
+        public CompletableFuture<List<CooldownDependency>> dependencies(
+            final String artifact, final String version
         ) {
             return CompletableFuture.completedFuture(List.of());
         }

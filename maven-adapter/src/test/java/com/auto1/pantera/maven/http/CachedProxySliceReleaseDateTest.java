@@ -93,15 +93,22 @@ final class CachedProxySliceReleaseDateTest {
     }
 
     @Test
-    void lookupThatFailsKeepsTheUpstreamDate() throws Exception {
+    void lookupThatFailsCannotBeChecked() throws Exception {
         final Recorded recorded = new Recorded(null);
-        recorded.slice("https://groovy.jfrog.io/artifactory/plugins-release").cooldownAtHeaders(
+        final Optional<com.auto1.pantera.http.Response> refusal = recorded.slice(
+            "https://groovy.jfrog.io/artifactory/plugins-release"
+        ).cooldownAtHeaders(
             Headers.EMPTY, CachedProxySliceReleaseDateTest.PATH,
             CachedProxySliceReleaseDateTest.CACHED_TODAY
         ).get(30, TimeUnit.SECONDS);
         MatcherAssert.assertThat(
-            recorded.date.get(),
-            new IsEqual<>(Optional.of(Instant.parse("2026-11-26T09:00:00Z")))
+            "the artifact, not cached, is refused",
+            refusal.map(rsp -> rsp.headers().values("X-Pantera-Cooldown")),
+            new IsEqual<>(Optional.of(List.of("unavailable")))
+        );
+        MatcherAssert.assertThat(
+            "the upstream's date is no stand-in for a lookup that failed",
+            recorded.date.get(), new IsEqual<>(null)
         );
     }
 
@@ -161,11 +168,6 @@ final class CachedProxySliceReleaseDateTest {
             "Central does not have it: the upstream's date is the fallback",
             CachedProxySliceReleaseDateTest.storedDate(other, new Recorded(Optional.empty())),
             new IsEqual<>(Optional.of(reported))
-        );
-        MatcherAssert.assertThat(
-            "the lookup failed: nobody knows, and a guess is not kept",
-            CachedProxySliceReleaseDateTest.storedDate(other, new Recorded(null)),
-            new IsEqual<>(Optional.empty())
         );
         final Recorded off = new Recorded(Optional.of(CachedProxySliceReleaseDateTest.RELEASED));
         off.applies = false;
