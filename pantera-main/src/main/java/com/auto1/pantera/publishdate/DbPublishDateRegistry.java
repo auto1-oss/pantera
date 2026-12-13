@@ -130,8 +130,9 @@ public final class DbPublishDateRegistry implements PublishDateRegistry {
             return CompletableFuture.completedFuture(Optional.of(l1hit));
         }
         // Recent fetch failure within the negative TTL: fail at once with
-        // it, don't retry the upstream fetch (avoids retry storms). A recent
-        // answer without a date is "no date" for as long.
+        // it, don't retry the upstream fetch (avoids retry storms). It stays
+        // a source failure, in every mode: the database did not fail. A
+        // recent answer without a date is "no date" for as long.
         final PublishDateUnavailable failed = this.failedL1.getIfPresent(key);
         if (failed != null) {
             recordOutcome(repoType, "negative_hit", startNanos);
@@ -342,7 +343,7 @@ public final class DbPublishDateRegistry implements PublishDateRegistry {
                 .error(ex)
                 .field("log.source", "application")
                 .log();
-            throw new PublishDateUnavailable(
+            throw PublishDateUnavailable.ofDatabase(
                 "Publish date of " + key.repoType + " " + key.name + "@" + key.version
                     + " cannot be read",
                 ex

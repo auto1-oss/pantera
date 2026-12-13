@@ -27,6 +27,7 @@ import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.resilience.SingleFlight;
 import com.auto1.pantera.publishdate.PublishDateRegistries;
 import com.auto1.pantera.publishdate.PublishDateRegistry;
+import com.auto1.pantera.publishdate.PublishDateUnavailable;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -692,6 +693,26 @@ final class JdbcCooldownService implements CooldownService {
     }
 
     /**
+     * Whether a failed release-date lookup is a failure of the database: the
+     * table of publish dates could not be read
+     * ({@link PublishDateUnavailable#database()}). A date source that failed
+     * or timed out, fresh or replayed from the registry's memory of recent
+     * failures, is not one, and does not count against the circuit breaker.
+     *
+     * @param error Failure
+     * @return True when the table of publish dates could not be read
+     */
+    private static boolean databaseFailed(final Throwable error) {
+        Throwable cause = error;
+        boolean res = false;
+        while (cause != null && !res) {
+            res = cause instanceof PublishDateUnavailable unavailable && unavailable.database();
+            cause = cause.getCause();
+        }
+        return res;
+    }
+
+    /**
      * The cause of a completion failure.
      *
      * @param error Failure
@@ -1314,8 +1335,12 @@ final class JdbcCooldownService implements CooldownService {
                             .field("log.source", "application")
                             .log()
                     );
+                    // Only a failed read of the publish-date table is a
+                    // database failure; a date source that failed or timed
+                    // out is not.
                     throw new Uncached(
-                        CooldownResult.unchecked(), false, "release date lookup failed"
+                        CooldownResult.unchecked(), JdbcCooldownService.databaseFailed(error),
+                        "release date lookup failed"
                     );
                 }
                 return release;
@@ -1354,11 +1379,13 @@ final class JdbcCooldownService implements CooldownService {
                 )
                 .handle((dbDate, ex) -> {
                     if (ex != null) {
-                        // The lookup failed (the table could not be read):
-                        // the version cannot be checked, and the database
-                        // failed.
+                        // The lookup failed: the version cannot be checked.
+                        // The database failed only when the table could not
+                        // be read; a source failure the registry remembers
+                        // and replays here is not one.
                         throw new Uncached(
-                            CooldownResult.unchecked(), true, "publish date lookup failed"
+                            CooldownResult.unchecked(), JdbcCooldownService.databaseFailed(ex),
+                            "publish date lookup failed"
                         );
                     }
                     return dbDate;

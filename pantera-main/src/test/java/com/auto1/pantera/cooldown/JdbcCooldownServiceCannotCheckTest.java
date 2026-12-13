@@ -17,8 +17,11 @@ import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.cache.CooldownCache;
 import com.auto1.pantera.cooldown.config.CooldownCircuitBreaker;
 import com.auto1.pantera.cooldown.config.CooldownSettings;
+import com.auto1.pantera.publishdate.DbPublishDateRegistry;
 import com.auto1.pantera.publishdate.PublishDateRegistries;
 import com.auto1.pantera.publishdate.PublishDateRegistry;
+import com.auto1.pantera.publishdate.PublishDateSource;
+import com.auto1.pantera.publishdate.RegistryBackedInspector;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -28,6 +31,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ForkJoinPool;
@@ -203,26 +207,143 @@ final class JdbcCooldownServiceCannotCheckTest {
     }
 
     @Test
-    void failedPublishDateLookupCountsAgainstTheBreaker() {
+    void failedPublishDateTableCountsAgainstTheBreaker() {
+        // A list asks the table only (CACHE_ONLY); the table cannot be read.
         PublishDateRegistries.installDefault(
-            (type, name, version) -> CompletableFuture.failedFuture(
-                new IllegalStateException("publish dates unavailable")
-            )
+            new DbPublishDateRegistry(new Jdbc(true, false).source(), Map.of())
         );
         final JdbcCooldownService service = JdbcCooldownServiceCannotCheckTest.service(
             new Jdbc(false, false), new CooldownCache(100, Duration.ofHours(24), null),
             new CooldownCircuitBreaker(1, Duration.ofHours(1), 1)
         );
-        service.evaluateWithKnownDate(
-            JdbcCooldownServiceCannotCheckTest.request(), Optional.empty()
-        ).join();
-        final CooldownResult res = service.evaluate(
+        MatcherAssert.assertThat(
+            "not a verdict",
+            service.evaluateWithKnownDate(
+                JdbcCooldownServiceCannotCheckTest.request(), Optional.empty()
+            ).join().evaluated(),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "the database failed: the breaker opened",
+            JdbcCooldownServiceCannotCheckTest.closedFor(service), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void failedPublishDateTableCountsAgainstTheBreakerOnTheNetworkPath() {
+        // A download asks the table, then the source (NETWORK_FALLBACK); the
+        // table cannot be read.
+        final DbPublishDateRegistry registry = new DbPublishDateRegistry(
+            new Jdbc(true, false).source(),
+            Map.of("npm-proxy", JdbcCooldownServiceCannotCheckTest.source(Instant.EPOCH))
+        );
+        PublishDateRegistries.installDefault(registry);
+        final JdbcCooldownService service = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, false), new CooldownCache(100, Duration.ofHours(24), null),
+            new CooldownCircuitBreaker(1, Duration.ofHours(1), 1)
+        );
+        MatcherAssert.assertThat(
+            "not a verdict",
+            service.evaluate(
+                JdbcCooldownServiceCannotCheckTest.request(),
+                new RegistryBackedInspector("npm-proxy", registry)
+            ).join().evaluated(),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "the database failed: the breaker opened",
+            JdbcCooldownServiceCannotCheckTest.closedFor(service), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void dateSourceOutageDoesNotOpenTheBreaker() {
+        // The date source is down while metadata traffic goes on: each list
+        // backfills its dates (NETWORK_FALLBACK, the failure is remembered),
+        // then evaluates without a date (CACHE_ONLY, the remembered failure
+        // is replayed); downloads ask the source as well. The database works.
+        final DbPublishDateRegistry registry = new DbPublishDateRegistry(
+            new Jdbc(false, false).source(),
+            Map.of("npm-proxy", JdbcCooldownServiceCannotCheckTest.source(null))
+        );
+        PublishDateRegistries.installDefault(registry);
+        final JdbcCooldownService service = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, false), new CooldownCache(100, Duration.ofHours(24), null),
+            new CooldownCircuitBreaker(1, Duration.ofHours(1), 1)
+        );
+        final CooldownInspector network = new RegistryBackedInspector("npm-proxy", registry);
+        for (int idx = 0; idx < 20; idx += 1) {
+            final CooldownRequest request = new CooldownRequest(
+                "npm-proxy", "npm", "left-pad", "1." + idx + ".0", "alice", Instant.now()
+            );
+            registry.publishDate(
+                request.repoType(), request.artifact(), request.version(),
+                PublishDateRegistry.Mode.NETWORK_FALLBACK
+            ).exceptionally(err -> Optional.empty()).join();
+            MatcherAssert.assertThat(
+                "list " + idx + ": not a verdict",
+                service.evaluateWithKnownDate(request, Optional.empty()).join().evaluated(),
+                new IsEqual<>(false)
+            );
+            MatcherAssert.assertThat(
+                "download " + idx + ": not a verdict",
+                service.evaluate(request, network).join().evaluated(),
+                new IsEqual<>(false)
+            );
+        }
+        MatcherAssert.assertThat(
+            "a source outage is no database failure: the breaker stays closed",
+            JdbcCooldownServiceCannotCheckTest.closedFor(service), new IsEqual<>(true)
+        );
+    }
+
+    /**
+     * Whether the service still evaluates: its breaker is closed. Asks for
+     * a version released long ago, which a working service allows.
+     *
+     * @param service Service
+     * @return True when the answer is a verdict
+     */
+    private static boolean closedFor(final JdbcCooldownService service) {
+        return service.evaluate(
             new CooldownRequest("npm-proxy", "npm", "other", "1.0.0", "alice", Instant.now()),
             new Dated(Instant.now().minus(Duration.ofDays(30)))
-        ).join();
-        MatcherAssert.assertThat(
-            "the database failed: the breaker opened", res.evaluated(), new IsEqual<>(false)
-        );
+        ).join().evaluated();
+    }
+
+    /**
+     * Date source of npm-proxy.
+     *
+     * @param date Date it answers; null for a source that is down
+     * @return Source
+     */
+    private static PublishDateSource source(final Instant date) {
+        return new PublishDateSource() {
+            @Override
+            public String repoType() {
+                return "npm-proxy";
+            }
+
+            @Override
+            public String sourceId() {
+                return "test";
+            }
+
+            @Override
+            public CompletableFuture<Optional<Instant>> fetch(
+                final String name, final String version
+            ) {
+                final CompletableFuture<Optional<Instant>> res;
+                if (date == null) {
+                    res = CompletableFuture.failedFuture(
+                        new IllegalStateException("429 Too Many Requests")
+                    );
+                } else {
+                    res = CompletableFuture.completedFuture(Optional.of(date));
+                }
+                return res;
+            }
+        };
     }
 
     @Test

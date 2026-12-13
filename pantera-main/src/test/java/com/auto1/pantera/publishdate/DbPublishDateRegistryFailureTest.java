@@ -63,8 +63,22 @@ final class DbPublishDateRegistryFailureTest {
                 "lookup " + idx + " fails as unavailable",
                 err.getCause(), new IsInstanceOf(PublishDateUnavailable.class)
             );
+            MatcherAssert.assertThat(
+                "lookup " + idx + ": the source failed, not the database",
+                ((PublishDateUnavailable) err.getCause()).database(), new IsEqual<>(false)
+            );
         }
         MatcherAssert.assertThat("the source is asked once", calls.get(), new IsEqual<>(1));
+        final ExecutionException replayed = Assertions.assertThrows(
+            ExecutionException.class,
+            () -> reg.publishDate(
+                "npm", "left-pad", "1.0.0", PublishDateRegistry.Mode.CACHE_ONLY
+            ).get()
+        );
+        MatcherAssert.assertThat(
+            "a cache-only lookup replays the source failure, not a database failure",
+            ((PublishDateUnavailable) replayed.getCause()).database(), new IsEqual<>(false)
+        );
     }
 
     @Test
@@ -102,6 +116,10 @@ final class DbPublishDateRegistryFailureTest {
             MatcherAssert.assertThat(
                 mode + ": unavailable",
                 err.getCause(), new IsInstanceOf(PublishDateUnavailable.class)
+            );
+            MatcherAssert.assertThat(
+                mode + ": the database failed",
+                ((PublishDateUnavailable) err.getCause()).database(), new IsEqual<>(true)
             );
         }
     }

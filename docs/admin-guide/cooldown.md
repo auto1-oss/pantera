@@ -66,12 +66,16 @@ retention) works the same as for other adapter types.
 Cooldown cannot check a version when its circuit breaker is open (after
 repeated database failures, 30 seconds at a time), when the evaluation fails,
 or when the release date of the version cannot be looked up: the publish-date
-table or the source it asks (Maven Central, the upstream's `HEAD` of a
-file-proxy, a Docker image config) fails or times out. A lookup that answers
-"no date" is not a failure. A source that failed is not asked again for 60
-seconds (the publish-date table remembers the failure), so a failing source is
-not asked on every request. A failed read of the publish-date table itself
-counts against the circuit breaker like any database failure. Since 2.2.21 every repository type
+table or the source it asks (Maven Central, the Go module proxy, the
+upstream's `HEAD` of a file-proxy, a Docker image config) fails, times out or
+answers anything but the version's date or "not found" (`404`, `410`): a `429`
+or another `4xx` is a failure too. A lookup that answers "no date" is not a
+failure. A source that failed is not asked again for 60 seconds (the
+publish-date table remembers the failure), so a failing source is not asked on
+every request. A failed read of the publish-date table itself counts against
+the circuit breaker like any database failure; a date source that fails does
+not, so an outage of Maven Central or of the Go module proxy refuses only the
+versions it cannot date, never every version not cached yet. Since 2.2.21 every repository type
 follows one rule: **versions already in the cache keep being served; versions
 not cached yet are refused until cooldown works again** (up to 2.2.20 they
 were let through).
