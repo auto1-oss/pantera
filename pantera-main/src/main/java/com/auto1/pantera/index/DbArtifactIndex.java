@@ -467,6 +467,29 @@ public final class DbArtifactIndex implements ArtifactIndex, ScopedSearchIndex {
     }
 
     @Override
+    public CompletableFuture<Integer> removeVersion(
+        final String repoName, final String name, final String version
+    ) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = this.source.getConnection();
+                PreparedStatement stmt = conn.prepareStatement(
+                    "DELETE FROM artifacts WHERE repo_name = ? AND name = ? AND version = ?"
+                )) {
+                stmt.setString(1, DbArtifactIndex.keyOf(repoName));
+                stmt.setString(2, name);
+                stmt.setString(3, version);
+                return stmt.executeUpdate();
+            } catch (final SQLException ex) {
+                throw new IllegalStateException(
+                    String.format(
+                        "Failed to remove %s %s from %s", name, version, repoName
+                    ), ex
+                );
+            }
+        }, this.executor);
+    }
+
+    @Override
     public CompletableFuture<Integer> removeRepo(final String repoName) {
         if (repoName == null || repoName.isBlank()) {
             return CompletableFuture.failedFuture(

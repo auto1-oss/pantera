@@ -1255,6 +1255,20 @@ public final class ArtifactHandler {
                     "GOPROXY=<pantera-url>/%s go get %s", repoName, path
                 )
             );
+        } else if (repoType.startsWith("terraform")) {
+            if (path.startsWith("providers/") || path.startsWith("modules/")) {
+                instructions.add(
+                    String.format(
+                        "terraform init  # with the registry host's providers.v1 and "
+                            + "modules.v1 services set to <pantera-url>/%s/v1/providers/ "
+                            + "and <pantera-url>/%s/v1/modules/ in ~/.terraformrc",
+                        repoName, repoName
+                    )
+                );
+            }
+            instructions.add(
+                String.format("curl -O <pantera-url>/%s/%s", repoName, path)
+            );
         } else if (repoType.startsWith("nuget")) {
             final String pkg = nugetPackageName(path);
             instructions.add(

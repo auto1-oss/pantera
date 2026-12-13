@@ -81,6 +81,22 @@ public final class ProxyEvictSlice implements Slice {
         Pattern.compile("^dist/([^/]+/[^/]+)/([^/@]+?)(?:@[^/]*)?(?:\\.zip)?$");
 
     /**
+     * Terraform module archive; the index row is keyed
+     * {@code <ns>/<name>/<provider>} and the version.
+     */
+    private static final Pattern TF_MODULE = Pattern.compile(
+        "^modules/([^/]+/[^/]+/[^/]+)/([^/]+)\\.tar\\.gz$"
+    );
+
+    /**
+     * Terraform provider file or HashiCorp release file, under the version
+     * directory the index row is keyed by.
+     */
+    private static final Pattern TF_VERSION_DIR = Pattern.compile(
+        "^((?:providers/[^/]+/[^/]+/[^/]+)|(?:releases/[^/]+/[^/]+))/[^/]+$"
+    );
+
+    /**
      * Repository name.
      */
     private final String repo;
@@ -280,23 +296,16 @@ public final class ProxyEvictSlice implements Slice {
         if (!file) {
             res = CompletableFuture.completedFuture(0);
         } else if (family.startsWith("maven") || family.startsWith("gradle")) {
-            final int slash = path.lastIndexOf('/');
-            if (slash > 0) {
-                final String dir = path.substring(0, slash);
-                res = asto.list(new Key.From(dir)).thenCompose(
-                    left -> {
-                        final String inside = dir + "/";
-                        final boolean empty = left.stream()
-                            .noneMatch(key -> key.string().startsWith(inside));
-                        final CompletableFuture<Integer> rows;
-                        if (empty) {
-                            rows = this.deletion.unindex(this.repo, dir, headers);
-                        } else {
-                            rows = CompletableFuture.completedFuture(0);
-                        }
-                        return rows;
-                    }
+            res = this.emptiedDirectory(asto, path, headers);
+        } else if (family.startsWith("terraform")) {
+            final Matcher module = ProxyEvictSlice.TF_MODULE.matcher(path);
+            final Matcher dir = ProxyEvictSlice.TF_VERSION_DIR.matcher(path);
+            if (module.matches()) {
+                res = this.deletion.unindexVersion(
+                    this.repo, module.group(1), module.group(2), headers
                 );
+            } else if (dir.matches()) {
+                res = this.emptiedDirectory(asto, path, headers);
             } else {
                 res = CompletableFuture.completedFuture(0);
             }
@@ -304,6 +313,41 @@ public final class ProxyEvictSlice implements Slice {
             res = this.versionRow(family, path)
                 .map(row -> this.deletion.unindex(this.repo, row, headers))
                 .orElseGet(() -> CompletableFuture.completedFuture(0));
+        }
+        return res;
+    }
+
+    /**
+     * Remove the index row of the directory a file was evicted from, when
+     * the eviction left it without files.
+     * @param asto Cache storage
+     * @param path Evicted file path
+     * @param headers Request headers (request context for the logs)
+     * @return Number of rows removed
+     */
+    private CompletableFuture<Integer> emptiedDirectory(
+        final Storage asto, final String path, final Headers headers
+    ) {
+        final int slash = path.lastIndexOf('/');
+        final CompletableFuture<Integer> res;
+        if (slash > 0) {
+            final String dir = path.substring(0, slash);
+            res = asto.list(new Key.From(dir)).thenCompose(
+                left -> {
+                    final String inside = dir + "/";
+                    final boolean empty = left.stream()
+                        .noneMatch(key -> key.string().startsWith(inside));
+                    final CompletableFuture<Integer> rows;
+                    if (empty) {
+                        rows = this.deletion.unindex(this.repo, dir, headers);
+                    } else {
+                        rows = CompletableFuture.completedFuture(0);
+                    }
+                    return rows;
+                }
+            );
+        } else {
+            res = CompletableFuture.completedFuture(0);
         }
         return res;
     }
