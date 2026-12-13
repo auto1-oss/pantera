@@ -18,6 +18,7 @@ import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.client.ClientSlices;
+import com.auto1.pantera.http.client.HttpClientSettings;
 import com.auto1.pantera.http.client.UriClientSlice;
 import com.auto1.pantera.http.log.RequestReasons;
 import com.auto1.pantera.http.rq.RequestLine;
@@ -57,6 +58,13 @@ public final class TerraformProxySlice extends Slice.Wrap {
         "releases.hashicorp.com", "github.com", "objects.githubusercontent.com",
         "release-assets.githubusercontent.com", "codeload.github.com"
     );
+
+    /**
+     * Added to the proxy timeout for how long the download that stores a
+     * package may go unread: a client whose request was answered in time
+     * starts reading at once.
+     */
+    static final Duration CLAIM_MARGIN = Duration.ofSeconds(10);
 
     /**
      * One path segment: never {@code .} or {@code ..}.
@@ -101,7 +109,7 @@ public final class TerraformProxySlice extends Slice.Wrap {
     private static final String RELEASES = "/releases/.*";
 
     /**
-     * Ctor.
+     * Ctor with the default proxy timeout.
      *
      * @param clients HTTP clients
      * @param registry Upstream registry
@@ -123,11 +131,45 @@ public final class TerraformProxySlice extends Slice.Wrap {
         final Optional<Queue<ArtifactEvent>> events, final Supplier<Duration> window
     ) {
         this(
+            clients, registry, storage, rname, cooldown, keyring, pins, downloadHosts, events,
+            window, Duration.ofSeconds(HttpClientSettings.DEFAULT_PROXY_TIMEOUT)
+        );
+    }
+
+    /**
+     * Ctor.
+     *
+     * @param clients HTTP clients
+     * @param registry Upstream registry
+     * @param storage Storage of the cache
+     * @param rname Repository name
+     * @param cooldown Cooldown service
+     * @param keyring Trusted keys per scope
+     * @param pins Pins of the package sums
+     * @param downloadHosts Hosts a download may be fetched from
+     * @param events Artifact events queue
+     * @param window Cooldown window in force for the repository, zero when
+     *  cooldown is off
+     * @param timeout Proxy timeout of the repository: how long a request may
+     *  wait for the head of its answer
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    public TerraformProxySlice(
+        final ClientSlices clients, final URI registry, final Storage storage,
+        final String rname, final CooldownService cooldown, final ScopedKeyring keyring,
+        final ShasumPins pins, final Set<String> downloadHosts,
+        final Optional<Queue<ArtifactEvent>> events, final Supplier<Duration> window,
+        final Duration timeout
+    ) {
+        this(
             new RegistryClient(
                 new UriClientSlice(clients, registry), Clock.systemUTC(), registry
             ),
             new DownloadHosts(clients, downloadHosts, registry),
-            new Wiring(storage, rname, cooldown, new ProviderTrust(keyring), pins, events),
+            new Wiring(
+                storage, rname, cooldown, new ProviderTrust(keyring), pins, events,
+                timeout.plus(TerraformProxySlice.CLAIM_MARGIN)
+            ),
             window, String.valueOf(registry.getHost())
         );
     }
@@ -175,7 +217,7 @@ public final class TerraformProxySlice extends Slice.Wrap {
                 new ProviderDownloadSlice(shasums, wiring.rname()),
                 new ProviderPackageSlice(
                     shasums, registry, hosts, wiring.storage(), wiring.pins(), wiring.events(),
-                    wiring.rname()
+                    wiring.rname(), wiring.claim()
                 ),
                 new VersionsSlice(
                     registry, wiring.cooldown(), wiring.rname(), VersionsSlice.Kind.PROVIDER,
@@ -277,12 +319,13 @@ public final class TerraformProxySlice extends Slice.Wrap {
      * @param trust Signature check against the keyring
      * @param pins Pins of the package sums
      * @param events Artifact events queue
+     * @param claim How long the download that stores a package may go unread
      * @since 2.2.21
      * @checkstyle ParameterNumberCheck (10 lines)
      */
     private record Wiring(
         Storage storage, String rname, CooldownService cooldown, ProviderTrust trust,
-        ShasumPins pins, Optional<Queue<ArtifactEvent>> events
+        ShasumPins pins, Optional<Queue<ArtifactEvent>> events, Duration claim
     ) {
     }
 }

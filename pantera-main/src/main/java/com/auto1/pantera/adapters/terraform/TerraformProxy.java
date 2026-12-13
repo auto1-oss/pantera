@@ -21,6 +21,7 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.client.ClientSlices;
+import com.auto1.pantera.http.client.HttpClientSettings;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.scheduling.ArtifactEvent;
@@ -74,12 +75,14 @@ public final class TerraformProxy implements Slice {
      * @param pins Pins of the package sums
      * @param window Cooldown window in force for the repository, zero when
      *  cooldown is off
+     * @param timeout Proxy timeout: how long a request waits for the head of
+     *  its answer
      * @checkstyle ParameterNumberCheck (10 lines)
      */
     public TerraformProxy(
         final ClientSlices client, final RepoConfig cfg,
         final Optional<Queue<ArtifactEvent>> events, final CooldownService cooldown,
-        final ShasumPins pins, final Supplier<Duration> window
+        final ShasumPins pins, final Supplier<Duration> window, final Duration timeout
     ) {
         if (cfg.remotes().size() != 1) {
             throw new IllegalStateException(
@@ -100,7 +103,8 @@ public final class TerraformProxy implements Slice {
                 pins,
                 TerraformProxy.downloadHosts(cfg.repoYaml()),
                 events,
-                window
+                window,
+                timeout
             )
         );
     }
@@ -120,7 +124,10 @@ public final class TerraformProxy implements Slice {
         final Optional<Queue<ArtifactEvent>> events, final CooldownService cooldown,
         final Supplier<Duration> window
     ) {
-        this(client, cfg, events, cooldown, new InMemoryShasumPins(), window);
+        this(
+            client, cfg, events, cooldown, new InMemoryShasumPins(), window,
+            Duration.ofSeconds(HttpClientSettings.DEFAULT_PROXY_TIMEOUT)
+        );
     }
 
     @Override

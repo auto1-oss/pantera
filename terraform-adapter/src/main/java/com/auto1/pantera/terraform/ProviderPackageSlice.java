@@ -39,6 +39,7 @@ import com.auto1.pantera.http.misc.StorageExecutors;
 import com.auto1.pantera.http.resilience.SingleFlight;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.scheduling.ArtifactEvent;
+import io.reactivex.Flowable;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.net.URI;
@@ -57,6 +58,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import javax.json.Json;
@@ -91,13 +93,20 @@ import org.reactivestreams.Publisher;
  *   (every redirect hop checked) and streamed to the client through a
  *   {@link ProxyCacheWriter}, which stores it only once its SHA-256 is that
  *   sum. A package with another sum is broken off before its last chunk
- *   ({@link CheckedBody}) and not stored. One request at a time stores a
- *   package: a request that comes while another one's download of it is
- *   under way fetches its own copy, checked the same way, and hands it on
- *   without storing it. No request waits for another client's download,
- *   which runs at that client's pace, and no two write one key. Once the
- *   package is stored, one artifact event names the version: every
- *   platform's package shares its row.</li>
+ *   ({@link CheckedBody}) and not stored; a download host that declares an
+ *   empty package is refused before anything is sent (403
+ *   {@code tampered}). One request at a time stores a package: a request
+ *   that comes while another one's download of it is under way fetches its
+ *   own copy, checked the same way, and hands it on without storing it. No
+ *   request waits for another client's download, which runs at that
+ *   client's pace, and no two write one key. A download that stores a
+ *   package and whose client does not start reading it within the claim
+ *   (the repository's proxy timeout and a margin: the request has been
+ *   answered otherwise) no longer keeps the next request from storing the
+ *   package. Once the package is stored, one artifact event names the
+ *   version: every platform's package shares its row; the cache writer
+ *   keeps the verified sum beside it ({@code <package>.sha256}, not
+ *   served).</li>
  * </ul>
  *
  * <p>A Troubleshoot replay is answered as a client's request would be, and
@@ -175,6 +184,12 @@ public final class ProviderPackageSlice implements Slice {
     private final String rname;
 
     /**
+     * How long the download that stores a package may go unread before the
+     * next request may store it.
+     */
+    private final Duration claim;
+
+    /**
      * Clock.
      */
     private final Clock clock;
@@ -204,15 +219,16 @@ public final class ProviderPackageSlice implements Slice {
      * @param pins Pins of the package sums
      * @param events Artifact events queue
      * @param rname Repository name
+     * @param claim How long the download that stores a package may go unread
      * @checkstyle ParameterNumberCheck (10 lines)
      */
     public ProviderPackageSlice(
         final ProviderShasums shasums, final RegistryClient registry, final DownloadHosts hosts,
         final Storage storage, final ShasumPins pins, final Optional<Queue<ArtifactEvent>> events,
-        final String rname
+        final String rname, final Duration claim
     ) {
         this(
-            shasums, registry, hosts, storage, pins, events, rname, Clock.systemUTC(),
+            shasums, registry, hosts, storage, pins, events, rname, claim, Clock.systemUTC(),
             StorageExecutors.READ
         );
     }
@@ -227,6 +243,7 @@ public final class ProviderPackageSlice implements Slice {
      * @param pins Pins of the package sums
      * @param events Artifact events queue
      * @param rname Repository name
+     * @param claim How long the download that stores a package may go unread
      * @param clock Clock
      * @param executor Where the pins are read and written
      * @checkstyle ParameterNumberCheck (10 lines)
@@ -234,7 +251,7 @@ public final class ProviderPackageSlice implements Slice {
     public ProviderPackageSlice(
         final ProviderShasums shasums, final RegistryClient registry, final DownloadHosts hosts,
         final Storage storage, final ShasumPins pins, final Optional<Queue<ArtifactEvent>> events,
-        final String rname, final Clock clock, final Executor executor
+        final String rname, final Duration claim, final Clock clock, final Executor executor
     ) {
         this.shasums = shasums;
         this.registry = registry;
@@ -243,6 +260,7 @@ public final class ProviderPackageSlice implements Slice {
         this.pins = pins;
         this.events = events;
         this.rname = rname;
+        this.claim = claim;
         this.clock = clock;
         this.executor = executor;
         this.writer = new ProxyCacheWriter(storage, rname);
@@ -405,6 +423,7 @@ public final class ProviderPackageSlice implements Slice {
                     (fill, err) -> {
                         if (err == null) {
                             fill.settled().whenComplete((none, failure) -> done.complete(null));
+                            this.unclaimed(asked, fill, done);
                         } else {
                             done.complete(null);
                         }
@@ -414,6 +433,46 @@ public final class ProviderPackageSlice implements Slice {
             res = this.fill(asked, false).thenApply(Fill::response);
         }
         return res;
+    }
+
+    /**
+     * Give up the writer's slot of a package when the client of the download
+     * that stores it has not started reading it within the claim: its
+     * request was answered otherwise (timed out), and the download may never
+     * be read.
+     *
+     * @param asked What was asked
+     * @param fill The writer's answer
+     * @param done Completes to give up the slot
+     */
+    private void unclaimed(
+        final Asked asked, final Fill fill, final CompletableFuture<Void> done
+    ) {
+        if (!fill.claimed().isDone()) {
+            CompletableFuture.delayedExecutor(this.claim.toMillis(), TimeUnit.MILLISECONDS)
+                .execute(
+                    () -> {
+                        if (!fill.claimed().isDone() && done.complete(null)) {
+                            EcsLogger.info(ProviderPackageSlice.LOGGER)
+                                .message(
+                                    String.format(
+                                        "The download that stores %s was not read within %d ms;"
+                                            + " the next request may store the package",
+                                        asked.file().name(), this.claim.toMillis()
+                                    )
+                                )
+                                .eventCategory("web")
+                                .eventAction("cache_write")
+                                .eventOutcome("failure")
+                                .field("repository.name", this.rname)
+                                .field("url.path", asked.path())
+                                .requestContext(asked.headers())
+                                .field("log.source", "application")
+                                .log();
+                        }
+                    }
+                );
+        }
     }
 
     /**
@@ -588,7 +647,18 @@ public final class ProviderPackageSlice implements Slice {
         );
         final Optional<Long> size = res.body().size();
         final CompletableFuture<Fill> out;
-        if (!fetch.store() || asked.replay()) {
+        if (size.isPresent() && size.get() == 0L) {
+            // Nothing can be held back of an empty body: its answer would be
+            // whole the moment its head is sent.
+            out = res.body().discard().handle((none, err) -> null).thenApply(
+                none -> Fill.done(
+                    this.tampered(
+                        asked,
+                        "The download host serves an empty file as " + asked.file().name()
+                    )
+                )
+            );
+        } else if (!fetch.store() || asked.replay()) {
             this.accessed(asked, size.orElse(0L));
             out = CompletableFuture.completedFuture(
                 Fill.done(
@@ -638,23 +708,28 @@ public final class ProviderPackageSlice implements Slice {
                         }
                     }
                 ).exceptionally(err -> null);
-            res = new Fill(ResponseBuilder.ok().body(artifact.body()).build(), settled);
+            final CompletableFuture<Void> claimed = new CompletableFuture<>();
+            res = new Fill(
+                ResponseBuilder.ok().body(
+                    new Content.From(
+                        artifact.body().size(),
+                        Flowable.fromPublisher(artifact.body())
+                            .doOnSubscribe(sub -> claimed.complete(null))
+                    )
+                ).build(),
+                settled, claimed
+            );
         } else {
-            // Nothing was sent: the writer drained the upstream body and
-            // logged the cause.
-            final Fault fault = ((Result.Err<ProxyCacheWriter.StreamedArtifact>) result).fault();
-            if (fault instanceof Fault.UpstreamIntegrity) {
-                res = Fill.done(
-                    this.tampered(asked, "The package is not the one its SHA256SUMS lists")
-                );
-            } else {
-                RequestReasons.instance().note(asked.headers(), "storage_unavailable");
-                res = Fill.done(
-                    ResponseBuilder.badGateway()
-                        .jsonBody(ProviderPackageSlice.errors("The package cannot be cached now"))
-                        .build()
-                );
-            }
+            // The writer could not make its temp file: nothing was sent, it
+            // drained the upstream body and logged the cause. (The writer
+            // checks the sum only once the body ended, so it never refuses
+            // here for the sum.)
+            RequestReasons.instance().note(asked.headers(), "storage_unavailable");
+            res = Fill.done(
+                ResponseBuilder.badGateway()
+                    .jsonBody(ProviderPackageSlice.errors("The package cannot be cached now"))
+                    .build()
+            );
         }
         return res;
     }
@@ -1085,9 +1160,12 @@ public final class ProviderPackageSlice implements Slice {
      *
      * @param response Answer
      * @param settled Completes when the package is stored or will not be
+     * @param claimed Completes when the client starts reading the answer
      * @since 2.2.21
      */
-    private record Fill(Response response, CompletableFuture<Void> settled) {
+    private record Fill(
+        Response response, CompletableFuture<Void> settled, CompletableFuture<Void> claimed
+    ) {
 
         /**
          * An answer that stores nothing.
@@ -1096,7 +1174,10 @@ public final class ProviderPackageSlice implements Slice {
          * @return Fill
          */
         static Fill done(final Response response) {
-            return new Fill(response, CompletableFuture.completedFuture(null));
+            return new Fill(
+                response, CompletableFuture.completedFuture(null),
+                CompletableFuture.completedFuture(null)
+            );
         }
     }
 }

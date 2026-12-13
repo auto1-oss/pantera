@@ -31,8 +31,10 @@ import org.reactivestreams.Publisher;
  * last chunk, so a client never receives a whole file that is not the signed
  * one (with a {@code Content-Length}, a body that arrived whole and only then
  * broke off would pass for a complete one), and a cache writer reading this
- * body sees a failure and stores nothing. Holding one chunk keeps the memory
- * of a body at one chunk, whatever its size.</p>
+ * body sees a failure and stores nothing. Empty chunks are dropped: the HTTP
+ * client ends every body with one, and holding it back would hold back
+ * nothing. Holding one chunk keeps the memory of a body at one chunk,
+ * whatever its size.</p>
  *
  * @since 2.2.21
  */
@@ -87,6 +89,7 @@ final class CheckedBody {
                 final MessageDigest digest = MessageDigest.getInstance("SHA-256");
                 final AtomicReference<ByteBuffer> held = new AtomicReference<>();
                 return Flowable.fromPublisher(this.origin)
+                    .filter(ByteBuffer::hasRemaining)
                     .concatMap(
                         buf -> {
                             this.received.addAndGet(buf.remaining());

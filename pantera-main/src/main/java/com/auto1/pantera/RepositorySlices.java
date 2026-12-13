@@ -1111,7 +1111,10 @@ public class RepositorySlices {
                             new TimeoutSlice(
                                 new com.auto1.pantera.adapters.terraform.TerraformProxy(
                                     clientSlices, cfg, artifactEvents(), this.cooldown,
-                                    this.shasumPins, () -> terraformWindow(cfg.name())
+                                    this.shasumPins, () -> terraformWindow(cfg.name()),
+                                    Duration.ofSeconds(
+                                        settings.httpClientSettings().proxyTimeout()
+                                    )
                                 ),
                                 settings.httpClientSettings().proxyTimeout()
                             ),

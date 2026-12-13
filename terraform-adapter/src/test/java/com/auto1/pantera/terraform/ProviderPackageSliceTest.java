@@ -156,6 +156,11 @@ final class ProviderPackageSliceTest {
             "with their signature", fix.stored(SIG).isPresent(), new IsEqual<>(true)
         );
         MatcherAssert.assertThat(
+            "the cache writer keeps the verified sum beside the package",
+            fix.stored(ZIP + ".sha256").map(String::strip),
+            new IsEqual<>(Optional.of(Fixture.sha(Fixture.content(ZIP))))
+        );
+        MatcherAssert.assertThat(
             "fetched from the download URL of the platform",
             fix.hosts.count(FILES + ZIP), new IsEqual<>(1L)
         );
@@ -180,6 +185,133 @@ final class ProviderPackageSliceTest {
         );
         MatcherAssert.assertThat(
             "the verified sum", event.checksum(), new IsEqual<>(Fixture.sha(Fixture.content(ZIP)))
+        );
+    }
+
+    @Test
+    void forgedZipEndingWithEmptyChunkBrokenOffBeforeItsLastByte() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.answer(ZIP, ProviderPackageSliceTest::forgedWithEmptyEnd);
+        final Response res = fix.response(RqMethod.GET, "/" + DIR + ZIP, Headers.EMPTY);
+        MatcherAssert.assertThat(
+            "the length the upstream declared",
+            res.headers().values("Content-Length"), new IsEqual<>(List.of("3000"))
+        );
+        final Received got = Received.of(res.body()).get(10, TimeUnit.SECONDS);
+        MatcherAssert.assertThat("broken off", got.error().isPresent(), new IsEqual<>(true));
+        MatcherAssert.assertThat(
+            "the client has fewer bytes than the Content-Length",
+            got.size() < 3000L, new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat("nothing stored", fix.storedKeys().contains(DIR + ZIP),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void forgedZipEndingWithEmptyChunkBrokenOffOnReplay() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.pinPublisher();
+        fix.answer(ZIP, ProviderPackageSliceTest::forgedWithEmptyEnd);
+        final Response res = fix.response(RqMethod.GET, "/" + DIR + ZIP, Fixture.replay());
+        MatcherAssert.assertThat(
+            "the length the upstream declared",
+            res.headers().values("Content-Length"), new IsEqual<>(List.of("3000"))
+        );
+        final Received got = Received.of(res.body()).get(10, TimeUnit.SECONDS);
+        MatcherAssert.assertThat("broken off", got.error().isPresent(), new IsEqual<>(true));
+        MatcherAssert.assertThat(
+            "the client has fewer bytes than the Content-Length",
+            got.size() < 3000L, new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void genuineZipEndingWithEmptyChunkServedWhole() throws Exception {
+        final Fixture fix = this.fixture();
+        final byte[] bytes = Fixture.content(ZIP).getBytes(StandardCharsets.US_ASCII);
+        final int half = bytes.length / 2;
+        fix.answer(
+            ZIP,
+            () -> ResponseBuilder.ok().body(
+                new Content.From(
+                    Optional.of((long) bytes.length),
+                    Flowable.fromArray(
+                        ByteBuffer.wrap(bytes, 0, half),
+                        ByteBuffer.wrap(bytes, half, bytes.length - half),
+                        ByteBuffer.allocate(0)
+                    )
+                )
+            ).build()
+        );
+        final Answer res = fix.ask(ZIP);
+        MatcherAssert.assertThat("served", res.status(), new IsEqual<>(RsStatus.OK));
+        MatcherAssert.assertThat("whole", res.text(), new IsEqual<>(Fixture.content(ZIP)));
+        fix.awaitStored(ZIP);
+    }
+
+    @Test
+    void emptyZipRefused() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.answer(ZIP, () -> ResponseBuilder.ok().body(new byte[0]).build());
+        final Answer res = fix.ask(ZIP);
+        MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
+        MatcherAssert.assertThat("why", res.reason(), new IsEqual<>(Optional.of("tampered")));
+        MatcherAssert.assertThat(
+            "nothing stored", fix.storedKeys().contains(DIR + ZIP), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    @Timeout(60)
+    void unreadDownloadFreesTheWriterSlotAfterTheProxyTimeout() throws Exception {
+        final Fixture fix = this.fixture();
+        final Slice slice = fix.direct(Duration.ofMillis(200L));
+        final Key key = new Key.From(DIR + ZIP);
+        // The writer's answer is never read, as when the request timed out
+        // before its answer was ready.
+        final Response unread = slice.response(
+            new RequestLine(RqMethod.GET, "/" + DIR + ZIP), Headers.EMPTY, Content.EMPTY
+        ).get(30, TimeUnit.SECONDS);
+        Thread.sleep(1000L);
+        final Response next = slice.response(
+            new RequestLine(RqMethod.GET, "/" + DIR + ZIP), Headers.EMPTY, Content.EMPTY
+        ).get(30, TimeUnit.SECONDS);
+        MatcherAssert.assertThat(
+            "the next request is served",
+            Received.of(next.body()).get(30, TimeUnit.SECONDS).hex(),
+            new IsEqual<>(Fixture.sha(Fixture.content(ZIP)))
+        );
+        fix.awaitStored(ZIP);
+        MatcherAssert.assertThat(
+            "and stored the package: the unread download no longer holds the key",
+            fix.storage.saves(key), new IsEqual<>(1)
+        );
+        // The unread answer's client is gone: nothing of it is stored.
+        unread.body().subscribe(
+            new Subscriber<ByteBuffer>() {
+                @Override
+                public void onSubscribe(final Subscription sub) {
+                    sub.cancel();
+                }
+
+                @Override
+                public void onNext(final ByteBuffer buf) {
+                    // cancelled
+                }
+
+                @Override
+                public void onError(final Throwable err) {
+                    // cancelled
+                }
+
+                @Override
+                public void onComplete() {
+                    // cancelled
+                }
+            }
         );
     }
 
@@ -694,6 +826,24 @@ final class ProviderPackageSliceTest {
     }
 
     /**
+     * A forged package of 3000 bytes in three chunks, ending with the empty
+     * chunk the Jetty client sends at the end of every body.
+     *
+     * @return Answer of the download host
+     */
+    private static Response forgedWithEmptyEnd() {
+        return ResponseBuilder.ok().body(
+            new Content.From(
+                Optional.of(3000L),
+                Flowable.fromArray(
+                    ByteBuffer.wrap(new byte[1000]), ByteBuffer.wrap(new byte[1000]),
+                    ByteBuffer.wrap(new byte[1000]), ByteBuffer.allocate(0)
+                )
+            )
+        ).build();
+    }
+
+    /**
      * An answer of the repository.
      *
      * @param response Response
@@ -939,6 +1089,30 @@ final class ProviderPackageSliceTest {
                 );
             }
             return this.built;
+        }
+
+        /**
+         * The package files slice alone, with a short wait for a download
+         * that stores a package to be read.
+         *
+         * @param claim How long that download may go unread
+         * @return Slice
+         */
+        Slice direct(final Duration claim) {
+            final URI registry = URI.create("https://registry.example.com");
+            final RegistryClient client = new RegistryClient(
+                this.hosts.https("registry.example.com"), java.time.Clock.systemUTC(), registry
+            );
+            final DownloadHosts allowed = new DownloadHosts(
+                this.hosts, Set.of("releases.example.com"), registry
+            );
+            return new ProviderPackageSlice(
+                new ProviderShasums(
+                    client, allowed, this.storage, new ProviderTrust(this.keyring), this.cooldown,
+                    () -> Duration.ofDays(7), "tf", "registry.example.com"
+                ),
+                client, allowed, this.storage, this.pins, Optional.of(this.events), "tf", claim
+            );
         }
 
         static Headers replay() {
