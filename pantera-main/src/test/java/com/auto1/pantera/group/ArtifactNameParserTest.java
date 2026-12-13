@@ -1014,7 +1014,7 @@ final class ArtifactNameParserTest {
     void terraformPaths(final String url, final String expected) {
         MatcherAssert.assertThat(
             ArtifactNameParser.parse("terraform-proxy", url),
-            new IsEqual<>(java.util.Optional.of(expected))
+            new IsEqual<>(Optional.of(expected))
         );
     }
 
@@ -1028,7 +1028,7 @@ final class ArtifactNameParserTest {
     void terraformUnnamedPathsAreEmpty(final String url) {
         MatcherAssert.assertThat(
             ArtifactNameParser.parse("terraform-proxy", url),
-            new IsEqual<>(java.util.Optional.empty())
+            new IsEqual<>(Optional.empty())
         );
     }
 }

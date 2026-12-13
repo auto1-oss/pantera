@@ -1197,6 +1197,47 @@ public final class ArtifactHandler {
     }
 
     /**
+     * Pull instructions of a terraform-proxy artifact: the provider or
+     * module block of a configuration, with the repository's CLI
+     * {@code host} block pointed to, or the download of a release file.
+     * @param repoName Repository name
+     * @param path Artifact path within the repository
+     * @return Instruction lines
+     */
+    static List<String> terraformInstructions(final String repoName, final String path) {
+        final String[] seg = path.replaceAll("^/+", "").split("/");
+        final List<String> res = new ArrayList<>(2);
+        final String hint = "# the CLI host block for this repository is in its setup instructions";
+        if (seg.length >= 4 && "providers".equals(seg[0])) {
+            res.add(
+                String.format(
+                    "terraform {\n  required_providers {\n    %s = {\n      source  = \"%s/%s\"\n"
+                        + "      version = \"%s\"\n    }\n  }\n}",
+                    seg[2], seg[1], seg[2], seg[3]
+                )
+            );
+            res.add(hint);
+        } else if (seg.length >= 4 && "modules".equals(seg[0])) {
+            final String version;
+            if (seg.length >= 5 && seg[4].endsWith(".tar.gz")) {
+                version = seg[4].substring(0, seg[4].length() - ".tar.gz".length());
+            } else {
+                version = "<version>";
+            }
+            res.add(
+                String.format(
+                    "module \"%s\" {\n  source  = \"%s/%s/%s\"\n  version = \"%s\"\n}",
+                    seg[2], seg[1], seg[2], seg[3], version
+                )
+            );
+            res.add(hint);
+        } else {
+            res.add(String.format("curl -O <pantera-url>/%s/%s", repoName, path));
+        }
+        return res;
+    }
+
+    /**
      * Build pull instructions array based on repository type.
      * Generates technically accurate commands per technology.
      * @param repoType Repository type string
@@ -1256,19 +1297,7 @@ public final class ArtifactHandler {
                 )
             );
         } else if (repoType.startsWith("terraform")) {
-            if (path.startsWith("providers/") || path.startsWith("modules/")) {
-                instructions.add(
-                    String.format(
-                        "terraform init  # with the registry host's providers.v1 and "
-                            + "modules.v1 services set to <pantera-url>/%s/v1/providers/ "
-                            + "and <pantera-url>/%s/v1/modules/ in ~/.terraformrc",
-                        repoName, repoName
-                    )
-                );
-            }
-            instructions.add(
-                String.format("curl -O <pantera-url>/%s/%s", repoName, path)
-            );
+            terraformInstructions(repoName, path).forEach(instructions::add);
         } else if (repoType.startsWith("nuget")) {
             final String pkg = nugetPackageName(path);
             instructions.add(

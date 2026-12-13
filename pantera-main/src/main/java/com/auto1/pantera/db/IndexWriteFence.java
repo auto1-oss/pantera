@@ -119,6 +119,17 @@ public final class IndexWriteFence {
     }
 
     /**
+     * Fence the events created so far for one version of a package: the
+     * artifact named exactly {@code name} at exactly {@code version}.
+     * @param repo Repository name
+     * @param name Package name as indexed
+     * @param version Version as indexed
+     */
+    public void fenceVersion(final String repo, final String name, final String version) {
+        this.fence(repo, name, version);
+    }
+
+    /**
      * Whether an insert event was superseded by a later delete.
      * @param event Event
      * @return True if the event must not be written
@@ -145,6 +156,17 @@ public final class IndexWriteFence {
      * @param path Path, or null for the whole repository
      */
     private void fence(final String repo, final String path) {
+        this.fence(repo, path, null);
+    }
+
+    /**
+     * Register a fence, waiting for the batches in flight.
+     * @param repo Repository name
+     * @param path Path, or null for the whole repository; the package name
+     *  for a version fence
+     * @param version Version of a version fence, or null
+     */
+    private void fence(final String repo, final String path, final String version) {
         if (repo == null || repo.isBlank()) {
             return;
         }
@@ -154,7 +176,7 @@ public final class IndexWriteFence {
             final long now = this.clock.getAsLong();
             this.expire(now);
             this.fences.computeIfAbsent(repo.trim(), key -> new CopyOnWriteArrayList<>())
-                .add(new Fence(ArtifactEvent.latestSequence(), now, path));
+                .add(new Fence(ArtifactEvent.latestSequence(), now, path, version));
         } finally {
             write.unlock();
         }
@@ -199,9 +221,11 @@ public final class IndexWriteFence {
      * One fence.
      * @param sequence Latest event sequence when the fence was registered
      * @param created Registration time in milliseconds
-     * @param path Fenced path, or null for the whole repository
+     * @param path Fenced path, or null for the whole repository; the package
+     *  name of a version fence
+     * @param version Fenced version, or null unless this is a version fence
      */
-    private record Fence(long sequence, long created, String path) {
+    private record Fence(long sequence, long created, String path, String version) {
 
         /**
          * Whether this fence supersedes an event of its repository. Mirrors
@@ -215,6 +239,10 @@ public final class IndexWriteFence {
             }
             if (this.path == null) {
                 return true;
+            }
+            if (this.version != null) {
+                return this.path.equals(event.artifactName())
+                    && this.version.equals(event.artifactVersion());
             }
             if (this.path.isEmpty()) {
                 return false;

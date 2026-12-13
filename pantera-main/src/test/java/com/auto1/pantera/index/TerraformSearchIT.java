@@ -309,6 +309,63 @@ final class TerraformSearchIT {
     }
 
     @Test
+    void evictingEveryZipLeavingOnlySumsDropsRow() {
+        this.provider("hashicorp/aws", "6.75.0", TerraformSearchIT.AWS);
+        this.awaitRows(1);
+        final String dir = TerraformSearchIT.AWS + "/";
+        final String zip = dir + "terraform-provider-aws_6.75.0_linux_amd64.zip";
+        final String other = dir + "terraform-provider-aws_6.75.0_darwin_arm64.zip";
+        this.store(
+            zip, zip + ".sha256", other, other + ".sha256",
+            dir + "terraform-provider-aws_6.75.0_SHA256SUMS",
+            dir + "terraform-provider-aws_6.75.0_SHA256SUMS.sig"
+        );
+        MatcherAssert.assertThat(this.delete("/" + zip), new IsEqual<>(204));
+        MatcherAssert.assertThat(
+            "another package keeps the version listed", this.search("aws"), Matchers.hasSize(1)
+        );
+        MatcherAssert.assertThat(this.delete("/" + other), new IsEqual<>(204));
+        MatcherAssert.assertThat(
+            "only sums and signature are left", this.keys(), Matchers.hasSize(2)
+        );
+        MatcherAssert.assertThat(this.search("aws"), Matchers.empty());
+    }
+
+    @Test
+    void evictingEveryReleaseFileLeavingOnlySumsDropsRow() {
+        this.release("terraform", "1.6.6");
+        this.awaitRows(1);
+        final String dir = "releases/terraform/1.6.6/";
+        this.store(
+            dir + "terraform_1.6.6_linux_amd64.zip", dir + "terraform_1.6.6_SHA256SUMS",
+            dir + "terraform_1.6.6_SHA256SUMS.sig", dir + "index.json"
+        );
+        MatcherAssert.assertThat(
+            this.delete("/" + dir + "terraform_1.6.6_linux_amd64.zip"), new IsEqual<>(204)
+        );
+        MatcherAssert.assertThat(this.search("terraform"), Matchers.empty());
+    }
+
+    @Test
+    void moduleEvictionFencesInsertsStillQueued() throws Exception {
+        final String dir = "modules/terraform-aws-modules/vpc/aws/";
+        this.store(dir + "5.1.0.tar.gz");
+        // Queued before the eviction, written after it.
+        final ArtifactEvent late = new ArtifactEvent(
+            TerraformSearchIT.TYPE, TerraformSearchIT.REPO, "anonymous",
+            "terraform-aws-modules/vpc/aws", "5.1.0", 1024L, System.currentTimeMillis(), null,
+            "modules/terraform-aws-modules/vpc/aws"
+        );
+        MatcherAssert.assertThat(this.delete("/" + dir + "5.1.0.tar.gz"), new IsEqual<>(204));
+        this.consumer.accept(late);
+        this.module("terraform-aws-modules/vpc/aws", "5.2.0");
+        this.awaitRows(1);
+        final List<ArtifactDocument> found = this.search("vpc");
+        MatcherAssert.assertThat("only the later version", found, Matchers.hasSize(1));
+        MatcherAssert.assertThat(found.get(0).version(), new IsEqual<>("5.2.0"));
+    }
+
+    @Test
     void evictedFileIsNotServedFromTheNegativeCacheTier() {
         final String zip =
             "providers/hashicorp/aws/6.75.0/terraform-provider-aws_6.75.0_linux_amd64.zip";
@@ -409,7 +466,7 @@ final class TerraformSearchIT {
     private Slice evict() {
         return new ProxyEvictSlice(
             TerraformSearchIT.REPO, TerraformSearchIT.TYPE, Optional.of(this.cache),
-            new ArtifactDeletion(this.index, new StorageMetaCache()),
+            new ArtifactDeletion(new ArtifactIndexCache(this.index), new StorageMetaCache()),
             new ProxyPathCaches(
                 TerraformSearchIT.REPO, TerraformSearchIT.TYPE, Optional.of(this.negative),
                 (type, pkg) -> { },

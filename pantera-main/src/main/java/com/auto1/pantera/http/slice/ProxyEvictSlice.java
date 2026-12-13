@@ -296,16 +296,17 @@ public final class ProxyEvictSlice implements Slice {
         if (!file) {
             res = CompletableFuture.completedFuture(0);
         } else if (family.startsWith("maven") || family.startsWith("gradle")) {
-            res = this.emptiedDirectory(asto, path, headers);
+            res = this.emptiedDirectory(asto, path, headers, false);
         } else if (family.startsWith("terraform")) {
             final Matcher module = ProxyEvictSlice.TF_MODULE.matcher(path);
             final Matcher dir = ProxyEvictSlice.TF_VERSION_DIR.matcher(path);
             if (module.matches()) {
                 res = this.deletion.unindexVersion(
-                    this.repo, module.group(1), module.group(2), headers
+                    this.repo, module.group(1).toLowerCase(Locale.ROOT), module.group(2),
+                    headers
                 );
             } else if (dir.matches()) {
-                res = this.emptiedDirectory(asto, path, headers);
+                res = this.emptiedDirectory(asto, path, headers, true);
             } else {
                 res = CompletableFuture.completedFuture(0);
             }
@@ -319,14 +320,18 @@ public final class ProxyEvictSlice implements Slice {
 
     /**
      * Remove the index row of the directory a file was evicted from, when
-     * the eviction left it without files.
+     * the eviction left it without files (or, for a terraform version
+     * directory, without a primary file: sums, signatures, sidecars and
+     * {@code index.json} do not keep a version listed).
      * @param asto Cache storage
      * @param path Evicted file path
      * @param headers Request headers (request context for the logs)
+     * @param primary Whether only primary files keep the directory listed
      * @return Number of rows removed
+     * @checkstyle ParameterNumberCheck (5 lines)
      */
     private CompletableFuture<Integer> emptiedDirectory(
-        final Storage asto, final String path, final Headers headers
+        final Storage asto, final String path, final Headers headers, final boolean primary
     ) {
         final int slash = path.lastIndexOf('/');
         final CompletableFuture<Integer> res;
@@ -336,7 +341,9 @@ public final class ProxyEvictSlice implements Slice {
                 left -> {
                     final String inside = dir + "/";
                     final boolean empty = left.stream()
-                        .noneMatch(key -> key.string().startsWith(inside));
+                        .map(Key::string)
+                        .filter(key -> key.startsWith(inside))
+                        .noneMatch(key -> !primary || ProxyEvictSlice.primaryFile(key));
                     final CompletableFuture<Integer> rows;
                     if (empty) {
                         rows = this.deletion.unindex(this.repo, dir, headers);
@@ -350,6 +357,19 @@ public final class ProxyEvictSlice implements Slice {
             res = CompletableFuture.completedFuture(0);
         }
         return res;
+    }
+
+    /**
+     * Whether a stored terraform file is a primary file of its version (a
+     * provider package, a release file) and not a sum, signature, sidecar
+     * or index of it.
+     * @param key Storage key
+     * @return True for a primary file
+     */
+    private static boolean primaryFile(final String key) {
+        return !(key.endsWith("SHA256SUMS") || key.endsWith(".sig")
+            || key.endsWith("/index.json")
+            || ProxyEvictSlice.SIDECARS.stream().anyMatch(key::endsWith));
     }
 
     /**

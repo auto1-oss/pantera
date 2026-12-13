@@ -184,7 +184,7 @@ A registry that serves its packages from another host (a private registry, for e
 
 ## Cache eviction
 
-A stored file is served without further checks, so dropping or revoking a key, or finding out that a version is bad, leaves the cached copy in place. To stop serving it, evict it with the repository's cache eviction: `DELETE /<repo>/<path>` as a user with the `delete` permission on the repository (a file, or a subtree such as `providers/hashicorp/aws/5.0.0`), or the administrator's artifact delete. See [Configuration Reference](../../configuration-reference.md#http-delete-on-repository-paths).
+A stored file is served without further checks, so dropping or revoking a key, or finding out that a version is bad, leaves the cached copy in place. To stop serving it, evict it with the repository's cache eviction: `DELETE /<repo>/<path>` as a user with the `delete` permission on the repository (a file, or a subtree such as `providers/hashicorp/aws/5.0.0`), or the administrator's artifact delete. A module version is evicted by the path of its archive, `modules/<namespace>/<name>/<provider>/<version>.tar.gz`; a provider or release version by its directory (`providers/<namespace>/<type>/<version>`, `releases/<product>/<version>`) or file by file: the version stays in the search index while a package or release file of it is stored. See [Configuration Reference](../../configuration-reference.md#http-delete-on-repository-paths).
 
 Beside each provider zip, the cache writer stores `<zip>.sha256` with the verified sum. It is never served and is removed with the file.
 

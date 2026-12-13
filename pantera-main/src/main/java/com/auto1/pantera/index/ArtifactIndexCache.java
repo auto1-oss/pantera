@@ -572,6 +572,13 @@ public final class ArtifactIndexCache implements ArtifactIndex, ScopedSearchInde
     }
 
     @Override
+    public CompletableFuture<Integer> removeVersion(
+        final String repoName, final String name, final String version
+    ) {
+        return this.delegate.removeVersion(repoName, name, version);
+    }
+
+    @Override
     public CompletableFuture<Integer> removeRepo(final String repoName) {
         return this.delegate.removeRepo(repoName);
     }

@@ -471,6 +471,9 @@ public final class DbArtifactIndex implements ArtifactIndex, ScopedSearchIndex {
         final String repoName, final String name, final String version
     ) {
         return CompletableFuture.supplyAsync(() -> {
+            // Uploads of this version still queued must not re-create the
+            // row after the purge below (waits for a batch in flight).
+            IndexWriteFence.shared().fenceVersion(repoName, name, version);
             try (Connection conn = this.source.getConnection();
                 PreparedStatement stmt = conn.prepareStatement(
                     "DELETE FROM artifacts WHERE repo_name = ? AND name = ? AND version = ?"

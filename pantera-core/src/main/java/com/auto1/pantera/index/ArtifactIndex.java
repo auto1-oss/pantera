@@ -96,19 +96,14 @@ public interface ArtifactIndex extends Closeable {
      * and the other versions of the package share the path prefix, so no
      * path matches the version alone.
      *
-     * <p>Default implementation removes nothing; concrete indexes should
-     * override.</p>
-     *
      * @param repoName Repository name (exact match)
      * @param name Package name as indexed
      * @param version Version as indexed
      * @return Future carrying the number of rows removed
      */
-    default CompletableFuture<Integer> removeVersion(
-        final String repoName, final String name, final String version
-    ) {
-        return CompletableFuture.completedFuture(0);
-    }
+    CompletableFuture<Integer> removeVersion(
+        String repoName, String name, String version
+    );
 
     /**
      * Remove every row of a repository. Used when the repository itself is
@@ -285,6 +280,13 @@ public interface ArtifactIndex extends Closeable {
         @Override
         public CompletableFuture<Void> remove(final String rn, final String ap) {
             return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Integer> removeVersion(
+            final String rn, final String name, final String version
+        ) {
+            return CompletableFuture.completedFuture(0);
         }
 
         @Override
