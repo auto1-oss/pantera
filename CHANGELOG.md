@@ -27,7 +27,7 @@
 - **A stored file that blocks a directory is removed when a file below it is stored.** On a cache miss that will store `a/b/c`, a stored file at `a` or `a/b` (left by an earlier version) is deleted first, with a `WARN` (`event.action: file_proxy_listing_removed`); a directory is never deleted, and a Troubleshoot replay removes nothing. ([@aydasraf](https://github.com/aydasraf))
 - **`npm audit` works on an npm repository with `anonymous_read: true`.** The audit requests (`POST /-/npm/v1/security/advisories/bulk`, `/-/npm/v1/security/audits` and `/-/npm/v1/security/audits/quick`) read in meaning, but the gate counted them as writes and answered `401`. They are now treated as reads: served without credentials where the repository (or, through an npm group, the group) allows anonymous reads, refused with `401` otherwise. Every other `POST`, a `PUT` and a `DELETE` still need credentials. ([@aydasraf](https://github.com/aydasraf))
 - **`npm whoami` answers `401` for an anonymous caller.** On a repository with `anonymous_read: true` it named the user `anonymous` as if somebody were logged in. ([@aydasraf](https://github.com/aydasraf))
-- **The HTTP/3 listener hands requests to the repository.** Its session listener did not override Jetty's `onRequest(Session.Server, HeadersFrame)` hook, so requests never reached the repository chain.
+- **The HTTP/3 listener hands requests to the repository.** Its session listener did not override Jetty's `onRequest(Session.Server, HeadersFrame)` hook, so requests never reached the repository chain. Requests with a body are not served over HTTP/3 yet: they are answered `501`, and HTTP/3 stays experimental. ([@aydasraf](https://github.com/aydasraf))
 
 ### 🔒 Security
 

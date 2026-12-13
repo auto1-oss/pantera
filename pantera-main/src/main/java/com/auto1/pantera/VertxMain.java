@@ -1844,12 +1844,6 @@ public final class VertxMain {
     }
 
     /**
-     * Identity of this process in repository job leases: the host name and
-     * a suffix that changes at every start, so a restarted node never
-     * mistakes its predecessor's lease for its own.
-     * @return Node id
-     */
-    /**
      * Entry slice of an HTTP/3 listener: the client-facing wrapper with the QUIC
      * peer, and forwarding headers decided by {@code trust_forwarded_headers}
      * like on HTTP/1.1/2.
@@ -1861,6 +1855,12 @@ public final class VertxMain {
         return new EcsLoggingSlice(new LoggingSlice(slice), peer, null, false);
     }
 
+    /**
+     * Identity of this process in repository job leases: the host name and
+     * a suffix that changes at every start, so a restarted node never
+     * mistakes its predecessor's lease for its own.
+     * @return Node id
+     */
     private static String nodeId() {
         String host;
         try {

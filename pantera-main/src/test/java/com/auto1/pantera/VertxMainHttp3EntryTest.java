@@ -59,6 +59,26 @@ final class VertxMainHttp3EntryTest {
         );
     }
 
+    @Test
+    void trustedRealIpWhenNoForwardedFor() {
+        VertxMainHttp3EntryTest.trust(true);
+        MatcherAssert.assertThat(
+            VertxMainHttp3EntryTest.clientIp(
+                "10.0.0.2", new Headers().add("X-Real-IP", "192.0.2.4")
+            ),
+            new IsEqual<>("192.0.2.4")
+        );
+    }
+
+    @Test
+    void trustedWithoutHeadersGivesPeer() {
+        VertxMainHttp3EntryTest.trust(true);
+        MatcherAssert.assertThat(
+            VertxMainHttp3EntryTest.clientIp("10.0.0.2", new Headers()),
+            new IsEqual<>("10.0.0.2")
+        );
+    }
+
     private static String clientIp(final String peer, final Headers headers) {
         final AtomicReference<String> seen = new AtomicReference<>();
         VertxMain.http3Entry(

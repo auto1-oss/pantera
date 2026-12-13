@@ -78,6 +78,42 @@ final class Http3PeerTest {
         );
     }
 
+    @Test
+    void requestWithBodyIsAnswered501WithoutDemand() throws Exception {
+        final Recorder rec = new Recorder();
+        final Http3Server server = new Http3Server(peer -> new OkSlice(), 0, null);
+        final Stream.Server stream = Http3PeerTest.stream(null, rec);
+        server.listener().onRequest((Session.Server) stream.getSession(), Http3PeerTest.get())
+            .onRequest(stream, Http3PeerTest.put());
+        MatcherAssert.assertThat(rec.status.get(), new IsEqual<>(501));
+        MatcherAssert.assertThat(rec.demanded.get(), new IsEqual<>(false));
+    }
+
+    @Test
+    void failedSliceIsAnswered500() throws Exception {
+        final Recorder rec = new Recorder();
+        final Http3Server server = new Http3Server(
+            peer -> (line, headers, body) -> CompletableFuture.failedFuture(
+                new IllegalStateException("boom")
+            ),
+            0, null
+        );
+        final Stream.Server stream = Http3PeerTest.stream(null, rec);
+        server.listener().onRequest((Session.Server) stream.getSession(), Http3PeerTest.get())
+            .onRequest(stream, Http3PeerTest.get());
+        MatcherAssert.assertThat(rec.status.get(), new IsEqual<>(500));
+    }
+
+    private static HeadersFrame put() {
+        return new HeadersFrame(
+            new MetaData.Request(
+                "PUT", HttpURI.from("https://localhost/x"), HttpVersion.HTTP_3,
+                HttpFields.EMPTY
+            ),
+            false
+        );
+    }
+
     private static HeadersFrame get() {
         return new HeadersFrame(
             new MetaData.Request(
@@ -89,6 +125,18 @@ final class Http3PeerTest {
     }
 
     private static Stream.Server stream(final SocketAddress remote) {
+        return Http3PeerTest.stream(remote, new Recorder());
+    }
+
+    /**
+     * Records what the fake stream was asked to do.
+     */
+    private static final class Recorder {
+        final AtomicReference<Integer> status = new AtomicReference<>();
+        final AtomicReference<Boolean> demanded = new AtomicReference<>(false);
+    }
+
+    private static Stream.Server stream(final SocketAddress remote, final Recorder rec) {
         final Session session = (Session) Proxy.newProxyInstance(
             Http3PeerTest.class.getClassLoader(),
             new Class<?>[] {Session.Server.class},
@@ -109,6 +157,14 @@ final class Http3PeerTest {
                 final Object res;
                 if ("getSession".equals(method.getName())) {
                     res = session;
+                } else if ("respond".equals(method.getName())) {
+                    rec.status.set(
+                        ((MetaData.Response) ((HeadersFrame) args[0]).getMetaData()).getStatus()
+                    );
+                    res = null;
+                } else if ("demand".equals(method.getName())) {
+                    rec.demanded.set(true);
+                    res = null;
                 } else {
                     res = null;
                 }

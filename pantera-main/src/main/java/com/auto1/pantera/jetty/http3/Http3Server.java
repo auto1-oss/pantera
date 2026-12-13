@@ -12,6 +12,8 @@ package com.auto1.pantera.jetty.http3;
 
 import com.auto1.pantera.PanteraException;
 import com.auto1.pantera.http.Headers;
+import com.auto1.pantera.http.ResponseBuilder;
+import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.log.EcsLogger;
@@ -21,12 +23,8 @@ import com.auto1.pantera.asto.Content;
 import io.reactivex.Flowable;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
-import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.eclipse.jetty.http.MetaData;
@@ -54,25 +52,6 @@ public final class Http3Server {
      * Protocol version.
      */
     private static final String HTTP_3 = "HTTP/3";
-
-    /**
-     * Maximum bytes accumulated in memory for a single HTTP/3 request body before the
-     * stream is rejected with 413 Payload Too Large. Acts as a safety ceiling to prevent
-     * an unbounded LinkedList from consuming heap on large or hostile uploads.
-     *
-     * <p>Default 16 MB; override via {@code PANTERA_HTTP3_MAX_STREAM_BUFFER_BYTES}.</p>
-     *
-     * <p><b>Design note (A.6):</b> We reject on overflow rather than spill to a temp file.
-     * Rationale: the Jetty 12.1.4 {@code Stream.Server} data-frame callback plumbing in
-     * {@code onDataAvailable} below is currently a stub (see comments) and does not yet
-     * forward bytes into the slice. Wiring a temp-file spill through that future
-     * callback-based API is significantly more invasive than the surgical cap this fix
-     * targets. 16 MB covers typical artifact metadata / manifest uploads; larger HTTP/3
-     * uploads will surface an explicit 413 instead of silently ballooning heap.</p>
-     */
-    private static final int MAX_STREAM_BUFFER_BYTES = ConfigDefaults.getInt(
-        "PANTERA_HTTP3_MAX_STREAM_BUFFER_BYTES", 16 * 1024 * 1024
-    );
 
     /**
      * Whether the HTTP/3 connector should accept a PROXY-protocol-v2 prelude
@@ -268,16 +247,6 @@ public final class Http3Server {
      */
     private final class StreamListener implements Stream.Server.Listener {
 
-        /**
-         * Accumulated request body chunks.
-         */
-        private final List<ByteBuffer> buffers = new ArrayList<>();
-
-        /**
-         * Accumulated request body size.
-         */
-        private final AtomicLong total = new AtomicLong(0L);
-
         @Override
         public void onRequest(final Stream.Server stream, final HeadersFrame frame) {
             final MetaData.Request request = (MetaData.Request) frame.getMetaData();
@@ -295,33 +264,41 @@ public final class Http3Server {
                             .collect(Collectors.toList())
                     ),
                     Content.EMPTY
-                ).thenAccept(response -> new Http3Connection(stream).send(response));
+                ).whenComplete(
+                    (response, err) -> {
+                        if (err == null) {
+                            new Http3Connection(stream).send(response);
+                        } else {
+                            EcsLogger.error("com.auto1.pantera.jetty.http3")
+                                .message("HTTP/3 request failed")
+                                .eventCategory("web")
+                                .eventAction("http3_request")
+                                .eventOutcome("failure")
+                                .field("log.source", "application")
+                                .error(err)
+                                .log();
+                            new Http3Connection(stream).send(
+                                ResponseBuilder.internalError().build()
+                            );
+                        }
+                    }
+                );
             } else {
-                // Request with body - collect data frames into a bounded accumulator.
-                // The previous unbounded LinkedList<ByteBuffer> was a latent heap-exhaustion
-                // risk for large or hostile uploads. We cap at MAX_STREAM_BUFFER_BYTES; on
-                // overflow we reset the stream (HTTP/3 equivalent of 413) and stop demanding
-                // further data. See MAX_STREAM_BUFFER_BYTES javadoc for the reject-vs-spill
-                // rationale.
-                stream.demand();
+                // Request bodies are not read over HTTP/3 yet: answer at once instead of
+                // leaving the stream to the idle timeout. No demand, so no data events.
+                EcsLogger.warn("com.auto1.pantera.jetty.http3")
+                    .message("HTTP/3 request with a body is not supported")
+                    .eventCategory("web")
+                    .eventAction("http3_request")
+                    .eventOutcome("failure")
+                    .field("event.reason", "http3_body_not_supported")
+                    .field("http.request.method", request.getMethod())
+                    .field("log.source", "application")
+                    .log();
+                new Http3Connection(stream).send(
+                    ResponseBuilder.from(RsStatus.NOT_IMPLEMENTED).build()
+                );
             }
-        }
-
-        @Override
-        public void onDataAvailable(final Stream.Server stream) {
-            // Accumulator overflow guard.
-            // Note: readData() API changed in Jetty 12.1.4
-            // This is a simplified implementation
-            // Full implementation would use stream.read() with callbacks
-            // and add each data-frame buffer to `buffers` while updating
-            // total; on exceeding MAX_STREAM_BUFFER_BYTES the stream
-            // would be reset (413 Payload Too Large) and demand stopped.
-            if (this.total.get() > MAX_STREAM_BUFFER_BYTES) {
-                // Clear to release references; do not demand more.
-                this.buffers.clear();
-                return;
-            }
-            stream.demand();
         }
     }
 
