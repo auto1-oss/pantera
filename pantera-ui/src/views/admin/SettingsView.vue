@@ -2233,8 +2233,8 @@ const SectionHeader = (props: { id: SectionId; dirty: boolean }) => {
                   class="w-full"
                 />
                 <span class="text-xs text-gray-400">
-                  Default: 3, from 2 to 100. Distinct client addresses with a lock that
-                  set the lock everywhere.
+                  Default: 3, from 2 to 100. Distinct client addresses with failed logins
+                  that set the lock everywhere.
                 </span>
               </div>
             </section>

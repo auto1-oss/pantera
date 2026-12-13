@@ -314,7 +314,7 @@ export async function approvePgpKey(scope: string, keyId: string): Promise<void>
   await getApiClient().post(`/admin/pgp-keys/${encodeURIComponent(keyId)}/approve`, null, { params: { scope } })
 }
 
-/** `force` drops the last trusted key of a scope other than `maven`. */
+/** `force` drops the last trusted key of a `terraform:` scope (the only scopes that answer 409 without it). */
 export async function deletePgpKey(scope: string, keyId: string, force = false): Promise<void> {
   await getApiClient().delete(`/admin/pgp-keys/${encodeURIComponent(keyId)}`, {
     params: force ? { scope, force: true } : { scope },
