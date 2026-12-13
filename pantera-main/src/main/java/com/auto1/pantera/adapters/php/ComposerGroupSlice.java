@@ -229,7 +229,7 @@ public final class ComposerGroupSlice implements Slice {
      * and is relayed verbatim -- status, marker and reason body -- instead
      * of being discarded for a bare 404 or, worse, letting a later member
      * serve the blocked versions. The refusal of a member whose cooldown could
- * not check is not: a later member that holds the package serves it.</p>
+     * not check is not: a later member that holds the package serves it.</p>
      *
      * @param line Group request line
      * @param headers Sanitised request headers
