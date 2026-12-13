@@ -22,6 +22,7 @@ import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.client.jetty.JettyClientSlices;
 import com.auto1.pantera.http.headers.ClientBaseUrl;
+import com.auto1.pantera.http.log.RequestReasons;
 import com.auto1.pantera.http.slice.TrimPathSlice;
 import com.auto1.pantera.scheduling.ArtifactEvent;
 import com.auto1.pantera.security.pgp.InMemoryScopedKeyring;
@@ -249,9 +250,16 @@ final class TerraformCliIT {
     private final List<GenericContainer<?>> containers = new ArrayList<>(0);
 
     /**
-     * Answers of the proxy: {@code <method> <path> <status>}.
+     * Answers of the proxy: {@code <method> <path> <status> <reason>
+     * <cooldown>}, the reason the proxy noted for the request and its
+     * {@code X-Pantera-Cooldown} header, {@code -} when none.
      */
     private final List<String> answered = new CopyOnWriteArrayList<>();
+
+    /**
+     * Cooldown of the proxy, once started.
+     */
+    private WindowCooldown cooldown;
 
     @BeforeAll
     static void prepare(@TempDir final Path tmp) throws Exception {
@@ -291,17 +299,43 @@ final class TerraformCliIT {
     }
 
     @AfterEach
-    void stop() {
-        System.out.printf(
-            "[TerraformCliIT] the proxy answered:%n  %s%n[TerraformCliIT] the proxy asked:%n  %s%n",
-            String.join("\n  ", this.answered), String.join("\n  ", this.upstream.asked())
+    void stop() throws Exception {
+        final List<AutoCloseable> steps = new ArrayList<>(0);
+        steps.add(
+            () -> System.out.printf(
+                "[TerraformCliIT] the proxy answered:%n  %s%n[TerraformCliIT] it asked:%n  %s%n",
+                String.join("\n  ", this.answered), String.join("\n  ", this.upstream.asked())
+            )
         );
-        this.containers.forEach(GenericContainer::stop);
-        if (this.server != null) {
-            this.server.close();
+        for (final GenericContainer<?> box : this.containers) {
+            steps.add(box::stop);
         }
-        this.remote.close();
-        this.clients.stop();
+        if (this.server != null) {
+            steps.add(this.server::close);
+        }
+        if (this.remote != null) {
+            steps.add(this.remote::close);
+        }
+        if (this.clients != null) {
+            steps.add(this.clients::stop);
+        }
+        // Every step runs; the first failure is thrown, the others are
+        // suppressed in it.
+        Exception failed = null;
+        for (final AutoCloseable step : steps) {
+            try {
+                step.close();
+            } catch (final Exception err) {
+                if (failed == null) {
+                    failed = err;
+                } else {
+                    failed.addSuppressed(err);
+                }
+            }
+        }
+        if (failed != null) {
+            throw failed;
+        }
     }
 
     @AfterAll
@@ -339,10 +373,12 @@ final class TerraformCliIT {
             "init fails:\n" + Cli.output(res), res.getExitCode(), new IsNot<>(new IsEqual<>(0))
         );
         MatcherAssert.assertThat(
-            "the module's versions list is refused",
+            "the module's versions list is refused by cooldown",
             this.answered,
             new IsIterableContaining<>(
-                new IsEqual<>("GET /tf/v1/modules/test/net/aws/versions 403")
+                new IsEqual<>(
+                    "GET /tf/v1/modules/test/net/aws/versions 403 cooldown_active all-blocked"
+                )
             )
         );
         final Container.ExecResult provider = cli.init("provider", TerraformCliIT.PROVIDER_ONLY);
@@ -351,10 +387,21 @@ final class TerraformCliIT {
             provider.getExitCode(), new IsNot<>(new IsEqual<>(0))
         );
         MatcherAssert.assertThat(
-            "the provider's versions list is refused",
+            "the provider's versions list is refused by cooldown",
             this.answered,
             new IsIterableContaining<>(
-                new IsEqual<>("GET /tf/v1/providers/test/dummy/versions 403")
+                new IsEqual<>(
+                    "GET /tf/v1/providers/test/dummy/versions 403 cooldown_active all-blocked"
+                )
+            )
+        );
+        MatcherAssert.assertThat(
+            "cooldown blocked the module version and the provider version as fresh releases",
+            this.cooldown.blocks().stream().distinct().sorted().toList(),
+            new IsEqual<>(
+                List.of(
+                    "test/dummy 1.0.0 FRESH_RELEASE", "test/net/aws 1.0.0 FRESH_RELEASE"
+                )
             )
         );
         MatcherAssert.assertThat(
@@ -395,6 +442,7 @@ final class TerraformCliIT {
             this.storage.delete(key).join();
         }
         this.upstream.sign(TerraformCliIT.second);
+        final int mark = this.upstream.asked().size();
         final Container.ExecResult res = cli.init("second");
         MatcherAssert.assertThat(
             "init fails:\n" + Cli.output(res), res.getExitCode(), new IsNot<>(new IsEqual<>(0))
@@ -405,10 +453,20 @@ final class TerraformCliIT {
             new IsIterableContaining<>(
                 new IsEqual<>(
                     String.format(
-                        "GET /tf/v1/providers/test/dummy/1.0.0/download/linux/%s 403", cli.arch()
+                        "GET /tf/v1/providers/test/dummy/1.0.0/download/linux/%s 403 %s -",
+                        cli.arch(), "untrusted_key"
                     )
                 )
             )
+        );
+        MatcherAssert.assertThat(
+            "no package was asked of the releases host after the first init",
+            this.upstream.asked().subList(mark, this.upstream.asked().size()).stream()
+                .filter(
+                    url -> url.startsWith("https://" + CliUpstream.RELEASES + "/")
+                        && url.endsWith(".zip")
+                ).toList(),
+            new IsEqual<>(List.of())
         );
         MatcherAssert.assertThat(
             "the second key waits for an admin",
@@ -497,33 +555,44 @@ final class TerraformCliIT {
      */
     private void proxy(final String registry, final Duration window) {
         final Supplier<Duration> span = () -> window;
+        this.cooldown = new WindowCooldown(span);
         final Slice proxy = new TerraformProxySlice(
             CliUpstream.clients(this.clients, this.upstreamPort),
             URI.create("https://" + registry), this.storage, TerraformCliIT.REPO,
-            new WindowCooldown(span), this.keyring, new InMemoryShasumPins(),
+            this.cooldown, this.keyring, new InMemoryShasumPins(),
             Set.of(CliUpstream.RELEASES, CliUpstream.CODELOAD), Optional.of(this.events), span
         );
         final Slice trimmed = new TrimPathSlice(proxy, TerraformCliIT.REPO);
         this.server = new VertxSliceServer(
             TerraformCliIT.VERTX,
-            (line, headers, body) -> trimmed.response(
-                line,
-                headers.copy().add(
-                    ClientBaseUrl.HEADER,
-                    new ClientBaseUrl(headers).absolute("/" + TerraformCliIT.REPO)
-                ),
-                body
-            ).thenApply(
-                res -> {
-                    this.answered.add(
-                        String.format(
-                            "%s %s %d", line.method().value(), line.uri().getPath(),
-                            res.status().code()
+            (line, headers, body) -> {
+                // A reason slot, as the server's edge opens one: the proxy
+                // notes there why it does not answer 2xx.
+                final String slot = RequestReasons.instance().open();
+                return trimmed.response(
+                    line,
+                    headers.copy()
+                        .add(
+                            ClientBaseUrl.HEADER,
+                            new ClientBaseUrl(headers).absolute("/" + TerraformCliIT.REPO)
                         )
-                    );
-                    return res;
-                }
-            )
+                        .add(RequestReasons.SLOT_HEADER, slot),
+                    body
+                ).thenApply(
+                    res -> {
+                        this.answered.add(
+                            String.format(
+                                "%s %s %d %s %s", line.method().value(), line.uri().getPath(),
+                                res.status().code(),
+                                RequestReasons.instance().close(slot).orElse("-"),
+                                res.headers().values("X-Pantera-Cooldown").stream()
+                                    .findFirst().orElse("-")
+                            )
+                        );
+                        return res;
+                    }
+                );
+            }
         );
         this.port = this.server.start();
         Testcontainers.exposeHostPorts(this.port);
@@ -807,12 +876,26 @@ final class TerraformCliIT {
         private final Supplier<Duration> window;
 
         /**
+         * Blocks made: {@code <artifact> <version> <reason>}.
+         */
+        private final List<String> made = new CopyOnWriteArrayList<>();
+
+        /**
          * Ctor.
          *
          * @param window Window
          */
         WindowCooldown(final Supplier<Duration> window) {
             this.window = window;
+        }
+
+        /**
+         * Blocks made so far.
+         *
+         * @return {@code <artifact> <version> <reason>}, in order
+         */
+        List<String> blocks() {
+            return this.made;
         }
 
         @Override
@@ -863,6 +946,12 @@ final class TerraformCliIT {
             final Instant now = Instant.now();
             final CooldownResult res;
             if (date.isPresent() && date.get().plus(this.window.get()).isAfter(now)) {
+                this.made.add(
+                    String.join(
+                        " ", request.artifact(), request.version(),
+                        CooldownReason.FRESH_RELEASE.name()
+                    )
+                );
                 res = CooldownResult.blocked(
                     new CooldownBlock(
                         request.repoType(), request.repoName(), request.artifact(),
