@@ -552,6 +552,43 @@ final class GuardedPasswordsTest {
     }
 
     @Test
+    void buildSigningInBetweenGuessesLeavesTheirCountAlone() {
+        this.policy.set(new FailedLoginsConfig(0, 1, 60, 3, 0, 0, false));
+        final LoginSource guesser =
+            new LoginSource("192.0.2.66", "curl/8", LoginSource.REPOSITORY);
+        final LoginSource build =
+            new LoginSource("198.51.100.9", "Apache-Maven/3.9", LoginSource.REPOSITORY);
+        final List<Boolean> signed = new ArrayList<>(3);
+        PasswordCheck.Outcome guess = null;
+        for (int idx = 0; idx < 3; idx += 1) {
+            this.clock.set(this.clock.get().plusSeconds(5L));
+            guess = new PasswordCheck(this.guard, guesser).now("alice", "wrong");
+            this.clock.set(this.clock.get().plusSeconds(5L));
+            signed.add(
+                new PasswordCheck(this.guard, build).now("alice", GuardedPasswordsTest.RIGHT)
+                    .user().isPresent()
+            );
+        }
+        MatcherAssert.assertThat(
+            "the build signs in between the guesses", signed,
+            new IsEqual<>(List.of(true, true, true))
+        );
+        MatcherAssert.assertThat(
+            "its successes do not reset the guesses: the third locks the guesser's address",
+            guess.refusal().map(AuthRefusal::reason),
+            new IsEqual<>(Optional.of("account_locked"))
+        );
+        MatcherAssert.assertThat(
+            "the guesser stays locked, the build does not",
+            List.of(
+                this.logins.passwordLocked("alice", "192.0.2.66"),
+                this.logins.passwordLocked("alice", "198.51.100.9")
+            ),
+            new IsEqual<>(List.of(true, false))
+        );
+    }
+
+    @Test
     void rememberedLoginIsNotHandedToALockedAddress() {
         this.policy.set(new FailedLoginsConfig(0, 1, 60, 3, 0, 0, false));
         final LoginSource guesser =

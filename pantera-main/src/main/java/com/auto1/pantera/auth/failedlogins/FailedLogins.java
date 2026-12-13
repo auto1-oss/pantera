@@ -380,11 +380,18 @@ public final class FailedLogins {
 
     /**
      * A password login from a client address succeeded: the failures of
-     * that address, the failures of every other address that is not locked
-     * and the unconfirmed second factors of the user are forgotten, so
-     * typos made between sign-ins never add up to the lock of every
-     * address. A success ends no lock: the lock of another address and the
-     * lock of every address stay.
+     * that address and the unconfirmed second factors of the user are
+     * forgotten, and the time of the success is recorded for the user, so
+     * that the failures of other addresses before it no longer count
+     * towards the lock of every address: typos made between sign-ins never
+     * add up to it. Those failures keep counting for the delay and the lock
+     * of their own address: the right password from one machine says
+     * nothing about the guesses of another, and a build that signs in
+     * every few seconds must not reset them. A success ends no lock.
+     *
+     * <p>Nothing is written when the success has nothing to change: no
+     * failure at its address, and no failure since the last recorded
+     * success ({@link LoginState#changedBySuccess(LoginState)}).</p>
      *
      * @param name User name
      * @param address Client address of the login, null or empty when unknown
@@ -392,16 +399,14 @@ public final class FailedLogins {
     public void succeeded(final String name, final String address) {
         final String addr = FailedLoginStore.addressOf(address);
         final LoginState here = this.store.read(name, addr).state();
-        if (here.failures() > 0 || here.locked()) {
-            this.store.forget(name, addr);
+        final LoginState user = this.store.read(name, FailedLoginStore.USER_WIDE).state();
+        if (here.failures() > 0 || here.locked()
+            || user.changedBySuccess(this.store.total(name))) {
+            this.store.succeeded(name, addr);
             this.mark(name, addr, false);
         }
-        final LoginState rest = this.store.total(name);
-        if (rest.failures() > 0 || rest.unconfirmed() > 0) {
-            this.store.forgetUnlocked(name);
-        }
         // Also when another node has forgotten them already: the name is
-        // no longer one whose logins have to be checked, unless a locked
+        // no longer one whose logins have to be checked, unless another
         // address keeps its failures.
         if (this.store.total(name).failures() == 0) {
             this.count(name, false);

@@ -41,9 +41,13 @@ import java.time.Instant;
  *   {@link #admission(LoginState, Instant, FailedLoginsConfig)} puts the
  *   two together. The lock for every address ends like any other.</li>
  *   <li>An address counts towards the lock for every address while its
- *   failures are recent: not forgotten by time, and without a forget time
- *   the last of them less than {@link #FULL_LOCK_WINDOW} ago
- *   ({@link #countsTowardsFullLock(Instant, FailedLoginsConfig)}).</li>
+ *   failures are recent: its last failure came after the last successful
+ *   password login of the user, is not forgotten by time, and without a
+ *   forget time is less than {@link #FULL_LOCK_WINDOW} old
+ *   ({@link #countsTowardsFullLock(LoginState, Instant, FailedLoginsConfig)}).
+ *   A success ends that part of the failures before it, not their count:
+ *   the delay and the lock of each address go on
+ *   ({@link #succeeded(Instant)}).</li>
  * </ul>
  *
  * @param failures Failed logins counted
@@ -51,11 +55,14 @@ import java.time.Instant;
  * @param lockedAt Time the user was locked, null when not locked
  * @param unconfirmed Second factors not confirmed, counted
  * @param lastUnconfirmed Time of the last one, null when there is none
+ * @param lastSuccess Time of the last successful password login of the
+ *  user, kept on the state of the user as a whole; null when none is
+ *  recorded
  * @since 2.2.15
  */
 public record LoginState(
     int failures, Instant lastFailure, Instant lockedAt,
-    int unconfirmed, Instant lastUnconfirmed
+    int unconfirmed, Instant lastUnconfirmed, Instant lastSuccess
 ) {
 
     /**
@@ -68,6 +75,22 @@ public record LoginState(
      * address when no forget time is set.
      */
     public static final Duration FULL_LOCK_WINDOW = Duration.ofHours(24);
+
+    /**
+     * State without a recorded success.
+     *
+     * @param failures Failed logins counted
+     * @param lastFailure Time of the last one, null when there is none
+     * @param lockedAt Time the user was locked, null when not locked
+     * @param unconfirmed Second factors not confirmed, counted
+     * @param lastUnconfirmed Time of the last one, null when there is none
+     */
+    public LoginState(
+        final int failures, final Instant lastFailure, final Instant lockedAt,
+        final int unconfirmed, final Instant lastUnconfirmed
+    ) {
+        this(failures, lastFailure, lockedAt, unconfirmed, lastUnconfirmed, null);
+    }
 
     /**
      * State without unconfirmed second factors.
@@ -159,7 +182,9 @@ public record LoginState(
         } else {
             count = this.unconfirmed + 1;
         }
-        return new LoginState(this.failures, this.lastFailure, this.lockedAt, count, now);
+        return new LoginState(
+            this.failures, this.lastFailure, this.lockedAt, count, now, this.lastSuccess
+        );
     }
 
     /**
@@ -189,8 +214,9 @@ public record LoginState(
     public LoginState failed(final Instant now, final FailedLoginsConfig policy) {
         final LoginState res;
         if (this.lockExpired(now, policy) || this.forgotten(now, policy)) {
-            res = new LoginState(0, null, null, this.unconfirmed, this.lastUnconfirmed)
-                .failed(now, policy);
+            res = new LoginState(
+                0, null, null, this.unconfirmed, this.lastUnconfirmed, this.lastSuccess
+            ).failed(now, policy);
         } else {
             final int count;
             if (this.failures == Integer.MAX_VALUE) {
@@ -202,9 +228,55 @@ public record LoginState(
             if (lock == null && policy.locks(count)) {
                 lock = now;
             }
-            res = new LoginState(count, now, lock, this.unconfirmed, this.lastUnconfirmed);
+            res = new LoginState(
+                count, now, lock, this.unconfirmed, this.lastUnconfirmed, this.lastSuccess
+            );
         }
         return res;
+    }
+
+    /**
+     * The state of the user as a whole, this state, after a successful
+     * password login: the time of the success is kept, so that no failure
+     * before it counts towards the lock of every address any more
+     * ({@link #countsTowardsFullLock(LoginState, Instant, FailedLoginsConfig)}),
+     * and the unconfirmed second factors and the failures of this state are
+     * forgotten. A success ends no lock: a state with a recorded lock stays
+     * as it is.
+     *
+     * <p>The failures of the addresses are not part of it: only the
+     * address the success came from starts again, so the user's own
+     * successes never reset the count of a guesser at another address.</p>
+     *
+     * @param now Time of the success
+     * @return New state
+     */
+    public LoginState succeeded(final Instant now) {
+        final LoginState res;
+        if (this.locked()) {
+            res = this;
+        } else {
+            res = new LoginState(0, null, null, 0, null, now);
+        }
+        return res;
+    }
+
+    /**
+     * Whether a successful password login has something to change in the
+     * state of the user as a whole, this state: unconfirmed second factors
+     * or failures to forget, or a failure on record after the last success,
+     * whose part in the lock of every address the success ends. When it has
+     * not, recording it again changes nothing.
+     *
+     * @param rows Every row of the user combined
+     *  (see {@link FailedLoginStore#combined(java.util.Collection)})
+     * @return True when {@link #succeeded(Instant)} would change something
+     *  that counts
+     */
+    public boolean changedBySuccess(final LoginState rows) {
+        return !this.locked() && (
+            this.failures > 0 || this.unconfirmed > 0 || rows.failedAfter(this.lastSuccess)
+        );
     }
 
     /**
@@ -224,27 +296,31 @@ public record LoginState(
 
     /**
      * Whether the failures of this address count towards the lock of every
-     * address. They do while they are recent: not forgotten by time when a
-     * forget time is set, else with the last of them less than
-     * {@link #FULL_LOCK_WINDOW} ago. Without a forget time the failures of
-     * an address count for its own lock until a success or an unlock, but
-     * stray typos made days apart at a few addresses must not add up to a
-     * lock everywhere.
+     * address, {@code user} being the state of the user as a whole. They do
+     * while they are recent: the last of them came after the last
+     * successful password login of the user, and it is not forgotten by
+     * time when a forget time is set, else less than
+     * {@link #FULL_LOCK_WINDOW} old. Without a forget time the failures of
+     * an address count for its own lock until a success there or an unlock,
+     * but stray typos made days apart at a few addresses, or typos with a
+     * sign-in between them, must not add up to a lock everywhere.
      *
+     * @param user State of the user as a whole, with its last success
      * @param now Current time
      * @param policy Policy
      * @return True when this address is one of the addresses the full lock
      *  counts
      */
-    public boolean countsTowardsFullLock(final Instant now, final FailedLoginsConfig policy) {
+    public boolean countsTowardsFullLock(
+        final LoginState user, final Instant now, final FailedLoginsConfig policy
+    ) {
         final boolean res;
-        if (this.failures <= 0 || this.forgotten(now, policy)) {
+        if (!this.failedAfter(user.lastSuccess) || this.forgotten(now, policy)) {
             res = false;
         } else if (policy.forgetAfterMinutes() > 0) {
             res = true;
         } else {
-            res = this.lastFailure != null
-                && now.isBefore(this.lastFailure.plus(LoginState.FULL_LOCK_WINDOW));
+            res = now.isBefore(this.lastFailure.plus(LoginState.FULL_LOCK_WINDOW));
         }
         return res;
     }
@@ -292,6 +368,18 @@ public record LoginState(
             res = Admission.OPEN;
         }
         return res;
+    }
+
+    /**
+     * Whether failures are on record whose last one came after a success.
+     *
+     * @param success Time of the success, null when none is recorded
+     * @return True when there are failures and the last of them is later
+     *  than the success, or no success is recorded
+     */
+    private boolean failedAfter(final Instant success) {
+        return this.failures > 0 && this.lastFailure != null
+            && (success == null || this.lastFailure.isAfter(success));
     }
 
     /**

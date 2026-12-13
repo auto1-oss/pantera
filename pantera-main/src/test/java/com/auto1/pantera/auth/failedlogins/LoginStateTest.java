@@ -235,13 +235,15 @@ final class LoginStateTest {
         final LoginState one = LoginState.NONE.failed(LoginStateTest.NOW, LoginStateTest.POLICY);
         MatcherAssert.assertThat(
             "a failure of a moment ago counts",
-            one.countsTowardsFullLock(LoginStateTest.NOW, LoginStateTest.POLICY),
+            one.countsTowardsFullLock(
+                LoginState.NONE, LoginStateTest.NOW, LoginStateTest.POLICY
+            ),
             new IsEqual<>(true)
         );
         MatcherAssert.assertThat(
             "so does one of just under a day ago",
             one.countsTowardsFullLock(
-                LoginStateTest.NOW.plus(Duration.ofHours(24)).minusSeconds(1L),
+                LoginState.NONE, LoginStateTest.NOW.plus(Duration.ofHours(24)).minusSeconds(1L),
                 LoginStateTest.POLICY
             ),
             new IsEqual<>(true)
@@ -249,7 +251,8 @@ final class LoginStateTest {
         MatcherAssert.assertThat(
             "one of a day ago no longer does, though it still counts for its address",
             one.countsTowardsFullLock(
-                LoginStateTest.NOW.plus(Duration.ofHours(24)), LoginStateTest.POLICY
+                LoginState.NONE, LoginStateTest.NOW.plus(Duration.ofHours(24)),
+                LoginStateTest.POLICY
             ),
             new IsEqual<>(false)
         );
@@ -261,17 +264,102 @@ final class LoginStateTest {
         final LoginState one = LoginState.NONE.failed(LoginStateTest.NOW, forgetful);
         MatcherAssert.assertThat(
             "the forget time, not the day, decides",
-            one.countsTowardsFullLock(LoginStateTest.NOW.plus(Duration.ofHours(47)), forgetful),
+            one.countsTowardsFullLock(
+                LoginState.NONE, LoginStateTest.NOW.plus(Duration.ofHours(47)), forgetful
+            ),
             new IsEqual<>(true)
         );
         MatcherAssert.assertThat(
             "a forgotten failure does not count",
-            one.countsTowardsFullLock(LoginStateTest.NOW.plus(Duration.ofHours(48)), forgetful),
+            one.countsTowardsFullLock(
+                LoginState.NONE, LoginStateTest.NOW.plus(Duration.ofHours(48)), forgetful
+            ),
             new IsEqual<>(false)
         );
         MatcherAssert.assertThat(
             "nor does an address without failures",
-            LoginState.NONE.countsTowardsFullLock(LoginStateTest.NOW, forgetful),
+            LoginState.NONE.countsTowardsFullLock(
+                LoginState.NONE, LoginStateTest.NOW, forgetful
+            ),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void failureBeforeTheLastSuccessDoesNotCountTowardsTheFullLock() {
+        final LoginState one = LoginState.NONE.failed(LoginStateTest.NOW, LoginStateTest.POLICY);
+        final LoginState user = LoginState.NONE.succeeded(LoginStateTest.NOW.plusSeconds(1L));
+        final Instant later = LoginStateTest.NOW.plusSeconds(2L);
+        MatcherAssert.assertThat(
+            "a failure before the user's last success no longer counts",
+            one.countsTowardsFullLock(user, later, LoginStateTest.POLICY),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "nor with a forget time",
+            one.countsTowardsFullLock(
+                user, later, new FailedLoginsConfig(2, 1, 60, 3, 0, 1440, false)
+            ),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "a failure after the success does",
+            one.failed(later, LoginStateTest.POLICY)
+                .countsTowardsFullLock(user, later, LoginStateTest.POLICY),
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void successIsKeptAndForgetsWhatTheRowOfTheUserCounted() {
+        final LoginState user = LoginState.NONE
+            .failed(LoginStateTest.NOW, LoginStateTest.POLICY)
+            .unconfirmed(LoginStateTest.NOW, LoginStateTest.POLICY);
+        MatcherAssert.assertThat(
+            "the time of the success is kept, the failures and second factors are forgotten",
+            user.succeeded(LoginStateTest.NOW.plusSeconds(5L)),
+            new IsEqual<>(
+                new LoginState(0, null, null, 0, null, LoginStateTest.NOW.plusSeconds(5L))
+            )
+        );
+    }
+
+    @Test
+    void successLeavesALockedRowOfTheUserAsItWas() {
+        final LoginState locked = LoginStateTest.failures(3, LoginStateTest.POLICY)
+            .unconfirmed(LoginStateTest.NOW, LoginStateTest.POLICY);
+        MatcherAssert.assertThat(
+            "a success ends no lock",
+            locked.succeeded(LoginStateTest.NOW.plusSeconds(5L)), new IsEqual<>(locked)
+        );
+    }
+
+    @Test
+    void successChangesSomethingOnlyWhenThereIsSomethingToEnd() {
+        final LoginState user = LoginState.NONE.succeeded(LoginStateTest.NOW);
+        final LoginState before = new LoginState(1, LoginStateTest.NOW.minusSeconds(1L), null);
+        final LoginState after = new LoginState(1, LoginStateTest.NOW.plusSeconds(1L), null);
+        MatcherAssert.assertThat(
+            "a failure after the last success is one to end",
+            user.changedBySuccess(after), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "one before it is ended already",
+            user.changedBySuccess(before), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "without a recorded success every failure is one to end",
+            LoginState.NONE.changedBySuccess(before), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "unconfirmed second factors are forgotten by a success",
+            user.unconfirmed(LoginStateTest.NOW, LoginStateTest.POLICY)
+                .changedBySuccess(LoginState.NONE),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "a locked row of the user is left as it is",
+            LoginStateTest.failures(3, LoginStateTest.POLICY).changedBySuccess(after),
             new IsEqual<>(false)
         );
     }

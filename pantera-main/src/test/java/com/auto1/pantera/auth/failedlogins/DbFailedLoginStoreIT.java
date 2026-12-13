@@ -101,13 +101,15 @@ final class DbFailedLoginStoreIT extends FailedLoginStoreContract {
                     "UPDATE login_failures SET",
                     "last_failure_at = last_failure_at - make_interval(secs => ?),",
                     "locked_at = locked_at - make_interval(secs => ?),",
-                    "last_second_factor_at = last_second_factor_at - make_interval(secs => ?)"
+                    "last_second_factor_at = last_second_factor_at - make_interval(secs => ?),",
+                    "last_success_at = last_success_at - make_interval(secs => ?)"
                 )
             )) {
             final double secs = time.toSeconds();
             stmt.setDouble(1, secs);
             stmt.setDouble(2, secs);
             stmt.setDouble(3, secs);
+            stmt.setDouble(4, secs);
             stmt.executeUpdate();
         } catch (final SQLException err) {
             throw new IllegalStateException(err);
@@ -142,19 +144,20 @@ final class DbFailedLoginStoreIT extends FailedLoginStoreContract {
 
     @Test
     @Timeout(120)
-    void failuresForgettingAndUnlockingTogetherNeitherDeadlockNorFail() throws Exception {
+    void failuresSuccessesForgettingAndUnlockingTogetherNeitherDeadlockNorFail()
+        throws Exception {
         final FailedLoginStore store = this.store();
         final FailedLoginsConfig policy = new FailedLoginsConfig(
             0, 1, 60, 1, 0, 0, false, true, 5, 15, true, 2
         );
         final LoginOrigin origin = new LoginOrigin("192.0.2.7", "curl", "repository", "password");
         final int failing = 8;
-        final ExecutorService pool = Executors.newFixedThreadPool(failing + 3);
+        final ExecutorService pool = Executors.newFixedThreadPool(failing + 4);
         final AtomicBoolean running = new AtomicBoolean(true);
         final AtomicInteger errors = new AtomicInteger();
         final AtomicInteger rounds = new AtomicInteger();
         try {
-            final List<Future<?>> done = new ArrayList<>(failing + 3);
+            final List<Future<?>> done = new ArrayList<>(failing + 4);
             for (int idx = 0; idx < failing; idx += 1) {
                 final String address = "10.0.0." + idx;
                 done.add(
@@ -189,6 +192,14 @@ final class DbFailedLoginStoreIT extends FailedLoginStoreContract {
                 pool.submit(
                     () -> DbFailedLoginStoreIT.loop(
                         running, errors, rounds, store::unlockAll
+                    )
+                )
+            );
+            // The user signs in from one of the failing addresses.
+            done.add(
+                pool.submit(
+                    () -> DbFailedLoginStoreIT.loop(
+                        running, errors, rounds, () -> store.succeeded("alice", "10.0.0.2")
                     )
                 )
             );

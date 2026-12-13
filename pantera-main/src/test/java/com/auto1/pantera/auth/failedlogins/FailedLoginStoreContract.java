@@ -93,53 +93,104 @@ abstract class FailedLoginStoreContract {
     }
 
     @Test
-    void forgettingTheUnlockedRowsKeepsTheLockOfAnAddress() {
+    void successEndsOtherAddressesContributionToFullLock() {
         final FailedLoginStore store = this.store();
-        store.fail(
-            "alice", "198.51.100.1", FailedLoginStoreContract.POLICY,
-            FailedLoginStoreContract.ORIGIN
-        );
-        for (int idx = 0; idx < 3; idx += 1) {
-            store.fail(
-                "alice", "198.51.100.2", FailedLoginStoreContract.POLICY,
-                FailedLoginStoreContract.ORIGIN
-            );
-        }
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(true, 3);
+        store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "B", policy, FailedLoginStoreContract.ORIGIN);
+        this.elapse(Duration.ofSeconds(1L));
+        store.succeeded("alice", "C");
+        this.elapse(Duration.ofSeconds(1L));
         MatcherAssert.assertThat(
-            "the unlocked row is handed back",
-            store.forgetUnlocked("ALICE").failures(), new IsEqual<>(1)
+            "A and B failed before the success, so D is the one address that counts",
+            store.fail("alice", "D", policy, FailedLoginStoreContract.ORIGIN).fullLock(),
+            new IsEqual<>(false)
         );
+        store.fail("alice", "E", policy, FailedLoginStoreContract.ORIGIN);
         MatcherAssert.assertThat(
-            "the address without a lock starts again",
-            store.read("alice", "198.51.100.1").state(), new IsEqual<>(LoginState.NONE)
-        );
-        MatcherAssert.assertThat(
-            "the locked address keeps its lock and its count",
-            List.of(
-                String.valueOf(store.read("alice", "198.51.100.2").state().locked()),
-                String.valueOf(store.read("alice", "198.51.100.2").state().failures())
-            ),
-            new IsEqual<>(List.of("true", "3"))
+            "three addresses that failed after the success lock the user everywhere",
+            store.fail("alice", "F", policy, FailedLoginStoreContract.ORIGIN).fullLock(),
+            new IsEqual<>(true)
         );
     }
 
     @Test
-    void forgettingTheUnlockedRowsKeepsTheFullLock() {
+    void successKeepsOtherAddressCounts() {
         final FailedLoginStore store = this.store();
-        for (final String address : List.of("198.51.100.1", "198.51.100.2", "198.51.100.3")) {
+        for (int idx = 0; idx < 2; idx += 1) {
             store.fail(
-                "alice", address, FailedLoginStoreContract.POLICY,
-                FailedLoginStoreContract.ORIGIN
+                "alice", "A", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN
             );
         }
-        store.forgetUnlocked("alice");
+        this.elapse(Duration.ofSeconds(1L));
+        store.succeeded("alice", "B");
+        this.elapse(Duration.ofSeconds(1L));
+        final LoginState after = store.fail(
+            "alice", "A", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN
+        ).state();
         MatcherAssert.assertThat(
-            "the addresses start again",
-            store.total("alice").failures(), new IsEqual<>(0)
+            "the success at B kept the two failures of A: the third reaches the limit of 3",
+            List.of(String.valueOf(after.failures()), String.valueOf(after.locked())),
+            new IsEqual<>(List.of("3", "true"))
+        );
+    }
+
+    @Test
+    void successForgetsItsOwnAddressAndTheUnconfirmedSecondFactors() {
+        final FailedLoginStore store = this.store();
+        for (int idx = 0; idx < 2; idx += 1) {
+            store.fail(
+                "alice", "A", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN
+            );
+        }
+        store.unconfirmed("alice", FailedLoginStoreContract.POLICY);
+        final FailedLoginStore.Seen seen = store.succeeded("ALICE", "A");
+        MatcherAssert.assertThat(
+            "the address that signed in starts again",
+            store.read("alice", "A").state(), new IsEqual<>(LoginState.NONE)
+        );
+        MatcherAssert.assertThat(
+            "the unconfirmed second factors of the user are forgotten",
+            store.read("alice", FailedLoginStore.USER_WIDE).state().unconfirmed(),
+            new IsEqual<>(0)
+        );
+        MatcherAssert.assertThat(
+            "the time of the success is the store's, kept on the row of the user",
+            store.read("alice", FailedLoginStore.USER_WIDE).state().lastSuccess(),
+            new IsEqual<>(seen.now())
+        );
+    }
+
+    @Test
+    void successKeepsTheLocksAndTheCountsOfOtherAddresses() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(true, 3);
+        for (int idx = 0; idx < 3; idx += 1) {
+            store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        }
+        store.fail("alice", "B", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "C", policy, FailedLoginStoreContract.ORIGIN);
+        this.elapse(Duration.ofSeconds(1L));
+        store.succeeded("alice", "D");
+        MatcherAssert.assertThat(
+            "the locked address keeps its lock and its count",
+            List.of(
+                String.valueOf(store.read("alice", "A").state().locked()),
+                String.valueOf(store.read("alice", "A").state().failures())
+            ),
+            new IsEqual<>(List.of("true", "3"))
+        );
+        MatcherAssert.assertThat(
+            "the addresses without a lock keep their counts",
+            List.of(
+                store.read("alice", "B").state().failures(),
+                store.read("alice", "C").state().failures()
+            ),
+            new IsEqual<>(List.of(1, 1))
         );
         MatcherAssert.assertThat(
             "and the user stays locked at every address",
-            store.read("alice", "203.0.113.1").fullLock(), new IsEqual<>(true)
+            store.read("alice", "E").fullLock(), new IsEqual<>(true)
         );
     }
 

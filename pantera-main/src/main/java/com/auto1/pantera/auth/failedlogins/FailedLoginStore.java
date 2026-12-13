@@ -82,7 +82,8 @@ public interface FailedLoginStore {
      *
      * <p>When the policy has the full lock and the account lock on and the
      * name has failures that count towards it
-     * ({@link LoginState#countsTowardsFullLock(Instant, FailedLoginsConfig)}) at
+     * ({@link LoginState#countsTowardsFullLock(LoginState, Instant, FailedLoginsConfig)}:
+     * among them, only failures after the user's last success) at
      * {@link FailedLoginsConfig#fullLockAddresses()} addresses or more, the
      * {@link #USER_WIDE} row is locked in the same transaction. The
      * {@link #USER_WIDE} row is the lock of the name: every change of a name
@@ -132,16 +133,24 @@ public interface FailedLoginStore {
     LoginState forget(String name, String address);
 
     /**
-     * Forget the rows of a name that hold no lock: the failures of every
-     * address that is not locked, and the row of the user while it is not
-     * locked. A row with a recorded lock stays, the lock of every address
-     * too.
+     * Note a successful password login of a name from a client address, in
+     * one change under the lock of the name (its {@link #USER_WIDE} row,
+     * taken as a failure takes it): the row of that address is forgotten,
+     * whatever it holds, and the row of the user, created when it is
+     * missing, becomes {@link LoginState#succeeded(Instant)} of what it was,
+     * at the store's time. That time ends the part every failure before it
+     * has in the full lock
+     * ({@link LoginState#countsTowardsFullLock(LoginState, Instant, FailedLoginsConfig)}).
+     * The rows of the other addresses keep their counts and their locks.
      *
      * @param name User name
-     * @return The states that were removed, combined
-     *  (see {@link #combined(Collection)})
+     * @param address Client address of the login, null or empty when
+     *  unknown; it goes through {@link #addressOf(String)}, so the row of the
+     *  user is never the one forgotten
+     * @return The state of the row of the user after it, with the store's
+     *  time and whether the user is locked for every address
      */
-    LoginState forgetUnlocked(String name);
+    Seen succeeded(String name, String address);
 
     /**
      * What is kept for a name: its count, its lock and where its last
@@ -234,7 +243,7 @@ public interface FailedLoginStore {
     /**
      * The state of a name that is kept in several rows, seen as one: the
      * failures added up, the earliest lock, the latest failure, the most
-     * unconfirmed second factors.
+     * unconfirmed second factors, the latest success.
      *
      * @param rows States of the rows
      * @return Combined state, {@link LoginState#NONE} for no rows
@@ -245,7 +254,12 @@ public interface FailedLoginStore {
         Instant lock = null;
         int unconfirmed = 0;
         Instant lastUnconfirmed = null;
+        Instant success = null;
         for (final LoginState row : rows) {
+            if (row.lastSuccess() != null
+                && (success == null || row.lastSuccess().isAfter(success))) {
+                success = row.lastSuccess();
+            }
             failures += row.failures();
             if (row.lastFailure() != null && (last == null || row.lastFailure().isAfter(last))) {
                 last = row.lastFailure();
@@ -262,7 +276,8 @@ public interface FailedLoginStore {
             }
         }
         return new LoginState(
-            (int) Math.min(failures, Integer.MAX_VALUE), last, lock, unconfirmed, lastUnconfirmed
+            (int) Math.min(failures, Integer.MAX_VALUE), last, lock, unconfirmed, lastUnconfirmed,
+            success
         );
     }
 

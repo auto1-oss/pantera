@@ -195,29 +195,23 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
     }
 
     @Override
-    public LoginState forgetUnlocked(final String name) {
+    public Seen succeeded(final String name, final String address) {
+        final Instant now = this.clock.get();
         final Optional<String> counted = new Counted(name).name();
-        final List<LoginState> gone = new ArrayList<>(4);
+        LoginState state = LoginState.NONE;
         if (counted.isPresent()) {
             synchronized (this.lock) {
-                final Map<String, Entry> rows = this.entries.get(counted.get());
-                if (rows != null) {
-                    rows.values().removeIf(
-                        row -> {
-                            final boolean open = !row.state().locked();
-                            if (open) {
-                                gone.add(row.state());
-                            }
-                            return open;
-                        }
-                    );
-                    if (rows.isEmpty()) {
-                        this.entries.remove(counted.get());
-                    }
-                }
+                final Map<String, Entry> rows =
+                    this.entries.computeIfAbsent(counted.get(), key -> new HashMap<>());
+                rows.remove(FailedLoginStore.addressOf(address));
+                final Entry held = rows.getOrDefault(
+                    FailedLoginStore.USER_WIDE, new Entry(LoginState.NONE, LoginOrigin.UNKNOWN)
+                );
+                state = held.state().succeeded(now);
+                rows.put(FailedLoginStore.USER_WIDE, new Entry(state, held.origin()));
             }
         }
-        return FailedLoginStore.combined(gone);
+        return new Seen(state, now, state.locked());
     }
 
     @Override
@@ -348,7 +342,7 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
         boolean res = wide.state().locked();
         if (policy.fullLockEnabled() && policy.lockAfterFailures() > 0 && !address.isEmpty()
             && (!res || wide.state().lockExpired(now, policy))
-            && InMemoryFailedLoginStore.addresses(rows, now, policy)
+            && InMemoryFailedLoginStore.addresses(rows, wide.state(), now, policy)
                 >= policy.fullLockAddresses()) {
             final LoginState base = wide.state();
             rows.put(
@@ -356,7 +350,7 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
                 new Entry(
                     new LoginState(
                         base.failures(), base.lastFailure(), now,
-                        base.unconfirmed(), base.lastUnconfirmed()
+                        base.unconfirmed(), base.lastUnconfirmed(), base.lastSuccess()
                     ),
                     origin
                 )
@@ -370,18 +364,20 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
      * Addresses with failures that count towards the full lock.
      *
      * @param rows Rows of the name
+     * @param wide State of the user-wide row, with the last success
      * @param now Current time
      * @param policy Policy
      * @return Number of addresses, without the empty one and the user-wide row
      */
     private static int addresses(
-        final Map<String, Entry> rows, final Instant now, final FailedLoginsConfig policy
+        final Map<String, Entry> rows, final LoginState wide, final Instant now,
+        final FailedLoginsConfig policy
     ) {
         int res = 0;
         for (final Map.Entry<String, Entry> row : rows.entrySet()) {
             final LoginState state = row.getValue().state();
             if (!row.getKey().isEmpty() && !FailedLoginStore.USER_WIDE.equals(row.getKey())
-                && state.countsTowardsFullLock(now, policy)) {
+                && state.countsTowardsFullLock(wide, now, policy)) {
                 res += 1;
             }
         }
