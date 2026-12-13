@@ -17,6 +17,7 @@ import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.cache.CooldownCache;
 import com.auto1.pantera.cooldown.config.CooldownSettings;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.publishdate.PublishDateRegistries;
 import com.auto1.pantera.publishdate.PublishDateRegistry;
 import java.nio.charset.StandardCharsets;
@@ -117,6 +118,51 @@ final class MetadataFilterServiceUncheckedTest {
             new Parser(versions, dates), filter, new Rewriter()
         ).get();
         MatcherAssert.assertThat(filter.hidden.contains("4.0.0"), new IsEqual<>(true));
+    }
+
+    @Test
+    void failedDateIsHiddenWithoutAskingCooldown() throws Exception {
+        // Cooldown works and would allow everything; the date of 4.0.0
+        // could not be looked up. The list cannot check 4.0.0: it is hidden
+        // without an evaluation (which would read "no date" from the table
+        // and allow it), and the list is kept briefly only.
+        final Allowing cooldown = new Allowing();
+        final Filter filter = new Filter();
+        final Capturing cache = new Capturing();
+        final byte[] out = new MetadataFilterService(
+            cooldown,
+            new CooldownSettings(true, MetadataFilterServiceUncheckedTest.WINDOW),
+            new CooldownCache(), cache, ForkJoinPool.commonPool(), 50
+        ).filterMetadata(
+            "npm-proxy", "npm", "left-pad", "raw".getBytes(StandardCharsets.UTF_8),
+            new Parser(
+                List.of("1.0.0", "2.0.0", "3.0.0", "4.0.0"),
+                Map.of(
+                    "1.0.0", Instant.now().minus(Duration.ofDays(30)),
+                    "2.0.0", Instant.now().minus(Duration.ofDays(1))
+                )
+            ),
+            filter, new Rewriter()
+        ).get();
+        MatcherAssert.assertThat(
+            "the failed-date version is hidden",
+            filter.hidden, new IsEqual<>(Set.of("4.0.0"))
+        );
+        MatcherAssert.assertThat(
+            "the others are kept",
+            new String(out, StandardCharsets.UTF_8), new IsEqual<>("1.0.0,2.0.0,3.0.0")
+        );
+        MatcherAssert.assertThat(
+            "cooldown is not asked about the failed-date version",
+            cooldown.asked.contains("4.0.0"), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "the list is kept only until cooldown may check again",
+            cache.entry.earliestBlockedUntil().orElseThrow().isAfter(
+                Instant.now().plusSeconds(CooldownVerdicts.RETRY_AFTER)
+            ),
+            new IsEqual<>(false)
+        );
     }
 
     @Test
@@ -226,6 +272,88 @@ final class MetadataFilterServiceUncheckedTest {
             final String type, final String name
         ) {
             return CompletableFuture.completedFuture(List.of());
+        }
+    }
+
+    /**
+     * Cooldown that allows every version it is asked about.
+     */
+    private static final class Allowing implements CooldownService {
+
+        /**
+         * Versions asked about.
+         */
+        private final Set<String> asked = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+        @Override
+        public CompletableFuture<CooldownResult> evaluate(
+            final CooldownRequest request, final CooldownInspector inspector
+        ) {
+            this.asked.add(request.version());
+            return CompletableFuture.completedFuture(CooldownResult.allowed());
+        }
+
+        @Override
+        public CompletableFuture<CooldownResult> evaluateWithKnownDate(
+            final CooldownRequest request, final Optional<Instant> date
+        ) {
+            this.asked.add(request.version());
+            return CompletableFuture.completedFuture(CooldownResult.allowed());
+        }
+
+        @Override
+        public Duration window(final CooldownRequest request) {
+            return MetadataFilterServiceUncheckedTest.WINDOW;
+        }
+
+        @Override
+        public CompletableFuture<Void> unblock(
+            final String type, final String name, final String artifact,
+            final String version, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Void> unblockAll(
+            final String type, final String name, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<List<CooldownBlock>> activeBlocks(
+            final String type, final String name
+        ) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+    }
+
+    /**
+     * Filtered-metadata cache that keeps the last entry it computed.
+     */
+    private static final class Capturing extends FilteredMetadataCache {
+
+        /**
+         * Last computed entry.
+         */
+        private volatile FilteredMetadataCache.CacheEntry entry;
+
+        @Override
+        public CompletableFuture<FilteredMetadataCache.CacheEntry> getEntry(
+            final String type, final String name, final String variant, final String pkg,
+            final java.util.function.Supplier<CompletableFuture<FilteredMetadataCache.CacheEntry>>
+                loader
+        ) {
+            return super.getEntry(
+                type, name, variant, pkg,
+                () -> loader.get().thenApply(
+                    computed -> {
+                        this.entry = computed;
+                        return computed;
+                    }
+                )
+            );
         }
     }
 

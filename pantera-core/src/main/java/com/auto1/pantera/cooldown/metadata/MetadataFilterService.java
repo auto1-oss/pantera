@@ -520,8 +520,10 @@ public final class MetadataFilterService implements CooldownMetadataService {
      * The whole-batch registry phase is gated by a 2-second {@code allOf}
      * timeout (NOT a per-version wall) so a slow registry can't reintroduce
      * the 1.7-second-per-version perf bug that {@code dbdde1736} fixed.
-     * Versions whose date is still unknown after all three sources fail-open
-     * (evaluated with {@code Optional.empty()}, allowed).
+     * A version whose registry lookup failed or did not finish in time is
+     * put in {@code failed}: cooldown cannot check it, and the list hides it
+     * without an evaluation. A version no source has a date for is evaluated
+     * with {@code Optional.empty()} ("no date").
      *
      * @param repoType Repository type
      * @param packageName Package / artifact name
@@ -559,7 +561,9 @@ public final class MetadataFilterService implements CooldownMetadataService {
             }
         }
         this.backfillFromRegistry(repoType, packageName, allVersions, mutable, failed);
-        return java.util.Collections.unmodifiableMap(mutable);
+        // A snapshot: a lookup that answers after the backfill gave up on
+        // it stays a failed one for this list.
+        return Map.copyOf(mutable);
     }
 
     /**
@@ -670,9 +674,9 @@ public final class MetadataFilterService implements CooldownMetadataService {
      */
     private <T> CompletableFuture<FilteredMetadataCache.CacheEntry> evaluateAndFilter(final FilterContext<T> ctx) {
         // Step 4: Evaluate cooldown for each version with known release date (no I/O).
-        // A version whose date lookup failed is evaluated too, beyond the
-        // limit: its date is not "none", and when cooldown cannot check it
-        // the list hides it.
+        // A version whose date lookup failed is judged too, beyond the
+        // limit: its date is not "none", cooldown cannot check it, and the
+        // list hides it (evaluateVersion).
         final List<String> evaluated = new ArrayList<>(
             ctx.versionsToEvaluate.stream().limit(this.maxVersionsToEvaluate).toList()
         );
@@ -854,21 +858,22 @@ public final class MetadataFilterService implements CooldownMetadataService {
             Instant.now()
         );
         final Optional<Instant> knownDate = Optional.ofNullable(releaseDates.get(version));
+        if (knownDate.isEmpty() && datesFailed.contains(version)) {
+            // The date lookup failed or did not finish: cooldown cannot
+            // check the version. It is hidden, and the list is kept only
+            // until cooldown may check again. It is never evaluated without
+            // a date: the evaluation would read "no date" from the
+            // publish-date table, allow the version and remember that, and
+            // a download of it would then be let through unchecked.
+            return CompletableFuture.completedFuture(
+                new VersionBlockResult(version, true, null, true)
+            );
+        }
         return cooldown.evaluateWithKnownDate(request, knownDate)
             .thenCompose(
                 result -> CooldownVerdicts.listHides(
                     cooldown, request, result,
-                    () -> {
-                        final CompletableFuture<Optional<Instant>> date;
-                        if (knownDate.isEmpty() && datesFailed.contains(version)) {
-                            date = CompletableFuture.failedFuture(
-                                new IllegalStateException("release date lookup failed")
-                            );
-                        } else {
-                            date = CompletableFuture.completedFuture(knownDate);
-                        }
-                        return date;
-                    }
+                    () -> CompletableFuture.completedFuture(knownDate)
                 ).thenApply(
                     hidden -> new VersionBlockResult(
                         version, hidden,
