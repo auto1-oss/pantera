@@ -299,10 +299,8 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
                 ).map(Entry::state).orElse(LoginState.NONE);
                 for (final Entry row : name.getValue().values()) {
                     if (row.state().pending(user, now, policy)) {
-                        // A lock of every address has no failure of its own.
                         last.merge(
-                            name.getKey(),
-                            Optional.ofNullable(row.state().lastFailure()).orElse(Instant.MIN),
+                            name.getKey(), row.state().lastFailure(),
                             (one, two) -> {
                                 final Instant res;
                                 if (one.isAfter(two)) {

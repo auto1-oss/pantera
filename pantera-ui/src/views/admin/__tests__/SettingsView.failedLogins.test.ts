@@ -238,7 +238,7 @@ describe('SettingsView: Failed logins card, the policy', () => {
     const text = card(await mountView()).text()
 
     expect(text, 'a success ends the count of its own address').toContain(
-      '0 = never: the failures of an address count until a successful password login from that address or an unlock.',
+      '0 = never: the failures of an address count until a successful password login from that address (one answered from the credential cache clears nothing) or an unlock.',
     )
     expect(text, 'with 0 only the last day counts towards the lock everywhere').toContain(
       "Towards locking the user everywhere, only failures of the last 24 hours after the user's last successful password login (or an unlock of the lock everywhere) count, and every address whose lock is in force.",

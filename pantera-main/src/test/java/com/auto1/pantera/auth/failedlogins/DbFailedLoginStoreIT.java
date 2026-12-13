@@ -143,6 +143,59 @@ final class DbFailedLoginStoreIT extends FailedLoginStoreContract {
     }
 
     @Test
+    void countedListsAtMostMaxCountedNamesNewestFirst() throws SQLException {
+        final FailedLoginStore store = this.store();
+        final int names = FailedLoginStore.MAX_COUNTED + 5;
+        try (Connection conn = DbFailedLoginStoreIT.source.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(
+                String.join(
+                    " ",
+                    "INSERT INTO login_failures (username, address, failures, last_failure_at)",
+                    "SELECT 'user' || g, 'A', 1, clock_timestamp() - make_interval(secs => g)",
+                    "FROM generate_series(1, ?) g"
+                )
+            )) {
+            stmt.setInt(1, names);
+            stmt.executeUpdate();
+        }
+        final List<String> counted = store.counted(FailedLoginsConfig.defaults());
+        MatcherAssert.assertThat(
+            "the newest names, as many as are kept, newest first",
+            List.of(
+                String.valueOf(counted.size()), counted.get(0),
+                counted.get(counted.size() - 1)
+            ),
+            new IsEqual<>(
+                List.of(
+                    String.valueOf(FailedLoginStore.MAX_COUNTED), "user1",
+                    "user" + FailedLoginStore.MAX_COUNTED
+                )
+            )
+        );
+    }
+
+    @Test
+    void nameWithOnlyALockInForceStaysPendingThroughTheLocks() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginsConfig.defaults();
+        final FailedLogins node = new FailedLogins(store, () -> policy);
+        for (int idx = 0; idx < 3; idx += 1) {
+            node.failed("alice", new LoginOrigin("192.0.2.7", "curl", "repository", "password"));
+        }
+        this.elapse(Duration.ofHours(25L));
+        node.refresh();
+        MatcherAssert.assertThat(
+            "the failures of a day ago no longer count, so the name is not read as counted",
+            store.counted(policy), new IsEqual<>(List.of())
+        );
+        MatcherAssert.assertThat(
+            "but its lock is in force, and the name stays pending through it",
+            List.of(node.pending("alice"), node.locked("alice", "192.0.2.7")),
+            new IsEqual<>(List.of(true, true))
+        );
+    }
+
+    @Test
     @Timeout(120)
     void failuresSuccessesForgettingAndUnlockingTogetherNeitherDeadlockNorFail()
         throws Exception {

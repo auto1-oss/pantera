@@ -318,11 +318,13 @@ public record LoginState(
      * lock is in force always counts: a guesser who moves on after each
      * lock of an address still adds up to the lock everywhere, whatever the
      * user signs in meanwhile. Another address counts while its failures
-     * are recent: the last of them came after the start of the count
+     * are recent ({@link #pending(LoginState, Instant, FailedLoginsConfig)}):
+     * the last of them came after the start of the count
      * ({@link #fullLockCountStart()}: the user's last successful password
      * login or the last unlock of every address), and it is not forgotten
      * by time when a forget time is set, else less than
-     * {@link #FULL_LOCK_WINDOW} old. Without a forget time the failures of
+     * {@link #FULL_LOCK_WINDOW} old; an address whose lock has ended is one
+     * of those. Without a forget time the failures of
      * an address count for its own lock until a success there or an unlock,
      * but stray typos made days apart at a few addresses, or typos with a
      * sign-in between them, must not add up to a lock everywhere.
@@ -336,36 +338,32 @@ public record LoginState(
     public boolean countsTowardsFullLock(
         final LoginState user, final Instant now, final FailedLoginsConfig policy
     ) {
-        final boolean res;
-        if (this.locked() && !this.lockExpired(now, policy)) {
-            res = true;
-        } else if (!this.failedAfter(user.fullLockCountStart) || this.forgotten(now, policy)) {
-            res = false;
-        } else {
-            res = now.isBefore(this.lastFailure.plus(LoginState.countingWindow(policy)));
-        }
-        return res;
+        return this.locked() && !this.lockExpired(now, policy)
+            || this.pending(user, now, policy);
     }
 
     /**
-     * Whether this row keeps its name pending: the logins of the name are
-     * then checked, not answered from a remembered one
-     * ({@link FailedLogins#pending(String)}), so that a lock stops them and
-     * a success is counted. It does while it still counts, by the rule of
-     * {@link #countsTowardsFullLock(LoginState, Instant, FailedLoginsConfig)}:
-     * a lock in force, or failures after the start of the count that are
-     * still recent. A stray failure at an address the user never comes back
-     * to stops keeping the name pending once it is that old.
+     * Whether the failures of this row keep its name pending: the logins of
+     * the name are then checked, not answered from a remembered one
+     * ({@link FailedLogins#pending(String)}), so that a success is counted.
+     * They do while they still count: the last of them came after the start
+     * of the count ({@link #fullLockCountStart()} of {@code user}) and less
+     * than {@link #countingWindow(FailedLoginsConfig)} ago, which is also
+     * when they are not forgotten. A stray failure at an address the user
+     * never comes back to stops keeping the name pending once it is that
+     * old. A lock in force keeps the name pending by itself, through the
+     * locks in force {@link FailedLogins} holds; its failures need not.
      *
      * @param user State of the user as a whole, with the start of the count
      * @param now Current time
      * @param policy Policy
-     * @return True when the name has to stay pending for this row
+     * @return True when the failures of this row still count
      */
     public boolean pending(
         final LoginState user, final Instant now, final FailedLoginsConfig policy
     ) {
-        return this.countsTowardsFullLock(user, now, policy);
+        return this.failedAfter(user.fullLockCountStart)
+            && now.isBefore(this.lastFailure.plus(LoginState.countingWindow(policy)));
     }
 
     /**

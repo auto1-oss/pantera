@@ -2133,7 +2133,8 @@ const SectionHeader = (props: { id: SectionId; dirty: boolean }) => {
                   <span class="text-xs text-gray-400">
                     Default: 0. A failed login later than this after the previous one
                     starts a new count. 0 = never: the failures of an address count until
-                    a successful password login from that address or an unlock. Towards
+                    a successful password login from that address (one answered from the
+                    credential cache clears nothing) or an unlock. Towards
                     locking the user everywhere, only failures of the last 24 hours after
                     the user's last successful password login (or an unlock of the lock
                     everywhere) count, and every address whose lock is in force.

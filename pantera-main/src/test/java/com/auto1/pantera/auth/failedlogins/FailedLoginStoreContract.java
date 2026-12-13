@@ -321,8 +321,8 @@ abstract class FailedLoginStoreContract {
         );
         this.elapse(Duration.ofHours(25L));
         MatcherAssert.assertThat(
-            "a day later the stray failure no longer counts, the lock in force still does",
-            store.counted(FailedLoginStoreContract.POLICY), new IsEqual<>(List.of("bob"))
+            "a day later no failure counts: the lock in force is known from the locks",
+            store.counted(FailedLoginStoreContract.POLICY), new IsEqual<>(List.of())
         );
     }
 

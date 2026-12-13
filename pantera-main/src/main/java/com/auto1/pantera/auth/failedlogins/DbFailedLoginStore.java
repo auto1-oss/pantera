@@ -214,24 +214,27 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     );
 
     /**
-     * Rows that may keep their name pending, most recent failure first, with
-     * the start of the count of their user and the database time: the rows
-     * with a lock, and those with a failure within the given number of
-     * seconds ({@link LoginState#countingWindow(FailedLoginsConfig)}).
-     * Whether one does is the rule of {@link LoginState}, applied to what
+     * Names whose failures still count, as the database sees them: a failure
+     * after the start of the count of the user and within the given number
+     * of seconds ({@link LoginState#countingWindow(FailedLoginsConfig)}) on
+     * the database clock. One line per name with its latest such failure,
+     * the start of its count and the database time; most recent first, at
+     * most the given number of names. A name with only a lock in force is
+     * left to the list of locks. {@link LoginState#pending} decides on what
      * this returns.
      */
     private static final String COUNTED = String.join(
         " ",
         "WITH t AS (SELECT clock_timestamp() AS now)",
-        "SELECT f.username, f.failures, f.last_failure_at, f.locked_at,",
-        "f.second_factor_failures, f.last_second_factor_at, f.full_lock_count_start,",
+        "SELECT f.username, MAX(f.last_failure_at) AS last_failure_at,",
         "w.full_lock_count_start AS user_count_start, t.now",
         "FROM login_failures f CROSS JOIN t",
         "LEFT JOIN login_failures w ON w.username = f.username AND w.address = '*'",
-        "WHERE f.locked_at IS NOT NULL",
-        "OR (f.failures > 0 AND f.last_failure_at > t.now - make_interval(secs => ?))",
-        "ORDER BY f.last_failure_at DESC NULLS LAST, f.username"
+        "WHERE f.failures > 0",
+        "AND f.last_failure_at > t.now - make_interval(secs => ?)",
+        "AND f.last_failure_at > COALESCE(w.full_lock_count_start, '-infinity'::timestamptz)",
+        "GROUP BY f.username, w.full_lock_count_start, t.now",
+        "ORDER BY MAX(f.last_failure_at) DESC, f.username LIMIT ?"
     );
 
     /**
@@ -458,7 +461,9 @@ public final class DbFailedLoginStore implements FailedLoginStore {
             state = this.transaction(
                 conn -> {
                     LoginState was = LoginState.NONE;
-                    // A name without rows gets none.
+                    // Under the lock of the name, when it has one: a name
+                    // without rows gets none.
+                    DbFailedLoginStore.nameLock(conn, key);
                     if (DbFailedLoginStore.exists(conn, key)) {
                         final Seen wide = DbFailedLoginStore.lock(
                             conn, key, FailedLoginStore.USER_WIDE
@@ -515,29 +520,31 @@ public final class DbFailedLoginStore implements FailedLoginStore {
 
     @Override
     public List<String> counted(final FailedLoginsConfig policy) {
-        final Set<String> names = new LinkedHashSet<>(16);
+        final List<String> names = new ArrayList<>(16);
         try (Connection conn = this.source.getConnection();
             PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.COUNTED)) {
             stmt.setDouble(1, (double) LoginState.countingWindow(policy).toSeconds());
+            stmt.setInt(2, FailedLoginStore.MAX_COUNTED);
             try (ResultSet res = stmt.executeQuery()) {
-                while (res.next() && names.size() < FailedLoginStore.MAX_COUNTED) {
-                    final String name = res.getString("username");
-                    // The rule asks the user only for the start of its count.
+                while (res.next()) {
+                    // The rule asks the user only for the start of its count,
+                    // and the name for its latest failure.
                     final LoginState user = new LoginState(
                         0, null, null, 0, null,
                         DbFailedLoginStore.instant(res.getTimestamp("user_count_start"))
                     );
-                    if (!names.contains(name) && DbFailedLoginStore.state(res).pending(
-                        user, res.getTimestamp("now").toInstant(), policy
-                    )) {
-                        names.add(name);
+                    final LoginState latest = new LoginState(
+                        1, res.getTimestamp("last_failure_at").toInstant(), null
+                    );
+                    if (latest.pending(user, res.getTimestamp("now").toInstant(), policy)) {
+                        names.add(res.getString("username"));
                     }
                 }
             }
         } catch (final SQLException err) {
             throw new IllegalStateException("Failed to list the names with failed logins", err);
         }
-        return new ArrayList<>(names);
+        return names;
     }
 
     @Override

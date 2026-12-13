@@ -356,12 +356,32 @@ final class LoginStateTest {
             new IsEqual<>(false)
         );
         MatcherAssert.assertThat(
-            "a lock in force does, however old",
+            "nor old failures of a lock in force: the lock keeps the name pending by itself",
             LoginStateTest.failures(3, LoginStateTest.POLICY).pending(
                 LoginState.NONE, LoginStateTest.NOW.plus(Duration.ofDays(30L)),
                 LoginStateTest.POLICY
             ),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void expiredLockStopsCountingOnceTheForgetTimeHasPassed() {
+        final FailedLoginsConfig policy = new FailedLoginsConfig(2, 1, 60, 3, 30, 60, false);
+        final LoginState locked = LoginStateTest.failures(3, policy);
+        MatcherAssert.assertThat(
+            "the lock ended after 30 minutes, the failures still count within the forget time",
+            locked.countsTowardsFullLock(
+                LoginState.NONE, LoginStateTest.NOW.plus(Duration.ofMinutes(45L)), policy
+            ),
             new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "once the forget time has passed they no longer do",
+            locked.countsTowardsFullLock(
+                LoginState.NONE, LoginStateTest.NOW.plus(Duration.ofMinutes(60L)), policy
+            ),
+            new IsEqual<>(false)
         );
     }
 
