@@ -320,21 +320,78 @@ final class FailedLoginsTest {
     }
 
     @Test
-    void successAtOneAddressKeepsTheCountOfAnother() {
+    void successAtOneAddressClearsTheCountOfAnother() {
         final FailedLogins node = this.node();
         node.failed("alice", FailedLoginsTest.origin(FailedLoginsTest.OTHER));
         node.failed("alice", FailedLoginsTest.origin(FailedLoginsTest.HOME));
         node.succeeded("alice", FailedLoginsTest.HOME);
         MatcherAssert.assertThat(
-            "the address that signed in starts again, the other keeps its failure",
+            "both addresses start again",
             List.of(
                 this.store.read("alice", FailedLoginsTest.HOME).state().failures(),
                 this.store.read("alice", FailedLoginsTest.OTHER).state().failures()
             ),
-            new IsEqual<>(List.of(0, 1))
+            new IsEqual<>(List.of(0, 0))
         );
         MatcherAssert.assertThat(
-            "so the name is still one to check", node.pending("alice"), new IsEqual<>(true)
+            "so the name is no longer one to check", node.pending("alice"), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void successKeepsTheLockOfAnotherAddress() {
+        final FailedLogins node = this.node();
+        FailedLoginsTest.lock(node, "alice");
+        node.failed("alice", FailedLoginsTest.origin(FailedLoginsTest.OTHER));
+        node.succeeded("alice", "203.0.113.50");
+        MatcherAssert.assertThat(
+            "the address without a lock starts again",
+            this.store.read("alice", FailedLoginsTest.OTHER).state().failures(),
+            new IsEqual<>(0)
+        );
+        MatcherAssert.assertThat(
+            "the locked address stays locked",
+            List.of(
+                node.admission("alice", FailedLoginsTest.HOME),
+                node.admission("alice", FailedLoginsTest.OTHER)
+            ),
+            new IsEqual<>(List.of(Admission.LOCKED, Admission.OPEN))
+        );
+        MatcherAssert.assertThat(
+            "and the name is still one to check", node.pending("alice"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void typosBetweenSuccessesDoNotAddUpToTheFullLock() {
+        final FailedLogins node = this.node();
+        node.failed("alice", FailedLoginsTest.origin("203.0.113.1"));
+        node.succeeded("alice", "203.0.113.2");
+        node.failed("alice", FailedLoginsTest.origin("203.0.113.3"));
+        node.succeeded("alice", "203.0.113.4");
+        node.failed("alice", FailedLoginsTest.origin("203.0.113.5"));
+        MatcherAssert.assertThat(
+            "one wrong password at each of three addresses, with sign-ins between, locks nobody",
+            List.of(node.fullyLocked("alice"), node.locked("alice", "203.0.113.9")),
+            new IsEqual<>(List.of(false, false))
+        );
+    }
+
+    @Test
+    void failuresOfAnotherDayDoNotAddUpToTheFullLock() {
+        final FailedLogins node = this.node();
+        node.failed("alice", FailedLoginsTest.origin("203.0.113.1"));
+        this.clock.set(this.clock.get().plus(java.time.Duration.ofHours(25)));
+        node.failed("alice", FailedLoginsTest.origin("203.0.113.2"));
+        this.clock.set(this.clock.get().plus(java.time.Duration.ofHours(25)));
+        node.failed("alice", FailedLoginsTest.origin("203.0.113.3"));
+        MatcherAssert.assertThat(
+            "without a forget time, only failures of the last day add up to the full lock",
+            List.of(
+                String.valueOf(node.fullyLocked("alice")),
+                String.valueOf(node.admission("alice", "203.0.113.9"))
+            ),
+            new IsEqual<>(List.of("false", String.valueOf(Admission.OPEN)))
         );
     }
 

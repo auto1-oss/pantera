@@ -379,10 +379,11 @@ public final class FailedLogins {
 
     /**
      * A password login from a client address succeeded: the failures of
-     * that address and the unconfirmed second factors of the user are
-     * forgotten. The failures of other addresses stay: the right password
-     * from one machine says nothing about the guesses of another. Nor does
-     * a success end the lock of every address.
+     * that address, the failures of every other address that is not locked
+     * and the unconfirmed second factors of the user are forgotten, so
+     * typos made between sign-ins never add up to the lock of every
+     * address. A success ends no lock: the lock of another address and the
+     * lock of every address stay.
      *
      * @param name User name
      * @param address Client address of the login, null or empty when unknown
@@ -394,13 +395,13 @@ public final class FailedLogins {
             this.store.forget(name, addr);
             this.mark(name, addr, false);
         }
-        final LoginState user = this.store.read(name, FailedLoginStore.USER_WIDE).state();
-        if (!user.locked() && (user.failures() > 0 || user.unconfirmed() > 0)) {
-            this.store.forget(name, FailedLoginStore.USER_WIDE);
+        final LoginState rest = this.store.total(name);
+        if (rest.failures() > 0 || rest.unconfirmed() > 0) {
+            this.store.forgetUnlocked(name);
         }
         // Also when another node has forgotten them already: the name is
-        // no longer one whose logins have to be checked, unless another
-        // address still has failures.
+        // no longer one whose logins have to be checked, unless a locked
+        // address keeps its failures.
         if (this.store.total(name).failures() == 0) {
             this.count(name, false);
         }

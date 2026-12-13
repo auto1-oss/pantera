@@ -195,6 +195,32 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
     }
 
     @Override
+    public LoginState forgetUnlocked(final String name) {
+        final Optional<String> counted = new Counted(name).name();
+        final List<LoginState> gone = new ArrayList<>(4);
+        if (counted.isPresent()) {
+            synchronized (this.lock) {
+                final Map<String, Entry> rows = this.entries.get(counted.get());
+                if (rows != null) {
+                    rows.values().removeIf(
+                        row -> {
+                            final boolean open = !row.state().locked();
+                            if (open) {
+                                gone.add(row.state());
+                            }
+                            return open;
+                        }
+                    );
+                    if (rows.isEmpty()) {
+                        this.entries.remove(counted.get());
+                    }
+                }
+            }
+        }
+        return FailedLoginStore.combined(gone);
+    }
+
+    @Override
     public Optional<LockedName> entry(final String name) {
         final Optional<String> counted = new Counted(name).name();
         Optional<LockedName> res = Optional.empty();
@@ -355,7 +381,7 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
         for (final Map.Entry<String, Entry> row : rows.entrySet()) {
             final LoginState state = row.getValue().state();
             if (!row.getKey().isEmpty() && !FailedLoginStore.USER_WIDE.equals(row.getKey())
-                && state.failures() > 0 && !state.forgotten(now, policy)) {
+                && state.countsTowardsFullLock(now, policy)) {
                 res += 1;
             }
         }

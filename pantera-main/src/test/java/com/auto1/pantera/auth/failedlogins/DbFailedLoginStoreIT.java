@@ -16,8 +16,10 @@ import com.auto1.pantera.settings.policy.FailedLoginsConfig;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -88,6 +90,28 @@ final class DbFailedLoginStoreIT extends FailedLoginStoreContract {
             throw new IllegalStateException(err);
         }
         return new DbFailedLoginStore(DbFailedLoginStoreIT.source);
+    }
+
+    @Override
+    void elapse(final Duration time) {
+        try (Connection conn = DbFailedLoginStoreIT.source.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(
+                String.join(
+                    " ",
+                    "UPDATE login_failures SET",
+                    "last_failure_at = last_failure_at - make_interval(secs => ?),",
+                    "locked_at = locked_at - make_interval(secs => ?),",
+                    "last_second_factor_at = last_second_factor_at - make_interval(secs => ?)"
+                )
+            )) {
+            final double secs = time.toSeconds();
+            stmt.setDouble(1, secs);
+            stmt.setDouble(2, secs);
+            stmt.setDouble(3, secs);
+            stmt.executeUpdate();
+        } catch (final SQLException err) {
+            throw new IllegalStateException(err);
+        }
     }
 
     @Test

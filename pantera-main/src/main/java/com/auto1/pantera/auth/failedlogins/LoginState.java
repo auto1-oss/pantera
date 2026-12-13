@@ -40,6 +40,10 @@ import java.time.Instant;
  *   every address and the second factors:
  *   {@link #admission(LoginState, Instant, FailedLoginsConfig)} puts the
  *   two together. The lock for every address ends like any other.</li>
+ *   <li>An address counts towards the lock for every address while its
+ *   failures are recent: not forgotten by time, and without a forget time
+ *   the last of them less than {@link #FULL_LOCK_WINDOW} ago
+ *   ({@link #countsTowardsFullLock(Instant, FailedLoginsConfig)}).</li>
  * </ul>
  *
  * @param failures Failed logins counted
@@ -58,6 +62,12 @@ public record LoginState(
      * State of a name without failed logins.
      */
     public static final LoginState NONE = new LoginState(0, null, null, 0, null);
+
+    /**
+     * How long the failures of an address count towards the lock of every
+     * address when no forget time is set.
+     */
+    public static final Duration FULL_LOCK_WINDOW = Duration.ofHours(24);
 
     /**
      * State without unconfirmed second factors.
@@ -210,6 +220,33 @@ public record LoginState(
             && !now.isBefore(
                 this.lastFailure.plus(Duration.ofMinutes(policy.forgetAfterMinutes()))
             );
+    }
+
+    /**
+     * Whether the failures of this address count towards the lock of every
+     * address. They do while they are recent: not forgotten by time when a
+     * forget time is set, else with the last of them less than
+     * {@link #FULL_LOCK_WINDOW} ago. Without a forget time the failures of
+     * an address count for its own lock until a success or an unlock, but
+     * stray typos made days apart at a few addresses must not add up to a
+     * lock everywhere.
+     *
+     * @param now Current time
+     * @param policy Policy
+     * @return True when this address is one of the addresses the full lock
+     *  counts
+     */
+    public boolean countsTowardsFullLock(final Instant now, final FailedLoginsConfig policy) {
+        final boolean res;
+        if (this.failures <= 0 || this.forgotten(now, policy)) {
+            res = false;
+        } else if (policy.forgetAfterMinutes() > 0) {
+            res = true;
+        } else {
+            res = this.lastFailure != null
+                && now.isBefore(this.lastFailure.plus(LoginState.FULL_LOCK_WINDOW));
+        }
+        return res;
     }
 
     /**

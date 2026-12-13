@@ -11,6 +11,7 @@
 package com.auto1.pantera.auth.failedlogins;
 
 import com.auto1.pantera.settings.policy.FailedLoginsConfig;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.atomic.AtomicReference;
 import org.hamcrest.MatcherAssert;
@@ -22,9 +23,20 @@ import org.junit.jupiter.api.Test;
  */
 final class InMemoryFailedLoginStoreTest extends FailedLoginStoreContract {
 
+    /**
+     * Time that has passed for the store of the test.
+     */
+    private final AtomicReference<Duration> passed = new AtomicReference<>(Duration.ZERO);
+
     @Override
     FailedLoginStore store() {
-        return new InMemoryFailedLoginStore();
+        this.passed.set(Duration.ZERO);
+        return new InMemoryFailedLoginStore(() -> Instant.now().plus(this.passed.get()));
+    }
+
+    @Override
+    void elapse(final Duration time) {
+        this.passed.updateAndGet(before -> before.plus(time));
     }
 
     @Test

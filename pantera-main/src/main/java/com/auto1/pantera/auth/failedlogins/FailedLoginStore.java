@@ -81,7 +81,8 @@ public interface FailedLoginStore {
      * one name are each counted.
      *
      * <p>When the policy has the full lock and the account lock on and the
-     * name has failures, not forgotten by time, at
+     * name has failures that count towards it
+     * ({@link LoginState#countsTowardsFullLock(Instant, FailedLoginsConfig)}) at
      * {@link FailedLoginsConfig#fullLockAddresses()} addresses or more, the
      * {@link #USER_WIDE} row is locked in the same transaction. The
      * {@link #USER_WIDE} row is the lock of the name: every change of a name
@@ -129,6 +130,18 @@ public interface FailedLoginStore {
      * @return The state that was there
      */
     LoginState forget(String name, String address);
+
+    /**
+     * Forget the rows of a name that hold no lock: the failures of every
+     * address that is not locked, and the row of the user while it is not
+     * locked. A row with a recorded lock stays, the lock of every address
+     * too.
+     *
+     * @param name User name
+     * @return The states that were removed, combined
+     *  (see {@link #combined(Collection)})
+     */
+    LoginState forgetUnlocked(String name);
 
     /**
      * What is kept for a name: its count, its lock and where its last

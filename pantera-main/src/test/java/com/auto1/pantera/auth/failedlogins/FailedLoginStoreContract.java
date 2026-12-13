@@ -11,6 +11,7 @@
 package com.auto1.pantera.auth.failedlogins;
 
 import com.auto1.pantera.settings.policy.FailedLoginsConfig;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -27,7 +28,8 @@ import org.junit.jupiter.api.Timeout;
 /**
  * What every {@link FailedLoginStore} does, whether it keeps the counts in
  * memory or in the database. The rules that depend on time are tested with
- * {@link LoginState}; these tests need no clock.
+ * {@link LoginState}; a test here that needs time to pass ages what the
+ * store holds with {@link #elapse(Duration)}.
  */
 abstract class FailedLoginStoreContract {
 
@@ -47,6 +49,99 @@ abstract class FailedLoginStoreContract {
      * @return Store under test
      */
     abstract FailedLoginStore store();
+
+    /**
+     * Let time pass for the store last handed out: every time it keeps
+     * becomes that much older.
+     * @param time How much time passes
+     */
+    abstract void elapse(Duration time);
+
+    @Test
+    void failuresOfAnotherDayDoNotAddUpToTheFullLock() {
+        final FailedLoginStore store = this.store();
+        store.fail(
+            "alice", "198.51.100.1", FailedLoginStoreContract.POLICY,
+            FailedLoginStoreContract.ORIGIN
+        );
+        this.elapse(Duration.ofHours(25));
+        store.fail(
+            "alice", "198.51.100.2", FailedLoginStoreContract.POLICY,
+            FailedLoginStoreContract.ORIGIN
+        );
+        this.elapse(Duration.ofHours(25));
+        MatcherAssert.assertThat(
+            "one failure a day at three addresses, without a forget time, is no full lock",
+            store.fail(
+                "alice", "198.51.100.3", FailedLoginStoreContract.POLICY,
+                FailedLoginStoreContract.ORIGIN
+            ).fullLock(),
+            new IsEqual<>(false)
+        );
+        store.fail(
+            "alice", "198.51.100.4", FailedLoginStoreContract.POLICY,
+            FailedLoginStoreContract.ORIGIN
+        );
+        MatcherAssert.assertThat(
+            "three addresses within a day are",
+            store.fail(
+                "alice", "198.51.100.5", FailedLoginStoreContract.POLICY,
+                FailedLoginStoreContract.ORIGIN
+            ).fullLock(),
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void forgettingTheUnlockedRowsKeepsTheLockOfAnAddress() {
+        final FailedLoginStore store = this.store();
+        store.fail(
+            "alice", "198.51.100.1", FailedLoginStoreContract.POLICY,
+            FailedLoginStoreContract.ORIGIN
+        );
+        for (int idx = 0; idx < 3; idx += 1) {
+            store.fail(
+                "alice", "198.51.100.2", FailedLoginStoreContract.POLICY,
+                FailedLoginStoreContract.ORIGIN
+            );
+        }
+        MatcherAssert.assertThat(
+            "the unlocked row is handed back",
+            store.forgetUnlocked("ALICE").failures(), new IsEqual<>(1)
+        );
+        MatcherAssert.assertThat(
+            "the address without a lock starts again",
+            store.read("alice", "198.51.100.1").state(), new IsEqual<>(LoginState.NONE)
+        );
+        MatcherAssert.assertThat(
+            "the locked address keeps its lock and its count",
+            List.of(
+                String.valueOf(store.read("alice", "198.51.100.2").state().locked()),
+                String.valueOf(store.read("alice", "198.51.100.2").state().failures())
+            ),
+            new IsEqual<>(List.of("true", "3"))
+        );
+    }
+
+    @Test
+    void forgettingTheUnlockedRowsKeepsTheFullLock() {
+        final FailedLoginStore store = this.store();
+        for (final String address : List.of("198.51.100.1", "198.51.100.2", "198.51.100.3")) {
+            store.fail(
+                "alice", address, FailedLoginStoreContract.POLICY,
+                FailedLoginStoreContract.ORIGIN
+            );
+        }
+        store.forgetUnlocked("alice");
+        MatcherAssert.assertThat(
+            "the addresses start again",
+            store.total("alice").failures(), new IsEqual<>(0)
+        );
+        MatcherAssert.assertThat(
+            "and the user stays locked at every address",
+            store.read("alice", "203.0.113.1").fullLock(), new IsEqual<>(true)
+        );
+    }
 
     @Test
     void nameWithoutFailuresHasNoState() {

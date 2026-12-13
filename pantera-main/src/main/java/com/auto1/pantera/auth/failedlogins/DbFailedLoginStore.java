@@ -101,9 +101,9 @@ public final class DbFailedLoginStore implements FailedLoginStore {
 
     /**
      * Rows of a name that can count towards the full lock: with failures,
-     * not the empty address and not the user-wide row. Whether a failure is
-     * forgotten by time is the rule of {@link LoginState}, applied to what
-     * this returns.
+     * not the empty address and not the user-wide row. Whether they are
+     * recent enough to count is the rule of {@link LoginState}, applied to
+     * what this returns.
      */
     private static final String ADDRESSES = String.join(
         " ",
@@ -155,6 +155,16 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     private static final String FORGET = String.join(
         " ",
         "DELETE FROM login_failures WHERE username = ?",
+        "RETURNING failures, last_failure_at, locked_at,",
+        "second_factor_failures, last_second_factor_at"
+    );
+
+    /**
+     * Removes the rows of a name without a lock and hands back what they held.
+     */
+    private static final String FORGET_UNLOCKED = String.join(
+        " ",
+        "DELETE FROM login_failures WHERE username = ? AND locked_at IS NULL",
         "RETURNING failures, last_failure_at, locked_at,",
         "second_factor_failures, last_second_factor_at"
     );
@@ -374,6 +384,28 @@ public final class DbFailedLoginStore implements FailedLoginStore {
                         );
                     },
                     "Failed to forget the failed logins of a user at an address"
+                )
+            );
+        }
+        return state;
+    }
+
+    @Override
+    public LoginState forgetUnlocked(final String name) {
+        final Optional<String> counted = new Counted(name).name();
+        LoginState state = LoginState.NONE;
+        if (counted.isPresent()) {
+            state = FailedLoginStore.combined(
+                this.transaction(
+                    conn -> {
+                        // Taken as by a failure: one that locks meanwhile
+                        // waits, and its lock is not removed.
+                        DbFailedLoginStore.lock(conn, counted.get(), FailedLoginStore.USER_WIDE);
+                        return DbFailedLoginStore.removed(
+                            conn, DbFailedLoginStore.FORGET_UNLOCKED, counted.get(), null
+                        );
+                    },
+                    "Failed to forget the failed logins of a user"
                 )
             );
         }
@@ -635,7 +667,7 @@ public final class DbFailedLoginStore implements FailedLoginStore {
             stmt.setString(1, name);
             try (ResultSet rows = stmt.executeQuery()) {
                 while (rows.next()) {
-                    if (!DbFailedLoginStore.state(rows).forgotten(now, policy)) {
+                    if (DbFailedLoginStore.state(rows).countsTowardsFullLock(now, policy)) {
                         res += 1;
                     }
                 }

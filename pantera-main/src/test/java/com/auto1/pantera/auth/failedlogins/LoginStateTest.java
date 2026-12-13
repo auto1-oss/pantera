@@ -231,6 +231,52 @@ final class LoginStateTest {
     }
 
     @Test
+    void withoutForgetTimeOnlyTheLastDayCountsTowardsTheFullLock() {
+        final LoginState one = LoginState.NONE.failed(LoginStateTest.NOW, LoginStateTest.POLICY);
+        MatcherAssert.assertThat(
+            "a failure of a moment ago counts",
+            one.countsTowardsFullLock(LoginStateTest.NOW, LoginStateTest.POLICY),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "so does one of just under a day ago",
+            one.countsTowardsFullLock(
+                LoginStateTest.NOW.plus(Duration.ofHours(24)).minusSeconds(1L),
+                LoginStateTest.POLICY
+            ),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "one of a day ago no longer does, though it still counts for its address",
+            one.countsTowardsFullLock(
+                LoginStateTest.NOW.plus(Duration.ofHours(24)), LoginStateTest.POLICY
+            ),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void withForgetTimeFailuresCountTowardsTheFullLockUntilForgotten() {
+        final FailedLoginsConfig forgetful = new FailedLoginsConfig(2, 1, 60, 3, 0, 2880, false);
+        final LoginState one = LoginState.NONE.failed(LoginStateTest.NOW, forgetful);
+        MatcherAssert.assertThat(
+            "the forget time, not the day, decides",
+            one.countsTowardsFullLock(LoginStateTest.NOW.plus(Duration.ofHours(47)), forgetful),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "a forgotten failure does not count",
+            one.countsTowardsFullLock(LoginStateTest.NOW.plus(Duration.ofHours(48)), forgetful),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "nor does an address without failures",
+            LoginState.NONE.countsTowardsFullLock(LoginStateTest.NOW, forgetful),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
     void lockIsNotInForceOnceTheLockIsSwitchedOff() {
         final LoginState locked = LoginStateTest.failures(3, LoginStateTest.POLICY);
         MatcherAssert.assertThat(
