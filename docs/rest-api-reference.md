@@ -4019,7 +4019,7 @@ Partial updates are accepted. `sign_in_report_enabled` is `true` or `false`; `si
 
 ## 14. Admin: PGP Keyring
 
-Trusted OpenPGP public keys, kept per scope (2.2.21). A scope is `maven` (the keys that verify Maven `.asc` signatures), `terraform:<registry host>/<namespace>` (a Terraform registry namespace, e.g. `terraform:registry.terraform.io/hashicorp`) or `releases:releases.hashicorp.com` (HashiCorp's releases under `/releases/` of a `terraform-proxy`; only an admin adds keys to it, nothing is offered or pinned there). Scope names are case-insensitive: every route takes a scope in any spelling and answers it in lower case; a blank scope answers `400`.
+Trusted OpenPGP public keys, kept per scope (2.2.21). A scope is `maven` (keys for Maven `.asc` signature verification, which 2.2.x does not perform: they can be managed, nothing is checked against them yet), `terraform:<registry host>/<namespace>` (a Terraform registry namespace, e.g. `terraform:registry.terraform.io/hashicorp`) or `releases:releases.hashicorp.com` (HashiCorp's releases under `/releases/` of a `terraform-proxy`; only an admin adds keys to it, nothing is offered or pinned there). Scope names are case-insensitive: every route takes a scope in any spelling and answers it in lower case; a blank scope answers `400`.
 
 A key reaches a scope in two ways: an admin adds it (`POST /api/v1/admin/pgp-keys`), or it is offered when a package signed with it is fetched. An offered key is pinned on first use (state `trusted`, `uploaded_by: first-use`) when the scope has no trusted key; a different key offered later is stored `pending` until an admin approves or drops it. A key that verifies nothing (its primary key is revoked, or neither the primary key nor any subkey may sign data) is never pinned: it is stored `pending` and logged (`event.action: pgp_key_unusable`).
 
@@ -4029,7 +4029,7 @@ A key verifies a data signature only when its own signatures allow it: a primary
 
 A scope may carry a mark: `unsigned_waiting` once a package without a signature was asked for, `unsigned_allowed` once an admin allows packages without a signature.
 
-Every change applies at once on the node that served it and is announced to the other nodes of a cluster over Valkey (cache-invalidation namespace `pgp-keyring`); a node that misses the announcement reads the database again within 30 seconds. Maven reads the keys of the `maven` scope through its own cache, so a change there reaches Maven signature checks within up to 5 minutes. Every change is logged (`event.category=configuration`) and audited, naming the admin:
+Every change applies at once on the node that served it and is announced to the other nodes of a cluster over Valkey (cache-invalidation namespace `pgp-keyring`); a node that misses the announcement reads the database again within 30 seconds. No check reads the `maven` scope in 2.2.x. Every change is logged (`event.category=configuration`) and audited, naming the admin:
 
 | Route | `event.action` | Audit action |
 |-------|----------------|--------------|

@@ -190,9 +190,12 @@ either:
 
 # PGP Signature Verifier (v2.2.0+, scoped subset)
 
-The Maven adapter ships a PGP detached-signature verifier in 2.2.0. Since
-2.2.21 trusted public keys are managed through the admin REST API, per scope
-(`maven` for Maven). The model (scopes, pin on first use, approvals,
+Pantera ships a PGP detached-signature verifier since 2.2.0. From 2.2.21 it
+checks the signatures of Terraform providers and HashiCorp releases; Maven
+signatures are not verified in 2.2.x. Since 2.2.21 trusted public keys are
+managed through the admin REST API, per scope: the `maven` scope holds keys
+for Maven verification, which 2.2.x does not perform, so its keys can be
+managed now and nothing is checked against them yet. The model (scopes, pin on first use, approvals,
 dropping a leaked key) is in the [PGP Keyring guide](../admin-guide/pgp-keyring.md);
 the routes are in [Admin: PGP Keyring](../rest-api-reference.md#14-admin-pgp-keyring).
 
@@ -216,4 +219,4 @@ Add a key to the `maven` scope with `POST /api/v1/admin/pgp-keys` (body
 inserted into `pgp_keyring` by hand.
 
 The `JdbcKeyringStore` cache picks up new keys within 5 minutes (or restart
-the instance for immediate effect).
+the instance for immediate effect); in 2.2.x no Maven download reads it.

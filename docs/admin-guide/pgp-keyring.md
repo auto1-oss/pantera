@@ -2,7 +2,7 @@
 
 > **Guide:** Admin Guide | **Section:** PGP Keyring
 
-Pantera checks the detached PGP signatures of packages against public keys you trust. The keys are managed on the **PGP Keyring** page of the admin UI (sidebar, admin block; administrators only) or with the [REST API](../rest-api-reference.md#14-admin-pgp-keyring). This page explains the model; the API reference lists the routes.
+Pantera checks the detached PGP signatures of Terraform providers and HashiCorp releases against public keys you trust. The keys are managed on the **PGP Keyring** page of the admin UI (sidebar, admin block; administrators only) or with the [REST API](../rest-api-reference.md#14-admin-pgp-keyring). This page explains the model; the API reference lists the routes.
 
 ---
 
@@ -12,7 +12,7 @@ A key is trusted for one **scope**, never globally:
 
 | Scope | Verifies |
 |-------|----------|
-| `maven` | Maven `.asc` signatures, in every Maven repository with signature verification on. |
+| `maven` | Keys for Maven `.asc` signature verification, which 2.2.x does not perform: the keys can be managed now, and no Maven download is checked against them yet. |
 | `terraform:<registry host>/<namespace>` | Packages of one namespace of one Terraform registry, e.g. `terraform:registry.example.com/example`. |
 | `releases:releases.hashicorp.com` | HashiCorp's releases under `/releases/` of a `terraform-proxy` repository (`terraform`, `consul`, `vault`, ...). |
 
@@ -55,7 +55,7 @@ A key is **unusable** when its primary key is revoked, or when neither the prima
 
 A scope expects a signature by default. When a package without one is requested, the scope is listed in **Waiting for approval** with a mark `unsigned_waiting`, and the request is refused. Two choices:
 
-- **Mark: no signature expected** (`unsigned_allowed`): packages of the scope without a signature are accepted. A package that does carry a signature is still verified.
+- **Mark: no signature expected** (`unsigned_allowed`): packages of the scope without a signature are accepted. A package that carries a signature is still verified against the keys of the scope, as long as there is a key to check it with: when the registry names no key for the namespace and the scope trusts none, the package is treated as unsigned and accepted, and its signature file is stored without being checked.
 - **Dismiss**, or later **Expect a signature** (`none`): removes the mark; a signature is expected again.
 
 The page asks you to confirm the mark. **Dismiss** only clears it: the scope is listed again on the next request for a package without a signature.
@@ -97,4 +97,4 @@ The key must be one OpenPGP v4 public key (a primary key with its subkeys), at m
 
 ## How changes spread
 
-A change applies at once on the node that served it and is announced to the other nodes over Valkey. Maven reads the `maven` scope through its own cache, so a change there reaches Maven checks within up to 5 minutes. Every add, approval, drop and mark is logged and audited (`PGP_KEY_ADD`, `PGP_KEY_APPROVE`, `PGP_KEY_DROP`, `PGP_SCOPE_MARK`).
+A change applies at once on the node that served it and is announced to the other nodes over Valkey. No check reads the `maven` scope in 2.2.x: Maven signatures are not verified. Every add, approval, drop and mark is logged and audited (`PGP_KEY_ADD`, `PGP_KEY_APPROVE`, `PGP_KEY_DROP`, `PGP_SCOPE_MARK`), and so is a key a fetch pinned on first use or left pending for an admin (`PGP_KEY_PINNED`, `PGP_KEY_PENDING`, with the actor `system`).

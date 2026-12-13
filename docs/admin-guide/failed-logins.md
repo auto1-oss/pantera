@@ -85,7 +85,7 @@ From 2.2.21 the count, the delay and the lock belong to a user name **and a clie
 
 **The client address** is the connection's source on a listener with `proxy_protocol` on. Otherwise, when `trust_forwarded_headers` is on, it is the right-most `X-Forwarded-For` entry, else `X-Real-IP`, else the TCP peer; with it off, the TCP peer.
 
-**Upgrading to 2.2.21.** Locks set before the upgrade become locks at every address (full locks) until an administrator unlocks them or the unlock time passes. With several nodes, the first 2.2.21 node migrates the database (`V154` changes the key of `login_failures`): nodes still on 2.2.20 cannot record failed logins after that, so replace all nodes in one rollout.
+**Upgrading to 2.2.21.** Locks set before the upgrade become locks at every address (full locks) until an administrator unlocks them or the unlock time passes. With several nodes, the first 2.2.21 node migrates the database (`V154` changes the key of `login_failures`): nodes still on 2.2.20 cannot record failed logins after that, so replace all nodes in one rollout. Behind a reverse proxy, check how the client address is taken before you upgrade: with `trust_forwarded_headers` off (the default) and no `proxy_protocol`, the address is the TCP peer, so every request seems to come from the proxy. Access logs, the sign-in failures report and the lock per address then see the proxy's address: the failed logins of a user from every machine behind it count at that one address, and a lock there stops the user on all of them. Turn on `trust_forwarded_headers` when the proxy overwrites `X-Forwarded-For`, or `proxy_protocol` when the load balancer sends the PROXY protocol.
 
 ---
 
