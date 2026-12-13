@@ -141,12 +141,13 @@ public final class ProviderDownloadSlice implements Slice {
     }
 
     /**
-     * Client-facing base URL of the repository.
+     * Client-facing base URL of the repository, which the links of the
+     * answers start with.
      *
      * @param headers Request headers
      * @return Base without a trailing slash
      */
-    private static String base(final Headers headers) {
+    static String base(final Headers headers) {
         final ClientBaseUrl client = new ClientBaseUrl(headers);
         final String base = client.stamped().orElseGet(() -> client.absolute(""));
         return base.endsWith("/") ? base.substring(0, base.length() - 1) : base;

@@ -43,8 +43,10 @@ import java.util.function.Supplier;
  * protocol under a repository. Every read route answers GET and HEAD; the
  * versions lists are served by {@link VersionsSlice}, the provider download
  * answer by {@link ProviderDownloadSlice}, the provider package files by
- * {@link ProviderPackageSlice}, the other handlers are stubs answering 404
- * until their tasks land, and any other request is a 404 as well.
+ * {@link ProviderPackageSlice}, the module download answer by
+ * {@link ModuleDownloadSlice}, the module archives by
+ * {@link ModuleArchiveSlice}; the releases route is a stub answering 404
+ * until its task lands, and any other request is a 404 as well.
  *
  * @since 2.2.21
  */
@@ -211,21 +213,53 @@ public final class TerraformProxySlice extends Slice.Wrap {
         final RegistryClient registry, final DownloadHosts hosts, final Wiring wiring,
         final Supplier<Duration> window, final ProviderShasums shasums
     ) {
+        this(
+            registry, hosts, wiring, window, shasums,
+            new ModuleCooldown(
+                registry, wiring.cooldown(), window, wiring.rname(), Clock.systemUTC()
+            )
+        );
+    }
+
+    /**
+     * Ctor over the checked sums and the cooldown of module versions, which
+     * the module download answer and the module archives share.
+     *
+     * @param registry Registry client, built on the repository's own remote
+     * @param hosts Hosts files may be fetched from
+     * @param wiring What the handlers share
+     * @param window Cooldown window in force
+     * @param shasums Checked sums of the provider versions
+     * @param modules Cooldown of module versions
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    private TerraformProxySlice(
+        final RegistryClient registry, final DownloadHosts hosts, final Wiring wiring,
+        final Supplier<Duration> window, final ProviderShasums shasums,
+        final ModuleCooldown modules
+    ) {
         super(
             TerraformProxySlice.routes(
-                TerraformProxySlice.stub(),
-                new ProviderDownloadSlice(shasums, wiring.rname()),
-                new ProviderPackageSlice(
-                    shasums, registry, hosts, wiring.storage(), wiring.pins(), wiring.events(),
-                    wiring.rname(), wiring.claim()
-                ),
-                new VersionsSlice(
-                    registry, wiring.cooldown(), wiring.rname(), VersionsSlice.Kind.PROVIDER,
-                    window, Clock.systemUTC()
-                ),
-                new VersionsSlice(
-                    registry, wiring.cooldown(), wiring.rname(), VersionsSlice.Kind.MODULE,
-                    window, Clock.systemUTC()
+                new Handlers(
+                    new ProviderDownloadSlice(shasums, wiring.rname()),
+                    new ProviderPackageSlice(
+                        shasums, registry, hosts, wiring.storage(), wiring.pins(),
+                        wiring.events(), wiring.rname(), wiring.claim()
+                    ),
+                    new VersionsSlice(
+                        registry, wiring.cooldown(), wiring.rname(), VersionsSlice.Kind.PROVIDER,
+                        window, Clock.systemUTC()
+                    ),
+                    new VersionsSlice(
+                        registry, wiring.cooldown(), wiring.rname(), VersionsSlice.Kind.MODULE,
+                        window, Clock.systemUTC()
+                    ),
+                    new ModuleDownloadSlice(registry, modules, wiring.rname()),
+                    new ModuleArchiveSlice(
+                        registry, modules, hosts, wiring.storage(), wiring.events(),
+                        wiring.rname(), wiring.claim()
+                    ),
+                    TerraformProxySlice.stub()
                 )
             )
         );
@@ -237,7 +271,11 @@ public final class TerraformProxySlice extends Slice.Wrap {
      * @param handler Handler of the read routes
      */
     TerraformProxySlice(final Slice handler) {
-        super(TerraformProxySlice.routes(handler, handler, handler, handler, handler));
+        super(
+            TerraformProxySlice.routes(
+                new Handlers(handler, handler, handler, handler, handler, handler, handler)
+            )
+        );
     }
 
     /**
@@ -249,15 +287,14 @@ public final class TerraformProxySlice extends Slice.Wrap {
         return (line, headers, body) -> TerraformProxySlice.notFound(headers);
     }
 
-    private static Slice routes(
-        final Slice handler, final Slice download, final Slice files, final Slice providers,
-        final Slice modules
-    ) {
-        final Slice read = new HeadAsGetSlice(handler);
-        final Slice pdownload = new HeadAsGetSlice(download);
-        final Slice pfiles = new HeadAsGetSlice(files);
-        final Slice pversions = new HeadAsGetSlice(providers);
-        final Slice mversions = new HeadAsGetSlice(modules);
+    private static Slice routes(final Handlers handlers) {
+        final Slice pdownload = new HeadAsGetSlice(handlers.download());
+        final Slice pfiles = new HeadAsGetSlice(handlers.files());
+        final Slice pversions = new HeadAsGetSlice(handlers.providers());
+        final Slice mversions = new HeadAsGetSlice(handlers.modules());
+        final Slice mdownload = new HeadAsGetSlice(handlers.module());
+        final Slice marchive = new HeadAsGetSlice(handlers.archive());
+        final Slice releases = new HeadAsGetSlice(handlers.releases());
         final RtRule methods = new RtRule.Any(MethodRule.GET, MethodRule.HEAD);
         return new SliceRoute(
             // Later tasks build storage keys and upstream URLs from the path,
@@ -270,9 +307,9 @@ public final class TerraformProxySlice extends Slice.Wrap {
             TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_DOWNLOAD, pdownload),
             TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_FILE, pfiles),
             TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_VERSIONS, mversions),
-            TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_DOWNLOAD, read),
-            TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_ARCHIVE, read),
-            TerraformProxySlice.path(methods, TerraformProxySlice.RELEASES, read),
+            TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_DOWNLOAD, mdownload),
+            TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_ARCHIVE, marchive),
+            TerraformProxySlice.path(methods, TerraformProxySlice.RELEASES, releases),
             new RtRulePath(
                 RtRule.FALLBACK,
                 (line, headers, body) -> TerraformProxySlice.notFound(headers)
@@ -308,6 +345,25 @@ public final class TerraformProxySlice extends Slice.Wrap {
     private static CompletableFuture<Response> notFound(final Headers headers) {
         RequestReasons.instance().note(headers, "not_found");
         return CompletableFuture.completedFuture(ResponseBuilder.notFound().build());
+    }
+
+    /**
+     * The handlers of the routes.
+     *
+     * @param download Provider download answer
+     * @param files Provider package files
+     * @param providers Provider versions list
+     * @param modules Module versions list
+     * @param module Module download answer
+     * @param archive Module archives
+     * @param releases Signed releases
+     * @since 2.2.21
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    private record Handlers(
+        Slice download, Slice files, Slice providers, Slice modules, Slice module,
+        Slice archive, Slice releases
+    ) {
     }
 
     /**

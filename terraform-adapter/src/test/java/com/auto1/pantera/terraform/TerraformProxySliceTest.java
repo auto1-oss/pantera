@@ -166,7 +166,9 @@ final class TerraformProxySliceTest {
                 TerraformProxySlice.DEFAULT_DOWNLOAD_HOSTS, Optional.empty(),
                 () -> java.time.Duration.ofDays(7)
             ).response(
-                new RequestLine(RqMethod.GET, "/v1/modules/hashicorp/consul/aws/0.1.0/download"),
+                new RequestLine(
+                    RqMethod.GET, "/releases/terraform/1.9.0/terraform_1.9.0_linux_amd64.zip"
+                ),
                 Headers.EMPTY,
                 Content.EMPTY
             ).get().status(),

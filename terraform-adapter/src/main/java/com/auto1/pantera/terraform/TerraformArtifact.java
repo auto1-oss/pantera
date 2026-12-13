@@ -118,6 +118,20 @@ final class TerraformArtifact {
     }
 
     /**
+     * Directory of a module under the repository: the prefix of the storage
+     * keys of its archives and the path prefix of its rows in the search
+     * index.
+     *
+     * @param ns Namespace
+     * @param name Name
+     * @param provider Provider
+     * @return {@code modules/<ns>/<name>/<provider>}, in lower case
+     */
+    static String moduleDirectory(final String ns, final String name, final String provider) {
+        return "modules/" + TerraformArtifact.module(ns, name, provider);
+    }
+
+    /**
      * Lower case.
      *
      * @param text Text

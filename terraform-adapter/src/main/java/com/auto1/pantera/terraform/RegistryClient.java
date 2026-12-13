@@ -78,6 +78,18 @@ public final class RegistryClient {
     public record Listing<T>(JsonObject body, List<T> versions) { }
 
     /**
+     * Where a module version's archive is, as the registry answered.
+     * @param location The registry's {@code X-Terraform-Get} or JSON
+     *  {@code location}, as given: a go-getter source, or a URL that may be
+     *  relative to {@code request}
+     * @param request URL of the download request at the registry
+     * @param noContent Whether the registry answered 204 (Terraform's
+     *  registry), not 200 with a JSON body (OpenTofu's)
+     * @since 2.2.21
+     */
+    public record ModuleLocation(String location, URI request, boolean noContent) { }
+
+    /**
      * Largest JSON body read from a registry.
      */
     static final int MAX_JSON = 16 * 1024 * 1024;
@@ -378,6 +390,22 @@ public final class RegistryClient {
     public CompletableFuture<Optional<String>> moduleLocation(
         final String ns, final String name, final String provider, final String version
     ) {
+        return this.moduleDownload(ns, name, provider, version)
+            .thenApply(found -> found.map(ModuleLocation::location));
+    }
+
+    /**
+     * The download answer of a module version: where its archive is, and how
+     * the registry said it.
+     * @param ns Namespace
+     * @param name Name
+     * @param provider Provider
+     * @param version Version
+     * @return The registry's location, empty when it gave none
+     */
+    public CompletableFuture<Optional<ModuleLocation>> moduleDownload(
+        final String ns, final String name, final String provider, final String version
+    ) {
         RegistryClient.name(ns);
         RegistryClient.name(name);
         RegistryClient.name(provider);
@@ -385,8 +413,10 @@ public final class RegistryClient {
         final String path = String.format(
             "/v1/modules/%s/%s/%s/%s/download", ns, name, provider, version
         );
+        final URI request = URI.create(this.base.toString().replaceAll("/+$", "") + path);
         return this.get(path).thenCompose(
             res -> {
+                final boolean none = res.status().code() == 204;
                 final List<String> header = res.headers().values("X-Terraform-Get");
                 final CompletableFuture<Optional<String>> result;
                 if (header.isEmpty()) {
@@ -399,10 +429,12 @@ public final class RegistryClient {
                     );
                 } else {
                     result = res.body().discard().thenApply(
-                        none -> Optional.of(header.get(0))
+                        nothing -> Optional.of(header.get(0))
                     );
                 }
-                return result;
+                return result.thenApply(
+                    found -> found.map(location -> new ModuleLocation(location, request, none))
+                );
             }
         );
     }

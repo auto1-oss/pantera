@@ -34,7 +34,8 @@ import org.junit.jupiter.api.Test;
  * must leave the repository as it found it: the provider download answer
  * stores no SHA256SUMS or signature, pins no key, stores no pending key,
  * marks no scope and writes no audit event; the package files store no
- * package, no SHA256SUMS or signature, pin no sum and queue no event.
+ * package, no SHA256SUMS or signature, pin no sum and queue no event; a
+ * module archive is not stored and queues no event.
  *
  * @since 2.2.21
  */
@@ -146,6 +147,22 @@ final class TerraformProxyReplayTest {
             "no sum pinned",
             fix.pins.pinned(SCOPE, "example/demo", "1.0.0", "linux_amd64"),
             new IsEqual<>(Optional.empty())
+        );
+        MatcherAssert.assertThat(
+            "nothing stored", fix.storage.origin().list(Key.ROOT).join().isEmpty(),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void moduleArchiveReplayStoresNothing() throws Exception {
+        final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
+        MatcherAssert.assertThat(
+            "served",
+            fix.ask("/modules/example/net/aws/1.0.0.tar.gz", TerraformProxyReplayTest.replay())
+                .status(),
+            new IsEqual<>(RsStatus.OK)
         );
         MatcherAssert.assertThat(
             "nothing stored", fix.storage.origin().list(Key.ROOT).join().isEmpty(),
