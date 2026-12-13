@@ -100,6 +100,18 @@ final class ProfileSliceTest {
         );
     }
 
+    @Test
+    void profileAnonymous401() {
+        MatcherAssert.assertThat(
+            "anonymous has no profile",
+            new ProfileSlice().response(
+                new RequestLine(RqMethod.GET, "/-/npm/v1/user"),
+                loginHeaders("anonymous"), Content.EMPTY
+            ).join().status(),
+            new IsEqual<>(RsStatus.UNAUTHORIZED)
+        );
+    }
+
     private static Headers loginHeaders(final String username) {
         final Headers headers = new Headers();
         headers.add(AuthzSlice.LOGIN_HDR, username);

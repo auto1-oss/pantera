@@ -321,6 +321,16 @@ final class NpmAccountRoutingTest {
             new IsEqual<>(200)
         );
         MatcherAssert.assertThat(
+            "the hosted member was reached with the group's grant: its quick-audit report "
+                + "is in the answer, not the empty one a refused member leaves",
+            slices.slice(new Key.From("npm-group"), 8080).response(
+                new RequestLine(RqMethod.POST, "/npm-group/-/npm/v1/security/audits"),
+                Headers.EMPTY.copy(),
+                new Content.From("{}".getBytes(StandardCharsets.UTF_8))
+            ).get(30, TimeUnit.SECONDS).body().asString(),
+            new StringContains("vulnerabilities")
+        );
+        MatcherAssert.assertThat(
             "the members stay private",
             NpmAccountRoutingTest.anonymous(
                 slices, RqMethod.POST, "npm-local", "/-/npm/v1/security/advisories/bulk"
@@ -370,6 +380,18 @@ final class NpmAccountRoutingTest {
             MatcherAssert.assertThat(
                 String.format("%s: anonymous is no logged-in user", repo),
                 NpmAccountRoutingTest.anonymous(slices, RqMethod.GET, repo, "/-/whoami"),
+                new IsEqual<>(401)
+            );
+        }
+    }
+
+    @Test
+    void profileAnonymous401(@TempDir final Path tmp) throws Exception {
+        final RepositorySlices slices = NpmAccountRoutingTest.slices(tmp, true);
+        for (final String repo : List.of("npm-local", "npm-proxy", "npm-group")) {
+            MatcherAssert.assertThat(
+                String.format("%s: anonymous has no npm profile", repo),
+                NpmAccountRoutingTest.anonymous(slices, RqMethod.GET, repo, "/-/npm/v1/user"),
                 new IsEqual<>(401)
             );
         }
