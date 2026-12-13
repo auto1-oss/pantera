@@ -1035,7 +1035,7 @@ public final class ProviderShasums {
      * @return Lower-case hex sums by file name; empty when a line is not a
      *  sum, a name is listed with two sums, or nothing is listed
      */
-    private static Optional<Map<String, String>> parse(final byte[] bytes) {
+    static Optional<Map<String, String>> parse(final byte[] bytes) {
         final Map<String, String> sums = new LinkedHashMap<>();
         boolean valid = true;
         for (final String raw : new String(bytes, StandardCharsets.UTF_8).split("\n")) {
@@ -1090,7 +1090,7 @@ public final class ProviderShasums {
      * @param headers Answer headers
      * @return Date, empty when absent or malformed
      */
-    private static Optional<Instant> lastModified(final Headers headers) {
+    static Optional<Instant> lastModified(final Headers headers) {
         Optional<Instant> res = Optional.empty();
         final List<String> values = headers.values("Last-Modified");
         if (!values.isEmpty()) {

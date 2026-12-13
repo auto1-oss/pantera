@@ -1192,6 +1192,24 @@ final class ProviderDownloadSliceTest {
             this.broken = true;
         }
 
+        /**
+         * Artifacts evaluated so far.
+         *
+         * @return {@code <artifact> <version>}, in order
+         */
+        List<String> evaluated() {
+            return this.artifacts;
+        }
+
+        /**
+         * Release dates evaluated so far.
+         *
+         * @return Dates, in order
+         */
+        List<Instant> judged() {
+            return this.dates;
+        }
+
         @Override
         public CompletableFuture<CooldownResult> evaluateWithKnownDate(
             final CooldownRequest request, final Optional<Instant> date

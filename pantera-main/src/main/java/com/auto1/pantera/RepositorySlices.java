@@ -1104,7 +1104,11 @@ public class RepositorySlices {
                 // download URLs of the registry answers, so the repository requires
                 // anonymous_read (checked on save); an Authorization header that is
                 // present is still validated, as for every other proxy type.
-                slice = trimPathSlice(
+                // A listing under /releases/ shows the cache and never asks an
+                // upstream: ReleasesSlice lists the storage in plain text and
+                // answers a browser 404, so BrowsableSlice renders its HTML index
+                // of the same storage, behind the same credentials (as file-proxy).
+                slice = browsableTrimPathSlice(
                     this.proxyEvict(
                         cfg,
                         new CombinedAuthzSliceWrap(
@@ -1125,7 +1129,8 @@ public class RepositorySlices {
                                 new AdapterBasicPermission(cfg.name(), Action.Standard.READ)
                             )
                         )
-                    )
+                    ),
+                    cfg
                 );
                 break;
             case "npm":

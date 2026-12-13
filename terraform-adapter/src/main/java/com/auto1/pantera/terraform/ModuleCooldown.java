@@ -365,7 +365,7 @@ final class ModuleCooldown {
      * @param date Release date
      * @return Inspector
      */
-    private static CooldownInspector inspector(final Instant date) {
+    static CooldownInspector inspector(final Instant date) {
         return new CooldownInspector() {
             @Override
             public CompletableFuture<Optional<Instant>> releaseDate(

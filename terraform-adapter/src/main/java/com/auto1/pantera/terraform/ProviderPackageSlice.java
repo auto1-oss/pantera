@@ -960,7 +960,7 @@ public final class ProviderPackageSlice implements Slice {
      * @param headers Headers of its answer
      * @return Length; empty when not declared or not a number
      */
-    private static Optional<Long> declared(final Headers headers) {
+    static Optional<Long> declared(final Headers headers) {
         Optional<Long> res = Optional.empty();
         final List<String> values = headers.values("Content-Length");
         if (!values.isEmpty()) {
@@ -980,7 +980,7 @@ public final class ProviderPackageSlice implements Slice {
      * @param sum Hex sum
      * @return Supplier of the sidecar
      */
-    private static Supplier<CompletionStage<Optional<InputStream>>> sidecar(final String sum) {
+    static Supplier<CompletionStage<Optional<InputStream>>> sidecar(final String sum) {
         return () -> CompletableFuture.completedFuture(
             Optional.of(new ByteArrayInputStream(sum.getBytes(StandardCharsets.US_ASCII)))
         );
@@ -993,7 +993,7 @@ public final class ProviderPackageSlice implements Slice {
      * @param url URL
      * @return Scheme, host and path
      */
-    private static String logged(final URI url) {
+    static String logged(final URI url) {
         return String.format("%s://%s%s", url.getScheme(), url.getRawAuthority(), url.getRawPath());
     }
 

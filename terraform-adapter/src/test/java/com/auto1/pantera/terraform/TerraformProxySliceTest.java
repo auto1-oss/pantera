@@ -156,23 +156,36 @@ final class TerraformProxySliceTest {
     }
 
     @Test
-    void stubHandlersAnswer404() throws Exception {
+    void releasesRouteServed() throws Exception {
+        final FakeHosts hosts = new FakeHosts();
+        final Response res = new TerraformProxySlice(
+            hosts, URI.create("https://registry.terraform.io"),
+            new InMemoryStorage(), "tf", NoopCooldownService.INSTANCE,
+            new WatchedKeyring(), new InMemoryShasumPins(),
+            TerraformProxySlice.DEFAULT_DOWNLOAD_HOSTS, Optional.empty(),
+            () -> java.time.Duration.ofDays(7)
+        ).response(
+            new RequestLine(RqMethod.GET, "/releases/terraform/1.9.0/terraform_1.9.0_SHA256SUMS"),
+            Headers.EMPTY,
+            Content.EMPTY
+        ).get();
         MatcherAssert.assertThat(
-            "a route is a stub until its task lands",
-            new TerraformProxySlice(
-                (ClientSlices) null, URI.create("https://registry.terraform.io"),
-                new InMemoryStorage(), "tf", NoopCooldownService.INSTANCE,
-                ScopedKeyrings.active(), new InMemoryShasumPins(),
-                TerraformProxySlice.DEFAULT_DOWNLOAD_HOSTS, Optional.empty(),
-                () -> java.time.Duration.ofDays(7)
-            ).response(
-                new RequestLine(
-                    RqMethod.GET, "/releases/terraform/1.9.0/terraform_1.9.0_linux_amd64.zip"
-                ),
-                Headers.EMPTY,
-                Content.EMPTY
-            ).get().status(),
-            new IsEqual<>(RsStatus.NOT_FOUND)
+            "releases.hashicorp.com has no such release, so neither do we",
+            res.status(), new IsEqual<>(RsStatus.NOT_FOUND)
+        );
+        MatcherAssert.assertThat(
+            "the sums are asked from releases.hashicorp.com, never from the registry",
+            hosts.asked().contains(
+                "https://releases.hashicorp.com/terraform/1.9.0/terraform_1.9.0_SHA256SUMS"
+            ),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "nothing else is asked",
+            hosts.asked().stream().allMatch(
+                url -> url.startsWith("https://releases.hashicorp.com/terraform/1.9.0/")
+            ),
+            new IsEqual<>(true)
         );
     }
 

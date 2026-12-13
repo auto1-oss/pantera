@@ -180,6 +180,19 @@ public final class ProviderTrust {
     }
 
     /**
+     * A check that never writes the keyring, for files whose keys an admin
+     * pre-seeds (HashiCorp's releases): the keyring is only read, as for a
+     * Troubleshoot replay ({@link #replay()}); no key is offered, pinned or
+     * stored pending, no scope is marked, and nothing is logged or audited as
+     * pinned or pending.
+     *
+     * @return Read-only check
+     */
+    ProviderTrust readOnly() {
+        return this.replay();
+    }
+
+    /**
      * The keys a client may check the signature with: the trusted keys of
      * the scope that may still verify (a revoked one is left out), armored
      * as stored.

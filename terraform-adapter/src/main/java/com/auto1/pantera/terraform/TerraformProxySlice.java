@@ -45,8 +45,8 @@ import java.util.function.Supplier;
  * answer by {@link ProviderDownloadSlice}, the provider package files by
  * {@link ProviderPackageSlice}, the module download answer by
  * {@link ModuleDownloadSlice}, the module archives by
- * {@link ModuleArchiveSlice}; the releases route is a stub answering 404
- * until its task lands, and any other request is a 404 as well.
+ * {@link ModuleArchiveSlice}, and everything under {@code /releases/} by
+ * {@link ReleasesSlice}; any other request is a 404.
  *
  * @since 2.2.21
  */
@@ -259,7 +259,10 @@ public final class TerraformProxySlice extends Slice.Wrap {
                         registry, modules, hosts, wiring.storage(), wiring.events(),
                         wiring.rname(), wiring.claim()
                     ),
-                    TerraformProxySlice.stub()
+                    new ReleasesSlice(
+                        hosts, wiring.storage(), wiring.trust(), wiring.cooldown(), window,
+                        wiring.events(), wiring.rname(), wiring.claim()
+                    )
                 )
             )
         );
@@ -276,15 +279,6 @@ public final class TerraformProxySlice extends Slice.Wrap {
                 new Handlers(handler, handler, handler, handler, handler, handler, handler)
             )
         );
-    }
-
-    /**
-     * Handler of a route whose task has not landed: 404.
-     *
-     * @return Slice
-     */
-    private static Slice stub() {
-        return (line, headers, body) -> TerraformProxySlice.notFound(headers);
     }
 
     private static Slice routes(final Handlers handlers) {

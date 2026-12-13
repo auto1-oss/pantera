@@ -35,7 +35,9 @@ import org.junit.jupiter.api.Test;
  * stores no SHA256SUMS or signature, pins no key, stores no pending key,
  * marks no scope and writes no audit event; the package files store no
  * package, no SHA256SUMS or signature, pin no sum and queue no event; a
- * module archive is not stored and queues no event.
+ * module archive is not stored and queues no event; a file of a signed
+ * release or an {@code index.json} under {@code /releases/} is not stored and
+ * queues no event.
  *
  * @since 2.2.21
  */
@@ -169,6 +171,38 @@ final class TerraformProxyReplayTest {
             new IsEqual<>(true)
         );
         MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void releasesReplayStoresNothing() throws Exception {
+        ReleasesSliceTest.keys();
+        final ReleasesSliceTest.Fixture fix = new ReleasesSliceTest.Fixture(new InMemoryStorage());
+        fix.preseed();
+        final String dir = "/releases/terraform/1.6.6/";
+        for (final String path : List.of(
+            dir + "terraform_1.6.6_linux_amd64.zip",
+            dir + "terraform_1.6.6_SHA256SUMS",
+            dir + "terraform_1.6.6_SHA256SUMS.sig",
+            dir + "terraform_1.6.6_SHA256SUMS.72D7468F.sig",
+            "/releases/terraform/index.json"
+        )) {
+            MatcherAssert.assertThat(
+                String.format("%s is served", path),
+                fix.askPath(RqMethod.GET, path, TerraformProxyReplayTest.replay()).status(),
+                new IsEqual<>(RsStatus.OK)
+            );
+        }
+        MatcherAssert.assertThat(
+            "nothing stored", fix.storage.origin().list(Key.ROOT).join().isEmpty(),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
+        MatcherAssert.assertThat(
+            "no key offered", fix.keyring.offers(), new IsEqual<>(0)
+        );
+        MatcherAssert.assertThat(
+            "no scope marked", fix.keyring.marks().isEmpty(), new IsEqual<>(true)
+        );
     }
 
     private static Headers replay() {
