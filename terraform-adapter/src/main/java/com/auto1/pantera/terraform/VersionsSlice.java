@@ -158,7 +158,7 @@ public final class VersionsSlice implements Slice {
         final CompletableFuture<RegistryClient.Listing<Dated>> listing;
         try {
             if (this.kind == Kind.PROVIDER) {
-                artifact = seg[3] + "/" + seg[4];
+                artifact = TerraformArtifact.provider(seg[3], seg[4]);
                 listing = this.client.providerListing(seg[3], seg[4]).thenApply(
                     lst -> new RegistryClient.Listing<>(
                         lst.body(),
@@ -167,7 +167,7 @@ public final class VersionsSlice implements Slice {
                     )
                 );
             } else {
-                artifact = seg[3] + "/" + seg[4] + "/" + seg[5];
+                artifact = TerraformArtifact.module(seg[3], seg[4], seg[5]);
                 listing = this.client.moduleListing(seg[3], seg[4], seg[5]).thenApply(
                     lst -> new RegistryClient.Listing<>(
                         lst.body(),

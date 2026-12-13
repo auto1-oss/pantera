@@ -324,6 +324,21 @@ final class VersionsSliceTest {
         );
     }
 
+    @Test
+    void mixedCaseProviderIsOneArtifact() throws Exception {
+        final Cool cool = new Cool(false);
+        VersionsSliceTest.provider(
+            cool, VersionsSliceTest.listing(VersionsSliceTest.entry("1.1.0", 2))
+        ).response(
+            VersionsSliceTest.get("/v1/providers/Example/Demo/versions"), Headers.EMPTY,
+            Content.EMPTY
+        ).get();
+        MatcherAssert.assertThat(
+            "cooldown blocks and unblocks one spelling",
+            cool.seen.get(0).artifact(), new IsEqual<>("example/demo")
+        );
+    }
+
     private static VersionsSlice provider(final Cool cool, final String body) {
         return new VersionsSlice(
             new RegistryClient(

@@ -129,6 +129,29 @@ final class EcsLoggingSliceContextHeadersTest {
         );
     }
 
+    @Test
+    void clientCannotTurnOffRedirectsOfUpstreamCalls() {
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        new EcsLoggingSlice(
+            (line, headers, body) -> {
+                seen.set(headers);
+                return CompletableFuture.completedFuture(ResponseBuilder.ok().build());
+            },
+            "10.0.0.7"
+        ).response(
+            RequestLine.from("GET /tf/v1/providers/a/b/versions HTTP/1.1"),
+            new Headers()
+                .add(EcsLoggingSlice.NO_REDIRECTS_HEADER, "true")
+                .add("x-pantera-no-redirects", "true"),
+            Content.EMPTY
+        ).join();
+        MDC.clear();
+        MatcherAssert.assertThat(
+            seen.get().find(EcsLoggingSlice.NO_REDIRECTS_HEADER).isEmpty(),
+            new IsEqual<>(true)
+        );
+    }
+
     @AfterEach
     void restoreTrust() {
         ClientBaseUrlSettingsRegistry.uninstall();

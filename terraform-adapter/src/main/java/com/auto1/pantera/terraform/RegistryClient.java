@@ -58,7 +58,8 @@ import javax.json.JsonValue;
  * with the underlying error, both for
  * {@link com.auto1.pantera.http.cache.UpstreamMiss#failed} to map. A body that
  * is too large or not the expected JSON fails with {@link IOException}.
- * Release dates of the registry's v2 API are cached per package for ten
+ * Release dates of the registry's v2 API, and the dates of a provider's
+ * versions list ({@link #providerReleases}), are cached per package for ten
  * minutes; a failed v2 call leaves the dates empty and is not cached.</p>
  *
  * @since 2.2.21
@@ -216,6 +217,34 @@ public final class RegistryClient {
                 }
                 return result.thenApply(list -> new Listing<>(body, list));
             }
+        );
+    }
+
+    /**
+     * Release dates of a provider's versions, as its versions list gives
+     * them (see {@link #providerListing}), cached for ten minutes per
+     * provider with the v2 dates: the download answer of a version needs its
+     * date on every request. A failed listing is not cached.
+     * @param ns Namespace
+     * @param type Type
+     * @return Dates by version; an undated version is absent
+     */
+    public CompletableFuture<Map<String, Instant>> providerReleases(
+        final String ns, final String type
+    ) {
+        RegistryClient.name(ns);
+        RegistryClient.name(type);
+        return this.dates.get(
+            String.format("r:%s/%s", lower(ns), lower(type)),
+            (none, exec) -> this.providerVersions(ns, type).thenApply(
+                versions -> {
+                    final Map<String, Instant> res = new HashMap<>(0);
+                    for (final ProviderVersion ver : versions) {
+                        ver.released().ifPresent(when -> res.put(ver.version(), when));
+                    }
+                    return res;
+                }
+            )
         );
     }
 

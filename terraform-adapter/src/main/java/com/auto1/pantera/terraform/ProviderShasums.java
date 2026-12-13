@@ -19,6 +19,7 @@ import com.auto1.pantera.cooldown.api.CooldownDependency;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.api.CooldownService;
+import com.auto1.pantera.cooldown.response.CooldownResponseFactory;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -35,6 +36,8 @@ import com.auto1.pantera.http.log.ServerErrorLog;
 import com.auto1.pantera.http.misc.StorageExecutors;
 import com.auto1.pantera.scheduling.ArtifactEvent;
 import com.auto1.pantera.security.pgp.ScopedKeyring;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -74,17 +77,24 @@ import javax.json.Json;
  *   below, never trusted because it is stored, and the upstream's copy does
  *   not replace it.</li>
  *   <li>Cooldown, while it applies to the repository: the release date is
- *   the newest of the registry's date and the {@code Last-Modified} of the
+ *   the newest of the registry's date (from its versions list, cached ten
+ *   minutes per provider) and the {@code Last-Modified} of the
  *   {@code SHA256SUMS}, so a registry cannot make a fresh version look old.
  *   A stored copy passed that check when it was stored; it is judged again
- *   by the registry's date, or, when the registry gives none, by the
- *   download host's {@code Last-Modified}. No date: 403 {@code undated}. A
- *   blocked version: the cooldown 403. A failed evaluation: 403
+ *   by the registry's date and the {@code Last-Modified} remembered for it,
+ *   and only when neither is known (after a restart) is the download host
+ *   asked for the date again. So the answer for a stored version asks the
+ *   registry for its download answer and nothing else. No date: 403
+ *   {@code undated}. A blocked version, with or without the block's
+ *   details: 403 {@code cooldown_active}. A failed evaluation: 403
  *   {@code cooldown_active} (fails closed).</li>
  *   <li>{@link ProviderTrust} against the scope
  *   {@code terraform:<registry host>/<namespace>}: a refusal is a 403 with
  *   its reason; a keyring that cannot be read is 503
- *   {@code keyring_unavailable}.</li>
+ *   {@code keyring_unavailable}. A Troubleshoot replay checks through
+ *   {@link ProviderTrust#replay()}: it pins no key, stores no pending one
+ *   and marks no scope, and its refusal says what a client's request would
+ *   have done.</li>
  *   <li>The file must list the registry's {@code filename} with the
  *   registry's {@code shasum}, else 403 {@code tampered}; a file that is not
  *   a {@code SHA256SUMS} is 403 {@code malformed}.</li>
@@ -193,6 +203,13 @@ public final class ProviderShasums {
     private final TerraformCooldownResponseFactory responses;
 
     /**
+     * {@code Last-Modified} of stored {@code SHA256SUMS}, by storage key: the
+     * upstream's date of the copy that was stored, which storage does not
+     * keep. A stored copy never changes, so neither does its date.
+     */
+    private final Cache<String, Instant> modified;
+
+    /**
      * Ctor with the system clock, reading the keyring on the storage read
      * pool.
      *
@@ -249,6 +266,7 @@ public final class ProviderShasums {
         this.clock = clock;
         this.executor = executor;
         this.responses = new TerraformCooldownResponseFactory();
+        this.modified = Caffeine.newBuilder().maximumSize(10_000L).build();
     }
 
     /**
@@ -413,7 +431,7 @@ public final class ProviderShasums {
         final CompletableFuture<ShasumsOutcome> res;
         if (applies) {
             res = released.thenCompose(
-                registered -> this.modified(info, mat, registered).thenApply(
+                registered -> this.modified(asked, info, mat, registered).thenApply(
                     modified -> ProviderShasums.newest(registered, modified)
                 )
             ).thenCompose(
@@ -439,24 +457,39 @@ public final class ProviderShasums {
 
     /**
      * {@code Last-Modified} of the {@code SHA256SUMS} for the release date.
-     * A fetched copy brings its own. A stored copy has none: when the
-     * registry gives no date, the download host is asked again for it (its
-     * bytes are not used); otherwise the registry's date judges it.
+     * A fetched copy brings its own. A stored copy has the one remembered
+     * when it was stored or last asked for; when none is remembered (after a
+     * restart) and the registry gives no date, the download host is asked
+     * again for it (its bytes are not used) and it is remembered; otherwise
+     * the registry's date judges the stored copy.
      *
+     * @param asked What was asked
      * @param info Download answer
      * @param mat Files
      * @param registered Release date the registry gives
      * @return Last-Modified, when known
      */
     private CompletableFuture<Optional<Instant>> modified(
-        final DownloadInfo info, final Material mat, final Optional<Instant> registered
+        final Asked asked, final DownloadInfo info, final Material mat,
+        final Optional<Instant> registered
     ) {
         final CompletableFuture<Optional<Instant>> res;
-        if (mat.stored() && registered.isEmpty()) {
-            res = this.fetch(info.shasumsUrl(), ProviderShasums.MAX_SUMS)
-                .thenApply(Fetched::modified);
+        final Optional<Instant> known = Optional.ofNullable(
+            this.modified.getIfPresent(asked.sumsKey().string())
+        );
+        if (!mat.stored() || known.isPresent()) {
+            res = CompletableFuture.completedFuture(mat.stored() ? known : mat.modified());
+        } else if (registered.isEmpty()) {
+            res = this.fetch(info.shasumsUrl(), ProviderShasums.MAX_SUMS).thenApply(
+                got -> {
+                    got.modified().ifPresent(
+                        when -> this.modified.put(asked.sumsKey().string(), when)
+                    );
+                    return got.modified();
+                }
+            );
         } else {
-            res = CompletableFuture.completedFuture(mat.modified());
+            res = CompletableFuture.completedFuture(Optional.empty());
         }
         return res;
     }
@@ -476,9 +509,15 @@ public final class ProviderShasums {
         try {
             res = this.cooldown.evaluate(asked.request(), ProviderShasums.inspector(date))
                 .thenApply(
-                    result -> result.block()
-                        .filter(block -> result.blocked())
-                        .map(block -> this.blocked(asked, block))
+                    result -> {
+                        final Optional<ShasumsOutcome> out;
+                        if (result.blocked()) {
+                            out = Optional.of(this.blocked(asked, result.block()));
+                        } else {
+                            out = Optional.empty();
+                        }
+                        return out;
+                    }
                 );
         } catch (final IllegalArgumentException | IllegalStateException err) {
             res = CompletableFuture.failedFuture(err);
@@ -525,16 +564,24 @@ public final class ProviderShasums {
         final Optional<Instant> date
     ) {
         final String scope = asked.scope(this.host);
+        // A replay leaves the keyring as it found it: no pin, no pending key,
+        // no mark, no audit event.
+        final ProviderTrust check;
+        if (RequestTrace.instance().traced(asked.headers())) {
+            check = this.trust.replay();
+        } else {
+            check = this.trust;
+        }
         return this.work(
             asked,
             () -> {
-                final ProviderTrust.Verdict verdict = this.trust.verify(
+                final ProviderTrust.Verdict verdict = check.verify(
                     scope, mat.sums(), mat.signature(), info.signingKeys(),
                     asked.requestedFor()
                 );
                 final List<ScopedKeyring.ScopedKey> signers;
                 if (verdict instanceof ProviderTrust.Verified) {
-                    signers = this.trust.signers(scope);
+                    signers = check.signers(scope);
                 } else {
                     signers = List.of();
                 }
@@ -582,7 +629,7 @@ public final class ProviderShasums {
             res = CompletableFuture.completedFuture(
                 this.refusal(
                     asked, RsStatus.FORBIDDEN, refused.reason(),
-                    ProviderShasums.refusedText(asked, refused.reason())
+                    ProviderShasums.refusedText(asked, refused)
                 )
             );
         } else if (sums.isEmpty()) {
@@ -602,14 +649,21 @@ public final class ProviderShasums {
             );
         } else {
             final ShasumsOutcome ready = new ShasumsOutcome.Ready(
-                info, judged.verdict(), scope, asked.sumsKey(),
+                info, judged.verdict(), scope, asked.archiveKey(), asked.sumsKey(),
                 mat.signature().map(sig -> asked.signatureKey()), sums.get(), date,
                 judged.signers()
             );
             if (mat.stored() || RequestTrace.instance().traced(asked.headers())) {
                 res = CompletableFuture.completedFuture(ready);
             } else {
-                res = this.store(asked, mat).thenApply(none -> ready);
+                res = this.store(asked, mat).thenApply(
+                    none -> {
+                        mat.modified().ifPresent(
+                            when -> this.modified.put(asked.sumsKey().string(), when)
+                        );
+                        return ready;
+                    }
+                );
             }
         }
         return res;
@@ -744,12 +798,8 @@ public final class ProviderShasums {
     private CompletableFuture<Optional<Instant>> released(
         final String ns, final String type, final String version
     ) {
-        return this.registry.providerVersions(ns, type).thenApply(
-            versions -> versions.stream()
-                .filter(ver -> version.equals(ver.version()))
-                .findFirst()
-                .flatMap(ProviderVersion::released)
-        );
+        return this.registry.providerReleases(ns, type)
+            .thenApply(dates -> Optional.ofNullable(dates.get(version)));
     }
 
     /**
@@ -766,16 +816,20 @@ public final class ProviderShasums {
     }
 
     /**
-     * The cooldown answer for a blocked version.
+     * The cooldown answer for a blocked version: the cooldown 403 with its
+     * end, or, when cooldown gave no details, a 403 that says so.
      *
      * @param asked What was asked
-     * @param block Block
+     * @param block Block, when cooldown gave its details
      * @return Refusal
      */
-    private ShasumsOutcome blocked(final Asked asked, final CooldownBlock block) {
+    private ShasumsOutcome blocked(final Asked asked, final Optional<CooldownBlock> block) {
         RequestReasons.instance().note(asked.headers(), ProviderShasums.COOLDOWN);
         EcsLogger.info(ProviderShasums.LOGGER)
-            .message("Provider version blocked by cooldown: " + block.reason())
+            .message(
+                "Provider version blocked by cooldown: "
+                    + block.map(found -> found.reason().toString()).orElse("no details")
+            )
             .eventCategory("web")
             .eventAction("proxy_request")
             .eventOutcome("failure")
@@ -786,9 +840,18 @@ public final class ProviderShasums {
             .requestContext(asked.headers())
             .field("log.source", "application")
             .log();
-        return new ShasumsOutcome.Refusal(
-            this.responses.forbidden(block), ProviderShasums.COOLDOWN
+        final Response answer = block.map(this.responses::forbidden).orElseGet(
+            () -> ResponseBuilder.forbidden()
+                .header(CooldownResponseFactory.HEADER, "blocked")
+                .jsonBody(
+                    ProviderShasums.errors(
+                        String.format(
+                            "%s %s is blocked by cooldown", asked.artifact(), asked.version()
+                        )
+                    )
+                ).build()
         );
+        return new ShasumsOutcome.Refusal(answer, ProviderShasums.COOLDOWN);
     }
 
     /**
@@ -920,13 +983,14 @@ public final class ProviderShasums {
     }
 
     /**
-     * Message of a refused signature.
+     * Message of a refused signature, with what a replay did not do.
      *
      * @param asked What was asked
-     * @param reason Reason
+     * @param refused Refusal
      * @return Message
      */
-    private static String refusedText(final Asked asked, final String reason) {
+    private static String refusedText(final Asked asked, final ProviderTrust.Refused refused) {
+        final String reason = refused.reason();
         final String what = asked.artifact() + " " + asked.version();
         final String res;
         if (ProviderTrust.UNSIGNED.equals(reason)) {
@@ -940,7 +1004,13 @@ public final class ProviderShasums {
         } else {
             res = "The signature of " + what + " cannot be read";
         }
-        return res;
+        final String text;
+        if (refused.note().isEmpty()) {
+            text = res;
+        } else {
+            text = res + " (" + refused.note() + ")";
+        }
+        return text;
     }
 
     /**
@@ -1093,7 +1163,7 @@ public final class ProviderShasums {
          * @return Name
          */
         String artifact() {
-            return this.ns + "/" + this.type;
+            return TerraformArtifact.provider(this.ns, this.type);
         }
 
         /**
@@ -1136,9 +1206,17 @@ public final class ProviderShasums {
          * @return {@code terraform-provider-<type>_<version>_<os>_<arch>.zip}
          */
         String packageName() {
-            return String.format(
-                "terraform-provider-%s_%s_%s_%s.zip", this.type, this.version, this.os,
-                this.arch
+            return TerraformArtifact.providerPackage(this.type, this.version, this.os, this.arch);
+        }
+
+        /**
+         * Storage key of the package: its path under this repository.
+         *
+         * @return Key
+         */
+        Key archiveKey() {
+            return new Key.From(
+                "providers", this.ns, this.type, this.version, this.packageName()
             );
         }
 

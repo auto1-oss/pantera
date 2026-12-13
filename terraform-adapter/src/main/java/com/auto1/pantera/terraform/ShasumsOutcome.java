@@ -33,7 +33,9 @@ public sealed interface ShasumsOutcome permits ShasumsOutcome.Ready, ShasumsOutc
      * @param info The registry's download answer for the platform asked
      * @param verdict {@link ProviderTrust.Verified} or
      *  {@link ProviderTrust.Unsigned}
-     * @param scope Key scope of the namespace
+         * @param scope Key scope of the namespace
+     * @param archive Storage key of the package asked for, under the name
+     *  this repository serves it by
      * @param shasums Storage key of the {@code SHA256SUMS}
      * @param signature Storage key of its signature, when there is one
      * @param sums Lower-case hex SHA-256 by file name, as the file lists them
@@ -45,8 +47,8 @@ public sealed interface ShasumsOutcome permits ShasumsOutcome.Ready, ShasumsOutc
      * @checkstyle ParameterNumberCheck (10 lines)
      */
     record Ready(
-        DownloadInfo info, ProviderTrust.Verdict verdict, String scope, Key shasums,
-        Optional<Key> signature, Map<String, String> sums, Optional<Instant> released,
+        DownloadInfo info, ProviderTrust.Verdict verdict, String scope, Key archive,
+        Key shasums, Optional<Key> signature, Map<String, String> sums, Optional<Instant> released,
         List<ScopedKeyring.ScopedKey> signers
     ) implements ShasumsOutcome {
     }

@@ -573,7 +573,9 @@ final class JettyClientSlice implements Slice {
             if (ClientSlices.NO_REDIRECTS.equalsIgnoreCase(header.getKey())) {
                 // The caller follows redirects itself, hop by hop; the
                 // marker is for this client and never goes upstream.
-                request.followRedirects(false);
+                if ("true".equalsIgnoreCase(header.getValue().trim())) {
+                    request.followRedirects(false);
+                }
             } else {
                 request.headers(mutable -> mutable.add(header.getKey(), header.getValue()));
             }

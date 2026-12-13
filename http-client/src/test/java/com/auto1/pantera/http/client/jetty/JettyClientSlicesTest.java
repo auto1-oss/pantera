@@ -196,6 +196,48 @@ final class JettyClientSlicesTest {
     }
 
     @Test
+    void onlyTrueRefusesRedirects() {
+        final java.util.List<Headers> seen = new java.util.concurrent.CopyOnWriteArrayList<>();
+        this.server.update(
+            (line, headers, body) -> {
+                seen.add(headers);
+                final Response res;
+                if (line.toString().contains("target")) {
+                    res = ResponseBuilder.ok().build();
+                } else {
+                    res = ResponseBuilder.temporaryRedirect().header("Location", "/target").build();
+                }
+                return CompletableFuture.completedFuture(res);
+            }
+        );
+        final JettyClientSlices client = new JettyClientSlices(
+            new HttpClientSettings().setFollowRedirects(true)
+        );
+        try {
+            client.start();
+            MatcherAssert.assertThat(
+                "another value leaves the client's setting in force",
+                client.http("localhost", this.server.port()).response(
+                    new RequestLine(RqMethod.GET, "/some/path"),
+                    Headers.from(com.auto1.pantera.http.client.ClientSlices.NO_REDIRECTS, "false"),
+                    Content.EMPTY
+                ).join().status(),
+                new org.hamcrest.core.IsEqual<>(RsStatus.OK)
+            );
+            MatcherAssert.assertThat(
+                "the marker is never sent upstream, whatever its value",
+                seen.stream().allMatch(
+                    sent -> sent.values(com.auto1.pantera.http.client.ClientSlices.NO_REDIRECTS)
+                        .isEmpty()
+                ),
+                new org.hamcrest.core.IsEqual<>(true)
+            );
+        } finally {
+            client.stop();
+        }
+    }
+
+    @Test
     void shouldFollowRedirectIfEnabled() {
         this.server.update(
             (line, headers, body) -> {

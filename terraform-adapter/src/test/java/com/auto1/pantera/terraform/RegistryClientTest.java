@@ -152,6 +152,30 @@ final class RegistryClientTest {
     }
 
     @Test
+    void releaseDatesCachedTenMinutes() throws Exception {
+        final Fake up = new Fake()
+            .with(RegistryClientTest.P_VERSIONS, "tofu-versions.json");
+        final Tick clock = new Tick();
+        final RegistryClient client = RegistryClientTest.client(up, clock);
+        MatcherAssert.assertThat(
+            "dated versions by version",
+            client.providerReleases("example", "demo").get().get("1.1.0"),
+            new IsEqual<>(Instant.parse("2026-02-03T00:00:00Z"))
+        );
+        clock.advance(Duration.ofMinutes(9));
+        client.providerReleases("Example", "DEMO").get();
+        MatcherAssert.assertThat(
+            "one listing within ten minutes, keys are case-insensitive",
+            up.hits(RegistryClientTest.P_VERSIONS), new IsEqual<>(1)
+        );
+        clock.advance(Duration.ofMinutes(2));
+        client.providerReleases("example", "demo").get();
+        MatcherAssert.assertThat(
+            "asked again after expiry", up.hits(RegistryClientTest.P_VERSIONS), new IsEqual<>(2)
+        );
+    }
+
+    @Test
     void failedV2CachedSixtySeconds() throws Exception {
         final Fake up = new Fake()
             .with(RegistryClientTest.P_VERSIONS, "tf-versions.json")

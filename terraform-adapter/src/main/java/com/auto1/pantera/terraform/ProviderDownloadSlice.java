@@ -23,10 +23,7 @@ import com.auto1.pantera.http.log.RequestContextHeaders;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.scheduling.ArtifactEvent;
 import com.auto1.pantera.security.pgp.ScopedKeyring;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import javax.json.Json;
 import javax.json.JsonArrayBuilder;
@@ -40,7 +37,8 @@ import javax.json.JsonObjectBuilder;
  * <p>The {@code SHA256SUMS} of the version is checked and stored first
  * ({@link ProviderShasums}: download hosts, cooldown, signature against our
  * keys). The answer is then the registry's JSON with every link pointing at
- * this repository ({@code <base>/providers/{ns}/{type}/{version}/...}) and
+ * this repository ({@code <base>/providers/{ns}/{type}/{version}/...}, the
+ * package under the name this repository serves it by) and
  * {@code signing_keys} replaced by the keys this repository trusts for the
  * namespace: a client checks the signature with our keys, never with the
  * ones the registry offered.</p>
@@ -88,7 +86,7 @@ public final class ProviderDownloadSlice implements Slice {
         return this.shasums.ensure(ns, type, version, seg[7], seg[8], headers).thenApply(
             outcome -> {
                 final Response res;
-                final String artifact = (ns + "/" + type).toLowerCase(Locale.ROOT);
+                final String artifact = TerraformArtifact.provider(ns, type);
                 if (outcome instanceof ShasumsOutcome.Ready ready) {
                     AuditLogger.resolution(
                         ctx, ProviderDownloadSlice.TYPE, this.rname, artifact,
@@ -121,16 +119,8 @@ public final class ProviderDownloadSlice implements Slice {
      */
     private static JsonObject answer(final ShasumsOutcome.Ready ready, final Headers headers) {
         final String base = ProviderDownloadSlice.base(headers);
-        final String dir = ready.shasums().parent().orElseThrow().string();
         final JsonObjectBuilder out = Json.createObjectBuilder(ready.info().raw())
-            .add(
-                "download_url",
-                String.format(
-                    "%s/%s/%s", base, dir,
-                    URLEncoder.encode(ready.info().filename(), StandardCharsets.UTF_8)
-                        .replace("+", "%20")
-                )
-            )
+            .add("download_url", base + "/" + ready.archive().string())
             .add("shasums_url", base + "/" + ready.shasums().string())
             .add("shasum", ready.info().shasum());
         if (ready.signature().isPresent()) {

@@ -13,7 +13,10 @@ package com.auto1.pantera.terraform;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.memory.InMemoryStorage;
+import com.auto1.pantera.audit.AuditEvent;
+import com.auto1.pantera.audit.AuditServiceRegistry;
 import com.auto1.pantera.cooldown.api.CooldownBlock;
+import com.auto1.pantera.cooldown.api.CooldownDependency;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownReason;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
@@ -38,19 +41,23 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.json.Json;
 import javax.json.JsonArrayBuilder;
 import javax.json.JsonObject;
 import javax.json.JsonObjectBuilder;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -133,12 +140,17 @@ final class ProviderDownloadSliceTest {
     /**
      * Key the publisher signs with.
      */
-    private static TestPgpKeys first;
+    static TestPgpKeys first;
 
     /**
      * Another key.
      */
     private static TestPgpKeys second;
+
+    @AfterEach
+    void forgetAudit() {
+        AuditServiceRegistry.instance().clear();
+    }
 
     @BeforeAll
     static void keys() {
@@ -371,10 +383,151 @@ final class ProviderDownloadSliceTest {
     @Test
     void replayStoresNothing() throws Exception {
         final Fixture fix = new Fixture();
+        final List<AuditEvent> audits = ProviderDownloadSliceTest.audits();
         final Answer res = fix.ask(new Headers().add(RequestTrace.HEADER, "t1"));
-        MatcherAssert.assertThat("answered as for a client", res.status(), new IsEqual<>(RsStatus.OK));
+        MatcherAssert.assertThat(
+            "a replay makes no first-use pin", res.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat("why", res.reason(), new IsEqual<>(Optional.of("untrusted_key")));
+        MatcherAssert.assertThat(
+            "the answer says so",
+            res.json().getJsonArray("errors").getString(0).contains(
+                "a first-use pin is not made by a replay"
+            ),
+            new IsEqual<>(true)
+        );
         MatcherAssert.assertThat(
             "nothing stored", fix.storage.list(Key.ROOT).join().isEmpty(), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "no key stored", fix.keyring.all().isEmpty(), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the scope is not marked",
+            fix.keyring.mark(SCOPE), new IsEqual<>(ScopedKeyring.Mark.NONE)
+        );
+        MatcherAssert.assertThat("no audit event", audits.isEmpty(), new IsEqual<>(true));
+        fix.keyring.offer(SCOPE, first.armored(), "earlier");
+        MatcherAssert.assertThat(
+            "with the key pinned, a replay answers as for a client",
+            fix.ask(new Headers().add(RequestTrace.HEADER, "t2")).status(),
+            new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat(
+            "and still stores nothing",
+            fix.storage.list(Key.ROOT).join().isEmpty(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void replayOfUnsignedMarksNothing() throws Exception {
+        final Fixture fix = new Fixture();
+        fix.signer = null;
+        fix.offered = List.of();
+        final Answer res = fix.ask(new Headers().add(RequestTrace.HEADER, "t1"));
+        MatcherAssert.assertThat("why", res.reason(), new IsEqual<>(Optional.of("unsigned")));
+        MatcherAssert.assertThat(
+            "the scope is not marked",
+            fix.keyring.mark(SCOPE), new IsEqual<>(ScopedKeyring.Mark.NONE)
+        );
+    }
+
+    @Test
+    void blockedWithoutDetails403() throws Exception {
+        final Fixture fix = new Fixture();
+        fix.cooldown.detailless = true;
+        final Answer res = fix.ask();
+        MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
+        MatcherAssert.assertThat("why", res.reason(), new IsEqual<>(Optional.of("cooldown_active")));
+        MatcherAssert.assertThat("nothing stored", fix.storage.list(Key.ROOT).join().isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void downloadUrlIsTheCanonicalName() throws Exception {
+        final Fixture fix = new Fixture();
+        final String spelled = "terraform-provider-Demo_1.0.0_Linux_AMD64.zip";
+        fix.filename = spelled;
+        fix.sums = (ZIP_SUM + "  " + spelled + "\n").getBytes(StandardCharsets.US_ASCII);
+        final Answer res = fix.ask();
+        MatcherAssert.assertThat("served", res.status(), new IsEqual<>(RsStatus.OK));
+        MatcherAssert.assertThat(
+            "the package is named as this repository serves it",
+            res.json().getString("download_url"),
+            new IsEqual<>(BASE + "/providers/example/demo/1.0.0/" + ZIP)
+        );
+        MatcherAssert.assertThat(
+            "the registry's filename is kept for the SHA256SUMS lookup",
+            res.json().getString("filename"), new IsEqual<>(spelled)
+        );
+    }
+
+    @Test
+    void cachedVersionAsksOnlyTheDownloadAnswer() throws Exception {
+        final Fixture fix = new Fixture();
+        MatcherAssert.assertThat("first", fix.ask().status(), new IsEqual<>(RsStatus.OK));
+        final int before = fix.hosts.asked().size();
+        MatcherAssert.assertThat("again", fix.ask().status(), new IsEqual<>(RsStatus.OK));
+        MatcherAssert.assertThat(
+            "one upstream call: the registry's download answer",
+            fix.hosts.asked().subList(before, fix.hosts.asked().size()),
+            new IsEqual<>(List.of("https://registry.example.com" + PATH))
+        );
+    }
+
+    @Test
+    void storedCopyBlockedWhenTheRegistryLaterReportsAYoungDate() throws Exception {
+        final Fixture fix = new Fixture();
+        MatcherAssert.assertThat("first", fix.ask().status(), new IsEqual<>(RsStatus.OK));
+        fix.released = Optional.of(NOW.minus(Duration.ofDays(2)));
+        fix.later(Duration.ofMinutes(11));
+        final Answer res = fix.ask();
+        MatcherAssert.assertThat(
+            "the stored copy is judged by the date the registry gives now",
+            res.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat("why", res.reason(), new IsEqual<>(Optional.of("cooldown_active")));
+    }
+
+    @Test
+    void revokedPinWithStoredCopyRefused() throws Exception {
+        final Fixture fix = new Fixture();
+        MatcherAssert.assertThat("first", fix.ask().status(), new IsEqual<>(RsStatus.OK));
+        fix.keyring.offer(SCOPE, first.revoked().armored(), "the publisher revoked it");
+        final Answer res = fix.ask();
+        MatcherAssert.assertThat(
+            "a stored copy signed by a revoked pin is refused",
+            res.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat("why", res.reason(), new IsEqual<>(Optional.of("untrusted_key")));
+    }
+
+    @Test
+    void oversizedSignature502() throws Exception {
+        final Fixture fix = new Fixture();
+        final byte[] big = new byte[ProviderShasums.MAX_SIGNATURE + 1];
+        Arrays.fill(big, (byte) 'a');
+        fix.signature = Optional.of(big);
+        final Answer res = fix.ask();
+        MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.BAD_GATEWAY));
+        MatcherAssert.assertThat("nothing stored", fix.storage.list(Key.ROOT).join().isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void mixedCaseListAndDownloadEvaluateOneArtifact() throws Exception {
+        final Fixture fix = new Fixture();
+        fix.released = Optional.of(NOW.minus(Duration.ofDays(2)));
+        new VersionsSlice(
+            fix.client(), fix.cooldown, "tf", VersionsSlice.Kind.PROVIDER, () -> WINDOW,
+            fix.clock
+        ).response(
+            new RequestLine(RqMethod.GET, "/v1/providers/Example/Demo/versions"),
+            new Headers(), Content.EMPTY
+        ).get();
+        fix.ask("/v1/providers/Example/Demo/1.0.0/download/linux/amd64", new Headers());
+        MatcherAssert.assertThat(
+            "the list and the download answer ask cooldown about one artifact",
+            fix.cooldown.artifacts,
+            new IsEqual<>(List.of("example/demo 1.0.0", "example/demo 1.0.0"))
         );
     }
 
@@ -510,13 +663,33 @@ final class ProviderDownloadSliceTest {
     }
 
     @Test
-    void storedUndatedVersionAsksTheDateOfTheSums() throws Exception {
+    void storedUndatedVersionUsesTheKnownLastModified() throws Exception {
         final Fixture fix = new Fixture();
         MatcherAssert.assertThat("first", fix.ask().status(), new IsEqual<>(RsStatus.OK));
         fix.released = Optional.empty();
+        fix.later(Duration.ofMinutes(11));
+        MatcherAssert.assertThat(
+            "the stored copy is dated by the Last-Modified seen when it was fetched",
+            fix.ask().status(), new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat(
+            "without asking the download host again",
+            fix.hosts.count(FILES + SUMS_NAME), new IsEqual<>(1L)
+        );
+    }
+
+    @Test
+    void storedUndatedVersionAsksTheDateOfTheSumsAfterRestart() throws Exception {
+        final Fixture fix = new Fixture();
+        MatcherAssert.assertThat("first", fix.ask().status(), new IsEqual<>(RsStatus.OK));
+        fix.released = Optional.empty();
+        fix.restart();
         MatcherAssert.assertThat(
             "the stored copy is dated by the upstream's Last-Modified",
             fix.ask().status(), new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat(
+            "asked once more for it", fix.hosts.count(FILES + SUMS_NAME), new IsEqual<>(2L)
         );
         MatcherAssert.assertThat(
             "the stored sums are kept",
@@ -548,13 +721,29 @@ final class ProviderDownloadSliceTest {
     }
 
     /**
+     * Record the audit events from now on.
+     *
+     * @return Events recorded
+     */
+    private static List<AuditEvent> audits() {
+        final List<AuditEvent> events = new CopyOnWriteArrayList<>();
+        AuditServiceRegistry.instance().setSharedService(
+            event -> {
+                events.add(event);
+                return CompletableFuture.completedFuture(null);
+            }
+        );
+        return events;
+    }
+
+    /**
      * An answer with the reason noted for it.
      *
      * @param response Response
      * @param body Body
      * @param reason Reason noted
      */
-    private record Answer(Response response, byte[] body, Optional<String> reason) {
+    record Answer(Response response, byte[] body, Optional<String> reason) {
 
         RsStatus status() {
             return this.response.status();
@@ -573,7 +762,7 @@ final class ProviderDownloadSliceTest {
      *
      * @since 2.2.21
      */
-    private static final class Fixture {
+    static final class Fixture {
 
         /**
          * Hosts.
@@ -650,6 +839,41 @@ final class ProviderDownloadSliceTest {
          */
         private Optional<String> redirect = Optional.empty();
 
+        /**
+         * Now, as the clock of the repository says.
+         */
+        private final AtomicReference<Instant> now = new AtomicReference<>(NOW);
+
+        /**
+         * Clock of the repository.
+         */
+        private final Clock clock = new Clock() {
+            @Override
+            public ZoneId getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(final ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return Fixture.this.now.get();
+            }
+        };
+
+        /**
+         * The slice, built on first use and kept, as the repository keeps it.
+         */
+        private Slice built;
+
+        /**
+         * Whether requests go through the whole {@link TerraformProxySlice}.
+         */
+        private boolean proxied;
+
         Fixture() {
             this.hosts.serve("registry.example.com", this::registry);
             this.hosts.serve("releases.example.com", this::files);
@@ -691,32 +915,99 @@ final class ProviderDownloadSliceTest {
             return res;
         }
 
-        private ProviderDownloadSlice slice() {
-            final URI registry = URI.create("https://registry.example.com");
-            final Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
-            return new ProviderDownloadSlice(
-                new ProviderShasums(
-                    new RegistryClient(this.hosts.https("registry.example.com"), clock, registry),
-                    new DownloadHosts(
-                        this.hosts, Set.of("releases.example.com", "objects.example.com"), registry
-                    ),
-                    this.storage,
-                    new ProviderTrust(this.keyring),
-                    this.cooldown,
-                    () -> this.window,
-                    "tf",
-                    "registry.example.com",
-                    clock,
-                    Runnable::run
-                ),
-                "tf"
+        /**
+         * Move the clock on.
+         *
+         * @param span How far
+         */
+        void later(final Duration span) {
+            this.now.set(this.now.get().plus(span));
+        }
+
+        /**
+         * Forget everything held in memory, as a restart does.
+         */
+        void restart() {
+            this.built = null;
+        }
+
+        /**
+         * Send requests through the whole {@link TerraformProxySlice}.
+         *
+         * @return This
+         */
+        Fixture proxied() {
+            this.proxied = true;
+            this.built = null;
+            return this;
+        }
+
+        /**
+         * Keyring of the repository.
+         *
+         * @return Keyring
+         */
+        WatchedKeyring keyring() {
+            return this.keyring;
+        }
+
+        /**
+         * Storage of the repository.
+         *
+         * @return Storage
+         */
+        InMemoryStorage storage() {
+            return this.storage;
+        }
+
+        /**
+         * A registry client of this registry.
+         *
+         * @return Client
+         */
+        RegistryClient client() {
+            return new RegistryClient(
+                this.hosts.https("registry.example.com"), this.clock,
+                URI.create("https://registry.example.com")
             );
+        }
+
+        private Slice slice() {
+            if (this.built == null && this.proxied) {
+                this.built = new TerraformProxySlice(
+                    this.hosts, URI.create("https://registry.example.com"), this.storage, "tf",
+                    this.cooldown, this.keyring, new InMemoryShasumPins(),
+                    Set.of("releases.example.com", "objects.example.com"), Optional.empty(),
+                    () -> this.window
+                );
+            } else if (this.built == null) {
+                final URI registry = URI.create("https://registry.example.com");
+                this.built = new ProviderDownloadSlice(
+                    new ProviderShasums(
+                        this.client(),
+                        new DownloadHosts(
+                            this.hosts, Set.of("releases.example.com", "objects.example.com"),
+                            registry
+                        ),
+                        this.storage,
+                        new ProviderTrust(this.keyring),
+                        this.cooldown,
+                        () -> this.window,
+                        "tf",
+                        "registry.example.com",
+                        this.clock,
+                        Runnable::run
+                    ),
+                    "tf"
+                );
+            }
+            return this.built;
         }
 
         private CompletableFuture<Response> registry(
             final RequestLine line, final Headers headers, final Content body
         ) {
-            final String path = line.uri().getPath();
+            final String path = line.uri().getPath().toLowerCase(Locale.ROOT);
             final Response res;
             if ("/v1/providers/example/demo/versions".equals(path)) {
                 final JsonObjectBuilder ver = Json.createObjectBuilder()
@@ -816,6 +1107,35 @@ final class ProviderDownloadSliceTest {
          */
         private volatile boolean broken;
 
+        /**
+         * Whether a block comes without its details.
+         */
+        private volatile boolean detailless;
+
+        @Override
+        public CompletableFuture<CooldownResult> evaluateWithKnownDate(
+            final CooldownRequest request, final Optional<Instant> date
+        ) {
+            return this.evaluate(
+                request,
+                new CooldownInspector() {
+                    @Override
+                    public CompletableFuture<Optional<Instant>> releaseDate(
+                        final String artifact, final String version
+                    ) {
+                        return CompletableFuture.completedFuture(date);
+                    }
+
+                    @Override
+                    public CompletableFuture<List<CooldownDependency>> dependencies(
+                        final String artifact, final String version
+                    ) {
+                        return CompletableFuture.completedFuture(List.of());
+                    }
+                }
+            );
+        }
+
         @Override
         public CompletableFuture<CooldownResult> evaluate(
             final CooldownRequest request, final CooldownInspector inspector
@@ -828,7 +1148,9 @@ final class ProviderDownloadSliceTest {
                     this.artifacts.add(request.artifact() + " " + request.version());
                     date.ifPresent(this.dates::add);
                     final CooldownResult res;
-                    if (date.isPresent() && date.get().plus(WINDOW).isAfter(NOW)) {
+                    if (this.detailless) {
+                        res = CooldownResult.blocked(null);
+                    } else if (date.isPresent() && date.get().plus(WINDOW).isAfter(NOW)) {
                         res = CooldownResult.blocked(
                             new CooldownBlock(
                                 request.repoType(), request.repoName(), request.artifact(),

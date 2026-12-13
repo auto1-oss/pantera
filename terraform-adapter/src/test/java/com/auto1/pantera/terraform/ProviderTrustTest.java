@@ -348,6 +348,75 @@ final class ProviderTrustTest {
         );
     }
 
+    @Test
+    void replayPinsNothing() {
+        final ProviderTrust.Verdict verdict = new ProviderTrust(this.keyring).replay().verify(
+            SCOPE, SUMS, Optional.of(first.sign(SUMS)), List.of(ProviderTrustTest.offered(first)),
+            ASKED
+        );
+        MatcherAssert.assertThat(
+            "refused, saying why",
+            verdict,
+            new IsEqual<>(
+                new ProviderTrust.Refused(
+                    "untrusted_key", "a first-use pin is not made by a replay"
+                )
+            )
+        );
+        MatcherAssert.assertThat("nothing offered", this.keyring.offers(), new IsEqual<>(0));
+        MatcherAssert.assertThat("nothing stored", this.keyring.all().isEmpty(), new IsEqual<>(true));
+        MatcherAssert.assertThat("nothing audited", this.audits.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void replayStoresNoPendingKey() {
+        this.keyring.offer(SCOPE, first.armored(), ASKED);
+        final int before = this.keyring.offers();
+        MatcherAssert.assertThat(
+            "refused, saying what a client's request would do",
+            new ProviderTrust(this.keyring).replay().verify(
+                SCOPE, SUMS, Optional.of(second.sign(SUMS)),
+                List.of(ProviderTrustTest.offered(second)), ASKED
+            ),
+            new IsEqual<>(
+                new ProviderTrust.Refused("untrusted_key", "the key would be stored pending")
+            )
+        );
+        MatcherAssert.assertThat("nothing offered", this.keyring.offers(), new IsEqual<>(before));
+        MatcherAssert.assertThat(
+            "the key is not stored",
+            this.keyring.trust(STORED, second.keyId()), new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
+        );
+        MatcherAssert.assertThat("nothing audited", this.audits.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void replayMarksNothing() {
+        MatcherAssert.assertThat(
+            "refused",
+            new ProviderTrust(this.keyring).replay()
+                .verify(SCOPE, SUMS, Optional.empty(), List.of(), ASKED),
+            new IsEqual<>(
+                new ProviderTrust.Refused("unsigned", "a replay does not mark the scope")
+            )
+        );
+        MatcherAssert.assertThat(
+            "the scope is not marked",
+            this.keyring.mark(STORED), new IsEqual<>(ScopedKeyring.Mark.NONE)
+        );
+    }
+
+    @Test
+    void replayVerifiesWithThePinnedKey() {
+        this.keyring.offer(SCOPE, first.armored(), ASKED);
+        MatcherAssert.assertThat(
+            new ProviderTrust(this.keyring).replay().verify(
+                SCOPE, SUMS, Optional.of(first.sign(SUMS)), List.of(), ASKED
+            ),
+            new IsEqual<>(new ProviderTrust.Verified(first.keyIdHex()))
+        );
+    }
+
     private ProviderTrust.Verdict verify(final byte[] signature, final List<SigningKey> offered) {
         return new ProviderTrust(this.keyring).verify(
             SCOPE, SUMS, Optional.of(signature), offered, ASKED

@@ -52,6 +52,10 @@ import org.bouncycastle.openpgp.bc.BcPGPObjectFactory;
  * admin marked {@link ScopedKeyring.Mark#UNSIGNED_ALLOWED}; otherwise the
  * scope is marked as waiting for that decision.</p>
  *
+ * <p>A Troubleshoot replay checks through {@link #replay()}: the same
+ * verdicts, but the keyring is only read, and nothing is logged or audited
+ * as pinned or pending.</p>
+ *
  * <p>The keyring may read a database: call this from a worker thread. A
  * keyring that cannot be read throws {@link IllegalStateException}, which
  * this class lets through: an outage of the keyring is never an untrusted
@@ -103,12 +107,29 @@ public final class ProviderTrust {
     private final ScopedKeyring keyring;
 
     /**
+     * Whether this check answers a Troubleshoot replay: it changes nothing
+     * and reports nothing.
+     */
+    private final boolean replay;
+
+    /**
      * Ctor.
      *
      * @param keyring Keys by scope
      */
     public ProviderTrust(final ScopedKeyring keyring) {
+        this(keyring, false);
+    }
+
+    /**
+     * Ctor.
+     *
+     * @param keyring Keys by scope
+     * @param replay Whether the check answers a replay
+     */
+    private ProviderTrust(final ScopedKeyring keyring, final boolean replay) {
         this.keyring = keyring;
+        this.replay = replay;
     }
 
     /**
@@ -142,6 +163,20 @@ public final class ProviderTrust {
             }
         }
         return res;
+    }
+
+    /**
+     * The same check for a Troubleshoot replay, which must leave the keyring
+     * as it found it: over a {@link ReplayKeyring}, an offer pins no key and
+     * stores no pending one, a scope is not marked, and nothing is logged or
+     * audited as pinned or pending. A refusal says in its note what a
+     * client's request would have done instead (a first-use pin, a pending
+     * key).
+     *
+     * @return Check for a replay
+     */
+    public ProviderTrust replay() {
+        return new ProviderTrust(new ReplayKeyring(this.keyring), true);
     }
 
     /**
@@ -181,10 +216,17 @@ public final class ProviderTrust {
         if (first == PgpVerifier.Result.UNTRUSTED_KEY) {
             final Optional<ArmoredKey> match = ProviderTrust.match(offered, signer);
             if (match.isPresent()) {
-                if (this.offer(scope, match.get(), signer, requestedFor)) {
-                    res = ProviderTrust.verdict(verifier.verify(shasums, signature), signer);
+                final Offered offer = this.offer(scope, match.get(), signer, requestedFor);
+                final Verdict again;
+                if (offer.trusted()) {
+                    again = ProviderTrust.verdict(verifier.verify(shasums, signature), signer);
                 } else {
-                    res = new Refused(ProviderTrust.UNTRUSTED);
+                    again = new Refused(ProviderTrust.UNTRUSTED);
+                }
+                if (again instanceof Refused refused && !offer.note().isEmpty()) {
+                    res = new Refused(refused.reason(), offer.note());
+                } else {
+                    res = again;
                 }
             } else if (offered.isEmpty() && this.keyring.trustedKeys(scope).isEmpty()) {
                 // The registry names no key for the namespace (OpenTofu does
@@ -207,9 +249,10 @@ public final class ProviderTrust {
      * @param key The registry's key that holds the signing key
      * @param signer Id of the key that made the signature
      * @param requestedFor What asked
-     * @return Whether the scope trusts the key now
+     * @return Whether the scope trusts the key now; for a replay, what a
+     *  client's request would have done
      */
-    private boolean offer(
+    private Offered offer(
         final String scope, final ArmoredKey key, final long signer, final String requestedFor
     ) {
         final boolean held = this.keyring.trustedKeys(scope).stream()
@@ -234,12 +277,21 @@ public final class ProviderTrust {
                 .log();
             trust = ScopedKeyring.Trust.UNKNOWN;
         }
-        if (trust == ScopedKeyring.Trust.TRUSTED && !held) {
+        String note = "";
+        if (this.replay) {
+            if (trust == ScopedKeyring.Trust.TRUSTED && !held) {
+                note = "a first-use pin is not made by a replay";
+            } else if (trust == ScopedKeyring.Trust.TRUSTED) {
+                note = "a refresh of the pinned key is not made by a replay";
+            } else if (trust == ScopedKeyring.Trust.PENDING && !waiting) {
+                note = "the key would be stored pending";
+            }
+        } else if (trust == ScopedKeyring.Trust.TRUSTED && !held) {
             ProviderTrust.report(scope, key, requestedFor, true);
         } else if (trust == ScopedKeyring.Trust.PENDING && !waiting) {
             ProviderTrust.report(scope, key, requestedFor, false);
         }
-        return trust == ScopedKeyring.Trust.TRUSTED;
+        return new Offered(trust == ScopedKeyring.Trust.TRUSTED, note);
     }
 
     /**
@@ -254,6 +306,8 @@ public final class ProviderTrust {
         final Verdict res;
         if (mark == ScopedKeyring.Mark.UNSIGNED_ALLOWED) {
             res = new Unsigned();
+        } else if (mark == ScopedKeyring.Mark.NONE && this.replay) {
+            res = new Refused(ProviderTrust.UNSIGNED, "a replay does not mark the scope");
         } else {
             if (mark == ScopedKeyring.Mark.NONE) {
                 this.keyring.unsignedWaiting(scope, requestedFor);
@@ -425,6 +479,16 @@ public final class ProviderTrust {
     }
 
     /**
+     * What an offer came to.
+     *
+     * @param trusted Whether the scope trusts the key now
+     * @param note For a replay, what a client's request would have done;
+     *  empty otherwise
+     */
+    private record Offered(boolean trusted, String note) {
+    }
+
+    /**
      * What a check of a {@code SHA256SUMS} came to.
      *
      * @since 2.2.21
@@ -455,8 +519,18 @@ public final class ProviderTrust {
      *
      * @param reason {@code untrusted_key}, {@code unsigned}, {@code tampered}
      *  or {@code malformed}
+     * @param note What a replay did not do, empty otherwise
      * @since 2.2.21
      */
-    public record Refused(String reason) implements Verdict {
+    public record Refused(String reason, String note) implements Verdict {
+
+        /**
+         * Ctor.
+         *
+         * @param reason Reason
+         */
+        public Refused(final String reason) {
+            this(reason, "");
+        }
     }
 }
