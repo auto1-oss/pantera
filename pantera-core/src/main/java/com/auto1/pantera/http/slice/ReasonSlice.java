@@ -12,6 +12,7 @@ package com.auto1.pantera.http.slice;
 
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.cooldown.response.CooldownResponseFactory;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.LocalRefusal;
 import com.auto1.pantera.http.Response;
@@ -247,6 +248,9 @@ public final class ReasonSlice implements Slice {
             reason = Optional.of("bulkhead_full");
         } else if (!response.headers().values(UpstreamCircuitOpenException.HEADER).isEmpty()) {
             reason = Optional.of("circuit_open");
+        } else if (response.headers().values(CooldownResponseFactory.HEADER)
+            .contains(CooldownVerdicts.UNAVAILABLE)) {
+            reason = Optional.of(CooldownVerdicts.REASON);
         } else if (!response.headers().values(CooldownResponseFactory.HEADER).isEmpty()) {
             reason = Optional.of("cooldown_active");
         } else {

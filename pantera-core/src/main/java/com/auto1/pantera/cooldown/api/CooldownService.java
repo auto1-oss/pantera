@@ -10,6 +10,7 @@
  */
 package com.auto1.pantera.cooldown.api;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -26,7 +27,7 @@ public interface CooldownService {
      * @param request Request details
      * @param inspector Repository-specific inspector to fetch data such as release date
      * @return Evaluation result; {@link CooldownResult#unchecked()} when the
-     *  service let the version through without judging it
+     *  service could not check the version
      */
     CompletableFuture<CooldownResult> evaluate(CooldownRequest request, CooldownInspector inspector);
 
@@ -41,6 +42,20 @@ public interface CooldownService {
      */
     default boolean applies(final CooldownRequest request) {
         return true;
+    }
+
+    /**
+     * The cooldown window in force for a request: a version released less
+     * than this long before the request is inside it. Read from the
+     * settings, never from the database, so it answers while the service
+     * cannot evaluate; a list decides by it when an evaluation was not a
+     * verdict (see {@code CooldownVerdicts}).
+     *
+     * @param request Request
+     * @return Window; zero when cooldown does not apply
+     */
+    default Duration window(final CooldownRequest request) {
+        return Duration.ZERO;
     }
 
     /**

@@ -42,10 +42,12 @@ public final class CooldownResult {
     }
 
     /**
-     * Allowed without being judged: the cooldown service could not evaluate
-     * the version (its circuit breaker is open) and lets it through. Not
-     * blocked, so a caller that ignores {@link #evaluated()} serves the
-     * version; a caller that must not serve an unchecked version refuses it.
+     * No verdict: the cooldown service could not check the version (its
+     * circuit breaker is open, the evaluation failed, or the release date
+     * could not be looked up). Not blocked; callers apply one rule for every
+     * repository type ({@code CooldownVerdicts}): a version already cached is
+     * served, a download of one that is not cached yet is refused, and a list
+     * decides by the release date alone.
      *
      * @return Unchecked result
      */
@@ -63,7 +65,7 @@ public final class CooldownResult {
 
     /**
      * Whether cooldown judged the version. False for {@link #unchecked()}:
-     * the version was let through because cooldown could not tell.
+     * cooldown could not tell.
      *
      * @return True when the result is a real verdict
      */

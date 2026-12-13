@@ -25,6 +25,7 @@ import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.config.CooldownAdapterRegistry;
 import com.auto1.pantera.cooldown.response.CooldownResponseFactory;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.http.Headers;
@@ -883,6 +884,11 @@ public abstract class BaseCachedProxySlice implements Slice {
                             );
                             return CompletableFuture.completedFuture(resp);
                         }
+                        if (CooldownVerdicts.refusesDownload(result, false)) {
+                            return CompletableFuture.completedFuture(
+                                CooldownVerdicts.unavailable(request.get(), headers)
+                            );
+                        }
                         return this.fetchAndCache(line, key, headers, store)
                             .thenApply(resp -> {
                                 this.auditAccessResult(ctx, path, headers, owner, resp);
@@ -974,7 +980,10 @@ public abstract class BaseCachedProxySlice implements Slice {
      * for the path, the request is evaluated first. If blocked, a 403
      * response is returned immediately and {@code onAllow} is never called.
      * If allowed (or if cooldown is disabled / not applicable), {@code onAllow}
-     * is invoked and its result returned.</p>
+     * is invoked and its result returned. A version cooldown could not check
+     * (no verdict, or a failed evaluation) is refused with
+     * {@link CooldownVerdicts#unavailable}: the gate stands before a fetch of a
+     * version that is not cached.</p>
      *
      * <p>Use this in subclass {@link #preProcess} overrides to gate
      * adapter-specific short-circuit paths that bypass
@@ -1011,16 +1020,19 @@ public abstract class BaseCachedProxySlice implements Slice {
                                 buildForbiddenResponse(result.block().orElseThrow(), this.repoType)
                             );
                         }
+                        if (CooldownVerdicts.refusesDownload(result, false)) {
+                            return CompletableFuture.completedFuture(
+                                CooldownVerdicts.unavailable(request.get(), headers)
+                            );
+                        }
                         return onAllow.get();
                     })
-                    // Fail-open on evaluate errors (inspector timeout, upstream
-                    // HEAD failure, parse error, etc). Availability > strictness:
-                    // a broken cooldown evaluator must NOT block legitimate
-                    // artifact serving. Matches the MetadataFilterService
-                    // pass-through-on-error behavior.
-                    .exceptionallyCompose(err -> {
+                    // A failed evaluation cannot check the version: the
+                    // gate stands before a fetch, so it refuses (versions
+                    // already cached never reach it).
+                    .exceptionally(err -> {
                         EcsLogger.warn("com.auto1.pantera.http.cache")
-                            .message("Cooldown evaluate failed; proceeding without block")
+                            .message("Cooldown evaluate failed; the version is refused")
                             .eventCategory("database")
                             .eventAction("cooldown_evaluate_failure")
                             .eventOutcome("failure")
@@ -1030,7 +1042,7 @@ public abstract class BaseCachedProxySlice implements Slice {
                             .error(err)
                             .field("log.source", "application")
                             .log();
-                        return onAllow.get();
+                        return CooldownVerdicts.unavailable(request.get(), headers);
                     });
             }
         }

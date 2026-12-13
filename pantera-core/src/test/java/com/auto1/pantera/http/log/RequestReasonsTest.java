@@ -49,6 +49,30 @@ final class RequestReasonsTest {
     }
 
     @Test
+    void cooldownThatCouldNotCheckIsARefusal() {
+        // Pantera did not ask the upstream for a version cooldown could not
+        // check, as for an open breaker: that explains more than a block and
+        // less than a failure.
+        final RequestReasons reasons = new RequestReasons();
+        final String first = reasons.open();
+        final Headers one = RequestReasonsTest.request(first);
+        reasons.note(one, "cooldown_active");
+        reasons.note(one, "cooldown_unavailable");
+        MatcherAssert.assertThat(
+            "outranks a block",
+            reasons.close(first), new IsEqual<>(Optional.of("cooldown_unavailable"))
+        );
+        final String second = reasons.open();
+        final Headers two = RequestReasonsTest.request(second);
+        reasons.note(two, "cooldown_unavailable");
+        reasons.note(two, "connection_closed");
+        MatcherAssert.assertThat(
+            "a failure outranks it",
+            reasons.close(second), new IsEqual<>(Optional.of("connection_closed"))
+        );
+    }
+
+    @Test
     void anUpstreamWithoutFilesIsAMissNotAFailure() {
         // A group: one PyPI member's upstream listed no files for the
         // project, another member timed out. The timeout explains the answer;
