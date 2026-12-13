@@ -260,10 +260,13 @@ public final class AdminAuthHandler {
     /**
      * POST /api/v1/admin/pgp-keys — body {@code {"scope": "maven",
      * "public_key_armored": "...", "description": "..."}}: trust one OpenPGP
-     * v4 public key in a scope ({@code maven} when none is given). A key the
-     * scope holds becomes trusted and is joined with the stored copy. Answers
-     * 201 with the scope, id and fingerprint of the key; 400 when the body is
-     * not one v4 public key.
+     * v4 public key in a scope ({@code maven} when none is given), as kept by
+     * {@link ArmoredKey#parse(byte[])}. A key the scope holds becomes trusted
+     * and is joined with the stored copy. Answers 201 with the scope, id and
+     * fingerprint of the key; 400 when the body is not one v4 public key of
+     * at most 64 KiB or the keyring refuses it; 409 {@code pgp_key_unusable}
+     * when the key verifies nothing. The key is parsed on a worker: it
+     * verifies every signature the key carries.
      * @param ctx Routing context
      */
     private void addPgpKey(final RoutingContext ctx) {
@@ -288,39 +291,53 @@ public final class AdminAuthHandler {
             return;
         }
         final byte[] data = armored.getBytes(StandardCharsets.UTF_8);
-        final ArmoredKey key;
-        try {
-            key = ArmoredKey.parse(data);
-        } catch (final IllegalArgumentException ex) {
-            ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
-                "public_key_armored is not one OpenPGP v4 public key: " + ex.getMessage());
-            return;
-        }
         final String description = (String) about;
         final AdminMutation mutation = new AdminMutation(ctx);
         final String actor = mutation.actor();
-        final Map<String, Object> details = new LinkedHashMap<>();
-        details.put("scope", scope.get());
-        details.put("key_id_hex", key.keyIdHex());
-        details.put("fingerprint", key.fingerprint());
-        if (description != null) {
-            details.put("description", description);
-        }
-        CompletableFuture.runAsync(
+        CompletableFuture.supplyAsync(
             () -> {
-                this.keyring.add(scope.get(), data, description, actor);
-                this.sync.changed(this.keyring, scope.get());
+                final ArmoredKey key = ArmoredKey.parse(data);
+                final Optional<ArmoredKey> added;
+                if (key.usable()) {
+                    this.keyring.add(scope.get(), data, description, actor);
+                    this.sync.changed(this.keyring, scope.get());
+                    added = Optional.of(key);
+                } else {
+                    added = Optional.empty();
+                }
+                return added;
             },
             HandlerExecutor.get()
-        ).whenComplete((ignored, err) -> {
-            mutation.record(
-                "pgp_key_add", "PGP_KEY_ADD", key.keyIdHex(),
-                "Admin added PGP key " + key.keyIdHex() + " to scope " + scope.get(),
-                details, err
-            );
-            if (err != null) {
+        ).whenComplete((added, err) -> {
+            final Throwable cause = AdminAuthHandler.cause(err);
+            if (cause instanceof IllegalArgumentException) {
+                ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                    "public_key_armored is not accepted: " + cause.getMessage());
+            } else if (err != null) {
+                mutation.record(
+                    "pgp_key_add", "PGP_KEY_ADD", "unknown",
+                    "Admin failed to add a PGP key to scope " + scope.get(),
+                    Map.of("scope", scope.get()), err
+                );
                 ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
+            } else if (added.isEmpty()) {
+                ApiResponse.sendError(ctx, 409, "pgp_key_unusable",
+                    "The key has no key that may sign (revoked, or no signing key) and is not"
+                        + " added");
             } else {
+                final ArmoredKey key = added.get();
+                final Map<String, Object> details = new LinkedHashMap<>();
+                details.put("scope", scope.get());
+                details.put("key_id_hex", key.keyIdHex());
+                details.put("fingerprint", key.fingerprint());
+                if (description != null) {
+                    details.put("description", description);
+                }
+                mutation.record(
+                    "pgp_key_add", "PGP_KEY_ADD", key.keyIdHex(),
+                    "Admin added PGP key " + key.keyIdHex() + " to scope " + scope.get(),
+                    details, null
+                );
                 ctx.response()
                     .setStatusCode(201)
                     .putHeader("Content-Type", "application/json")
@@ -543,6 +560,19 @@ public final class AdminAuthHandler {
                 ctx.response().setStatusCode(204).end();
             }
         });
+    }
+
+    /**
+     * The failure behind a completion.
+     * @param err Failure of a future, or null
+     * @return Its cause, unwrapped from a {@link java.util.concurrent.CompletionException}
+     */
+    private static Throwable cause(final Throwable err) {
+        Throwable res = err;
+        if (res instanceof java.util.concurrent.CompletionException && res.getCause() != null) {
+            res = res.getCause();
+        }
+        return res;
     }
 
     /**

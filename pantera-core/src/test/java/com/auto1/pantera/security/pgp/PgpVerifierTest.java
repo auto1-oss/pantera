@@ -240,6 +240,50 @@ final class PgpVerifierTest {
         );
     }
 
+    @Test
+    @DisplayName("Expiry: a subkey binding made by another key does not extend the subkey")
+    void strangerBindingIgnoredByVerifier() throws Exception {
+        final java.time.Instant created = java.time.Instant.parse("2020-01-01T00:00:00Z");
+        final TestPgpKeys key = TestPgpKeys.withExpiringSubkey(
+            "bound@example.com", created, java.time.Duration.ofDays(1)
+        ).withStrangerBinding(java.time.Duration.ofDays(50_000));
+        final InMemoryKeyringStore store = new InMemoryKeyringStore();
+        store.addAsciiArmored(key.armored());
+        final PgpVerifier verifier = new PgpVerifier(store);
+        MatcherAssert.assertThat(
+            "reason: made while the primary-bound subkey was valid → VERIFIED",
+            verifier.verify(PAYLOAD, key.sign(PAYLOAD, created.plusSeconds(3600))),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "reason: the stranger's later expiry is not the primary key's word → UNTRUSTED_KEY",
+            verifier.verify(PAYLOAD, key.sign(PAYLOAD, created.plus(java.time.Duration.ofDays(30)))),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
+    @Test
+    @DisplayName("Expiry: a certification under the primary key's id that it did not make does not extend it")
+    void forgedSelfCertIgnoredByVerifier() throws Exception {
+        final java.time.Instant created = java.time.Instant.parse("2020-01-01T00:00:00Z");
+        final TestPgpKeys key = TestPgpKeys.withExpiringPrimary(
+            "forged@example.com", created, java.time.Duration.ofDays(1)
+        ).withForgedSelfCertification(java.time.Duration.ofDays(50_000));
+        final InMemoryKeyringStore store = new InMemoryKeyringStore();
+        store.addAsciiArmored(key.armored());
+        final PgpVerifier verifier = new PgpVerifier(store);
+        MatcherAssert.assertThat(
+            "reason: made while the key was valid → VERIFIED",
+            verifier.verify(PAYLOAD, key.sign(PAYLOAD, created.plusSeconds(3600))),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "reason: the forged later expiry does not verify → UNTRUSTED_KEY",
+            verifier.verify(PAYLOAD, key.sign(PAYLOAD, created.plus(java.time.Duration.ofDays(30)))),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
     // ===== fixture helpers =====
 
     /**

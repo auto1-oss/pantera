@@ -145,16 +145,19 @@ public interface ScopedKeyring {
     /**
      * Pins armored as trusted when the scope has no trusted key, else stores it pending. Returns the resulting state.
      *
-     * <p>A key that may not sign ({@link ArmoredKey#usable()}: its primary
-     * key is revoked, or it has no key bound for signing) is never pinned:
-     * it is stored pending, even in a scope without a trusted key, and the
-     * offer is logged ({@code pgp_key_unusable}).</p>
+     * <p>Only what the key's primary key verifiably signed is stored
+     * ({@link ArmoredKey#parse(byte[])}). A key that verifies nothing
+     * ({@link ArmoredKey#usable()}: its primary key is revoked, or neither
+     * the primary key nor a subkey may sign data) is never pinned: it is
+     * stored pending, even in a scope without a trusted key, and the offer
+     * is logged ({@code pgp_key_unusable}).</p>
      *
      * <p>A key the scope already holds keeps its state and takes what this
      * copy adds to the stored one ({@link ArmoredKey#refreshes(String)}): a
-     * later expiry, a new subkey or a revocation. Whether what it adds is
-     * valid is checked when the key is used, so a subkey another key bound
-     * stays untrusted. A copy that adds nothing changes nothing.</p>
+     * later expiry, a new subkey or a revocation its primary key signed. A
+     * copy that adds nothing changes nothing; one that would make the stored
+     * key larger than {@value ArmoredKey#MAX_BYTES} bytes is not joined and
+     * is logged ({@code pgp_key_too_large}).</p>
      *
      * <p>The key is stored as uploaded by {@code first-use}. A different key
      * under the id of a stored one (a 64-bit id collision) is not stored and
@@ -165,7 +168,8 @@ public interface ScopedKeyring {
      * @param armored One OpenPGP public key, ASCII-armored or binary
      * @param requestedFor What asked for the key, for the admin
      * @return {@link Trust#TRUSTED} or {@link Trust#PENDING}
-     * @throws IllegalArgumentException When armored is not one public key
+     * @throws IllegalArgumentException When armored is not one public key of
+     *  at most {@value ArmoredKey#MAX_BYTES} bytes
      */
     Trust offer(String scope, byte[] armored, String requestedFor);
 
@@ -204,13 +208,16 @@ public interface ScopedKeyring {
      * Store a key as trusted, whatever else the scope holds. A key the scope
      * already holds becomes trusted and takes the new data; when the stored
      * copy is the same key, the two copies are joined, so a revocation the
-     * stored copy carries is kept ({@link ArmoredKey#over(String)}).
+     * stored copy carries is kept ({@link ArmoredKey#over(String)}). Only
+     * what the key's primary key verifiably signed is stored.
      *
      * @param scope Scope
      * @param armored One OpenPGP public key, ASCII-armored or binary
      * @param description Description for the admin, or null
      * @param actor Admin who adds the key
-     * @throws IllegalArgumentException When armored is not one public key
+     * @throws IllegalArgumentException When armored is not one public key of
+     *  at most {@value ArmoredKey#MAX_BYTES} bytes, or joined with the stored
+     *  copy it takes more
      */
     void add(String scope, byte[] armored, String description, String actor);
 

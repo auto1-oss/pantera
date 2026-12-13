@@ -240,7 +240,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     @Override
     public KeyringStore trusted(final String scope) {
         final String name = ScopedKeyring.scope(scope);
-        return keyId -> this.view(name).trustedKey(keyId);
+        return ScopeSnapshot.store(() -> this.view(name));
     }
 
     @Override
@@ -265,7 +265,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                 if (stored == null) {
                     out = JdbcScopedKeyring.insert(conn, name, key, requestedFor);
                 } else if (key.fingerprint().equalsIgnoreCase(stored.fingerprint())) {
-                    final Optional<ArmoredKey> fresh = key.refreshes(stored.armored());
+                    final Optional<ArmoredKey> fresh = ScopeSnapshot.refresh(name, key, stored.armored());
                     if (fresh.isPresent()) {
                         try (PreparedStatement stmt =
                             conn.prepareStatement(JdbcScopedKeyring.REFRESH)) {

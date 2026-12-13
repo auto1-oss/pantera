@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.bouncycastle.openpgp.PGPPublicKey;
 
@@ -47,9 +48,9 @@ public final class ScopeSnapshot {
     private final List<ScopedKeyring.ScopedKey> keys;
 
     /**
-     * Trusted keys and subkeys by key id.
+     * Trusted keys and subkeys by key id, with their primary keys.
      */
-    private final Map<Long, PGPPublicKey> trusted;
+    private final Map<Long, ArmoredKey.Signer> trusted;
 
     /**
      * Ids of pending keys and subkeys.
@@ -75,7 +76,7 @@ public final class ScopeSnapshot {
         this.trusted = new HashMap<>();
         this.pending = new HashSet<>();
         for (final ScopedKeyring.ScopedKey row : rows) {
-            final Map<Long, PGPPublicKey> parsed = ScopeSnapshot.parsed(row);
+            final Map<Long, ArmoredKey.Signer> parsed = ScopeSnapshot.parsed(row);
             if (ScopeSnapshot.TRUSTED.equals(row.state())) {
                 this.trusted.putAll(parsed);
             } else {
@@ -110,7 +111,73 @@ public final class ScopeSnapshot {
      * @return The key, when the scope trusts it
      */
     public Optional<PGPPublicKey> trustedKey(final long keyId) {
-        return Optional.ofNullable(this.trusted.get(keyId));
+        return Optional.ofNullable(this.trusted.get(keyId)).map(ArmoredKey.Signer::key);
+    }
+
+    /**
+     * The primary key that holds a trusted key or subkey.
+     *
+     * @param keyId Id of the key or subkey
+     * @return Its primary key, when the scope trusts the key
+     */
+    public Optional<PGPPublicKey> primaryOf(final long keyId) {
+        return Optional.ofNullable(this.trusted.get(keyId)).map(ArmoredKey.Signer::primary);
+    }
+
+    /**
+     * The trusted keys of a scope as a {@link KeyringStore}, reading the
+     * scope as it is on every lookup.
+     *
+     * @param snapshot What the scope holds now
+     * @return Trusted keys, with the primary key of each
+     */
+    public static KeyringStore store(final Supplier<ScopeSnapshot> snapshot) {
+        return new KeyringStore() {
+            @Override
+            public Optional<PGPPublicKey> findByKeyId(final long keyId) {
+                return snapshot.get().trustedKey(keyId);
+            }
+
+            @Override
+            public Optional<PGPPublicKey> primaryOf(final long keyId) {
+                return snapshot.get().primaryOf(keyId);
+            }
+        };
+    }
+
+    /**
+     * The stored copy of a key with what an offered copy adds to it
+     * ({@link ArmoredKey#refreshes(String)}), when that fits in the store. A
+     * joined key over {@value ArmoredKey#MAX_BYTES} bytes is not stored; it
+     * is logged ({@code pgp_key_too_large}) and the stored copy is kept.
+     *
+     * @param scope Scope, in lower case
+     * @param offered The offered copy
+     * @param stored ASCII-armored stored copy
+     * @return The key to store, when the offer changes the stored copy
+     */
+    public static Optional<ArmoredKey> refresh(
+        final String scope, final ArmoredKey offered, final String stored
+    ) {
+        final Optional<ArmoredKey> joined = offered.refreshes(stored);
+        final Optional<ArmoredKey> res;
+        if (joined.isPresent() && !joined.get().fits()) {
+            EcsLogger.warn("com.auto1.pantera.security.pgp")
+                .message(
+                    "An offered copy of a stored PGP key is not joined with it: together they"
+                        + " take more than " + ArmoredKey.MAX_BYTES + " bytes; the stored copy"
+                        + " is kept: scope " + scope + ", key " + offered.keyIdHex()
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_too_large")
+                .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+            res = Optional.empty();
+        } else {
+            res = joined;
+        }
+        return res;
     }
 
     /**
@@ -239,8 +306,8 @@ public final class ScopeSnapshot {
      * @param row Stored key
      * @return Keys and subkeys by id
      */
-    private static Map<Long, PGPPublicKey> parsed(final ScopedKeyring.ScopedKey row) {
-        Map<Long, PGPPublicKey> res;
+    private static Map<Long, ArmoredKey.Signer> parsed(final ScopedKeyring.ScopedKey row) {
+        Map<Long, ArmoredKey.Signer> res;
         try {
             res = ArmoredKey.keys(row.armored());
         } catch (final IllegalArgumentException err) {

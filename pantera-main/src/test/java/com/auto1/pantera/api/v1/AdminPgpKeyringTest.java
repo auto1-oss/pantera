@@ -123,6 +123,11 @@ final class AdminPgpKeyringTest {
     private static TestPgpKeys withdrawn;
 
     /**
+     * A key with no key that may sign.
+     */
+    private static TestPgpKeys signless;
+
+    /**
      * Keyring under test.
      */
     private ScopedKeyring keyring;
@@ -137,6 +142,7 @@ final class AdminPgpKeyringTest {
         AdminPgpKeyringTest.first = TestPgpKeys.generate("first@example.com");
         AdminPgpKeyringTest.second = TestPgpKeys.generate("second@example.com");
         AdminPgpKeyringTest.withdrawn = TestPgpKeys.withRevokedPrimary("withdrawn@example.com");
+        AdminPgpKeyringTest.signless = TestPgpKeys.withoutSigningKey("signless@example.com");
     }
 
     @BeforeEach
@@ -257,6 +263,57 @@ final class AdminPgpKeyringTest {
         MatcherAssert.assertThat(
             "with its description", stored.description(), new IsEqual<>("release key")
         );
+    }
+
+    @Test
+    void addUnusable409(final Vertx vertx) throws Exception {
+        final int port = this.serve(vertx, Policy.FREE);
+        for (final TestPgpKeys key : List.of(withdrawn, signless)) {
+            final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+                new JsonObject().put("scope", AdminPgpKeyringTest.SCOPE)
+                    .put("public_key_armored", AdminPgpKeyringTest.text(key.armored()))
+            );
+            MatcherAssert.assertThat(
+                "a key that verifies nothing is not added", res.statusCode(), new IsEqual<>(409)
+            );
+            MatcherAssert.assertThat(
+                "the answer says why", res.bodyAsJsonObject().getString("error"),
+                new IsEqual<>("pgp_key_unusable")
+            );
+        }
+        MatcherAssert.assertThat("nothing is stored", this.keyring.all(), new IsEqual<>(List.of()));
+        MatcherAssert.assertThat("nothing is audited", this.audit.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void addRefusedByKeyring400(final Vertx vertx) throws Exception {
+        final ScopedKeyring memory = this.keyring;
+        this.keyring = (ScopedKeyring) java.lang.reflect.Proxy.newProxyInstance(
+            ScopedKeyring.class.getClassLoader(), new Class<?>[] {ScopedKeyring.class},
+            (proxy, method, args) -> {
+                if ("add".equals(method.getName())) {
+                    throw new IllegalArgumentException("cannot be joined with its stored copy");
+                }
+                try {
+                    return method.invoke(memory, args);
+                } catch (final java.lang.reflect.InvocationTargetException err) {
+                    throw err.getCause();
+                }
+            }
+        );
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, this.serve(vertx, Policy.FREE), HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+            new JsonObject().put("public_key_armored", AdminPgpKeyringTest.text(first.armored()))
+        );
+        MatcherAssert.assertThat(
+            "a key the keyring refuses answers 400", res.statusCode(), new IsEqual<>(400)
+        );
+        MatcherAssert.assertThat(
+            "with the keyring's reason", res.bodyAsJsonObject().getString("message"),
+            new org.hamcrest.core.StringContains("cannot be joined")
+        );
+        MatcherAssert.assertThat("nothing is audited", this.audit.isEmpty(), new IsEqual<>(true));
     }
 
     @Test

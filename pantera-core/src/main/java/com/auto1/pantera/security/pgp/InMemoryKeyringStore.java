@@ -40,9 +40,17 @@ public final class InMemoryKeyringStore implements KeyringStore {
     /** Map from long key ID to the parsed public key. */
     private final Map<Long, PGPPublicKey> byId = new ConcurrentHashMap<>();
 
+    /** Map from long key ID to the primary key of its key ring. */
+    private final Map<Long, PGPPublicKey> primaries = new ConcurrentHashMap<>();
+
     @Override
     public Optional<PGPPublicKey> findByKeyId(final long keyId) {
         return Optional.ofNullable(this.byId.get(keyId));
+    }
+
+    @Override
+    public Optional<PGPPublicKey> primaryOf(final long keyId) {
+        return Optional.ofNullable(this.primaries.get(keyId));
     }
 
     /**
@@ -70,6 +78,7 @@ public final class InMemoryKeyringStore implements KeyringStore {
                 while (keyIter.hasNext()) {
                     final PGPPublicKey key = keyIter.next();
                     this.byId.put(key.getKeyID(), key);
+                    this.primaries.put(key.getKeyID(), ring.getPublicKey());
                 }
             }
         }
@@ -80,6 +89,7 @@ public final class InMemoryKeyringStore implements KeyringStore {
      */
     public void clear() {
         this.byId.clear();
+        this.primaries.clear();
     }
 
     /**

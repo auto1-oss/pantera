@@ -51,7 +51,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
     @Override
     public KeyringStore trusted(final String scope) {
         final String name = ScopedKeyring.scope(scope);
-        return keyId -> this.view(name).trustedKey(keyId);
+        return ScopeSnapshot.store(() -> this.view(name));
     }
 
     @Override
@@ -92,7 +92,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
                 ScopeSnapshot.unusable(name, key, requestedFor);
             }
         } else if (key.fingerprint().equalsIgnoreCase(stored.fingerprint())) {
-            final Optional<ArmoredKey> fresh = key.refreshes(stored.armored());
+            final Optional<ArmoredKey> fresh = ScopeSnapshot.refresh(name, key, stored.armored());
             if (fresh.isPresent()) {
                 stored = new ScopedKey(
                     stored.scope(), stored.keyIdHex(), stored.fingerprint(),

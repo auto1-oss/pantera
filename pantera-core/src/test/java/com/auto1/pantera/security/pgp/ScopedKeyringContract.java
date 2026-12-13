@@ -119,6 +119,12 @@ public abstract class ScopedKeyringContract {
      */
     private static TestPgpKeys expiring;
 
+    /**
+     * A key created at {@link #CREATED} whose primary key signs and expires a
+     * day later.
+     */
+    private static TestPgpKeys ephemeral;
+
     @BeforeAll
     static void keys() {
         ScopedKeyringContract.first = TestPgpKeys.generate("first@example.com");
@@ -134,6 +140,9 @@ public abstract class ScopedKeyringContract {
         ScopedKeyringContract.signless = TestPgpKeys.withoutSigningKey("signless@example.com");
         ScopedKeyringContract.expiring = TestPgpKeys.withExpiringSubkey(
             "expiring@example.com", ScopedKeyringContract.CREATED, Duration.ofDays(1)
+        );
+        ScopedKeyringContract.ephemeral = TestPgpKeys.withExpiringPrimary(
+            "ephemeral@example.com", ScopedKeyringContract.CREATED, Duration.ofDays(1)
         );
     }
 
@@ -795,9 +804,9 @@ public abstract class ScopedKeyringContract {
         final TestPgpKeys foreign = first.withForeignSubkey();
         keyring.offer(ScopedKeyringContract.SCOPE, foreign.armored(), "a later request");
         MatcherAssert.assertThat(
-            "the copy offered again is merged into the pin, foreign subkey included",
+            "a subkey the primary key did not bind is not stored with the pin",
             ScopedKeyringContract.holds(keyring.all().get(0).armored(), foreign.signingKeyId()),
-            new IsEqual<>(true)
+            new IsEqual<>(false)
         );
         MatcherAssert.assertThat(
             "a subkey bound by another primary key is not trusted",
@@ -929,6 +938,222 @@ public abstract class ScopedKeyringContract {
         MatcherAssert.assertThat(
             "and keeps the request that asked",
             marks.get(0).requestedFor(), new IsEqual<>(ScopedKeyringContract.ASKED)
+        );
+    }
+
+    @Test
+    public void strangerBindingDoesNotExtendSubkeyExpiry() {
+        final ScopedKeyring keyring = this.keyring();
+        keyring.offer(ScopedKeyringContract.SCOPE, expiring.armored(), ScopedKeyringContract.ASKED);
+        final String pinned = keyring.all().get(0).armored();
+        keyring.offer(
+            ScopedKeyringContract.SCOPE,
+            expiring.withStrangerBinding(Duration.ofDays(50_000)).armored(), "a later request"
+        );
+        MatcherAssert.assertThat(
+            "a binding made by another key is not stored",
+            keyring.all().get(0).armored(), new IsEqual<>(pinned)
+        );
+        MatcherAssert.assertThat(
+            "so a signature made after the subkey expired stays refused",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE)).verify(
+                ScopedKeyringContract.DATA,
+                expiring.sign(
+                    ScopedKeyringContract.DATA,
+                    ScopedKeyringContract.CREATED.plus(Duration.ofDays(30))
+                )
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
+    @Test
+    public void reofferWithRenewedPrimaryRefreshesPin() {
+        final ScopedKeyring keyring = this.keyring();
+        keyring.offer(
+            ScopedKeyringContract.SCOPE, ephemeral.armored(), ScopedKeyringContract.ASKED
+        );
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE));
+        final byte[] late = ephemeral.sign(
+            ScopedKeyringContract.DATA, ScopedKeyringContract.CREATED.plus(Duration.ofDays(2))
+        );
+        MatcherAssert.assertThat(
+            "a signature made after the pinned primary key expired is refused",
+            verifier.verify(ScopedKeyringContract.DATA, late),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        keyring.offer(
+            ScopedKeyringContract.SCOPE, ephemeral.renewed(Duration.ofDays(10)).armored(),
+            "a later request"
+        );
+        MatcherAssert.assertThat(
+            "the primary key's own new certification with a later expiry reaches the pin",
+            verifier.verify(ScopedKeyringContract.DATA, late),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+    }
+
+    @Test
+    public void forgedPrimarySelfCertDoesNotExtendExpiry() {
+        final ScopedKeyring keyring = this.keyring();
+        keyring.offer(
+            ScopedKeyringContract.SCOPE, ephemeral.armored(), ScopedKeyringContract.ASKED
+        );
+        final String pinned = keyring.all().get(0).armored();
+        keyring.offer(
+            ScopedKeyringContract.SCOPE,
+            ephemeral.withForgedSelfCertification(Duration.ofDays(50_000)).armored(),
+            "a later request"
+        );
+        MatcherAssert.assertThat(
+            "a certification under the primary key's id that it did not make is not stored",
+            keyring.all().get(0).armored(), new IsEqual<>(pinned)
+        );
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE));
+        MatcherAssert.assertThat(
+            "a signature made while the key was valid verifies",
+            verifier.verify(
+                ScopedKeyringContract.DATA,
+                ephemeral.sign(
+                    ScopedKeyringContract.DATA, ScopedKeyringContract.CREATED.plusSeconds(3600)
+                )
+            ),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "a signature made after the key expired stays refused",
+            verifier.verify(
+                ScopedKeyringContract.DATA,
+                ephemeral.sign(
+                    ScopedKeyringContract.DATA,
+                    ScopedKeyringContract.CREATED.plus(Duration.ofDays(2))
+                )
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
+    @Test
+    public void reofferWithJunkCertificationsLeavesArmorUnchanged() {
+        final ScopedKeyring keyring = this.keyring();
+        keyring.offer(ScopedKeyringContract.SCOPE, first.armored(), ScopedKeyringContract.ASKED);
+        final String pinned = keyring.all().get(0).armored();
+        MatcherAssert.assertThat(
+            "a copy padded with certifications of other keys is still the pinned key",
+            keyring.offer(ScopedKeyringContract.SCOPE, first.withJunk(40).armored(), "junk"),
+            new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+        );
+        MatcherAssert.assertThat(
+            "and adds nothing to it",
+            keyring.all().get(0).armored(), new IsEqual<>(pinned)
+        );
+        keyring.add(ScopedKeyringContract.SCOPE, first.withJunk(40).armored(), "junk", "admin");
+        MatcherAssert.assertThat(
+            "nor does an admin adding it",
+            keyring.all().get(0).armored(), new IsEqual<>(pinned)
+        );
+    }
+
+    @Test
+    public void oversizedArmorRefused() {
+        final ScopedKeyring keyring = this.keyring();
+        final byte[] key = first.armored();
+        final byte[] padded = new byte[key.length + 64 * 1024];
+        System.arraycopy(key, 0, padded, 0, key.length);
+        java.util.Arrays.fill(padded, key.length, padded.length, (byte) '\n');
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () -> keyring.offer(ScopedKeyringContract.SCOPE, padded, ScopedKeyringContract.ASKED),
+            "a key in more than 64 KiB is not offered"
+        );
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () -> keyring.add(ScopedKeyringContract.SCOPE, padded, "big", "admin"),
+            "nor added"
+        );
+        MatcherAssert.assertThat("nothing is stored", keyring.all(), new IsEqual<>(List.of()));
+    }
+
+    @Test
+    public void oversizedRefreshSkipped() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys left = first.withUserIds("left", 80);
+        final TestPgpKeys right = first.withUserIds("right", 80);
+        MatcherAssert.assertThat(
+            "each copy alone fits in 64 KiB",
+            left.armored().length <= 64 * 1024 && right.armored().length <= 64 * 1024,
+            new IsEqual<>(true)
+        );
+        keyring.offer(ScopedKeyringContract.SCOPE, left.armored(), ScopedKeyringContract.ASKED);
+        final String pinned = keyring.all().get(0).armored();
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            MatcherAssert.assertThat(
+                "the other copy is the pinned key",
+                keyring.offer(ScopedKeyringContract.SCOPE, right.armored(), "a later request"),
+                new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+            );
+            MatcherAssert.assertThat(
+                "joining both would exceed 64 KiB, which is logged",
+                logs.actions(), new IsIterableContaining<>(new IsEqual<>("pgp_key_too_large"))
+            );
+        }
+        MatcherAssert.assertThat(
+            "and the stored copy is left as it was",
+            keyring.all().get(0).armored(), new IsEqual<>(pinned)
+        );
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () -> keyring.add(ScopedKeyringContract.SCOPE, right.armored(), "both", "admin"),
+            "an admin cannot add it either"
+        );
+    }
+
+    @Test
+    public void certifyOnlyPrimaryDoesNotVerifyData() {
+        final ScopedKeyring keyring = this.keyring();
+        keyring.offer(ScopedKeyringContract.SCOPE, subkeyed.armored(), ScopedKeyringContract.ASKED);
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE));
+        MatcherAssert.assertThat(
+            "a primary key whose flags say it only certifies verifies no data signature",
+            verifier.verify(
+                ScopedKeyringContract.DATA, subkeyed.signWithPrimary(ScopedKeyringContract.DATA)
+            ),
+            new IsNot<>(new IsEqual<>(PgpVerifier.Result.VERIFIED))
+        );
+        MatcherAssert.assertThat(
+            "and is not trusted for one",
+            keyring.trust(ScopedKeyringContract.SCOPE, subkeyed.keyId()),
+            new IsNot<>(new IsEqual<>(ScopedKeyring.Trust.TRUSTED))
+        );
+        MatcherAssert.assertThat(
+            "while its signing subkey verifies",
+            verifier.verify(ScopedKeyringContract.DATA, subkeyed.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+    }
+
+    @Test
+    public void reofferPendingWithNewSubkeyStaysPending() {
+        final ScopedKeyring keyring = this.keyring();
+        keyring.offer(ScopedKeyringContract.SCOPE, first.armored(), ScopedKeyringContract.ASKED);
+        keyring.offer(ScopedKeyringContract.SCOPE, subkeyed.armored(), ScopedKeyringContract.ASKED);
+        final TestPgpKeys grown = subkeyed.withNewSubkey();
+        MatcherAssert.assertThat(
+            "a pending key offered with a new subkey is still pending",
+            keyring.offer(ScopedKeyringContract.SCOPE, grown.armored(), "a later request"),
+            new IsEqual<>(ScopedKeyring.Trust.PENDING)
+        );
+        MatcherAssert.assertThat(
+            "its new subkey is pending, not trusted",
+            keyring.trust(ScopedKeyringContract.SCOPE, grown.signingKeyId()),
+            new IsEqual<>(ScopedKeyring.Trust.PENDING)
+        );
+        MatcherAssert.assertThat(
+            "and its signature is not verified",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE)).verify(
+                ScopedKeyringContract.DATA, grown.sign(ScopedKeyringContract.DATA)
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
         );
     }
 

@@ -86,7 +86,7 @@ public final class PgpVerifier {
             }
             final Optional<PGPPublicKey> key =
                 this.keyring.findByKeyId(signature.getKeyID());
-            if (key.isEmpty() || PgpVerifier.expired(key.get(), signature)) {
+            if (key.isEmpty() || !this.current(key.get(), signature)) {
                 return Result.UNTRUSTED_KEY;
             }
             signature.init(
@@ -103,19 +103,44 @@ public final class PgpVerifier {
     }
 
     /**
-     * Whether a key had expired when a signature was made. The signature's
-     * own creation time decides, never the clock of this process: a
-     * signature made while the key was valid stays valid.
+     * Whether a key was bound and had not expired when a signature was made.
+     *
+     * <p>Only signatures of the primary key that verify count: for a primary
+     * key, its newest verified self-signature; for a subkey, its newest
+     * binding that verifies against the primary key that holds it
+     * ({@link KeyringStore#primaryOf(long)}). A subkey without one is not
+     * bound and verifies nothing. The expiry is the one that signature
+     * states, none when it states none. Bouncy Castle's
+     * {@code getValidSeconds()} is not used: it reads signatures that nobody
+     * verified, so anyone could add a later expiry to a published copy.</p>
+     *
+     * <p>The signature's own creation time decides, never the clock of this
+     * process: a signature made while the key was valid stays valid.</p>
      *
      * @param key Key that made the signature
      * @param signature Signature
-     * @return Whether the signature was made after the key expired
+     * @return Whether the key may have made the signature
      */
-    private static boolean expired(final PGPPublicKey key, final PGPSignature signature) {
-        final long valid = key.getValidSeconds();
-        return valid > 0L
-            && signature.getCreationTime().getTime()
-                > key.getCreationTime().getTime() + valid * 1000L;
+    private boolean current(final PGPPublicKey key, final PGPSignature signature) {
+        final Optional<PGPPublicKey> primary = this.keyring.primaryOf(key.getKeyID());
+        final Optional<PGPSignature> self;
+        final boolean bound;
+        if (primary.isEmpty()) {
+            self = Optional.empty();
+            bound = false;
+        } else if (primary.get().getKeyID() == key.getKeyID()) {
+            self = SelfSignatures.newest(key);
+            bound = true;
+        } else {
+            self = SelfSignatures.binding(primary.get(), key);
+            bound = self.isPresent();
+        }
+        final long valid = self.map(SelfSignatures::validSeconds).orElse(0L);
+        return bound && (
+            valid == 0L
+                || signature.getCreationTime().getTime()
+                    <= key.getCreationTime().getTime() + valid * 1000L
+        );
     }
 
     /**
@@ -179,8 +204,9 @@ public final class PgpVerifier {
         TAMPERED,
 
         /**
-         * Signature present but signing key is not in the keyring, or the key
-         * had expired when the signature was made.
+         * Signature present but signing key is not in the keyring, is a
+         * subkey its primary key did not verifiably bind, or had expired when
+         * the signature was made.
          */
         UNTRUSTED_KEY,
 

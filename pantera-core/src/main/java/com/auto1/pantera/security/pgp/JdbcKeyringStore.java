@@ -52,7 +52,7 @@ public final class JdbcKeyringStore implements KeyringStore {
     private final DataSource source;
 
     /** L1 cache — keyed by long key id; absent entries stored as empty. */
-    private final Cache<Long, Optional<PGPPublicKey>> cache;
+    private final Cache<Long, Optional<ArmoredKey.Signer>> cache;
 
     /**
      * Ctor.
@@ -69,7 +69,12 @@ public final class JdbcKeyringStore implements KeyringStore {
 
     @Override
     public Optional<PGPPublicKey> findByKeyId(final long keyId) {
-        return this.cache.get(keyId, this::loadFromDb);
+        return this.cache.get(keyId, this::loadFromDb).map(ArmoredKey.Signer::key);
+    }
+
+    @Override
+    public Optional<PGPPublicKey> primaryOf(final long keyId) {
+        return this.cache.get(keyId, this::loadFromDb).map(ArmoredKey.Signer::primary);
     }
 
     /**
@@ -95,9 +100,10 @@ public final class JdbcKeyringStore implements KeyringStore {
      * conservative behaviour for signature verification.
      *
      * @param keyId Long key id
-     * @return Parsed public key when present and parseable
+     * @return Parsed public key, with the primary key of its key ring, when
+     *  present and parseable
      */
-    private Optional<PGPPublicKey> loadFromDb(final long keyId) {
+    private Optional<ArmoredKey.Signer> loadFromDb(final long keyId) {
         final String hex = String.format(
             Locale.ROOT, "%016X", keyId
         );
@@ -114,7 +120,9 @@ public final class JdbcKeyringStore implements KeyringStore {
                 }
                 final InMemoryKeyringStore tmp = new InMemoryKeyringStore();
                 tmp.addAsciiArmored(armored.getBytes());
-                return tmp.findByKeyId(keyId);
+                return tmp.findByKeyId(keyId).flatMap(
+                    key -> tmp.primaryOf(keyId).map(primary -> new ArmoredKey.Signer(key, primary))
+                );
             }
         } catch (final SQLException | java.io.IOException
                 | org.bouncycastle.openpgp.PGPException ex) {

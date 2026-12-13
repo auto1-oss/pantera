@@ -4013,11 +4013,15 @@ Partial updates are accepted. `sign_in_report_enabled` is `true` or `false`; `si
 
 Trusted OpenPGP public keys, kept per scope (2.2.21). A scope is `maven` (the keys that verify Maven `.asc` signatures) or `terraform:<registry host>/<namespace>` (a Terraform registry namespace, e.g. `terraform:registry.terraform.io/hashicorp`). Scope names are case-insensitive: every route takes a scope in any spelling and answers it in lower case; a blank scope answers `400`.
 
-A key reaches a scope in two ways: an admin adds it (`POST /api/v1/admin/pgp-keys`), or it is offered when a package signed with it is fetched. An offered key is pinned on first use (state `trusted`, `uploaded_by: first-use`) when the scope has no trusted key; a different key offered later is stored `pending` until an admin approves or drops it. A key that cannot sign anything (its primary key is revoked, or it has no key bound for signing) is never pinned: it is stored `pending` and logged (`event.action: pgp_key_unusable`). A key offered or added again with the fingerprint of a stored key keeps its state and takes what the new copy adds: a later expiry, a new signing subkey or a revocation. A subkey or revocation the key's own primary key did not sign changes nothing.
+A key reaches a scope in two ways: an admin adds it (`POST /api/v1/admin/pgp-keys`), or it is offered when a package signed with it is fetched. An offered key is pinned on first use (state `trusted`, `uploaded_by: first-use`) when the scope has no trusted key; a different key offered later is stored `pending` until an admin approves or drops it. A key that verifies nothing (its primary key is revoked, or neither the primary key nor any subkey may sign data) is never pinned: it is stored `pending` and logged (`event.action: pgp_key_unusable`).
+
+Only what a key's primary key verifiably signed is stored: its revocations and direct-key signatures, its user ids with its own certifications of them, and the subkeys it bound or revoked, with those bindings and revocations. Certifications made by other keys, user attributes, user ids and subkeys the primary key did not certify, and every signature that does not verify are dropped. A key takes at most 64 KiB (65536 bytes) as given and as stored. A key offered or added again with the fingerprint of a stored key keeps its state and takes what the new copy adds that its primary key signed: a later expiry, a new signing subkey, a new user id or a revocation. An offered copy that would make the stored key larger than 64 KiB is not joined; the stored copy is kept and the offer is logged (`event.action: pgp_key_too_large`).
+
+A key verifies a data signature only when its own signatures allow it: a primary key unless its newest verified self-signature states key flags without signing, a subkey when its newest binding by the primary key verifies and allows signing and the primary key did not revoke it. Whether a key had expired is read from that same verified self-signature or binding, at the time the data signature was made.
 
 A scope may carry a mark: `unsigned_waiting` once a package without a signature was asked for, `unsigned_allowed` once an admin allows packages without a signature.
 
-Every change applies at once on the node that served it and is announced to the other nodes of a cluster over Valkey (cache-invalidation namespace `pgp-keyring`); a node that misses the announcement reads the database again within 30 seconds. Every change is logged (`event.category=configuration`) and audited, naming the admin:
+Every change applies at once on the node that served it and is announced to the other nodes of a cluster over Valkey (cache-invalidation namespace `pgp-keyring`); a node that misses the announcement reads the database again within 30 seconds. Maven reads the keys of the `maven` scope through its own cache, so a change there reaches Maven signature checks within up to 5 minutes. Every change is logged (`event.category=configuration`) and audited, naming the admin:
 
 | Route | `event.action` | Audit action |
 |-------|----------------|--------------|
@@ -4082,7 +4086,7 @@ curl "http://localhost:8086/api/v1/admin/pgp-keys?scope=terraform:registry.examp
 
 ### POST /api/v1/admin/pgp-keys
 
-Trust one OpenPGP v4 public key in a scope. A key the scope already holds becomes `trusted` and is joined with the stored copy, so a revocation the stored copy carries is kept.
+Trust one OpenPGP v4 public key in a scope, keeping only what its primary key signed (see above). A key the scope already holds becomes `trusted` and is joined with the stored copy, so a revocation the stored copy carries is kept.
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_admin_permissions:admin`
@@ -4100,7 +4104,7 @@ Trust one OpenPGP v4 public key in a scope. A key the scope already holds become
 | Field | Type | Description |
 |-------|------|-------------|
 | `scope` | string | Optional, default `maven`. |
-| `public_key_armored` | string | Exactly one OpenPGP v4 public key (a primary key with its subkeys), ASCII-armored. |
+| `public_key_armored` | string | Exactly one OpenPGP v4 public key (a primary key with its subkeys), ASCII-armored, at most 64 KiB. |
 | `description` | string | Optional. |
 
 **Response (201):**
@@ -4117,7 +4121,17 @@ Trust one OpenPGP v4 public key in a scope. A key the scope already holds become
 }
 ```
 
-**Response (400):** `public_key_armored` is missing or is not exactly one OpenPGP v4 public key (two keys in one block, a v3 or v6 key, anything else), the scope is blank or the body is not a JSON object.
+**Response (400):** `public_key_armored` is missing, takes more than 64 KiB, or is not exactly one OpenPGP v4 public key (two keys in one block, a v3 or v6 key, anything else); the key joined with the stored copy of the same key would take more than 64 KiB; the scope is blank; or the body is not a JSON object. Export a large key without the certifications of other keys (`gpg --export --armor --export-options export-minimal <key id>`).
+
+**Response (409):** the key verifies nothing (its primary key is revoked, or neither the primary key nor any subkey may sign data), so it is not added:
+
+```json
+{
+  "error": "pgp_key_unusable",
+  "message": "The key has no key that may sign (revoked, or no signing key) and is not added",
+  "status": 409
+}
+```
 
 **curl example:**
 
@@ -4190,7 +4204,7 @@ Drop a key, trusted or pending. To replace a leaked key, add or approve its repl
 
 **Response (404):** the scope holds no key with this id.
 
-**Response (409):** the key is the last trusted key of a scope other than `maven`. Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same.
+**Response (409):** the key is the last trusted key of a scope other than `maven`. Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same. The check reads the scope before the drop: two drops of the two last trusted keys of a scope sent at the same moment can both pass it and leave the scope without a trusted key. Drop keys of one scope one at a time.
 
 ```json
 {

@@ -42,4 +42,19 @@ public interface KeyringStore {
      * @return Matching public key, or empty when not registered
      */
     Optional<PGPPublicKey> findByKeyId(long keyId);
+
+    /**
+     * The primary key that holds a stored key: the key itself when it is a
+     * primary key, the primary key that bound it when it is a subkey.
+     * {@link PgpVerifier} checks a subkey's binding against it; a subkey
+     * whose primary key is not known verifies nothing.
+     *
+     * <p>The default knows primary keys only.</p>
+     *
+     * @param keyId Long key ID of a stored key or subkey
+     * @return Its primary key, or empty when unknown
+     */
+    default Optional<PGPPublicKey> primaryOf(final long keyId) {
+        return this.findByKeyId(keyId).filter(PGPPublicKey::isMasterKey);
+    }
 }
