@@ -214,13 +214,17 @@ public final class VersionsSlice implements Slice {
         final String[] seg = line.uri().getPath().split("/");
         final String artifact;
         final CompletableFuture<RegistryClient.Listing<Dated>> listing;
-        final Function<String, Key> stored;
+        final Stored stored;
         try {
             if (this.kind == Kind.PROVIDER) {
                 artifact = TerraformArtifact.provider(seg[3], seg[4]);
-                stored = version -> new Key.From(
-                    TerraformArtifact.providerDirectory(seg[3], seg[4], version),
-                    TerraformArtifact.providerShasums(seg[4], version)
+                stored = new Stored(
+                    // TerraformArtifact.providerDirectory without the version
+                    new Key.From("providers", artifact),
+                    version -> new Key.From(
+                        TerraformArtifact.providerDirectory(seg[3], seg[4], version),
+                        TerraformArtifact.providerShasums(seg[4], version)
+                    )
                 );
                 listing = this.client.providerListing(seg[3], seg[4]).thenApply(
                     lst -> new RegistryClient.Listing<>(
@@ -232,13 +236,13 @@ public final class VersionsSlice implements Slice {
                 );
             } else {
                 artifact = TerraformArtifact.module(seg[3], seg[4], seg[5]);
-                stored = version -> new Key.From(
+                final Key dir = new Key.From(
                     TerraformArtifact.moduleDirectory(
                         seg[3].toLowerCase(Locale.ROOT), seg[4].toLowerCase(Locale.ROOT),
                         seg[5].toLowerCase(Locale.ROOT)
-                    ),
-                    version + ".tar.gz"
+                    )
                 );
+                stored = new Stored(dir, version -> new Key.From(dir, version + ".tar.gz"));
                 listing = this.client.moduleListing(seg[3], seg[4], seg[5]).thenApply(
                     lst -> new RegistryClient.Listing<>(
                         lst.body(),
@@ -277,14 +281,14 @@ public final class VersionsSlice implements Slice {
      * @param user Requesting user
      * @param ctx Audit context
      * @param headers Request headers
-     * @param stored Storage key of a stored version
+     * @param stored Where the stored versions are
      * @return Answer
      * @checkstyle ParameterNumberCheck (10 lines)
      */
     @SuppressWarnings("PMD.ExcessiveParameterList")
     private CompletableFuture<Response> filtered(
         final RegistryClient.Listing<Dated> lst, final String artifact, final String user,
-        final AuditContext ctx, final Headers headers, final Function<String, Key> stored
+        final AuditContext ctx, final Headers headers, final Stored stored
     ) {
         final Duration span = this.window.get();
         final CompletableFuture<Response> result;
@@ -322,16 +326,19 @@ public final class VersionsSlice implements Slice {
                     this.blocked(artifact, version, dates.get(version), user, now, span, unchecked)
                 );
             }
-            final List<CompletableFuture<Boolean>> held = new ArrayList<>(unreadable.size());
-            for (final String version : unreadable) {
-                held.add(
-                    this.storage.map(
-                        st -> st.exists(stored.apply(version)).exceptionally(err -> false)
-                    ).orElseGet(() -> CompletableFuture.completedFuture(false))
-                );
+            // Which of them are stored: one listing of the package's
+            // directory, asked only while the dates cannot be read.
+            final CompletableFuture<Set<String>> held;
+            if (unreadable.isEmpty() || this.storage.isEmpty()) {
+                held = CompletableFuture.completedFuture(Set.of());
+            } else {
+                held = this.storage.get().list(stored.dir()).thenApply(
+                    keys -> keys.stream().map(Key::string)
+                        .collect(java.util.stream.Collectors.toSet())
+                ).exceptionally(err -> Set.of());
             }
-            final List<CompletableFuture<Boolean>> all = new ArrayList<>(blocks);
-            all.addAll(held);
+            final List<CompletableFuture<?>> all = new ArrayList<>(blocks);
+            all.add(held);
             result = CompletableFuture.allOf(all.toArray(new CompletableFuture[0]))
                 .thenApply(
                     none -> {
@@ -340,9 +347,10 @@ public final class VersionsSlice implements Slice {
                                 removed.add(asked.get(idx));
                             }
                         }
-                        for (int idx = 0; idx < unreadable.size(); idx = idx + 1) {
-                            if (!held.get(idx).join()) {
-                                removed.add(unreadable.get(idx));
+                        final Set<String> keys = held.join();
+                        for (final String version : unreadable) {
+                            if (!keys.contains(stored.key().apply(version).string())) {
+                                removed.add(version);
                                 unchecked.set(true);
                             }
                         }
@@ -554,4 +562,13 @@ public final class VersionsSlice implements Slice {
      * @param released Release date
      */
     private record Dated(String version, Optional<Instant> released) { }
+
+    /**
+     * Where the stored versions of a list are.
+     *
+     * @param dir Directory of the package in the cache storage
+     * @param key Storage key whose presence says a version is stored
+     */
+    private record Stored(Key dir, Function<String, Key> key) {
+    }
 }

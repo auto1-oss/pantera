@@ -211,6 +211,67 @@ final class VersionsSliceTest {
     }
 
     @Test
+    void storedProviderVersionsFoundWithOneListing() throws Exception {
+        final String body =
+            "{\"versions\":[{\"version\":\"1.0.0\",\"discovered\":\"2026-01-01T00:00:00Z\"},"
+                + "{\"version\":\"1.1.0\"},{\"version\":\"1.2.0\"},{\"version\":\"1.3.0\"}]}";
+        final Counting storage = new Counting();
+        for (final String version : List.of("1.1.0", "1.3.0")) {
+            storage.save(
+                new com.auto1.pantera.asto.Key.From(
+                    "providers/example/demo/" + version + "/terraform-provider-demo_"
+                        + version + "_SHA256SUMS"
+                ),
+                new Content.From("sums".getBytes(StandardCharsets.UTF_8))
+            ).join();
+        }
+        storage.save(
+            new com.auto1.pantera.asto.Key.From(
+                "providers/example/demo/1.2.0/terraform-provider-demo_1.2.0_linux_amd64.zip"
+            ),
+            new Content.From("zip".getBytes(StandardCharsets.UTF_8))
+        ).join();
+        final Response res = new VersionsSlice(
+            VersionsSliceTest.v2Down(body), new Cool(false), "tf", VersionsSlice.Kind.PROVIDER,
+            () -> Duration.ofDays(7), VersionsSliceTest.clock(), storage
+        ).response(VersionsSliceTest.get(VersionsSliceTest.PROVIDER), Headers.EMPTY, Content.EMPTY)
+            .get();
+        MatcherAssert.assertThat(
+            "versions whose SHA256SUMS is stored stay",
+            VersionsSliceTest.versions(res), new IsEqual<>(List.of("1.0.0", "1.1.0", "1.3.0"))
+        );
+        MatcherAssert.assertThat("one listing", storage.lists.get(), new IsEqual<>(1));
+        MatcherAssert.assertThat("no HEAD per version", storage.heads.get(), new IsEqual<>(0));
+    }
+
+    @Test
+    void storedModuleVersionsFoundWithOneListing() throws Exception {
+        final String body = "{\"modules\":[{\"source\":\"example/vpc/aws\",\"versions\":["
+            + "{\"version\":\"3.0.0\",\"discovered\":\"2026-01-01T00:00:00Z\"},"
+            + "{\"version\":\"3.1.0\"},{\"version\":\"3.2.0\"}]}]}";
+        final Counting storage = new Counting();
+        storage.save(
+            new com.auto1.pantera.asto.Key.From("modules/example/vpc/aws/3.2.0.tar.gz"),
+            new Content.From("tgz".getBytes(StandardCharsets.UTF_8))
+        ).join();
+        final Response res = new VersionsSlice(
+            VersionsSliceTest.v2Down(body), new Cool(false), "tf", VersionsSlice.Kind.MODULE,
+            () -> Duration.ofDays(7), VersionsSliceTest.clock(), storage
+        ).response(VersionsSliceTest.get(VersionsSliceTest.MODULE), Headers.EMPTY, Content.EMPTY)
+            .get();
+        final List<String> got = new ArrayList<>(0);
+        for (final var ver : VersionsSliceTest.json(res).getJsonArray("modules").getJsonObject(0)
+            .getJsonArray("versions")) {
+            got.add(ver.asJsonObject().getString("version"));
+        }
+        MatcherAssert.assertThat(
+            "the stored module version stays", got, new IsEqual<>(List.of("3.0.0", "3.2.0"))
+        );
+        MatcherAssert.assertThat("one listing", storage.lists.get(), new IsEqual<>(1));
+        MatcherAssert.assertThat("no HEAD per version", storage.heads.get(), new IsEqual<>(0));
+    }
+
+    @Test
     void allBlocked403() throws Exception {
         final Headers headers = Headers.from("X-Pantera-Ctx-Probe", "x");
         final Response res = VersionsSliceTest.provider(
@@ -573,6 +634,68 @@ final class VersionsSliceTest {
             final String type, final String repo
         ) {
             return CompletableFuture.completedFuture(List.of());
+        }
+    }
+
+    /**
+     * Registry whose versions list answers {@code body} and whose v2 API
+     * fails: the dates cannot be read.
+     * @param body Versions list
+     * @return Registry client
+     */
+    private static RegistryClient v2Down(final String body) {
+        return new RegistryClient(
+            (line, headers, none) -> CompletableFuture.completedFuture(
+                line.uri().getPath().startsWith("/v2/")
+                    ? ResponseBuilder.internalError().build()
+                    : ResponseBuilder.ok().body(body.getBytes(StandardCharsets.UTF_8)).build()
+            ),
+            VersionsSliceTest.clock(), URI.create("https://registry.example.org")
+        );
+    }
+
+    /**
+     * Storage in memory that counts the existence checks and listings asked
+     * of it.
+     */
+    private static final class Counting extends com.auto1.pantera.asto.Storage.Wrap {
+
+        /**
+         * Existence checks.
+         */
+        private final java.util.concurrent.atomic.AtomicInteger heads =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+        /**
+         * Listings.
+         */
+        private final java.util.concurrent.atomic.AtomicInteger lists =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+        Counting() {
+            super(new com.auto1.pantera.asto.memory.InMemoryStorage());
+        }
+
+        @Override
+        public CompletableFuture<Boolean> exists(final com.auto1.pantera.asto.Key key) {
+            this.heads.incrementAndGet();
+            return super.exists(key);
+        }
+
+        @Override
+        public CompletableFuture<java.util.Collection<com.auto1.pantera.asto.Key>> list(
+            final com.auto1.pantera.asto.Key prefix
+        ) {
+            this.lists.incrementAndGet();
+            return super.list(prefix);
+        }
+
+        @Override
+        public CompletableFuture<com.auto1.pantera.asto.ListResult> list(
+            final com.auto1.pantera.asto.Key prefix, final String delimiter
+        ) {
+            this.lists.incrementAndGet();
+            return super.list(prefix, delimiter);
         }
     }
 }
