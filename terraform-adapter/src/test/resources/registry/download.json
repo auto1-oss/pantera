@@ -1,0 +1,6 @@
+{"protocols":["5.0"],"os":"linux","arch":"amd64","filename":"terraform-provider-demo_2.0.0_linux_amd64.zip",
+ "download_url":"https://releases.example.com/demo/2.0.0/p.zip",
+ "shasums_url":"https://releases.example.com/demo/2.0.0/SHA256SUMS",
+ "shasums_signature_url":"https://releases.example.com/demo/2.0.0/SHA256SUMS.sig",
+ "shasum":"abc123",
+ "signing_keys":{"gpg_public_keys":[{"key_id":"34365D9472D7468F","ascii_armor":"-----BEGIN PGP PUBLIC KEY BLOCK-----\nxyz\n-----END PGP PUBLIC KEY BLOCK-----"}]}}
