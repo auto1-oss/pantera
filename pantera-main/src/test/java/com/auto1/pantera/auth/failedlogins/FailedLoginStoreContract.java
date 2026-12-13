@@ -22,6 +22,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -244,6 +245,104 @@ abstract class FailedLoginStoreContract {
     }
 
     @Test
+    void unlockingFullLockWhileAddressLocksAreInForceLetsTheNextNewAddressLockAgain() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(true, 3);
+        for (final String address : List.of("A", "B")) {
+            for (int idx = 0; idx < 3; idx += 1) {
+                store.fail("alice", address, policy, FailedLoginStoreContract.ORIGIN);
+            }
+        }
+        store.fail("alice", "C", policy, FailedLoginStoreContract.ORIGIN);
+        this.elapse(Duration.ofSeconds(1L));
+        store.unlockFullLock("alice");
+        this.elapse(Duration.ofSeconds(1L));
+        MatcherAssert.assertThat(
+            "A and B are still locked and count: one failure at D locks the user everywhere again",
+            store.fail("alice", "D", policy, FailedLoginStoreContract.ORIGIN).fullLock(),
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void unlockingFullLockOfANameWithoutRowsCreatesNoRow() {
+        final FailedLoginStore store = this.store();
+        MatcherAssert.assertThat(
+            "nothing was locked", store.unlockFullLock("nobody").locked(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "and no row is made for the name",
+            List.of(
+                String.valueOf(store.read("nobody", FailedLoginStore.USER_WIDE).state()),
+                String.valueOf(store.entry("nobody").isPresent())
+            ),
+            new IsEqual<>(List.of(String.valueOf(LoginState.NONE), "false"))
+        );
+    }
+
+    @Test
+    void forgettingTheRowOfTheUserAloneIsRefused() {
+        final FailedLoginStore store = this.store();
+        store.fail("alice", "A", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN);
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () -> store.forget("alice", FailedLoginStore.USER_WIDE),
+            "the lock of every address ends with unlockFullLock, which keeps the start of the count"
+        );
+    }
+
+    @Test
+    void entryLeavesOutTheRowOfTheUserWithNothingOnIt() {
+        final FailedLoginStore store = this.store();
+        store.fail("alice", "A", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN);
+        store.succeeded("alice", "A");
+        MatcherAssert.assertThat(
+            "a row of the user with no failure and no lock is no entry",
+            store.entry("alice").isPresent(), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void countedNamesAreThoseWhoseFailuresStillCount() {
+        final FailedLoginStore store = this.store();
+        store.fail("alice", "A", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN);
+        for (int idx = 0; idx < 3; idx += 1) {
+            store.fail(
+                "bob", "B", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN
+            );
+        }
+        store.fail("carol", "C", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN);
+        this.elapse(Duration.ofSeconds(1L));
+        store.succeeded("carol", "D");
+        MatcherAssert.assertThat(
+            "a recent failure and a lock count; a failure before the user's success does not",
+            new java.util.TreeSet<>(store.counted(FailedLoginStoreContract.POLICY)),
+            new IsEqual<>(new java.util.TreeSet<>(List.of("alice", "bob")))
+        );
+        this.elapse(Duration.ofHours(25L));
+        MatcherAssert.assertThat(
+            "a day later the stray failure no longer counts, the lock in force still does",
+            store.counted(FailedLoginStoreContract.POLICY), new IsEqual<>(List.of("bob"))
+        );
+    }
+
+    @Test
+    void countedNamesFollowTheForgetTimeWhenOneIsSet() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig forgetful = new FailedLoginsConfig(2, 1, 60, 3, 0, 2880, false);
+        store.fail("alice", "A", forgetful, FailedLoginStoreContract.ORIGIN);
+        this.elapse(Duration.ofHours(30L));
+        MatcherAssert.assertThat(
+            "without a forget time a failure of 30 hours ago no longer counts",
+            store.counted(FailedLoginStoreContract.POLICY), new IsEqual<>(List.of())
+        );
+        MatcherAssert.assertThat(
+            "with one of two days it still does",
+            store.counted(forgetful), new IsEqual<>(List.of("alice"))
+        );
+    }
+
+    @Test
     void nameWithoutFailuresHasNoState() {
         MatcherAssert.assertThat(
             this.store().read("nobody", FailedLoginStore.USER_WIDE).state(),
@@ -311,13 +410,14 @@ abstract class FailedLoginStoreContract {
         FailedLoginStoreContract.fail(store, "Bob", 3);
         MatcherAssert.assertThat(
             "a name with a failure, locked or not, is listed in lower case",
-            new java.util.TreeSet<>(store.counted()),
+            new java.util.TreeSet<>(store.counted(FailedLoginStoreContract.POLICY)),
             new IsEqual<>(new java.util.TreeSet<>(java.util.List.of("alice", "bob")))
         );
         store.forget("alice");
         MatcherAssert.assertThat(
             "and no longer once its failures are forgotten",
-            store.counted(), new IsEqual<>(java.util.List.of("bob"))
+            store.counted(FailedLoginStoreContract.POLICY),
+            new IsEqual<>(java.util.List.of("bob"))
         );
     }
 
@@ -519,7 +619,9 @@ abstract class FailedLoginStoreContract {
         store.unconfirmed("alice", FailedLoginStoreContract.POLICY);
         MatcherAssert.assertThat(
             "not among the names with failed logins, not locked",
-            java.util.List.of(store.counted().size(), store.locked().size()),
+            java.util.List.of(
+                store.counted(FailedLoginStoreContract.POLICY).size(), store.locked().size()
+            ),
             new IsEqual<>(java.util.List.of(0, 0))
         );
     }
@@ -634,7 +736,9 @@ abstract class FailedLoginStoreContract {
         );
         MatcherAssert.assertThat(
             "nothing is counted or locked",
-            List.of(store.counted().size(), store.locked().size()),
+            List.of(
+                store.counted(FailedLoginStoreContract.POLICY).size(), store.locked().size()
+            ),
             new IsEqual<>(List.of(0, 0))
         );
     }
@@ -859,8 +963,8 @@ abstract class FailedLoginStoreContract {
             new IsEqual<>(true)
         );
         MatcherAssert.assertThat(
-            "forgetting the row of the user hands back its lock",
-            store.forget("alice", FailedLoginStore.USER_WIDE).locked(), new IsEqual<>(true)
+            "unlocking every address hands back the lock of the user",
+            store.unlockFullLock("alice").locked(), new IsEqual<>(true)
         );
         MatcherAssert.assertThat(
             "the full lock is gone",
@@ -882,21 +986,23 @@ abstract class FailedLoginStoreContract {
     }
 
     @Test
-    void forgettingANameWithoutItsUserRowRemovesEveryRow() {
+    void forgettingANameAfterTheUnlockOfEveryAddressRemovesEveryRow() {
         final FailedLoginStore store = this.store();
         final FailedLoginsConfig lock1 = new FailedLoginsConfig(
             2, 1, 60, 1, 0, 0, false, true, 5, 15, true, 2
         );
         store.fail("alice", "A", lock1, FailedLoginStoreContract.ORIGIN);
         store.fail("alice", "B", lock1, FailedLoginStoreContract.ORIGIN);
-        store.forget("alice", FailedLoginStore.USER_WIDE);
+        store.unlockFullLock("alice");
         MatcherAssert.assertThat(
             "the locks of the addresses are handed back",
             store.forget("alice").locked(), new IsEqual<>(true)
         );
         MatcherAssert.assertThat(
             "and nothing of the name is left",
-            List.of(store.locked().size(), store.counted().size()),
+            List.of(
+                store.locked().size(), store.counted(FailedLoginStoreContract.POLICY).size()
+            ),
             new IsEqual<>(List.of(0, 0))
         );
     }

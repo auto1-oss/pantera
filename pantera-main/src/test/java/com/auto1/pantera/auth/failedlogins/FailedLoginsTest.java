@@ -266,6 +266,23 @@ final class FailedLoginsTest {
     }
 
     @Test
+    void strayFailureStopsMakingTheNamePendingOnceOutsideTheWindow() {
+        final FailedLogins node = this.node();
+        node.failed("alice", FailedLoginsTest.origin(FailedLoginsTest.OTHER));
+        node.refresh();
+        MatcherAssert.assertThat(
+            "while the failure counts, the next login of the name is checked",
+            node.pending("alice"), new IsEqual<>(true)
+        );
+        this.clock.set(this.clock.get().plus(java.time.Duration.ofHours(25L)));
+        node.refresh();
+        MatcherAssert.assertThat(
+            "a day later, at an address the user never came back to, it no longer is",
+            node.pending("alice"), new IsEqual<>(false)
+        );
+    }
+
+    @Test
     void lockedNameIsPending() {
         final FailedLogins node = this.node();
         FailedLoginsTest.lock(node, "alice");

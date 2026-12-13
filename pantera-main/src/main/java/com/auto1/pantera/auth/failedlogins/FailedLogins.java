@@ -120,10 +120,11 @@ public final class FailedLogins {
     private volatile Map<String, Set<String>> lockedNow;
 
     /**
-     * Names with failed logins on record: what the store listed at the
-     * last load, with the changes this node made since. A login of such a
-     * name is checked, not answered from a remembered one, so that its
-     * success ends the count.
+     * Names whose failed logins still count
+     * ({@link FailedLoginStore#counted(FailedLoginsConfig)}): what the store
+     * listed at the last load, with the changes this node made since. A
+     * login of such a name is checked, not answered from a remembered one,
+     * so that its success ends the count.
      */
     private volatile Set<String> countedNow;
 
@@ -472,8 +473,10 @@ public final class FailedLogins {
 
     /**
      * Whether the next login of a name has to be checked, not answered
-     * from a remembered one: the name has failed logins on record or a lock
-     * at some address. Answers from memory.
+     * from a remembered one: the name has failed logins that still count
+     * ({@link LoginState#pending(LoginState, Instant, FailedLoginsConfig)}),
+     * as of the last load or a change on this node, or a lock at some
+     * address. Answers from memory.
      *
      * @param name User name
      * @return True when a remembered login must not answer
@@ -550,7 +553,7 @@ public final class FailedLogins {
             // on this node is in the store before it is noted here, so it
             // is either in this list or added to the new set after it.
             final Set<String> counted = ConcurrentHashMap.newKeySet();
-            counted.addAll(this.store.counted());
+            counted.addAll(this.store.counted(this.config.get()));
             this.countedNow = counted;
         }
     }

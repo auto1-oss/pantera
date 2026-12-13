@@ -1,4 +1,4 @@
--- V157__login_success_at.sql
+-- V157__failed_logins_full_lock_count_start.sql
 -- The start of the count towards the lock at every address (the full
 -- lock, failed_logins_full_lock_addresses), kept on the user-wide row
 -- (address '*') of login_failures with the database clock: the time of the

@@ -3749,7 +3749,7 @@ The failed logins counted for one user name: the count, whether the name is lock
 
 ### POST /api/v1/users/:name/unlock
 
-Remove the lock and the count of one user name (2.2.15). Without a query parameter every row of the name is cleared: the locks and counts of every address and the lock at every address. With `address` only that row is cleared: a client address, `*` for the lock at every address alone (the rows of the single addresses stay, so the next failure from a new address can set the full lock again), or an empty value for the requests whose address is unknown.
+Remove the lock and the count of one user name (2.2.15). Without a query parameter every row of the name is cleared: the locks and counts of every address and the lock at every address. With `address` only that row is cleared: a client address, `*` for the lock at every address alone (it ends the full lock and the pause and starts the count towards it again; failures from before the unlock at addresses without a lock do not count again, a lock still in force does; the rows of the single addresses keep their counts and locks), or an empty value for the requests whose address is unknown.
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_user_permissions:enable`

@@ -341,10 +341,49 @@ public record LoginState(
             res = true;
         } else if (!this.failedAfter(user.fullLockCountStart) || this.forgotten(now, policy)) {
             res = false;
-        } else if (policy.forgetAfterMinutes() > 0) {
-            res = true;
         } else {
-            res = now.isBefore(this.lastFailure.plus(LoginState.FULL_LOCK_WINDOW));
+            res = now.isBefore(this.lastFailure.plus(LoginState.countingWindow(policy)));
+        }
+        return res;
+    }
+
+    /**
+     * Whether this row keeps its name pending: the logins of the name are
+     * then checked, not answered from a remembered one
+     * ({@link FailedLogins#pending(String)}), so that a lock stops them and
+     * a success is counted. It does while it still counts, by the rule of
+     * {@link #countsTowardsFullLock(LoginState, Instant, FailedLoginsConfig)}:
+     * a lock in force, or failures after the start of the count that are
+     * still recent. A stray failure at an address the user never comes back
+     * to stops keeping the name pending once it is that old.
+     *
+     * @param user State of the user as a whole, with the start of the count
+     * @param now Current time
+     * @param policy Policy
+     * @return True when the name has to stay pending for this row
+     */
+    public boolean pending(
+        final LoginState user, final Instant now, final FailedLoginsConfig policy
+    ) {
+        return this.countsTowardsFullLock(user, now, policy);
+    }
+
+    /**
+     * How long after its last failure an address without a lock in force
+     * can still count towards the lock of every address: the forget time
+     * when one is set, else {@link #FULL_LOCK_WINDOW}. A store may use it to
+     * pick the rows worth reading; whether one counts is
+     * {@link #countsTowardsFullLock(LoginState, Instant, FailedLoginsConfig)}.
+     *
+     * @param policy Policy
+     * @return Time after the last failure
+     */
+    public static Duration countingWindow(final FailedLoginsConfig policy) {
+        final Duration res;
+        if (policy.forgetAfterMinutes() > 0) {
+            res = Duration.ofMinutes(policy.forgetAfterMinutes());
+        } else {
+            res = LoginState.FULL_LOCK_WINDOW;
         }
         return res;
     }

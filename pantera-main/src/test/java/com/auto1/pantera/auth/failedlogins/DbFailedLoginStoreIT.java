@@ -221,7 +221,8 @@ final class DbFailedLoginStoreIT extends FailedLoginStoreContract {
         );
         store.forget("alice");
         MatcherAssert.assertThat(
-            "forgetting leaves nothing", store.locked().size() + store.counted().size(),
+            "forgetting leaves nothing",
+            store.locked().size() + store.counted(FailedLoginsConfig.defaults()).size(),
             new IsEqual<>(0)
         );
         store.fail("alice", "A", policy, origin);

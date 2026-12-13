@@ -125,11 +125,15 @@ public interface FailedLoginStore {
     LoginState forget(String name);
 
     /**
-     * Forget the row of a name at one address.
+     * Forget the row of a name at one address. The row of the user is not
+     * forgotten alone: it holds the start of the count towards the full
+     * lock, and {@link #unlockFullLock(String)} ends its lock without
+     * bringing old failures back into that count.
      *
      * @param name User name
-     * @param address Client address, {@link #USER_WIDE} for the row of the user
+     * @param address Client address, as {@link #rowOf(String)} reads it
      * @return The state that was there
+     * @throws IllegalArgumentException When the address is {@link #USER_WIDE}
      */
     LoginState forget(String name, String address);
 
@@ -195,12 +199,18 @@ public interface FailedLoginStore {
     List<String> unlockAll();
 
     /**
-     * Names that have failed logins on record, locked or not: the most
-     * recent ones, at most {@link #MAX_COUNTED}.
+     * Names whose logins have to be checked, not answered from a remembered
+     * one: a row of the name still counts under the policy
+     * ({@link LoginState#pending(LoginState, Instant, FailedLoginsConfig)}:
+     * a lock in force, or failures after the start of the count that are
+     * still recent), at the store's time. The most recent ones, at most
+     * {@link #MAX_COUNTED}. A name whose failures are all older than that,
+     * at addresses the user never came back to, is not one of them.
      *
+     * @param policy Policy in force
      * @return Names in lower case, most recent failure first
      */
-    List<String> counted();
+    List<String> counted(FailedLoginsConfig policy);
 
     /**
      * A state with the time of the store that holds it.
@@ -255,6 +265,20 @@ public interface FailedLoginStore {
             res = FailedLoginStore.addressOf(address);
         }
         return res;
+    }
+
+    /**
+     * Refuse the row of the user where only an address may be named.
+     *
+     * @param row Row an address names, as {@link #rowOf(String)} reads it
+     * @throws IllegalArgumentException When it is {@link #USER_WIDE}
+     */
+    static void notUserWide(final String row) {
+        if (FailedLoginStore.USER_WIDE.equals(row)) {
+            throw new IllegalArgumentException(
+                "The row of the user is not forgotten alone: unlockFullLock ends its lock"
+            );
+        }
     }
 
     /**

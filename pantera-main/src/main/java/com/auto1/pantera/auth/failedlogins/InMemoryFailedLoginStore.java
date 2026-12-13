@@ -175,13 +175,15 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
 
     @Override
     public LoginState forget(final String name, final String address) {
+        final String addr = FailedLoginStore.rowOf(address);
+        FailedLoginStore.notUserWide(addr);
         final Optional<String> counted = new Counted(name).name();
         LoginState state = LoginState.NONE;
         if (counted.isPresent()) {
             synchronized (this.lock) {
                 final Map<String, Entry> rows = this.entries.get(counted.get());
                 if (rows != null) {
-                    final Entry gone = rows.remove(FailedLoginStore.rowOf(address));
+                    final Entry gone = rows.remove(addr);
                     if (gone != null) {
                         state = gone.state();
                     }
@@ -221,16 +223,19 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
         LoginState state = LoginState.NONE;
         if (counted.isPresent()) {
             synchronized (this.lock) {
-                final Map<String, Entry> rows =
-                    this.entries.computeIfAbsent(counted.get(), key -> new HashMap<>());
-                final Entry held = rows.getOrDefault(
-                    FailedLoginStore.USER_WIDE, new Entry(LoginState.NONE, LoginOrigin.UNKNOWN)
-                );
-                rows.put(
-                    FailedLoginStore.USER_WIDE,
-                    new Entry(held.state().restarted(now), held.origin())
-                );
-                state = held.state();
+                // A name without rows gets none.
+                final Map<String, Entry> rows = this.entries.get(counted.get());
+                if (rows != null && !rows.isEmpty()) {
+                    final Entry held = rows.getOrDefault(
+                        FailedLoginStore.USER_WIDE,
+                        new Entry(LoginState.NONE, LoginOrigin.UNKNOWN)
+                    );
+                    rows.put(
+                        FailedLoginStore.USER_WIDE,
+                        new Entry(held.state().restarted(now), held.origin())
+                    );
+                    state = held.state();
+                }
             }
         }
         return state;
@@ -245,6 +250,7 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
                 final Map<String, Entry> rows = this.entries.get(counted.get());
                 if (rows != null) {
                     res = rows.entrySet().stream()
+                        .filter(InMemoryFailedLoginStore::holdsSomething)
                         .map(one -> InMemoryFailedLoginStore.named(counted.get(), one))
                         .min(
                             Comparator.comparing(
@@ -283,14 +289,20 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
     }
 
     @Override
-    public List<String> counted() {
+    public List<String> counted(final FailedLoginsConfig policy) {
+        final Instant now = this.clock.get();
         final Map<String, Instant> last = new HashMap<>(16);
         synchronized (this.lock) {
             for (final Map.Entry<String, Map<String, Entry>> name : this.entries.entrySet()) {
+                final LoginState user = Optional.ofNullable(
+                    name.getValue().get(FailedLoginStore.USER_WIDE)
+                ).map(Entry::state).orElse(LoginState.NONE);
                 for (final Entry row : name.getValue().values()) {
-                    if (row.state().failures() > 0) {
+                    if (row.state().pending(user, now, policy)) {
+                        // A lock of every address has no failure of its own.
                         last.merge(
-                            name.getKey(), row.state().lastFailure(),
+                            name.getKey(),
+                            Optional.ofNullable(row.state().lastFailure()).orElse(Instant.MIN),
                             (one, two) -> {
                                 final Instant res;
                                 if (one.isAfter(two)) {
@@ -404,6 +416,20 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
             }
         }
         return res;
+    }
+
+    /**
+     * Whether a row is an entry of its name: any row of an address, and the
+     * row of the user while it has failures or a lock (not one that holds
+     * only the start of the count or second factors).
+     *
+     * @param row Row with its address
+     * @return True when it is
+     */
+    private static boolean holdsSomething(final Map.Entry<String, Entry> row) {
+        final LoginState state = row.getValue().state();
+        return !FailedLoginStore.USER_WIDE.equals(row.getKey())
+            || state.failures() > 0 || state.locked();
     }
 
     private static LockedName named(final String name, final Map.Entry<String, Entry> row) {

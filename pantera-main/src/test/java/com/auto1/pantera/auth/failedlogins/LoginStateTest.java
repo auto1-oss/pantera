@@ -330,6 +330,42 @@ final class LoginStateTest {
     }
 
     @Test
+    void rowKeepsItsNamePendingWhileItStillCounts() {
+        final LoginState one = LoginState.NONE.failed(LoginStateTest.NOW, LoginStateTest.POLICY);
+        MatcherAssert.assertThat(
+            "a recent failure keeps the name pending",
+            one.pending(
+                LoginState.NONE, LoginStateTest.NOW.plusSeconds(3600L), LoginStateTest.POLICY
+            ),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "a day later, without a forget time, it does not",
+            one.pending(
+                LoginState.NONE, LoginStateTest.NOW.plus(Duration.ofHours(24L)),
+                LoginStateTest.POLICY
+            ),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "nor one before the start of the count",
+            one.pending(
+                LoginState.NONE.succeeded(LoginStateTest.NOW.plusSeconds(1L)),
+                LoginStateTest.NOW.plusSeconds(2L), LoginStateTest.POLICY
+            ),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "a lock in force does, however old",
+            LoginStateTest.failures(3, LoginStateTest.POLICY).pending(
+                LoginState.NONE, LoginStateTest.NOW.plus(Duration.ofDays(30L)),
+                LoginStateTest.POLICY
+            ),
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
     void restartedStateHoldsNothingButTheStartOfTheCount() {
         final LoginState user = LoginStateTest.failures(3, LoginStateTest.POLICY)
             .unconfirmed(LoginStateTest.NOW, LoginStateTest.POLICY);

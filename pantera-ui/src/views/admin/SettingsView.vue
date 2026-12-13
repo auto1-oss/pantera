@@ -2135,7 +2135,8 @@ const SectionHeader = (props: { id: SectionId; dirty: boolean }) => {
                     starts a new count. 0 = never: the failures of an address count until
                     a successful password login from that address or an unlock. Towards
                     locking the user everywhere, only failures of the last 24 hours after
-                    the user's last successful sign-in count, and every locked address.
+                    the user's last successful password login (or an unlock of the lock
+                    everywhere) count, and every address whose lock is in force.
                     Ends no lock.
                   </span>
                 </div>
