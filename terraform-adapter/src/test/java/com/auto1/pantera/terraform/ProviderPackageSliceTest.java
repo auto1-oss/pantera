@@ -825,6 +825,70 @@ final class ProviderPackageSliceTest {
     }
 
     @Test
+    @Timeout(120)
+    void laterWriterNeverOverwritesACommittedPackage() throws Exception {
+        final Key key = new Key.From(DIR + ZIP);
+        final GatedStorage gated = new GatedStorage(new FileStorage(this.dir), key);
+        final Fixture fix = new Fixture(gated);
+        gated.holdChecks(true);
+        final Answer res = fix.ask(ZIP);
+        final GatedStorage.Held<?> sidecar = gated.next(
+            "the commit of the sum beside the package asks whether the package is stored"
+        );
+        // Another writer stored its copy first: one whose slot was freed by
+        // its claim or its timeout, or another node.
+        gated.save(key, new Content.From("a package stored first".getBytes(StandardCharsets.US_ASCII)))
+            .join();
+        sidecar.pass();
+        gated.next("then the commit of the package").pass();
+        gated.holdChecks(false);
+        MatcherAssert.assertThat(
+            "the client has its own verified copy", res.text(),
+            new IsEqual<>(Fixture.content(ZIP))
+        );
+        MatcherAssert.assertThat(
+            "the copy stored first stays",
+            fix.stored(ZIP), new IsEqual<>(Optional.of("a package stored first"))
+        );
+        MatcherAssert.assertThat(
+            "no sum of another copy beside it",
+            fix.stored(ZIP + ".sha256"), new IsEqual<>(Optional.empty())
+        );
+        MatcherAssert.assertThat("this writer saved nothing", fix.storage.saves(key), new IsEqual<>(0));
+        MatcherAssert.assertThat("and queued no event", fix.events.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    @Timeout(120)
+    void slotWinnerReadsStorageAgain() throws Exception {
+        final Key key = new Key.From(DIR + ZIP);
+        final GatedStorage gated = new GatedStorage(new FileStorage(this.dir), key)
+            .holdValues(true);
+        final Fixture fix = new Fixture(gated);
+        final CompletableFuture<Response> res = fix.slice().response(
+            new RequestLine(RqMethod.GET, "/" + DIR + ZIP), Headers.EMPTY, Content.EMPTY
+        );
+        final GatedStorage.Held<?> read = gated.next("the cache is read");
+        // The package is stored after that read, before the writer's slot is
+        // taken.
+        gated.save(key, new Content.From("a package stored first".getBytes(StandardCharsets.US_ASCII)))
+            .join();
+        read.fail(new com.auto1.pantera.asto.ValueNotFoundException(key));
+        gated.next("the writer's slot is taken, then the cache is read again").pass();
+        gated.holdValues(false);
+        final Response got = res.get(30, TimeUnit.SECONDS);
+        MatcherAssert.assertThat(
+            "the stored copy is served",
+            new String(got.body().asBytesFuture().get(30, TimeUnit.SECONDS), StandardCharsets.US_ASCII),
+            new IsEqual<>("a package stored first")
+        );
+        MatcherAssert.assertThat(
+            "the download host is not asked", fix.hosts.count(FILES + ZIP), new IsEqual<>(0L)
+        );
+        MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
     @Timeout(60)
     void concurrentMissWithTamperedCopyStoresNothingUnverified() throws Exception {
         final Fixture fix = this.fixture();

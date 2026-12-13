@@ -13,7 +13,6 @@ package com.auto1.pantera.terraform;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
-import com.auto1.pantera.asto.ValueNotFoundException;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.http.Headers;
@@ -55,7 +54,6 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
@@ -104,10 +102,13 @@ import org.reactivestreams.Publisher;
  *   package and whose client does not start reading it within the claim
  *   (the repository's proxy timeout and a margin: the request has been
  *   answered otherwise) no longer keeps the next request from storing the
- *   package. Once the package is stored, one artifact event names the
- *   version: every platform's package shares its row; the cache writer
- *   keeps the verified sum beside it ({@code <package>.sha256}, not
- *   served).</li>
+ *   package. The request that takes the writer's slot reads storage again
+ *   first, and its commit never replaces a stored package nor puts a sum
+ *   beside it ({@link FirstCommit}): a writer that comes late hands its
+ *   client its own checked copy, stores nothing and queues no event. Once
+ *   the package is stored, one artifact event names the version: every
+ *   platform's package shares its row; the cache writer keeps the verified
+ *   sum beside it ({@code <package>.sha256}, not served).</li>
  * </ul>
  *
  * <p>A Troubleshoot replay is answered as a client's request would be, and
@@ -201,11 +202,6 @@ public final class ProviderPackageSlice implements Slice {
     private final Executor executor;
 
     /**
-     * Stores a package once its sum is checked.
-     */
-    private final ProxyCacheWriter writer;
-
-    /**
      * Downloads that store a package, by storage key: one at a time.
      */
     private final SingleFlight<String, Void> fills;
@@ -264,7 +260,6 @@ public final class ProviderPackageSlice implements Slice {
         this.claim = claim;
         this.clock = clock;
         this.executor = executor;
-        this.writer = new ProxyCacheWriter(storage, rname);
         this.fills = new SingleFlight<>(
             ProviderPackageSlice.FILL_TTL, 10_000,
             ContextualExecutor.contextualize(ForkJoinPool.commonPool())
@@ -295,7 +290,7 @@ public final class ProviderPackageSlice implements Slice {
      * @return Answer
      */
     private CompletableFuture<Response> served(final Asked asked) {
-        return this.stored(asked.file().key()).thenCompose(
+        return FirstCommit.stored(this.storage, asked.file().key()).thenCompose(
             found -> {
                 final CompletableFuture<Response> res;
                 if (found.isPresent()) {
@@ -320,25 +315,6 @@ public final class ProviderPackageSlice implements Slice {
                 return ResponseBuilder.internalError().build();
             }
         );
-    }
-
-    /**
-     * A stored file, as storage holds it.
-     *
-     * @param key Key
-     * @return Content; empty when not stored
-     */
-    private CompletableFuture<Optional<Content>> stored(final Key key) {
-        return this.storage.value(key)
-            .thenApply(Optional::of)
-            .exceptionally(
-                err -> {
-                    if (new FailureCause(err).root() instanceof ValueNotFoundException) {
-                        return Optional.empty();
-                    }
-                    throw new CompletionException(err);
-                }
-            );
     }
 
     /**
@@ -419,7 +395,7 @@ public final class ProviderPackageSlice implements Slice {
             // Whatever happens, the next request may store the package once
             // this one is over: a failure thrown at once included.
             res = CompletableFuture.<Void>completedFuture(null)
-                .thenCompose(none -> this.fill(asked, true))
+                .thenCompose(none -> this.writing(asked))
                 .whenComplete(
                     (fill, err) -> {
                         if (err == null) {
@@ -434,6 +410,29 @@ public final class ProviderPackageSlice implements Slice {
             res = this.fill(asked, false).thenApply(Fill::response);
         }
         return res;
+    }
+
+    /**
+     * The request that took the writer's slot: storage is read again, since
+     * another writer may have stored the package after this request read it.
+     *
+     * @param asked What was asked
+     * @return The answer, and when its storing is over
+     */
+    private CompletableFuture<Fill> writing(final Asked asked) {
+        return FirstCommit.stored(this.storage, asked.file().key()).thenCompose(
+            found -> {
+                final CompletableFuture<Fill> res;
+                if (found.isPresent()) {
+                    res = CompletableFuture.completedFuture(
+                        Fill.done(this.hit(asked, found.get()))
+                    );
+                } else {
+                    res = this.fill(asked, true);
+                }
+                return res;
+            }
+        );
     }
 
     /**
@@ -669,14 +668,15 @@ public final class ProviderPackageSlice implements Slice {
             );
         } else {
             final Publisher<ByteBuffer> body = checked.flowable();
-            out = this.writer.streamThroughAndCommit(
+            final FirstCommit commit = new FirstCommit(this.storage, asked.file().key());
+            out = new ProxyCacheWriter(commit, this.rname).streamThroughAndCommit(
                 asked.file().key(), ProviderPackageSlice.logged(fetch.url()), size, body,
                 Map.of(Fault.ChecksumAlgo.SHA256, ProviderPackageSlice.sidecar(sum)), Set.of(),
                 new RequestContext(
                     asked.audit().traceId(), null, this.rname, asked.file().key().string()
                 )
             ).toCompletableFuture().thenApply(
-                result -> this.committing(asked, ready, sum, checked, result)
+                result -> this.committing(asked, new Commit(ready, sum, checked, commit), result)
             );
         }
         return out;
@@ -686,16 +686,13 @@ public final class ProviderPackageSlice implements Slice {
      * The answer of a package streaming through the cache writer.
      *
      * @param asked What was asked
-     * @param ready Checked sums
-     * @param sum Sum the package must have
-     * @param checked The checked body
+     * @param commit What the commit is of
      * @param result What the writer made of it
      * @return The answer, and when its storing is over
-     * @checkstyle ParameterNumberCheck (10 lines)
      */
     private Fill committing(
-        final Asked asked, final ShasumsOutcome.Ready ready, final String sum,
-        final CheckedBody checked, final Result<ProxyCacheWriter.StreamedArtifact> result
+        final Asked asked, final Commit commit,
+        final Result<ProxyCacheWriter.StreamedArtifact> result
     ) {
         final Fill res;
         if (result instanceof Result.Ok<ProxyCacheWriter.StreamedArtifact> ok) {
@@ -705,8 +702,12 @@ public final class ProviderPackageSlice implements Slice {
                 .toCompletableFuture()
                 .thenAccept(
                     outcome -> {
-                        if (outcome instanceof Result.Ok) {
-                            this.queued(asked, ready, sum, checked.size());
+                        if (outcome instanceof Result.Ok && commit.storage().saved()) {
+                            this.queued(
+                                asked, commit.ready(), commit.sum(), commit.checked().size()
+                            );
+                        } else if (outcome instanceof Result.Ok) {
+                            this.late(asked);
                         }
                     }
                 ).exceptionally(err -> null);
@@ -759,6 +760,31 @@ public final class ProviderPackageSlice implements Slice {
                 ).withChecksum(sum).withRequestContext(asked.headers())
             )
         );
+    }
+
+    /**
+     * Log a writer that came late: another download stored the package
+     * first, and this one is not stored.
+     *
+     * @param asked What was asked
+     */
+    private void late(final Asked asked) {
+        EcsLogger.info(ProviderPackageSlice.LOGGER)
+            .message(
+                String.format(
+                    "%s was stored first by another download; this one is not stored",
+                    asked.file().name()
+                )
+            )
+            .eventCategory("file")
+            .eventAction("cache_write")
+            .field("repository.name", this.rname)
+            .field("package.name", asked.artifact())
+            .field("package.version", asked.file().version())
+            .field("url.path", asked.path())
+            .requestContext(asked.headers())
+            .field("log.source", "application")
+            .log();
     }
 
     /**
@@ -1175,6 +1201,20 @@ public final class ProviderPackageSlice implements Slice {
      * @since 2.2.21
      */
     private record Fetch(URI url, Response answer, boolean store) {
+    }
+
+    /**
+     * What a commit is of.
+     *
+     * @param ready Checked sums
+     * @param sum Sum the package must have
+     * @param checked The checked body
+     * @param storage The storage the writer commits through
+     * @since 2.2.21
+     */
+    private record Commit(
+        ShasumsOutcome.Ready ready, String sum, CheckedBody checked, FirstCommit storage
+    ) {
     }
 
     /**

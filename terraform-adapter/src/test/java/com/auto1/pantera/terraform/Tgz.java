@@ -40,6 +40,78 @@ final class Tgz {
     private final List<Map.Entry<TarArchiveEntry, byte[]>> entries = new ArrayList<>(0);
 
     /**
+     * How long names are written.
+     */
+    private int longnames = TarArchiveOutputStream.LONGFILE_POSIX;
+
+    /**
+     * Write long names and link targets as GNU {@code L} / {@code K}
+     * entries, not as PAX records.
+     *
+     * @return This
+     */
+    Tgz gnu() {
+        this.longnames = TarArchiveOutputStream.LONGFILE_GNU;
+        return this;
+    }
+
+    /**
+     * A file after a PAX header of one record, written as it is.
+     *
+     * @param name Name
+     * @param text Content
+     * @param key Key of the record
+     * @param value Value of the record
+     * @return This
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    Tgz paxed(final String name, final String text, final String key, final String value) {
+        return this.records(key, value).file(name, text);
+    }
+
+    /**
+     * A PAX header of one record for the next entry, written as it is: the
+     * tar writer would spend time quadratic in a long name on its own.
+     *
+     * @param key Key of the record
+     * @param value Value of the record
+     * @return This
+     */
+    Tgz records(final String key, final String value) {
+        final byte[] body = (" " + key + "=" + value + "\n").getBytes(StandardCharsets.UTF_8);
+        int len = body.length;
+        while (String.valueOf(len).length() + body.length != len) {
+            len = String.valueOf(len).length() + body.length;
+        }
+        final byte[] prefix = String.valueOf(len).getBytes(StandardCharsets.US_ASCII);
+        final byte[] records = new byte[len];
+        System.arraycopy(prefix, 0, records, 0, prefix.length);
+        System.arraycopy(body, 0, records, prefix.length, body.length);
+        final TarArchiveEntry pax = Tgz.entry(
+            "PaxHeaders/entry", TarConstants.LF_PAX_EXTENDED_HEADER_LC
+        );
+        pax.setSize(records.length);
+        this.entries.add(Map.entry(pax, records));
+        return this;
+    }
+
+    /**
+     * A GNU long name for the next entry, written as it is.
+     *
+     * @param name Name
+     * @return This
+     */
+    Tgz longName(final String name) {
+        final byte[] bytes = (name + "\0").getBytes(StandardCharsets.UTF_8);
+        final TarArchiveEntry entry = Tgz.entry(
+            "././@LongLink", TarConstants.LF_GNUTYPE_LONGNAME
+        );
+        entry.setSize(bytes.length);
+        this.entries.add(Map.entry(entry, bytes));
+        return this;
+    }
+
+    /**
      * The global PAX header GitHub puts first, naming the commit.
      *
      * @param commit Commit
@@ -139,7 +211,7 @@ final class Tgz {
     byte[] bytes() {
         final ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (TarArchiveOutputStream tar = new TarArchiveOutputStream(new GZIPOutputStream(out))) {
-            tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX);
+            tar.setLongFileMode(this.longnames);
             for (final Map.Entry<TarArchiveEntry, byte[]> item : this.entries) {
                 tar.putArchiveEntry(item.getKey());
                 // A global PAX header is written whole by putArchiveEntry.

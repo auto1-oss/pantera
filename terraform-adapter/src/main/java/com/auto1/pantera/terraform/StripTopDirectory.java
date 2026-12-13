@@ -23,10 +23,8 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HexFormat;
-import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -55,16 +53,18 @@ import org.reactivestreams.Subscription;
  *
  * <p>The archive is refused ({@link Refused}) when it does not have exactly
  * one top directory; when the name of an entry is absolute or has a
- * {@code ..} segment once that directory is stripped, or has a backslash;
- * when a link leaves the archive: a symbolic link whose target, resolved
- * from the link's directory, leaves the root, or that gets there through
- * another symbolic link (a {@code ..} after a link); a hard link to a path
- * outside the top directory, or through or to a symbolic link; when an
- * entry is a device, a FIFO, a sparse file or of any other type than a file,
- * a directory or a link; when it holds more than {@value #MAX_ENTRIES}
- * entries or more than 512 MiB uncompressed. Those are counted while the
- * archive streams; nothing holds more of it than a chunk, apart from the
- * names of its links (at most {@value #MAX_LINK_TEXT} characters).</p>
+ * {@code ..} segment once that directory is stripped, has a backslash, or
+ * has a segment of dots and spaces only; when a link may lead out of the
+ * archive ({@link ArchiveLinks}, checked as each link is read, before its
+ * header is written); when a hard link points outside the top directory;
+ * when an entry is a device, a FIFO, a sparse file or of any other type
+ * than a file, a directory or a link; when a tar header holds an extended
+ * header (PAX records, a GNU long name) of more than 1 MiB
+ * ({@link TarHeaderGuard}, before the tar reader reads it); when it holds
+ * more than {@value #MAX_ENTRIES} entries or more than 512 MiB
+ * uncompressed. Those are counted while the archive streams; nothing holds
+ * more of it than a chunk, one extended header, and the paths of its links
+ * ({@link ArchiveLinks#MAX_TEXT} characters at most).</p>
  *
  * <p>The last bytes of the re-packed archive, the end of the tar and the
  * gzip trailer, are produced only once the whole archive was read and
@@ -104,12 +104,6 @@ final class StripTopDirectory {
     private static final int PRIME = 1024 * 1024;
 
     /**
-     * Most characters of link names and targets kept for the check at the
-     * end of the archive.
-     */
-    private static final int MAX_LINK_TEXT = 4 * 1024 * 1024;
-
-    /**
      * How long the upstream may send nothing.
      */
     private static final long STALL_MINUTES = 5L;
@@ -145,6 +139,12 @@ final class StripTopDirectory {
     private final AtomicReference<String> sum;
 
     /**
+     * The top directory, {@code <repo>-<commit>} for a GitHub archive, once
+     * the first entry named it.
+     */
+    private final AtomicReference<String> topdir;
+
+    /**
      * Ctor.
      *
      * @param origin The archive as the upstream sends it
@@ -166,6 +166,7 @@ final class StripTopDirectory {
         this.entries = entries;
         this.produced = new AtomicLong();
         this.sum = new AtomicReference<>("");
+        this.topdir = new AtomicReference<>("");
     }
 
     /**
@@ -215,15 +216,13 @@ final class StripTopDirectory {
     }
 
     /**
-     * Whether a link target is absolute: from the root, or with a drive.
+     * The top directory of the archive: for a GitHub archive
+     * {@code <repo>-<commit>}, which names the commit fetched.
      *
-     * @param target Target
-     * @return True when absolute
+     * @return Name, empty until the first entry was read
      */
-    private static boolean absolute(final String target) {
-        return target.startsWith("/")
-            || target.length() > 1 && target.charAt(1) == ':'
-            && Character.isLetter(target.charAt(0));
+    String top() {
+        return this.topdir.get();
     }
 
     /**
@@ -238,23 +237,6 @@ final class StripTopDirectory {
             if ("..".equals(seg)) {
                 res = true;
                 break;
-            }
-        }
-        return res;
-    }
-
-    /**
-     * The segments of a path that name something: no empty or {@code .}
-     * segment.
-     *
-     * @param path Path
-     * @return Segments
-     */
-    private static List<String> segments(final String path) {
-        final List<String> res = new ArrayList<>(0);
-        for (final String seg : path.split("/", -1)) {
-            if (!seg.isEmpty() && !".".equals(seg)) {
-                res.add(seg);
             }
         }
         return res;
@@ -290,14 +272,9 @@ final class StripTopDirectory {
         private final MessageDigest digest; // NOPMD AvoidMessageDigestField - one re-pack, used by one thread at a time
 
         /**
-         * Symbolic links: path without the top directory, and target.
+         * The links read so far.
          */
-        private final List<String[]> symlinks;
-
-        /**
-         * Hard links: path and target, both without the top directory.
-         */
-        private final List<String[]> hardlinks;
+        private final ArchiveLinks links;
 
         /**
          * Whether the re-pack was closed: the body is over or its reader
@@ -336,11 +313,6 @@ final class StripTopDirectory {
         private int count;
 
         /**
-         * Characters of link names and targets kept.
-         */
-        private long links;
-
-        /**
          * Whether the data of a file is being copied.
          */
         private boolean copying;
@@ -362,8 +334,7 @@ final class StripTopDirectory {
             } catch (final NoSuchAlgorithmException err) {
                 throw new IllegalStateException(err);
             }
-            this.symlinks = new ArrayList<>(0);
-            this.hardlinks = new ArrayList<>(0);
+            this.links = new ArchiveLinks();
             this.closed = new AtomicBoolean();
         }
 
@@ -394,7 +365,7 @@ final class StripTopDirectory {
                     }
                     this.plain = new Counted(unpacked, StripTopDirectory.this.max);
                     this.input = new TarArchiveInputStream(
-                        this.plain, StandardCharsets.UTF_8.name()
+                        new TarHeaderGuard(this.plain), StandardCharsets.UTF_8.name()
                     );
                     this.gzip = new GZIPOutputStream(this.sink, StripTopDirectory.CHUNK);
                     this.output = new TarArchiveOutputStream(
@@ -550,25 +521,55 @@ final class StripTopDirectory {
          */
         private void write(final TarArchiveEntry entry, final Kind kind, final String name)
             throws IOException {
-            final TarArchiveEntry out;
+            final String path;
+            final String link;
+            final byte flag;
             switch (kind) {
                 case DIR:
-                    out = new TarArchiveEntry(
-                        name.endsWith("/") ? name : name + "/", TarConstants.LF_DIR, true
-                    );
+                    path = name.endsWith("/") ? name : name + "/";
+                    link = null;
+                    flag = TarConstants.LF_DIR;
                     break;
                 case SYMLINK:
-                    out = new TarArchiveEntry(name, TarConstants.LF_SYMLINK, true);
-                    out.setLinkName(this.symlink(name, entry.getLinkName()));
+                    path = name;
+                    link = this.symlink(name, entry.getLinkName());
+                    flag = TarConstants.LF_SYMLINK;
                     break;
                 case HARDLINK:
-                    out = new TarArchiveEntry(name, TarConstants.LF_LINK, true);
-                    out.setLinkName(this.hardlink(name, entry.getLinkName()));
+                    path = name;
+                    link = this.hardlink(name, entry.getLinkName());
+                    flag = TarConstants.LF_LINK;
                     break;
                 default:
-                    out = new TarArchiveEntry(name, TarConstants.LF_NORMAL, true);
-                    out.setSize(entry.getSize());
+                    path = name;
+                    link = null;
+                    flag = TarConstants.LF_NORMAL;
                     break;
+            }
+            // The tar writer fits a long name into its header by cutting
+            // one character at a time, which takes time quadratic in the
+            // name: long names and targets go into PAX records written here,
+            // and the header holds a short stand-in that readers replace.
+            final Map<String, String> records = new LinkedHashMap<>();
+            String header = path;
+            if (Repack.tooLong(path)) {
+                records.put("path", path);
+                header = kind == Kind.DIR ? "long-name/" : "long-name";
+            }
+            String target = link;
+            if (link != null && Repack.tooLong(link)) {
+                records.put("linkpath", link);
+                target = "long-link";
+            }
+            if (!records.isEmpty()) {
+                this.extended(records);
+            }
+            final TarArchiveEntry out = new TarArchiveEntry(header, flag, true);
+            if (target != null) {
+                out.setLinkName(target);
+            }
+            if (kind == Kind.FILE) {
+                out.setSize(entry.getSize());
             }
             out.setMode(entry.getMode() & 0777); // NOPMD AvoidUsingOctalValues - permission bits; set-id and sticky bits are dropped
             out.setModTime(entry.getModTime());
@@ -578,6 +579,33 @@ final class StripTopDirectory {
             } else {
                 this.output.closeArchiveEntry();
             }
+        }
+
+        /**
+         * Write a PAX header for the next entry.
+         *
+         * @param records Keys and values
+         * @throws IOException When it cannot be written
+         */
+        private void extended(final Map<String, String> records) throws IOException {
+            final ByteArrayOutputStream data = new ByteArrayOutputStream();
+            for (final Map.Entry<String, String> rec : records.entrySet()) {
+                final byte[] body = (" " + rec.getKey() + "=" + rec.getValue() + "\n")
+                    .getBytes(StandardCharsets.UTF_8);
+                int len = body.length;
+                while (String.valueOf(len).length() + body.length != len) {
+                    len = String.valueOf(len).length() + body.length;
+                }
+                data.write(String.valueOf(len).getBytes(StandardCharsets.US_ASCII));
+                data.write(body);
+            }
+            final TarArchiveEntry pax = new TarArchiveEntry(
+                "PaxHeaders/long-name", TarConstants.LF_PAX_EXTENDED_HEADER_LC, true
+            );
+            pax.setSize(data.size());
+            this.output.putArchiveEntry(pax);
+            data.writeTo(this.output);
+            this.output.closeArchiveEntry();
         }
 
         /**
@@ -613,6 +641,7 @@ final class StripTopDirectory {
                     );
                 }
                 this.top = first;
+                StripTopDirectory.this.topdir.set(first);
             } else if (!this.top.equals(first)) {
                 throw new Refused(
                     String.format(
@@ -627,8 +656,13 @@ final class StripTopDirectory {
             if (StripTopDirectory.dotdot(rest)) {
                 throw new Refused("an entry name has a '..' segment: " + Repack.shown(name));
             }
+            if (ArchiveLinks.ambiguous(rest)) {
+                throw new Refused(
+                    "an entry name has an ambiguous segment: " + Repack.shown(name)
+                );
+            }
             final String res;
-            if (StripTopDirectory.segments(rest).isEmpty()) {
+            if (ArchiveLinks.segments(rest).isEmpty()) {
                 if (!dir) {
                     throw new Refused(
                         "an entry other than a directory has the name of the top directory: "
@@ -643,50 +677,23 @@ final class StripTopDirectory {
         }
 
         /**
-         * Check a symbolic link: its target, from the link's directory, must
-         * stay in the archive. It is checked again with every other link at
-         * the end of the archive.
+         * Check a symbolic link ({@link ArchiveLinks}) before its header is
+         * written.
          *
          * @param name Name of the link, without the top directory
          * @param target Target
          * @return Target
-         * @throws Refused When it leaves the archive
+         * @throws Refused When it may lead out of the archive
          */
         private String symlink(final String name, final String target) throws Refused {
-            if (target.isEmpty() || target.indexOf('\\') >= 0
-                || StripTopDirectory.absolute(target)) {
-                throw new Refused(
-                    String.format(
-                        "the link %s points at %s", Repack.shown(name), Repack.shown(target)
-                    )
-                );
-            }
-            final List<String> path = StripTopDirectory.segments(name);
-            int depth = path.size() - 1;
-            for (final String seg : StripTopDirectory.segments(target)) {
-                if ("..".equals(seg)) {
-                    depth -= 1;
-                    if (depth < 0) {
-                        throw new Refused(
-                            String.format(
-                                "the link %s points outside the archive: %s",
-                                Repack.shown(name), Repack.shown(target)
-                            )
-                        );
-                    }
-                } else {
-                    depth += 1;
-                }
-            }
-            this.kept(name, target);
-            this.symlinks.add(new String[] {name, target});
+            this.links.symlink(name, target);
             return target;
         }
 
         /**
          * Check a hard link: its target is a path in the archive, under the
-         * top directory. It is checked against the symbolic links at the end
-         * of the archive.
+         * top directory, and not through or at a symbolic link
+         * ({@link ArchiveLinks}).
          *
          * @param name Name of the link, without the top directory
          * @param target Target as read
@@ -703,7 +710,7 @@ final class StripTopDirectory {
                 );
             }
             final String rest = target.substring(prefix.length());
-            if (StripTopDirectory.segments(rest).isEmpty() || rest.startsWith("/")
+            if (ArchiveLinks.segments(rest).isEmpty() || rest.startsWith("/")
                 || StripTopDirectory.dotdot(rest)) {
                 throw new Refused(
                     String.format(
@@ -711,29 +718,13 @@ final class StripTopDirectory {
                     )
                 );
             }
-            this.kept(name, rest);
-            this.hardlinks.add(new String[] {name, rest});
+            this.links.hardlink(name, rest);
             return rest;
         }
 
         /**
-         * Count the text of a link kept for the end.
-         *
-         * @param name Name
-         * @param target Target
-         * @throws Refused When too much is kept
-         */
-        private void kept(final String name, final String target) throws Refused {
-            this.links += name.length() + target.length();
-            if (this.links > StripTopDirectory.MAX_LINK_TEXT) {
-                throw new Refused("its links are too many or too long");
-            }
-        }
-
-        /**
          * The end of the archive: read the rest of the stream (the gzip
-         * trailer is checked), check the links together, and only then end
-         * the re-packed archive.
+         * trailer is checked), and only then end the re-packed archive.
          *
          * @throws IOException When refused or when the archive cannot be read
          */
@@ -746,49 +737,10 @@ final class StripTopDirectory {
             if (this.top == null) {
                 throw new Refused("it has no entry");
             }
-            this.linked();
             this.output.finish();
             this.gzip.finish();
             this.finished = true;
             this.source.close();
-        }
-
-        /**
-         * Check the links together: a symbolic link must not leave the root
-         * through another one (a {@code ..} after a link resolves from where
-         * that link points, not from where it is), and a hard link must not
-         * point through or at a symbolic link.
-         *
-         * @throws Refused When a link leaves the archive that way
-         */
-        private void linked() throws Refused {
-            final Node root = new Node();
-            for (final String[] link : this.symlinks) {
-                root.add(StripTopDirectory.segments(link[0]));
-            }
-            for (final String[] link : this.symlinks) {
-                final List<String> walk = StripTopDirectory.segments(link[0]);
-                walk.remove(walk.size() - 1);
-                walk.addAll(StripTopDirectory.segments(link[1]));
-                if (root.leaves(walk)) {
-                    throw new Refused(
-                        String.format(
-                            "the link %s points outside the archive through another link: %s",
-                            Repack.shown(link[0]), Repack.shown(link[1])
-                        )
-                    );
-                }
-            }
-            for (final String[] link : this.hardlinks) {
-                if (root.touches(StripTopDirectory.segments(link[1]))) {
-                    throw new Refused(
-                        String.format(
-                            "the hard link %s points through or at a symbolic link: %s",
-                            Repack.shown(link[0]), Repack.shown(link[1])
-                        )
-                    );
-                }
-            }
         }
 
         /**
@@ -827,6 +779,17 @@ final class StripTopDirectory {
                 );
             }
             return res;
+        }
+
+        /**
+         * Whether a name does not fit the name field of a tar header.
+         *
+         * @param name Name
+         * @return True from 100 bytes on
+         */
+        private static boolean tooLong(final String name) {
+            return name.length() >= TarConstants.NAMELEN
+                || name.getBytes(StandardCharsets.UTF_8).length >= TarConstants.NAMELEN;
         }
 
         /**
@@ -905,104 +868,6 @@ final class StripTopDirectory {
          * @throws IOException When it fails
          */
         void run() throws IOException;
-    }
-
-    /**
-     * The symbolic links of an archive as a tree of path segments.
-     *
-     * @since 2.2.21
-     */
-    private static final class Node {
-
-        /**
-         * Children by segment.
-         */
-        private final Map<String, Node> children = new HashMap<>();
-
-        /**
-         * Whether the path to this node is a symbolic link.
-         */
-        private boolean link;
-
-        /**
-         * Add a link.
-         *
-         * @param path Its path
-         */
-        void add(final List<String> path) {
-            Node node = this;
-            for (final String seg : path) {
-                node = node.children.computeIfAbsent(seg, none -> new Node());
-            }
-            node.link = true;
-        }
-
-        /**
-         * Whether a walk from the root leaves it: it goes above the root, or
-         * has a {@code ..} after a symbolic link.
-         *
-         * @param walk Segments, none empty or {@code .}
-         * @return True when it leaves
-         */
-        boolean leaves(final List<String> walk) {
-            final List<Node> path = new ArrayList<>(walk.size());
-            Node node = this;
-            boolean linked = false;
-            boolean res = false;
-            for (final String seg : walk) {
-                if ("..".equals(seg)) {
-                    if (linked || path.isEmpty()) {
-                        res = true;
-                        break;
-                    }
-                    node = path.remove(path.size() - 1);
-                } else {
-                    path.add(node);
-                    node = Node.child(node, seg);
-                    linked = linked || node != null && node.link;
-                }
-            }
-            return res;
-        }
-
-        /**
-         * Whether a path goes through or to a symbolic link.
-         *
-         * @param walk Segments, none empty, {@code .} or {@code ..}
-         * @return True when it does
-         */
-        boolean touches(final List<String> walk) {
-            Node node = this;
-            boolean res = false;
-            for (final String seg : walk) {
-                node = Node.child(node, seg);
-                if (node == null) {
-                    break;
-                }
-                if (node.link) {
-                    res = true;
-                    break;
-                }
-            }
-            return res;
-        }
-
-        /**
-         * A child, if the tree has it.
-         *
-         * @param node Node, or null off the tree
-         * @param seg Segment
-         * @return Child, or null
-         */
-        private static Node child(final Node node, final String seg) {
-            final Node res;
-            if (node == null) {
-                res = null;
-            } else {
-                res = node.children.get(seg);
-            }
-            return res;
-        }
     }
 
     /**

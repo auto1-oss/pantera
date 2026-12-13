@@ -11,9 +11,7 @@
 package com.auto1.pantera.terraform;
 
 import com.auto1.pantera.asto.Content;
-import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
-import com.auto1.pantera.asto.ValueNotFoundException;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.http.Headers;
@@ -46,7 +44,6 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -60,7 +57,11 @@ import java.util.function.Function;
  * <ul>
  *   <li><b>Stored:</b> served with one storage read and no other check. The
  *   archive stored is the one fetched first: a tag moved upstream later does
- *   not change what clients get, until the archive is evicted.</li>
+ *   not change what clients get, until the archive is evicted. The request
+ *   that takes the writer's slot reads storage again first, and its commit
+ *   never replaces a stored archive ({@link FirstCommit}): a writer that
+ *   comes late hands its client its own checked copy, stores nothing and
+ *   queues no event.</li>
  *   <li><b>Not stored:</b> cooldown is judged again ({@link ModuleCooldown},
  *   it fails closed), then the registry is asked where the version is: it
  *   must be a GitHub repository at a ref ({@link GitHubSource}), else 502
@@ -153,11 +154,6 @@ public final class ModuleArchiveSlice implements Slice {
     private final Clock clock;
 
     /**
-     * Stores an archive once it ended whole.
-     */
-    private final ProxyCacheWriter writer;
-
-    /**
      * Downloads that store an archive, by storage key: one at a time.
      */
     private final SingleFlight<String, Void> fills;
@@ -188,7 +184,6 @@ public final class ModuleArchiveSlice implements Slice {
         this.rname = rname;
         this.claim = claim;
         this.clock = Clock.systemUTC();
-        this.writer = new ProxyCacheWriter(storage, rname);
         this.fills = new SingleFlight<>(
             ModuleArchiveSlice.FILL_TTL, 10_000,
             ContextualExecutor.contextualize(ForkJoinPool.commonPool())
@@ -218,14 +213,11 @@ public final class ModuleArchiveSlice implements Slice {
      * @return Answer
      */
     private CompletableFuture<Response> served(final Asked asked) {
-        return this.stored(asked.module().key()).thenCompose(
+        return FirstCommit.stored(this.storage, asked.module().key()).thenCompose(
             found -> {
                 final CompletableFuture<Response> res;
                 if (found.isPresent()) {
-                    this.accessed(asked, found.get().size().orElse(0L));
-                    res = CompletableFuture.completedFuture(
-                        ResponseBuilder.ok().body(found.get()).build()
-                    );
+                    res = CompletableFuture.completedFuture(this.hit(asked, found.get()));
                 } else if (asked.replay()) {
                     res = this.fill(asked, false).thenApply(Fill::response);
                 } else {
@@ -247,22 +239,16 @@ public final class ModuleArchiveSlice implements Slice {
     }
 
     /**
-     * A stored archive, as storage holds it.
+     * Serve a stored archive: storage's own content is the body, so the
+     * answer carries its date.
      *
-     * @param key Key
-     * @return Content; empty when not stored
+     * @param asked What was asked
+     * @param content Stored content
+     * @return Answer
      */
-    private CompletableFuture<Optional<Content>> stored(final Key key) {
-        return this.storage.value(key)
-            .thenApply(Optional::of)
-            .exceptionally(
-                err -> {
-                    if (new FailureCause(err).root() instanceof ValueNotFoundException) {
-                        return Optional.empty();
-                    }
-                    throw new CompletionException(err);
-                }
-            );
+    private Response hit(final Asked asked, final Content content) {
+        this.accessed(asked, content.size().orElse(0L));
+        return ResponseBuilder.ok().body(content).build();
     }
 
     /**
@@ -288,7 +274,7 @@ public final class ModuleArchiveSlice implements Slice {
             // Whatever happens, the next request may store the archive once
             // this one is over: a failure thrown at once included.
             res = CompletableFuture.<Void>completedFuture(null)
-                .thenCompose(none -> this.fill(asked, true))
+                .thenCompose(none -> this.writing(asked))
                 .whenComplete(
                     (fill, err) -> {
                         if (err == null) {
@@ -303,6 +289,29 @@ public final class ModuleArchiveSlice implements Slice {
             res = this.fill(asked, false).thenApply(Fill::response);
         }
         return res;
+    }
+
+    /**
+     * The request that took the writer's slot: storage is read again, since
+     * another writer may have stored the archive after this request read it.
+     *
+     * @param asked What was asked
+     * @return The answer, and when its storing is over
+     */
+    private CompletableFuture<Fill> writing(final Asked asked) {
+        return FirstCommit.stored(this.storage, asked.module().key()).thenCompose(
+            found -> {
+                final CompletableFuture<Fill> res;
+                if (found.isPresent()) {
+                    res = CompletableFuture.completedFuture(
+                        Fill.done(this.hit(asked, found.get()))
+                    );
+                } else {
+                    res = this.fill(asked, true);
+                }
+                return res;
+            }
+        );
     }
 
     /**
@@ -495,7 +504,10 @@ public final class ModuleArchiveSlice implements Slice {
                         }
                     );
                     if (store && !asked.replay()) {
-                        out = this.writer.streamThroughAndCommit(
+                        final FirstCommit commit = new FirstCommit(
+                            this.storage, asked.module().key()
+                        );
+                        out = new ProxyCacheWriter(commit, this.rname).streamThroughAndCommit(
                             asked.module().key(), ModuleArchiveSlice.logged(url), Optional.empty(),
                             checked, Map.of(), Set.of(),
                             new RequestContext(
@@ -503,7 +515,9 @@ public final class ModuleArchiveSlice implements Slice {
                                 asked.module().key().string()
                             )
                         ).toCompletableFuture().thenApply(
-                            result -> this.committing(asked, released, strip, result)
+                            result -> this.committing(
+                                asked, new Stored(released, strip, commit), result
+                            )
                         );
                     } else {
                         this.accessed(asked, 0L);
@@ -539,13 +553,12 @@ public final class ModuleArchiveSlice implements Slice {
      * The answer of an archive streaming through the cache writer.
      *
      * @param asked What was asked
-     * @param released Release date cooldown judged
-     * @param strip The re-pack
+     * @param stored What the commit is of
      * @param result What the writer made of it
      * @return The answer, and when its storing is over
      */
     private Fill committing(
-        final Asked asked, final Optional<Instant> released, final StripTopDirectory strip,
+        final Asked asked, final Stored stored,
         final Result<ProxyCacheWriter.StreamedArtifact> result
     ) {
         final Fill res;
@@ -557,7 +570,7 @@ public final class ModuleArchiveSlice implements Slice {
                 .thenAccept(
                     outcome -> {
                         if (outcome instanceof Result.Ok) {
-                            this.queued(asked, released, strip);
+                            this.committed(asked, stored);
                         }
                     }
                 ).exceptionally(err -> null);
@@ -586,25 +599,63 @@ public final class ModuleArchiveSlice implements Slice {
     }
 
     /**
-     * Queue the event of a stored archive.
+     * A commit that went through: log it, with the commit GitHub named the
+     * archive after, and queue the event of the archive when this writer
+     * stored it. A writer that came late stored nothing and queues nothing.
      *
      * @param asked What was asked
-     * @param released Release date cooldown judged
-     * @param strip The re-pack, ended
+     * @param stored What the commit is of
      */
-    private void queued(
-        final Asked asked, final Optional<Instant> released, final StripTopDirectory strip
-    ) {
+    private void committed(final Asked asked, final Stored stored) {
         final ModuleCoordinates module = asked.module();
-        this.events.ifPresent(
-            queue -> queue.add(
-                new ArtifactEvent(
-                    ModuleArchiveSlice.TYPE, this.rname, asked.user(), module.artifact(),
-                    module.version(), strip.size(), this.clock.millis(),
-                    released.map(Instant::toEpochMilli).orElse(null), module.directory()
-                ).withChecksum(strip.sha256()).withRequestContext(asked.headers())
-            )
-        );
+        final StripTopDirectory strip = stored.strip();
+        if (stored.commit().saved()) {
+            EcsLogger.info(ModuleArchiveSlice.LOGGER)
+                .message(
+                    String.format(
+                        "Module archive of %s %s stored from the GitHub archive %s",
+                        module.artifact(), module.version(), strip.top()
+                    )
+                )
+                .eventCategory("file")
+                .eventAction("cache_write")
+                .eventOutcome("success")
+                .field("repository.name", this.rname)
+                .field("package.name", module.artifact())
+                .field("package.version", module.version())
+                .field("url.path", module.archivePath())
+                .requestContext(asked.headers())
+                .field("log.source", "application")
+                .log();
+            this.events.ifPresent(
+                queue -> queue.add(
+                    new ArtifactEvent(
+                        ModuleArchiveSlice.TYPE, this.rname, asked.user(), module.artifact(),
+                        module.version(), strip.size(), this.clock.millis(),
+                        stored.released().map(Instant::toEpochMilli).orElse(null),
+                        module.directory()
+                    ).withChecksum(strip.sha256()).withRequestContext(asked.headers())
+                )
+            );
+        } else {
+            EcsLogger.info(ModuleArchiveSlice.LOGGER)
+                .message(
+                    String.format(
+                        "Module archive of %s %s was stored first by another download;"
+                            + " this one (GitHub archive %s) is not stored",
+                        module.artifact(), module.version(), strip.top()
+                    )
+                )
+                .eventCategory("file")
+                .eventAction("cache_write")
+                .field("repository.name", this.rname)
+                .field("package.name", module.artifact())
+                .field("package.version", module.version())
+                .field("url.path", module.archivePath())
+                .requestContext(asked.headers())
+                .field("log.source", "application")
+                .log();
+        }
     }
 
     /**
@@ -719,6 +770,19 @@ public final class ModuleArchiveSlice implements Slice {
         boolean replay() {
             return RequestTrace.instance().traced(this.headers);
         }
+    }
+
+    /**
+     * What a commit is of.
+     *
+     * @param released Release date cooldown judged
+     * @param strip The re-pack
+     * @param commit The storage the writer commits through
+     * @since 2.2.21
+     */
+    private record Stored(
+        Optional<Instant> released, StripTopDirectory strip, FirstCommit commit
+    ) {
     }
 
     /**

@@ -30,11 +30,12 @@ import org.apache.commons.compress.archivers.tar.TarConstants;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.hamcrest.core.IsInstanceOf;
+import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * Test for {@link StripTopDirectory}.
@@ -84,6 +85,10 @@ final class StripTopDirectoryTest {
             read.text("modules/vpc/main.tf"), new IsEqual<>("variable \"cidr\" {}\n")
         );
         MatcherAssert.assertThat(
+            "the top directory GitHub named after the commit",
+            strip.top(), new IsEqual<>("terraform-example-net-0123abc")
+        );
+        MatcherAssert.assertThat(
             "the size of what was produced", strip.size(), new IsEqual<>((long) out.length)
         );
         MatcherAssert.assertThat(
@@ -112,41 +117,51 @@ final class StripTopDirectoryTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {
-        "../evil.tf",
-        "a/../../evil.tf",
-        "a/b/../../../evil.tf",
-        "/etc/evil.tf",
-        "a\\..\\..\\evil.tf",
-        ".."
+    @CsvSource(delimiter = '|', value = {
+        "../evil.tf|has a '..' segment",
+        "a/../../evil.tf|has a '..' segment",
+        "a/b/../../../evil.tf|has a '..' segment",
+        "/etc/evil.tf|is absolute",
+        "a\\..\\..\\evil.tf|has a backslash",
+        "..|has a '..' segment",
+        "a/.../evil.tf|ambiguous segment",
+        "a/.. /evil.tf|ambiguous segment"
     })
-    void zipSlipRefused(final String name) {
+    void zipSlipRefused(final String name, final String why) {
         final byte[] tgz = new Tgz().dir(TOP).file(TOP + "main.tf", "x")
             .file(TOP + name, "evil").bytes();
-        StripTopDirectoryTest.refused(tgz, name);
+        StripTopDirectoryTest.refused(tgz, why);
     }
 
     @Test
     void absoluteNameRefused() {
         StripTopDirectoryTest.refused(
-            new Tgz().file("/etc/evil.tf", "evil").bytes(), "an absolute first entry"
+            new Tgz().file("/etc/evil.tf", "evil").bytes(), "is absolute"
         );
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {
-        "../../evil.tf",
-        "../../../evil.tf",
-        "/etc/passwd",
-        "\\etc\\passwd",
-        "..\\..\\evil.tf",
-        "a/../../../evil.tf",
-        ""
+    @CsvSource(delimiter = '|', value = {
+        "../../evil.tf|points outside the archive",
+        "../../../evil.tf|points outside the archive",
+        "/etc/passwd|points at",
+        "\\etc\\passwd|points at",
+        "..\\..\\evil.tf|points at",
+        "a/../../../evil.tf|points outside the archive",
+        "C:/evil.tf|points at",
+        "'..../evil.tf'|ambiguous segment"
     })
-    void escapingSymlinkRefused(final String target) {
+    void escapingSymlinkRefused(final String target, final String why) {
         final byte[] tgz = new Tgz().dir(TOP).dir(TOP + "modules/")
             .symlink(TOP + "modules/link.tf", target).bytes();
-        StripTopDirectoryTest.refused(tgz, target);
+        StripTopDirectoryTest.refused(tgz, why);
+    }
+
+    @Test
+    void emptySymlinkRefused() {
+        StripTopDirectoryTest.refused(
+            new Tgz().dir(TOP).symlink(TOP + "link.tf", "").bytes(), "points at"
+        );
     }
 
     @Test
@@ -156,37 +171,75 @@ final class StripTopDirectoryTest {
                 .symlink(TOP + "here", ".")
                 .symlink(TOP + "up", "here/..")
                 .bytes(),
-            "a link whose target leaves through another link"
+            "through another link"
         );
         StripTopDirectoryTest.refused(
             new Tgz().dir(TOP)
                 .symlink(TOP + "up", "here/..")
                 .symlink(TOP + "here", ".")
                 .bytes(),
-            "the same, the links in the other order"
+            "through another link"
         );
         StripTopDirectoryTest.refused(
             new Tgz().dir(TOP)
                 .symlink(TOP + "here", ".")
                 .symlink(TOP + "here/up", "..")
                 .bytes(),
-            "a link that sits below another link"
+            "through another link"
         );
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {
-        "../evil.tf",
-        "other/evil.tf",
-        "/etc/passwd",
-        TOP + "../evil.tf",
-        TOP + "link"
+    @CsvSource(delimiter = '|', value = {
+        "D|d",
+        "d|D",
+        "d.|d",
+        "'d '|d",
+        "caf\u00e9|cafe\u0301",
+        "STRA\u00dfE|strasse"
     })
-    void escapingHardlinkRefused(final String target) {
+    void symlinkThroughFoldedNameRefused(final String link, final String walked) {
+        StripTopDirectoryTest.refused(
+            new Tgz().dir(TOP)
+                .symlink(TOP + link, ".")
+                .symlink(TOP + "e", walked + "/..")
+                .bytes(),
+            "through another link"
+        );
+        StripTopDirectoryTest.refused(
+            new Tgz().dir(TOP)
+                .symlink(TOP + "e", walked + "/..")
+                .symlink(TOP + link, ".")
+                .bytes(),
+            "through another link"
+        );
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "../evil.tf|points at",
+        "other/evil.tf|points at",
+        "/etc/passwd|points at",
+        "terraform-example-net-0123abc/../evil.tf|points at",
+        "terraform-example-net-0123abc/link|through or at a symbolic link",
+        "terraform-example-net-0123abc/LINK|through or at a symbolic link"
+    })
+    void escapingHardlinkRefused(final String target, final String why) {
         final byte[] tgz = new Tgz().dir(TOP).file(TOP + "main.tf", "x")
             .symlink(TOP + "link", "main.tf")
             .hardlink(TOP + "copy.tf", target).bytes();
-        StripTopDirectoryTest.refused(tgz, target);
+        StripTopDirectoryTest.refused(tgz, why);
+    }
+
+    @Test
+    void symlinkAfterHardlinkThroughItRefused() {
+        StripTopDirectoryTest.refused(
+            new Tgz().dir(TOP).dir(TOP + "d/").file(TOP + "d/main.tf", "x")
+                .hardlink(TOP + "copy.tf", TOP + "d/main.tf")
+                .symlink(TOP + "D", ".")
+                .bytes(),
+            "through or at a symbolic link"
+        );
     }
 
     @Test
@@ -194,28 +247,30 @@ final class StripTopDirectoryTest {
         StripTopDirectoryTest.refused(
             new Tgz().dir("one/").file("one/main.tf", "x").dir("two/").file("two/main.tf", "y")
                 .bytes(),
-            "two top directories"
+            "more than one top directory"
         );
         StripTopDirectoryTest.refused(
             new Tgz().dir(TOP).file(TOP + "main.tf", "x").file("README.md", "y").bytes(),
-            "a file beside the top directory"
+            "more than one top directory"
         );
         StripTopDirectoryTest.refused(
-            new Tgz().file("main.tf", "x").bytes(), "a file at the top and no directory"
+            new Tgz().file("main.tf", "x").bytes(), "no top directory"
         );
-        StripTopDirectoryTest.refused(
-            new Tgz().pax("0123abc").bytes(), "no entry at all"
-        );
+        StripTopDirectoryTest.refused(new Tgz().bytes(), "it has no entry");
     }
 
     @ParameterizedTest
-    @ValueSource(bytes = {
-        TarConstants.LF_CHR, TarConstants.LF_BLK, TarConstants.LF_FIFO, TarConstants.LF_CONTIG
+    @CsvSource(delimiter = '|', value = {
+        "51|is a device",
+        "52|is a device",
+        "54|is a FIFO",
+        "55|of type '7'"
     })
-    void deviceEntryRefused(final byte flag) {
+    void deviceEntryRefused(final int flag, final String why) {
         StripTopDirectoryTest.refused(
-            new Tgz().dir(TOP).file(TOP + "main.tf", "x").special(TOP + "dev", flag).bytes(),
-            "type " + (char) flag
+            new Tgz().dir(TOP).file(TOP + "main.tf", "x").special(TOP + "dev", (byte) flag)
+                .bytes(),
+            why
         );
     }
 
@@ -228,7 +283,7 @@ final class StripTopDirectoryTest {
         );
         StripTopDirectoryTest.refused(
             new StripTopDirectory(Flowable.just(ByteBuffer.wrap(tgz)), 1024 * 1024, 100),
-            "more than the uncompressed limit"
+            "larger than 1 MiB uncompressed"
         );
         final Tgz many = new Tgz().dir(TOP);
         for (int idx = 0; idx < 11; ++idx) {
@@ -238,14 +293,94 @@ final class StripTopDirectoryTest {
             new StripTopDirectory(
                 Flowable.just(ByteBuffer.wrap(many.bytes())), 1024 * 1024, 10
             ),
-            "more entries than the limit"
+            "more than 10 entries"
+        );
+    }
+
+    @Test
+    void oversizedPaxHeaderRefused() {
+        final String target = "a/".repeat(1024 * 1024) + "main.tf";
+        StripTopDirectoryTest.refused(
+            new Tgz().dir(TOP).file(TOP + "main.tf", "x")
+                .records("linkpath", target).symlink(TOP + "link.tf", "main.tf").bytes(),
+            "a tar header of type 'x' holds"
+        );
+    }
+
+    @Test
+    void oversizedGnuLongNameRefused() {
+        StripTopDirectoryTest.refused(
+            new Tgz().dir(TOP).longName(TOP + "abcdefgh/".repeat(233_017) + "main.tf")
+                .file(TOP + "main.tf", "x").bytes(),
+            "a tar header of type 'L' holds"
+        );
+    }
+
+    @Test
+    void longNamesUnderTheCapKept() throws Exception {
+        final String deep = "a/".repeat(200) + "main.tf";
+        final String target = "../" + "a/".repeat(199) + "main.tf";
+        for (final Tgz tgz : List.of(new Tgz(), new Tgz().gnu())) {
+            final Tgz.Read read = Tgz.read(
+                StripTopDirectoryTest.collect(
+                    new StripTopDirectory(
+                        StripTopDirectoryTest.chunked(
+                            tgz.dir(TOP).file(TOP + deep, "x").symlink(TOP + "a/link.tf", target)
+                                .bytes()
+                        )
+                    )
+                )
+            );
+            MatcherAssert.assertThat(
+                "a long name and a long link pass",
+                read.names(),
+                new IsEqual<>(List.of("file " + deep, "link a/link.tf -> " + target))
+            );
+        }
+    }
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void longNamesRepackedInLinearTime() throws Exception {
+        // A quadratic tar writer takes hours on names this long; a linear
+        // one milliseconds. The timeout only turns a hang into a failure.
+        final String deep = "abcdefgh/".repeat(50_000) + "main.tf";
+        final String target = "abcdefgh/".repeat(50_000) + "main.tf";
+        final Tgz.Read read = Tgz.read(
+            StripTopDirectoryTest.collect(
+                new StripTopDirectory(
+                    StripTopDirectoryTest.chunked(
+                        new Tgz().dir(TOP)
+                            .records("path", TOP + deep).file(TOP + "short.tf", "x")
+                            .records("linkpath", target).symlink(TOP + "link.tf", "main.tf")
+                            .bytes()
+                    )
+                )
+            )
+        );
+        MatcherAssert.assertThat(
+            "both long paths are kept whole",
+            read.names(),
+            new IsEqual<>(List.of("file " + deep, "link link.tf -> " + target))
+        );
+    }
+
+    @Test
+    void paxSizeRefused() {
+        StripTopDirectoryTest.refused(
+            new Tgz().dir(TOP).paxed(TOP + "main.tf", "x", "size", "1").bytes(),
+            "sets the size of an entry"
         );
     }
 
     @Test
     void notAnArchiveRefused() {
         StripTopDirectoryTest.refused(
-            "<html>rate limited</html>".getBytes(StandardCharsets.US_ASCII), "an HTML page"
+            "<html>rate limited</html>".getBytes(StandardCharsets.US_ASCII), "it has no entry"
+        );
+        StripTopDirectoryTest.refused(
+            ("<html>" + "rate limited ".repeat(100) + "</html>").getBytes(StandardCharsets.US_ASCII),
+            "cannot be read"
         );
     }
 
@@ -328,11 +463,66 @@ final class StripTopDirectoryTest {
         );
     }
 
+    @Test
+    void linkChainRefusedBeforeItsHeaderGoesOut() throws Exception {
+        final byte[] tgz = new Tgz().dir(TOP)
+            .file(TOP + "first.bin", Tgz.noise(19L, 2 * 1024 * 1024))
+            .symlink(TOP + "here", ".")
+            .symlink(TOP + "up", "here/..")
+            .file(TOP + "second.bin", Tgz.noise(23L, 2 * 1024 * 1024))
+            .bytes();
+        final Flowable<ByteBuffer> body = new StripTopDirectory(StripTopDirectoryTest.chunked(tgz))
+            .start().get(30, TimeUnit.SECONDS);
+        final ByteArrayOutputStream got = new ByteArrayOutputStream();
+        final Throwable err = body.doOnNext(
+            buf -> {
+                final byte[] bytes = new byte[buf.remaining()];
+                buf.duplicate().get(bytes);
+                got.write(bytes);
+            }
+        ).ignoreElements().blockingGet();
+        MatcherAssert.assertThat(
+            "refused after the first megabyte went out", got.size() > 1024 * 1024,
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "for the chain", String.valueOf(err == null ? null : err.getMessage()),
+            new StringContains("through another link")
+        );
+        final String plain = new String(
+            StripTopDirectoryTest.inflated(got.toByteArray()), StandardCharsets.ISO_8859_1
+        );
+        MatcherAssert.assertThat(
+            "the header of the refused link never went out",
+            plain.contains("here/.."), new IsEqual<>(false)
+        );
+    }
+
     /**
-     * Assert that an archive is refused.
+     * What a gzip stream that was broken off holds.
+     *
+     * @param gzip Start of a gzip stream
+     * @return The bytes it inflates to
+     * @throws IOException When it is not gzip at all
+     */
+    private static byte[] inflated(final byte[] gzip) throws IOException {
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (InputStream in = new GZIPInputStream(new ByteArrayInputStream(gzip))) {
+            final byte[] buf = new byte[8192];
+            for (int read = in.read(buf); read >= 0; read = in.read(buf)) {
+                out.write(buf, 0, read);
+            }
+        } catch (final java.io.EOFException broken) {
+            // The stream was broken off: what came before it is kept.
+        }
+        return out.toByteArray();
+    }
+
+    /**
+     * Assert that an archive is refused for the reason expected.
      *
      * @param tgz Archive
-     * @param why Case
+     * @param why Part of the refusal's message
      */
     private static void refused(final byte[] tgz, final String why) {
         StripTopDirectoryTest.refused(
@@ -341,18 +531,20 @@ final class StripTopDirectoryTest {
     }
 
     /**
-     * Assert that a re-pack is refused.
+     * Assert that a re-pack is refused for the reason expected.
      *
      * @param strip Re-pack
-     * @param why Case
+     * @param why Part of the refusal's message
      */
     private static void refused(final StripTopDirectory strip, final String why) {
         final Exception err = Assertions.assertThrows(
             Exception.class, () -> StripTopDirectoryTest.collect(strip), why
         );
         MatcherAssert.assertThat(
-            why, StripTopDirectoryTest.cause(err, StripTopDirectory.Refused.class).isPresent(),
-            new IsEqual<>(true)
+            "refused: " + why,
+            StripTopDirectoryTest.cause(err, StripTopDirectory.Refused.class)
+                .map(Throwable::getMessage).orElse("not refused: " + err),
+            new StringContains(why)
         );
     }
 

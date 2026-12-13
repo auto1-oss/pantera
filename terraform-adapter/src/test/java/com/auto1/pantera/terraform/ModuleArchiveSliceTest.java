@@ -12,6 +12,7 @@ package com.auto1.pantera.terraform;
 
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
+import com.auto1.pantera.asto.ValueNotFoundException;
 import com.auto1.pantera.asto.fs.FileStorage;
 import com.auto1.pantera.asto.memory.InMemoryStorage;
 import com.auto1.pantera.http.Headers;
@@ -25,6 +26,7 @@ import com.auto1.pantera.scheduling.ArtifactEvent;
 import io.reactivex.BackpressureStrategy;
 import io.reactivex.Flowable;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Duration;
@@ -144,8 +146,69 @@ final class ModuleArchiveSliceTest {
             "as a client would get it",
             Tgz.read(res.body()).names().get(0), new IsEqual<>("file main.tf")
         );
-        Thread.sleep(200L);
+        // The body has ended, and a replay is served without a cache writer:
+        // nothing can be stored after this point.
         MatcherAssert.assertThat("nothing stored", fix.anythingStored(), new IsEqual<>(false));
+        MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void laterWriterNeverOverwritesACommittedArchive() throws Exception {
+        final GatedStorage gated = new GatedStorage(new InMemoryStorage(), ModuleFixture.KEY);
+        final ModuleFixture fix = new ModuleFixture(gated);
+        gated.holdChecks(true);
+        final ModuleFixture.Answer res = fix.ask(ModuleArchiveSliceTest.PATH);
+        final GatedStorage.Held<?> check = gated.next("the commit asks whether the key is taken");
+        // Another writer stored its copy first: one whose slot was freed by
+        // its claim or its timeout, or another node.
+        final byte[] earlier = "an archive stored first".getBytes(StandardCharsets.UTF_8);
+        gated.holdChecks(false);
+        gated.save(ModuleFixture.KEY, new Content.From(earlier)).join();
+        check.pass();
+        MatcherAssert.assertThat(
+            "the client has its own checked copy",
+            Tgz.read(res.body()).names().get(0), new IsEqual<>("file main.tf")
+        );
+        MatcherAssert.assertThat(
+            "the copy stored first stays",
+            fix.stored().map(bytes -> new String(bytes, StandardCharsets.UTF_8)),
+            new IsEqual<>(Optional.of("an archive stored first"))
+        );
+        MatcherAssert.assertThat(
+            "this writer saved nothing", fix.storage.saves(ModuleFixture.KEY), new IsEqual<>(0)
+        );
+        MatcherAssert.assertThat("and queued no event", fix.events.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void slotWinnerReadsStorageAgain() throws Exception {
+        final GatedStorage gated = new GatedStorage(new InMemoryStorage(), ModuleFixture.KEY)
+            .holdValues(true);
+        final ModuleFixture fix = new ModuleFixture(gated);
+        final CompletableFuture<Response> res = fix.slice().response(
+            new RequestLine(RqMethod.GET, ModuleArchiveSliceTest.PATH),
+            fix.headers(RequestReasons.instance().open(), Headers.EMPTY), Content.EMPTY
+        );
+        final GatedStorage.Held<?> read = gated.next("the cache is read");
+        // The archive is stored after that read, before the writer's slot is
+        // taken.
+        final byte[] earlier = "an archive stored first".getBytes(StandardCharsets.UTF_8);
+        gated.save(ModuleFixture.KEY, new Content.From(earlier)).join();
+        read.fail(new ValueNotFoundException(ModuleFixture.KEY));
+        gated.next("the writer's slot is taken, then the cache is read again").pass();
+        gated.holdValues(false);
+        final Response got = res.get(30, TimeUnit.SECONDS);
+        MatcherAssert.assertThat(
+            "the stored copy is served",
+            new String(got.body().asBytesFuture().get(30, TimeUnit.SECONDS), StandardCharsets.UTF_8),
+            new IsEqual<>("an archive stored first")
+        );
+        MatcherAssert.assertThat(
+            "codeload is not asked", fix.hosts.count(ModuleFixture.ARCHIVE), new IsEqual<>(0L)
+        );
+        MatcherAssert.assertThat(
+            "nothing saved", fix.storage.saves(ModuleFixture.KEY), new IsEqual<>(0)
+        );
         MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
     }
 
@@ -206,7 +269,7 @@ final class ModuleArchiveSliceTest {
         MatcherAssert.assertThat(
             "why", res.reason(), new IsEqual<>(Optional.of("module_archive_invalid"))
         );
-        Thread.sleep(200L);
+        // Refused before the answer was made: no cache writer was started.
         MatcherAssert.assertThat("nothing stored", fix.anythingStored(), new IsEqual<>(false));
         MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
     }
@@ -232,7 +295,9 @@ final class ModuleArchiveSliceTest {
             "why", RequestReasons.instance().close(slot),
             new IsEqual<>(Optional.of("module_archive_invalid"))
         );
-        Thread.sleep(300L);
+        // The cache writer sees the failure before the client does (its
+        // error hook is upstream of the client's subscriber) and drops its
+        // temp file; it commits only on a body that ended whole.
         MatcherAssert.assertThat("nothing stored", fix.stored(), new IsEqual<>(Optional.empty()));
         MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
     }

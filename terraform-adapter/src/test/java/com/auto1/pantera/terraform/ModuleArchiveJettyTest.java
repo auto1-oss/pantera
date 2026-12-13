@@ -186,7 +186,8 @@ final class ModuleArchiveJettyTest {
                 new IsEqual<>(true)
             );
         }
-        Thread.sleep(300L);
+        // The cache writer sees the failure before the server breaks the
+        // answer off, and commits only on a body that ended whole.
         MatcherAssert.assertThat("nothing stored", fix.anythingStored(), new IsEqual<>(false));
         MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
     }
