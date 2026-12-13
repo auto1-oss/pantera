@@ -15,6 +15,7 @@ import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.cache.CooldownCache;
 import com.auto1.pantera.cooldown.api.CooldownBlock;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.config.CooldownSettings;
 import com.auto1.pantera.cooldown.metrics.CooldownMetrics;
@@ -294,7 +295,7 @@ public final class MetadataFilterService implements CooldownMetadataService {
             packageName,
             () -> rawMetadata.get().thenCompose(
                 raw -> this.computeFilteredMetadata(
-                    repoType, repoName, packageName, raw,
+                    this.cooldown, repoType, repoName, packageName, raw,
                     parser, filter, rewriter, startTime, auditCtx, owner
                 )
             )
@@ -337,11 +338,32 @@ public final class MetadataFilterService implements CooldownMetadataService {
         return cause;
     }
 
+    @Override
+    public <T> CompletableFuture<byte[]> filterByReleaseDates(
+        final String repoType,
+        final String repoName,
+        final String packageName,
+        final byte[] rawMetadata,
+        final MetadataParser<T> parser,
+        final MetadataFilter<T> filter,
+        final MetadataRewriter<T> rewriter
+    ) {
+        return this.computeFilteredMetadata(
+            new DatesOnly(this.settings.effectiveMinimumAllowedAge(repoType, repoName)),
+            repoType, repoName, packageName, rawMetadata, parser, filter, rewriter,
+            System.nanoTime(), AuditContext.NONE, MetadataFilterService.DEFAULT_OWNER
+        ).thenApply(FilteredMetadataCache.CacheEntry::data);
+    }
+
     /**
      * Compute filtered metadata (called on cache miss).
      * Returns CacheEntry with dynamic TTL based on earliest blockedUntil.
+     *
+     * @param cooldown Cooldown that judges the versions
      */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
     private <T> CompletableFuture<FilteredMetadataCache.CacheEntry> computeFilteredMetadata(
+        final CooldownService cooldown,
         final String repoType,
         final String repoName,
         final String packageName,
@@ -469,7 +491,7 @@ public final class MetadataFilterService implements CooldownMetadataService {
                 .log();
 
             return new FilterContext<>(
-                repoType, repoName, packageName, parsed,
+                cooldown, repoType, repoName, packageName, parsed,
                 allVersions, sortedVersions, versionsToEvaluate,
                 parser, filter, rewriter, releaseDates, datesFailed, startTime, auditCtx, owner
             );
@@ -662,7 +684,7 @@ public final class MetadataFilterService implements CooldownMetadataService {
         }
         final List<CompletableFuture<VersionBlockResult>> futures = evaluated.stream()
             .map(version -> this.evaluateVersion(
-                ctx.repoType, ctx.repoName, ctx.packageName, version,
+                ctx.cooldown, ctx.repoType, ctx.repoName, ctx.packageName, version,
                 ctx.releaseDates, ctx.datesFailed, ctx.owner
             ))
             .collect(Collectors.toList());
@@ -706,9 +728,11 @@ public final class MetadataFilterService implements CooldownMetadataService {
                     // Mark as all-blocked in database and update gauge metric,
                     // only when cooldown judged every version.
                     if (!unchecked) {
-                        this.cooldown.markAllBlocked(ctx.repoType, ctx.repoName, ctx.packageName);
+                        ctx.cooldown.markAllBlocked(ctx.repoType, ctx.repoName, ctx.packageName);
                     }
-                    throw new AllVersionsBlockedException(ctx.packageName, blockedVersions);
+                    throw new AllVersionsBlockedException(
+                        ctx.packageName, blockedVersions, unchecked
+                    );
                 }
 
                 // artifact.audit resolution record: fires at the filterMetadata
@@ -801,7 +825,9 @@ public final class MetadataFilterService implements CooldownMetadataService {
      * fetch entirely; the cooldown service decides from cache + DB plus
      * the supplied date.
      */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
     private CompletableFuture<VersionBlockResult> evaluateVersion(
+        final CooldownService cooldown,
         final String repoType,
         final String repoName,
         final String packageName,
@@ -828,10 +854,10 @@ public final class MetadataFilterService implements CooldownMetadataService {
             Instant.now()
         );
         final Optional<Instant> knownDate = Optional.ofNullable(releaseDates.get(version));
-        return this.cooldown.evaluateWithKnownDate(request, knownDate)
+        return cooldown.evaluateWithKnownDate(request, knownDate)
             .thenCompose(
                 result -> CooldownVerdicts.listHides(
-                    this.cooldown, request, result,
+                    cooldown, request, result,
                     () -> {
                         final CompletableFuture<Optional<Instant>> date;
                         if (knownDate.isEmpty() && datesFailed.contains(version)) {
@@ -1099,6 +1125,7 @@ public final class MetadataFilterService implements CooldownMetadataService {
      * Context for filtering operation.
      */
     private static final class FilterContext<T> {
+        final CooldownService cooldown;
         final String repoType;
         final String repoName;
         final String packageName;
@@ -1116,6 +1143,7 @@ public final class MetadataFilterService implements CooldownMetadataService {
         final String owner;
 
         FilterContext(
+            final CooldownService cooldown,
             final String repoType,
             final String repoName,
             final String packageName,
@@ -1132,6 +1160,7 @@ public final class MetadataFilterService implements CooldownMetadataService {
             final AuditContext auditContext,
             final String owner
         ) {
+            this.cooldown = cooldown;
             this.repoType = repoType;
             this.repoName = repoName;
             this.packageName = packageName;
@@ -1168,6 +1197,71 @@ public final class MetadataFilterService implements CooldownMetadataService {
             this.blocked = blocked;
             this.blockedUntil = blockedUntil;
             this.unchecked = unchecked;
+        }
+    }
+
+    /**
+     * A cooldown that checks nothing: every version is decided by its
+     * release date alone, with the window in force.
+     *
+     * @since 2.2.21
+     */
+    private static final class DatesOnly implements CooldownService {
+
+        /**
+         * Window in force.
+         */
+        private final Duration span;
+
+        /**
+         * Ctor.
+         *
+         * @param span Window in force
+         */
+        DatesOnly(final Duration span) {
+            this.span = span;
+        }
+
+        @Override
+        public CompletableFuture<CooldownResult> evaluate(
+            final CooldownRequest request,
+            final com.auto1.pantera.cooldown.api.CooldownInspector inspector
+        ) {
+            return CompletableFuture.completedFuture(CooldownResult.unchecked());
+        }
+
+        @Override
+        public CompletableFuture<CooldownResult> evaluateWithKnownDate(
+            final CooldownRequest request, final Optional<Instant> date
+        ) {
+            return CompletableFuture.completedFuture(CooldownResult.unchecked());
+        }
+
+        @Override
+        public Duration window(final CooldownRequest request) {
+            return this.span;
+        }
+
+        @Override
+        public CompletableFuture<Void> unblock(
+            final String type, final String name, final String artifact,
+            final String version, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Void> unblockAll(
+            final String type, final String name, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<List<CooldownBlock>> activeBlocks(
+            final String type, final String name
+        ) {
+            return CompletableFuture.completedFuture(List.of());
         }
     }
 }

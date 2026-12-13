@@ -53,9 +53,13 @@ public interface CooldownService {
      *
      * @param request Request
      * @return Window; zero when cooldown does not apply
+     * @throws UnsupportedOperationException When the service does not tell:
+     *  there is no window to assume, as any would let versions through
      */
     default Duration window(final CooldownRequest request) {
-        return Duration.ZERO;
+        throw new UnsupportedOperationException(
+            "The cooldown service does not tell its window: " + this.getClass().getName()
+        );
     }
 
     /**

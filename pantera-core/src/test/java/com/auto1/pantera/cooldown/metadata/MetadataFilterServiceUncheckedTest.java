@@ -119,6 +119,48 @@ final class MetadataFilterServiceUncheckedTest {
         MatcherAssert.assertThat(filter.hidden.contains("4.0.0"), new IsEqual<>(true));
     }
 
+    @Test
+    void allHiddenWhileCooldownCannotCheckSaysSo() {
+        final java.util.concurrent.CompletionException err = org.junit.jupiter.api.Assertions
+            .assertThrows(
+                java.util.concurrent.CompletionException.class,
+                () -> MetadataFilterServiceUncheckedTest.service(new Unchecked()).filterMetadata(
+                    "npm-proxy", "npm", "left-pad", "raw".getBytes(StandardCharsets.UTF_8),
+                    new Parser(
+                        List.of("2.0.0"), Map.of("2.0.0", Instant.now().minus(Duration.ofDays(1)))
+                    ),
+                    new Filter(), new Rewriter()
+                ).join()
+            );
+        MatcherAssert.assertThat(
+            ((AllVersionsBlockedException) err.getCause()).unchecked(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void filtersByReleaseDatesAlone() throws Exception {
+        final Filter filter = new Filter();
+        final byte[] out = MetadataFilterServiceUncheckedTest.service(new Unchecked())
+            .filterByReleaseDates(
+                "npm-proxy", "npm", "left-pad", "raw".getBytes(StandardCharsets.UTF_8),
+                new Parser(
+                    List.of("1.0.0", "2.0.0", "3.0.0"),
+                    Map.of(
+                        "1.0.0", Instant.now().minus(Duration.ofDays(30)),
+                        "2.0.0", Instant.now().minus(Duration.ofDays(1))
+                    )
+                ),
+                filter, new Rewriter()
+            ).get();
+        MatcherAssert.assertThat(
+            "old and undated kept, young hidden",
+            new String(out, StandardCharsets.UTF_8), new IsEqual<>("1.0.0,3.0.0")
+        );
+        MatcherAssert.assertThat(
+            "cooldown was not asked", filter.hidden, new IsEqual<>(Set.of("2.0.0"))
+        );
+    }
+
     private static MetadataFilterService service(final CooldownService cooldown) {
         return new MetadataFilterService(
             cooldown,

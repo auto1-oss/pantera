@@ -161,6 +161,20 @@ final class RegistryClientTest {
     }
 
     @Test
+    void registryWithoutDatesIsAskedOnce() throws Exception {
+        final Fake up = new Fake()
+            .with(RegistryClientTest.P_VERSIONS, "tf-versions.json")
+            .status(RegistryClientTest.P_V2, RsStatus.NOT_FOUND);
+        final RegistryClient client = RegistryClientTest.client(up, new Tick());
+        client.providerVersions("example", "demo").get();
+        client.providerVersions("example", "demo").get();
+        MatcherAssert.assertThat(
+            "no dates is remembered as an answer", up.hits(RegistryClientTest.P_V2),
+            new IsEqual<>(1)
+        );
+    }
+
+    @Test
     void providerReleaseFailsWhileTheDatesCannotBeRead() throws Exception {
         final Fake up = new Fake()
             .with(RegistryClientTest.P_VERSIONS, "tf-versions.json")

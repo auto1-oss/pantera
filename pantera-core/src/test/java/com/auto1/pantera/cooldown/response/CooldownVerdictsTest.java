@@ -123,6 +123,55 @@ final class CooldownVerdictsTest {
     }
 
     @Test
+    void allHiddenListSaysWhetherCooldownCouldCheck() {
+        MatcherAssert.assertThat(
+            "could not check", CooldownVerdicts.allHidden(true), new IsEqual<>("unavailable")
+        );
+        MatcherAssert.assertThat(
+            "blocked", CooldownVerdicts.allHidden(false), new IsEqual<>("all-blocked")
+        );
+    }
+
+    @Test
+    void windowHasNoDefault() {
+        final CooldownService service = new CooldownService() {
+            @Override
+            public CompletableFuture<CooldownResult> evaluate(
+                final CooldownRequest request,
+                final com.auto1.pantera.cooldown.api.CooldownInspector inspector
+            ) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
+
+            @Override
+            public CompletableFuture<Void> unblock(
+                final String type, final String name, final String artifact,
+                final String version, final String actor
+            ) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> unblockAll(
+                final String type, final String name, final String actor
+            ) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<List<CooldownBlock>> activeBlocks(
+                final String type, final String name
+            ) {
+                return CompletableFuture.completedFuture(List.of());
+            }
+        };
+        org.junit.jupiter.api.Assertions.assertThrows(
+            UnsupportedOperationException.class,
+            () -> service.window(CooldownVerdictsTest.request())
+        );
+    }
+
+    @Test
     void listFollowsAVerdict() {
         MatcherAssert.assertThat(
             "a blocked version is hidden",

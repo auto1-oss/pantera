@@ -135,6 +135,24 @@ final class BaseCachedProxySliceCooldownUnavailableTest {
         MatcherAssert.assertThat("not proceeded", proceeded.get(), new IsEqual<>(0));
     }
 
+    @Test
+    @Timeout(20)
+    void gateDoesNotTakeAFailedFetchForCooldown() {
+        final TestProxy proxy = new TestProxy(
+            BaseCachedProxySliceCooldownUnavailableTest.upstream(new AtomicInteger()),
+            new InMemoryStorage(),
+            CompletableFuture.completedFuture(CooldownResult.allowed())
+        );
+        final java.util.concurrent.CompletionException err = org.junit.jupiter.api.Assertions
+            .assertThrows(
+                java.util.concurrent.CompletionException.class,
+                () -> proxy.failingGate().join()
+            );
+        MatcherAssert.assertThat(
+            err.getCause().getMessage(), new IsEqual<>("fetch failed")
+        );
+    }
+
     private static Response get(final Slice proxy) throws Exception {
         final Response answer = proxy.response(
             new RequestLine(RqMethod.GET, BaseCachedProxySliceCooldownUnavailableTest.PATH),
@@ -190,6 +208,13 @@ final class BaseCachedProxySliceCooldownUnavailableTest {
                     "maven-proxy", "test-repo", "com.example.foo", "1.0", "alice",
                     Instant.now()
                 )
+            );
+        }
+
+        CompletableFuture<Response> failingGate() {
+            return this.evaluateCooldownOrProceed(
+                Headers.EMPTY, BaseCachedProxySliceCooldownUnavailableTest.PATH,
+                () -> CompletableFuture.failedFuture(new IllegalStateException("fetch failed"))
             );
         }
 

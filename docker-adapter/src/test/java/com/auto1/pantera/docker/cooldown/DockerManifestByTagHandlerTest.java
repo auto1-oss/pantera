@@ -149,6 +149,11 @@ final class DockerManifestByTagHandlerTest {
         assertThat(
             "marker", headerValue(resp, "X-Pantera-Cooldown"), equalTo("unavailable")
         );
+        assertThat(
+            "a Registry v2 error the client prints",
+            new ObjectMapper().readTree(bodyBytes(resp)).get("errors").get(0).get("code").asText(),
+            equalTo("DENIED")
+        );
     }
 
     @Test

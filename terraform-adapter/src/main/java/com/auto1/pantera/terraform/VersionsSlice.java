@@ -11,6 +11,8 @@
 package com.auto1.pantera.terraform;
 
 import com.auto1.pantera.asto.Content;
+import com.auto1.pantera.asto.Key;
+import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
@@ -37,10 +39,13 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import javax.json.Json;
 import javax.json.JsonArray;
@@ -54,13 +59,15 @@ import javax.json.JsonValue;
  * Versions list of a provider or a module, filtered by cooldown. The list is
  * fetched from the registry through {@link RegistryClient} and nothing is
  * stored. A version the registry gives no release date stays; one whose date
- * the registry could not give now (its v2 call failed) is removed. Of the
+ * the registry could not give now (its v2 call failed) is removed unless it
+ * is stored (admitted earlier, as for a download). Of the
  * versions released inside the cooldown window the newest fifty are
  * evaluated, a blocked one is removed, and any younger version beyond those
  * fifty is removed without evaluation, so a long list never lets a fresh
  * release through. While cooldown cannot check a version the list decides by
  * the date alone ({@link CooldownVerdicts#listHides}): a version inside the
- * window is removed. The answer keeps the registry's JSON with only the
+ * window is removed, and a list that ends empty that way says so with
+ * {@code X-Pantera-Cooldown: unavailable}. The answer keeps the registry's JSON with only the
  * {@code versions} arrays filtered. When every version is removed the answer
  * is 403 with {@code X-Pantera-Cooldown: all-blocked}.
  *
@@ -130,6 +137,11 @@ public final class VersionsSlice implements Slice {
     private final Clock clock;
 
     /**
+     * Storage of the cache, where stored versions are; empty when none.
+     */
+    private final Optional<Storage> storage;
+
+    /**
      * Ctor.
      * @param client Registry
      * @param cooldown Cooldown
@@ -143,6 +155,47 @@ public final class VersionsSlice implements Slice {
         final RegistryClient client, final CooldownService cooldown, final String rname,
         final Kind kind, final Supplier<Duration> window, final Clock clock
     ) {
+        this(client, cooldown, rname, kind, window, clock, Optional.empty());
+    }
+
+    /**
+     * Ctor.
+     * @param client Registry
+     * @param cooldown Cooldown
+     * @param rname Repository name
+     * @param kind Kind of list
+     * @param window Cooldown window in force, zero or negative when cooldown is off
+     * @param clock Clock
+     * @param storage Storage of the cache
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
+    public VersionsSlice(
+        final RegistryClient client, final CooldownService cooldown, final String rname,
+        final Kind kind, final Supplier<Duration> window, final Clock clock,
+        final Storage storage
+    ) {
+        this(client, cooldown, rname, kind, window, clock, Optional.of(storage));
+    }
+
+    /**
+     * Ctor.
+     * @param client Registry
+     * @param cooldown Cooldown
+     * @param rname Repository name
+     * @param kind Kind of list
+     * @param window Cooldown window in force, zero or negative when cooldown is off
+     * @param clock Clock
+     * @param storage Storage of the cache, empty when none
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
+    private VersionsSlice(
+        final RegistryClient client, final CooldownService cooldown, final String rname,
+        final Kind kind, final Supplier<Duration> window, final Clock clock,
+        final Optional<Storage> storage
+    ) {
+        this.storage = storage;
         this.client = client;
         this.cooldown = cooldown;
         this.rname = rname;
@@ -161,9 +214,14 @@ public final class VersionsSlice implements Slice {
         final String[] seg = line.uri().getPath().split("/");
         final String artifact;
         final CompletableFuture<RegistryClient.Listing<Dated>> listing;
+        final Function<String, Key> stored;
         try {
             if (this.kind == Kind.PROVIDER) {
                 artifact = TerraformArtifact.provider(seg[3], seg[4]);
+                stored = version -> new Key.From(
+                    TerraformArtifact.providerDirectory(seg[3], seg[4], version),
+                    TerraformArtifact.providerShasums(seg[4], version)
+                );
                 listing = this.client.providerListing(seg[3], seg[4]).thenApply(
                     lst -> new RegistryClient.Listing<>(
                         lst.body(),
@@ -174,6 +232,13 @@ public final class VersionsSlice implements Slice {
                 );
             } else {
                 artifact = TerraformArtifact.module(seg[3], seg[4], seg[5]);
+                stored = version -> new Key.From(
+                    TerraformArtifact.moduleDirectory(
+                        seg[3].toLowerCase(Locale.ROOT), seg[4].toLowerCase(Locale.ROOT),
+                        seg[5].toLowerCase(Locale.ROOT)
+                    ),
+                    version + ".tar.gz"
+                );
                 listing = this.client.moduleListing(seg[3], seg[4], seg[5]).thenApply(
                     lst -> new RegistryClient.Listing<>(
                         lst.body(),
@@ -187,7 +252,7 @@ public final class VersionsSlice implements Slice {
             return CompletableFuture.completedFuture(VersionsSlice.notFound(headers));
         }
         return listing.thenCompose(
-            lst -> this.filtered(lst, artifact, user, ctx, headers)
+            lst -> this.filtered(lst, artifact, user, ctx, headers, stored)
         ).handle(
             (rsp, err) -> {
                 final Response result;
@@ -212,12 +277,14 @@ public final class VersionsSlice implements Slice {
      * @param user Requesting user
      * @param ctx Audit context
      * @param headers Request headers
+     * @param stored Storage key of a stored version
      * @return Answer
      * @checkstyle ParameterNumberCheck (10 lines)
      */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
     private CompletableFuture<Response> filtered(
         final RegistryClient.Listing<Dated> lst, final String artifact, final String user,
-        final AuditContext ctx, final Headers headers
+        final AuditContext ctx, final Headers headers, final Function<String, Key> stored
     ) {
         final Duration span = this.window.get();
         final CompletableFuture<Response> result;
@@ -229,13 +296,16 @@ public final class VersionsSlice implements Slice {
             final Instant cutoff = now.minus(span);
             final Set<String> removed = new HashSet<>();
             final List<String> young = new ArrayList<>(0);
+            final List<String> unreadable = new ArrayList<>(0);
             final Map<String, Instant> dates = new HashMap<>(0);
+            final AtomicBoolean unchecked = new AtomicBoolean();
             for (final Dated ver : lst.versions()) {
                 if (ver.released().isEmpty()) {
                     // No date at all stays; a date the registry could not
-                    // give now is one cooldown cannot check.
+                    // give now is one cooldown cannot check: kept only when
+                    // the version is stored.
                     if (!lst.dated()) {
-                        removed.add(ver.version());
+                        unreadable.add(ver.version());
                     }
                 } else if (ver.released().get().isAfter(cutoff)) {
                     young.add(ver.version());
@@ -248,9 +318,21 @@ public final class VersionsSlice implements Slice {
             removed.addAll(young.subList(asked.size(), young.size()));
             final List<CompletableFuture<Boolean>> blocks = new ArrayList<>(asked.size());
             for (final String version : asked) {
-                blocks.add(this.blocked(artifact, version, dates.get(version), user, now, span));
+                blocks.add(
+                    this.blocked(artifact, version, dates.get(version), user, now, span, unchecked)
+                );
             }
-            result = CompletableFuture.allOf(blocks.toArray(new CompletableFuture[0]))
+            final List<CompletableFuture<Boolean>> held = new ArrayList<>(unreadable.size());
+            for (final String version : unreadable) {
+                held.add(
+                    this.storage.map(
+                        st -> st.exists(stored.apply(version)).exceptionally(err -> false)
+                    ).orElseGet(() -> CompletableFuture.completedFuture(false))
+                );
+            }
+            final List<CompletableFuture<Boolean>> all = new ArrayList<>(blocks);
+            all.addAll(held);
+            result = CompletableFuture.allOf(all.toArray(new CompletableFuture[0]))
                 .thenApply(
                     none -> {
                         for (int idx = 0; idx < asked.size(); idx = idx + 1) {
@@ -258,7 +340,15 @@ public final class VersionsSlice implements Slice {
                                 removed.add(asked.get(idx));
                             }
                         }
-                        return this.answer(lst, removed, artifact, user, ctx, headers);
+                        for (int idx = 0; idx < unreadable.size(); idx = idx + 1) {
+                            if (!held.get(idx).join()) {
+                                removed.add(unreadable.get(idx));
+                                unchecked.set(true);
+                            }
+                        }
+                        return this.answer(
+                            lst, removed, artifact, user, ctx, headers, unchecked.get()
+                        );
                     }
                 );
         }
@@ -273,13 +363,15 @@ public final class VersionsSlice implements Slice {
      * @param user Requesting user
      * @param ctx Audit context
      * @param headers Request headers
+     * @param unchecked Whether cooldown could not check a version of the list
      * @return Answer
      * @checkstyle ParameterNumberCheck (10 lines)
      */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
     private Response answer(
         final RegistryClient.Listing<Dated> lst, final Set<String> removed,
         final String artifact, final String user, final AuditContext ctx,
-        final Headers headers
+        final Headers headers, final boolean unchecked
     ) {
         final List<String> gone = removed.stream()
             .sorted(VersionComparators.semver()).toList();
@@ -290,19 +382,25 @@ public final class VersionsSlice implements Slice {
         final boolean none = lst.versions().stream()
             .allMatch(ver -> removed.contains(ver.version()));
         if (none && !lst.versions().isEmpty()) {
-            RequestReasons.instance().note(headers, "cooldown_active");
+            final String why;
+            if (unchecked) {
+                why = CooldownVerdicts.REASON;
+            } else {
+                why = "cooldown_active";
+            }
+            RequestReasons.instance().note(headers, why);
             EcsLogger.info(VersionsSlice.LOGGER)
                 .message("Every version of the list is hidden by cooldown")
                 .eventCategory("web")
                 .eventAction("list_filter")
                 .eventOutcome("failure")
-                .field("event.reason", "cooldown_active")
+                .field("event.reason", why)
                 .field("repository.name", this.rname)
                 .field("package.name", artifact)
                 .field("log.source", "application")
                 .log();
             result = ResponseBuilder.forbidden()
-                .header("X-Pantera-Cooldown", "all-blocked")
+                .header("X-Pantera-Cooldown", CooldownVerdicts.allHidden(unchecked))
                 .textBody(
                     String.format(
                         "All versions of '%s' are under cooldown; no versions available.",
@@ -325,13 +423,15 @@ public final class VersionsSlice implements Slice {
      * @param user Requesting user
      * @param now Now
      * @param span Cooldown window in force
+     * @param unchecked Set when cooldown could not check the version
      * @return True when it must be removed
      * @checkstyle ParameterNumberCheck (10 lines)
      */
     @SuppressWarnings("PMD.ExcessiveParameterList")
     private CompletableFuture<Boolean> blocked(
         final String artifact, final String version, final Instant released,
-        final String user, final Instant now, final Duration span
+        final String user, final Instant now, final Duration span,
+        final AtomicBoolean unchecked
     ) {
         return this.cooldown.evaluateWithKnownDate(
             new CooldownRequest(
@@ -355,7 +455,8 @@ public final class VersionsSlice implements Slice {
             }
         ).thenCompose(
             res -> CooldownVerdicts.listHides(
-                res, () -> CompletableFuture.completedFuture(Optional.of(released)), span, now
+                CooldownVerdicts.noted(res, unchecked),
+                () -> CompletableFuture.completedFuture(Optional.of(released)), span, now
             )
         );
     }

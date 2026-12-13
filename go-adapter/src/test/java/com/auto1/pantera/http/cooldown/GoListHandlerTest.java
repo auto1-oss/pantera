@@ -306,6 +306,22 @@ final class GoListHandlerTest {
     }
 
     @Test
+    void allHiddenWhileCooldownCannotCheckSaysSo() throws Exception {
+        this.upstream.put("/github.com/foo/bar/@v/list", "v1.1.0\n");
+        this.cooldown.unchecked();
+        final Response resp = new GoListHandler(
+            this.upstream, this.cooldown, new DatedInspector(), "go-proxy", "go-test"
+        ).handle(
+            new RequestLine(RqMethod.GET, "/github.com/foo/bar/@v/list"),
+            com.auto1.pantera.http.Headers.EMPTY,
+            "alice"
+        ).get();
+        assertThat(
+            resp.headers().values("X-Pantera-Cooldown"), equalTo(List.of("unavailable"))
+        );
+    }
+
+    @Test
     void integrationBothHandlersCoexistOnSameRepo() throws Exception {
         // Seed three versions; block v1.1.0. /@v/list must drop it AND
         // /@latest must not fall back because its version (v1.2.0) is allowed.

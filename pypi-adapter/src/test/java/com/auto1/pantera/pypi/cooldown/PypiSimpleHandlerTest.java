@@ -111,6 +111,24 @@ final class PypiSimpleHandlerTest {
     }
 
     @Test
+    void allHiddenWhileCooldownCannotCheckSaysSo() throws Exception {
+        this.upstream.put(
+            "/simple/foo/",
+            "<!DOCTYPE html><html><body>\n"
+                + "<a href=\"../../packages/foo-2.0.0.tar.gz#sha256=abc\" data-upload-time=\""
+                + Instant.now().minus(java.time.Duration.ofDays(1)) + "\">foo-2.0.0.tar.gz</a>\n"
+                + "</body></html>"
+        );
+        this.cooldown.unchecked();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/simple/foo/"), false, "alice", Headers.EMPTY
+        ).get();
+        assertThat(
+            resp.headers().values("X-Pantera-Cooldown"), equalTo(List.of("unavailable"))
+        );
+    }
+
+    @Test
     void allBlockedReturns404() throws Exception {
         this.upstream.put(
             "/simple/foo/",

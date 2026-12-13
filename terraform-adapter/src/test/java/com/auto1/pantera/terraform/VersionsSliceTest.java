@@ -168,6 +168,49 @@ final class VersionsSliceTest {
     }
 
     @Test
+    void allHiddenWhileCooldownCannotCheckSaysSo() throws Exception {
+        final Response res = VersionsSliceTest.provider(
+            Cool.breakerOpen(), VersionsSliceTest.listing(VersionsSliceTest.entry("1.1.0", 2))
+        ).response(VersionsSliceTest.get(VersionsSliceTest.PROVIDER), Headers.EMPTY, Content.EMPTY)
+            .get();
+        MatcherAssert.assertThat(
+            res.headers().values("X-Pantera-Cooldown"), new IsEqual<>(List.of("unavailable"))
+        );
+    }
+
+    @Test
+    void storedVersionKeptWhileTheDatesCannotBeRead() throws Exception {
+        final String body =
+            "{\"versions\":[{\"version\":\"1.0.0\",\"discovered\":\"2026-01-01T00:00:00Z\"},"
+                + "{\"version\":\"1.1.0\"},{\"version\":\"1.2.0\"}]}";
+        final com.auto1.pantera.asto.Storage storage =
+            new com.auto1.pantera.asto.memory.InMemoryStorage();
+        storage.save(
+            new com.auto1.pantera.asto.Key.From(
+                "providers/example/demo/1.1.0/terraform-provider-demo_1.1.0_SHA256SUMS"
+            ),
+            new Content.From("sums".getBytes(StandardCharsets.UTF_8))
+        ).join();
+        final Response res = new VersionsSlice(
+            new RegistryClient(
+                (line, headers, none) -> CompletableFuture.completedFuture(
+                    line.uri().getPath().startsWith("/v2/")
+                        ? ResponseBuilder.internalError().build()
+                        : ResponseBuilder.ok().body(body.getBytes(StandardCharsets.UTF_8)).build()
+                ),
+                VersionsSliceTest.clock(), URI.create("https://registry.example.org")
+            ),
+            new Cool(false), "tf", VersionsSlice.Kind.PROVIDER,
+            () -> Duration.ofDays(7), VersionsSliceTest.clock(), storage
+        ).response(VersionsSliceTest.get(VersionsSliceTest.PROVIDER), Headers.EMPTY, Content.EMPTY)
+            .get();
+        MatcherAssert.assertThat(
+            "the stored version stays, the one not stored is hidden",
+            VersionsSliceTest.versions(res), new IsEqual<>(List.of("1.0.0", "1.1.0"))
+        );
+    }
+
+    @Test
     void allBlocked403() throws Exception {
         final Headers headers = Headers.from("X-Pantera-Ctx-Probe", "x");
         final Response res = VersionsSliceTest.provider(

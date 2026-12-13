@@ -41,6 +41,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Orchestrates cooldown-aware filtering of Go {@code /@v/list} responses.
@@ -256,7 +257,8 @@ public final class GoListHandler {
                     .build()
             );
         }
-        return this.blockedVersions(module, versions, user).thenApply(blocked -> {
+        final AtomicBoolean unchecked = new AtomicBoolean();
+        return this.blockedVersions(module, versions, user, unchecked).thenApply(blocked -> {
             if (blocked.isEmpty()) {
                 // Fast path: nothing blocked, hand the upstream bytes back
                 // unchanged so any trailing newline / ordering is preserved.
@@ -273,7 +275,7 @@ public final class GoListHandler {
                 AuditLogger.resolution(
                     ctx, this.repoType, this.repoName, module, user, List.copyOf(blocked)
                 );
-                return this.allBlockedResponse(module);
+                return this.allBlockedResponse(module, unchecked.get());
             }
             EcsLogger.info("com.auto1.pantera.http.cooldown")
                 .message("@v/list filtered: removed cooldown-blocked versions"
@@ -304,7 +306,7 @@ public final class GoListHandler {
      * the body verbatim to the operator, so a human-readable reason is
      * appropriate.
      */
-    private Response allBlockedResponse(final String module) {
+    private Response allBlockedResponse(final String module, final boolean unchecked) {
         EcsLogger.info("com.auto1.pantera.http.cooldown")
             .message("@v/list has no non-blocked versions — returning 403")
             .eventCategory("web")
@@ -316,7 +318,7 @@ public final class GoListHandler {
             .field("log.source", "application")
             .log();
         return ResponseBuilder.forbidden()
-            .header("X-Pantera-Cooldown", "all-blocked")
+            .header("X-Pantera-Cooldown", CooldownVerdicts.allHidden(unchecked))
             .textBody(
                 "All versions of '" + module
                     + "' are under cooldown; no versions available."
@@ -330,7 +332,8 @@ public final class GoListHandler {
      * alone, so a cooldown outage cannot deny every list response.
      */
     private CompletableFuture<Set<String>> blockedVersions(
-        final String module, final List<String> versions, final String user
+        final String module, final List<String> versions, final String user,
+        final AtomicBoolean unchecked
     ) {
         // Only the newest versions can be inside a cooldown window. A
         // module with thousands of versions (golang.org/toolchain has one
@@ -349,7 +352,7 @@ public final class GoListHandler {
         final List<CompletableFuture<Boolean>> futures =
             new ArrayList<>(candidates.size());
         for (final String version : candidates) {
-            futures.add(this.isBlocked(module, version, user));
+            futures.add(this.isBlocked(module, version, user, unchecked));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
             .thenApply(ignored -> {
@@ -370,7 +373,8 @@ public final class GoListHandler {
      * ({@link CooldownVerdicts#listHides}).
      */
     private CompletableFuture<Boolean> isBlocked(
-        final String module, final String version, final String user
+        final String module, final String version, final String user,
+        final AtomicBoolean unchecked
     ) {
         final CooldownRequest req = new CooldownRequest(
             this.repoType,
@@ -397,7 +401,7 @@ public final class GoListHandler {
             })
             .thenCompose(
                 result -> CooldownVerdicts.listHides(
-                    this.cooldown, req, result,
+                    this.cooldown, req, CooldownVerdicts.noted(result, unchecked),
                     () -> this.inspector.releaseDate(module, version)
                 )
             );

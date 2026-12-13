@@ -783,7 +783,7 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                 }
                 Throwable cause = ex;
                 while (cause != null) {
-                    if (cause instanceof AllVersionsBlockedException) {
+                    if (cause instanceof AllVersionsBlockedException hidden) {
                         EcsLogger.info("com.auto1.pantera.maven")
                             .message("All versions blocked by cooldown")
                             .eventCategory("database")
@@ -799,7 +799,7 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                             .header(
                                 com.auto1.pantera.cooldown.response
                                     .CooldownResponseFactory.HEADER,
-                                "all-blocked"
+                                CooldownVerdicts.allHidden(hidden.unchecked())
                             )
                             .textBody(
                                 "All versions of '" + packageName

@@ -11,11 +11,11 @@ import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
 import com.auto1.pantera.cooldown.api.CooldownService;
-import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.docker.Digest;
 import com.auto1.pantera.docker.Docker;
 import com.auto1.pantera.docker.cache.DockerProxyCooldownInspector;
 import com.auto1.pantera.docker.cooldown.CooldownImageName;
+import com.auto1.pantera.docker.cooldown.DockerCooldownResponseFactory;
 import com.auto1.pantera.docker.cooldown.DockerManifestByTagHandler;
 import com.auto1.pantera.docker.cooldown.DockerManifestByTagMetadataRequestDetector;
 import com.auto1.pantera.docker.cooldown.DockerMetadataRequestDetector;
@@ -425,7 +425,7 @@ public final class DockerProxyCooldownSlice implements Slice {
         final Headers headers
     ) {
         return this.stored.holds(name, request.version()).thenApply(
-            held -> held ? rebuilt : CooldownVerdicts.unavailable(request, headers)
+            held -> held ? rebuilt : DockerCooldownResponseFactory.unavailable(request, headers)
         );
     }
 

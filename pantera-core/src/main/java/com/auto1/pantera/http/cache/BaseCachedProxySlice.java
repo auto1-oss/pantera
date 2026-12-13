@@ -1009,6 +1009,24 @@ public abstract class BaseCachedProxySlice implements Slice {
                 final AuditContext ctx = this.captureAuditContext(headers);
                 final String owner = new Login(headers).getValue();
                 return this.cooldownService.evaluate(request.get(), this.cooldownInspector)
+                    // A failed evaluation cannot check the version: the
+                    // gate stands before a fetch, so it refuses (versions
+                    // already cached never reach it). A failure of the
+                    // fetch itself is not taken for one.
+                    .exceptionally(err -> {
+                        EcsLogger.warn("com.auto1.pantera.http.cache")
+                            .message("Cooldown evaluate failed; the version is refused")
+                            .eventCategory("database")
+                            .eventAction("cooldown_evaluate_failure")
+                            .eventOutcome("failure")
+                            .field("repository.type", this.repoType)
+                            .field("repository.name", this.repoName)
+                            .field("url.path", path)
+                            .error(err)
+                            .field("log.source", "application")
+                            .log();
+                        return CooldownResult.unchecked();
+                    })
                     .thenCompose(result -> {
                         if (result.blocked()) {
                             AuditLogger.access(
@@ -1026,23 +1044,6 @@ public abstract class BaseCachedProxySlice implements Slice {
                             );
                         }
                         return onAllow.get();
-                    })
-                    // A failed evaluation cannot check the version: the
-                    // gate stands before a fetch, so it refuses (versions
-                    // already cached never reach it).
-                    .exceptionally(err -> {
-                        EcsLogger.warn("com.auto1.pantera.http.cache")
-                            .message("Cooldown evaluate failed; the version is refused")
-                            .eventCategory("database")
-                            .eventAction("cooldown_evaluate_failure")
-                            .eventOutcome("failure")
-                            .field("repository.type", this.repoType)
-                            .field("repository.name", this.repoName)
-                            .field("url.path", path)
-                            .error(err)
-                            .field("log.source", "application")
-                            .log();
-                        return CooldownVerdicts.unavailable(request.get(), headers);
                     });
             }
         }

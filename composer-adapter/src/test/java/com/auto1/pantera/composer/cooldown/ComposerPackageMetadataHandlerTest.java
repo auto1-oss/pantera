@@ -167,6 +167,25 @@ final class ComposerPackageMetadataHandlerTest {
     }
 
     @Test
+    void allHiddenWhileCooldownCannotCheckSaysSo() throws Exception {
+        this.upstream.put(
+            "/p2/acme/foo.json",
+            String.format(
+                "{\"packages\":{\"acme/foo\":{\"2.0.0\":{\"version\":\"2.0.0\",\"time\":\"%s\"}}}}",
+                Instant.now().minus(java.time.Duration.ofDays(1))
+            )
+        );
+        this.cooldown.unchecked();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/p2/acme/foo.json"),
+            "alice", com.auto1.pantera.audit.AuditContext.NONE
+        ).get();
+        assertThat(
+            resp.headers().values("X-Pantera-Cooldown"), equalTo(List.of("unavailable"))
+        );
+    }
+
+    @Test
     void forwardsUpstream404Unchanged() throws Exception {
         // Nothing scripted at the path → ScriptedSlice returns 404.
         final Response resp = this.handler.handle(

@@ -248,11 +248,11 @@ public final class TerraformProxySlice extends Slice.Wrap {
                     ),
                     new VersionsSlice(
                         registry, wiring.cooldown(), wiring.rname(), VersionsSlice.Kind.PROVIDER,
-                        window, Clock.systemUTC()
+                        window, Clock.systemUTC(), wiring.storage()
                     ),
                     new VersionsSlice(
                         registry, wiring.cooldown(), wiring.rname(), VersionsSlice.Kind.MODULE,
-                        window, Clock.systemUTC()
+                        window, Clock.systemUTC(), wiring.storage()
                     ),
                     new ModuleDownloadSlice(registry, modules, wiring.storage(), wiring.rname()),
                     new ModuleArchiveSlice(

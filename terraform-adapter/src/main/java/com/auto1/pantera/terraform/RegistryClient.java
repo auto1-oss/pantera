@@ -544,7 +544,16 @@ public final class RegistryClient {
         }
         return this.dates.get(
             key,
-            (none, exec) -> this.json(path).thenApply(
+            (none, exec) -> this.json(path).exceptionally(
+                err -> {
+                    // A registry without the v2 API gives no dates at all:
+                    // an answer, cached as one.
+                    if (RegistryClient.absent(err)) {
+                        return Json.createObjectBuilder().build();
+                    }
+                    throw new java.util.concurrent.CompletionException(err);
+                }
+            ).thenApply(
                 body -> {
                     final Map<String, Instant> res = new HashMap<>(0);
                     for (final JsonValue inc : RegistryClient.array(body, "included")) {
@@ -569,9 +578,6 @@ public final class RegistryClient {
                 final Optional<Map<String, Instant>> result;
                 if (err == null) {
                     result = Optional.of(res);
-                } else if (RegistryClient.absent(err)) {
-                    // A registry without the v2 API gives no dates at all.
-                    result = Optional.of(Map.of());
                 } else {
                     this.failed.put(key, Boolean.TRUE);
                     EcsLogger.warn(RegistryClient.LOGGER)

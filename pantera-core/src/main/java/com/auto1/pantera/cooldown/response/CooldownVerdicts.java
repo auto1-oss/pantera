@@ -147,6 +147,43 @@ public final class CooldownVerdicts {
     }
 
     /**
+     * Value of {@link CooldownResponseFactory#HEADER} on the answer for a
+     * list whose every version is hidden: {@link #UNAVAILABLE} when cooldown
+     * could not check a version of it (the reason is then
+     * {@code cooldown_unavailable}), {@code all-blocked} otherwise.
+     *
+     * @param unchecked Whether cooldown could not check a version of the list
+     * @return Header value
+     */
+    public static String allHidden(final boolean unchecked) {
+        final String res;
+        if (unchecked) {
+            res = CooldownVerdicts.UNAVAILABLE;
+        } else {
+            res = "all-blocked";
+        }
+        return res;
+    }
+
+    /**
+     * The result, noting in {@code unchecked} when it is no verdict: a list
+     * whose every version ends hidden then says that cooldown could not
+     * check ({@link #allHidden}).
+     *
+     * @param result Result of an evaluation
+     * @param unchecked Set when the result is no verdict
+     * @return The result
+     */
+    public static CooldownResult noted(
+        final CooldownResult result, final java.util.concurrent.atomic.AtomicBoolean unchecked
+    ) {
+        if (!result.evaluated() && !result.blocked()) {
+            unchecked.set(true);
+        }
+        return result;
+    }
+
+    /**
      * Whether a list hides a version, with the window of the service.
      *
      * @param cooldown Cooldown service that evaluated the version

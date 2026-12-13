@@ -324,7 +324,7 @@ public final class DockerManifestByTagHandler {
             }
         ).thenApply(refusal -> {
             if (refusal.isPresent() && CooldownVerdicts.REASON.equals(refusal.get())) {
-                return CooldownVerdicts.unavailable(
+                return DockerCooldownResponseFactory.unavailable(
                     new CooldownRequest(
                         this.repoType, this.repoName, image, tag,
                         user == null ? "docker-manifest" : user, java.time.Instant.now()
