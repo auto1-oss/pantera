@@ -12,17 +12,34 @@ package com.auto1.pantera.api.v1;
 
 import com.auto1.pantera.api.AuthzHandler;
 import com.auto1.pantera.api.perms.ApiAdminPermission;
+import com.auto1.pantera.api.v1.admin.AdminMutation;
 import com.auto1.pantera.auth.RevocationBlocklist;
+import com.auto1.pantera.cache.CacheInvalidationPubSub;
 import com.auto1.pantera.db.dao.AuthSettingsDao;
 import com.auto1.pantera.db.dao.UserTokenDao;
 import com.auto1.pantera.http.context.HandlerExecutor;
 import com.auto1.pantera.http.log.EcsLogger;
+import com.auto1.pantera.security.pgp.ArmoredKey;
+import com.auto1.pantera.security.pgp.ScopeSnapshot;
+import com.auto1.pantera.security.pgp.ScopedKeyring;
+import com.auto1.pantera.security.pgp.ScopedKeyrings;
 import com.auto1.pantera.security.policy.Policy;
+import io.vertx.core.json.DecodeException;
+import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * Admin-only handler for auth settings management and user token revocation.
@@ -62,7 +79,17 @@ public final class AdminAuthHandler {
     private final Policy<?> policy;
 
     /**
-     * Ctor.
+     * PGP keyring the keyring routes change.
+     */
+    private final ScopedKeyring keyring;
+
+    /**
+     * Tells the keyring of this node and the other nodes about a change.
+     */
+    private final PgpKeyringSync sync;
+
+    /**
+     * Ctor; the keyring routes use the keyring of the process.
      * @param settingsDao Auth settings DAO
      * @param tokenDao User token DAO
      * @param blocklist Revocation blocklist
@@ -71,10 +98,44 @@ public final class AdminAuthHandler {
     public AdminAuthHandler(final AuthSettingsDao settingsDao,
         final UserTokenDao tokenDao, final RevocationBlocklist blocklist,
         final Policy<?> policy) {
+        this(settingsDao, tokenDao, blocklist, policy, ScopedKeyrings.active());
+    }
+
+    /**
+     * Ctor for one node: keyring changes reach no other node.
+     * @param settingsDao Auth settings DAO
+     * @param tokenDao User token DAO
+     * @param blocklist Revocation blocklist
+     * @param policy Security policy
+     * @param keyring PGP keyring
+     */
+    public AdminAuthHandler(final AuthSettingsDao settingsDao,
+        final UserTokenDao tokenDao, final RevocationBlocklist blocklist,
+        final Policy<?> policy, final ScopedKeyring keyring) {
+        this(settingsDao, tokenDao, blocklist, policy, keyring, Optional.empty());
+    }
+
+    /**
+     * Ctor.
+     * @param settingsDao Auth settings DAO
+     * @param tokenDao User token DAO
+     * @param blocklist Revocation blocklist
+     * @param policy Security policy
+     * @param keyring PGP keyring
+     * @param bus Cross-node cache invalidation, when Valkey is configured: a
+     *  keyring change is announced on it (namespace {@code pgp-keyring})
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    public AdminAuthHandler(final AuthSettingsDao settingsDao,
+        final UserTokenDao tokenDao, final RevocationBlocklist blocklist,
+        final Policy<?> policy, final ScopedKeyring keyring,
+        final Optional<CacheInvalidationPubSub> bus) {
         this.settingsDao = settingsDao;
         this.tokenDao = tokenDao;
         this.blocklist = blocklist;
         this.policy = policy;
+        this.keyring = keyring;
+        this.sync = new PgpKeyringSync(bus);
     }
 
     /**
@@ -112,6 +173,491 @@ public final class AdminAuthHandler {
             .handler(adminAuthz).handler(this::getFileProxyMetadataSettings);
         router.put("/api/v1/admin/file-proxy-metadata-settings")
             .handler(adminAuthz).handler(this::updateFileProxyMetadataSettings);
+        router.get("/api/v1/admin/pgp-keys")
+            .handler(adminAuthz).handler(this::listPgpKeys);
+        router.post("/api/v1/admin/pgp-keys")
+            .handler(adminAuthz).handler(this::addPgpKey);
+        router.post("/api/v1/admin/pgp-keys/:keyId/approve")
+            .handler(adminAuthz).handler(this::approvePgpKey);
+        router.delete("/api/v1/admin/pgp-keys/:keyId")
+            .handler(adminAuthz).handler(this::dropPgpKey);
+        router.get("/api/v1/admin/pgp-scopes")
+            .handler(adminAuthz).handler(this::listPgpScopes);
+        router.put("/api/v1/admin/pgp-scopes/mark")
+            .handler(adminAuthz).handler(this::markPgpScope);
+    }
+
+    /**
+     * Scope of a key added without one.
+     */
+    private static final String MAVEN = "maven";
+
+    /**
+     * A 64-bit key id as the keyring routes take it.
+     */
+    private static final Pattern KEY_ID = Pattern.compile("[0-9A-Fa-f]{16}");
+
+    /**
+     * What an approval or a drop came to.
+     */
+    private enum KeyChange {
+        /**
+         * The key was changed.
+         */
+        DONE,
+
+        /**
+         * The scope holds no such key (approval: no such pending key).
+         */
+        NOT_FOUND,
+
+        /**
+         * The key may not sign, so it is not approved.
+         */
+        UNUSABLE,
+
+        /**
+         * The key is the last trusted key of a scope pinned on first use.
+         */
+        LAST_TRUSTED
+    }
+
+    /**
+     * GET /api/v1/admin/pgp-keys[?scope=] — every stored key, of one scope
+     * when {@code scope} is given; never the key material.
+     * @param ctx Routing context
+     */
+    private void listPgpKeys(final RoutingContext ctx) {
+        final String raw = ctx.request().getParam("scope");
+        final Optional<String> scope;
+        if (raw == null) {
+            scope = Optional.empty();
+        } else {
+            scope = AdminAuthHandler.scopeOf(ctx, raw);
+            if (scope.isEmpty()) {
+                return;
+            }
+        }
+        CompletableFuture.supplyAsync(this.keyring::all, HandlerExecutor.get())
+            .whenComplete((all, err) -> {
+                if (err != null) {
+                    ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
+                } else {
+                    final JsonArray keys = new JsonArray();
+                    for (final ScopedKeyring.ScopedKey key : all) {
+                        if (scope.isEmpty() || scope.get().equals(key.scope())) {
+                            keys.add(AdminAuthHandler.json(key));
+                        }
+                    }
+                    ctx.response()
+                        .setStatusCode(200)
+                        .putHeader("Content-Type", "application/json")
+                        .end(new JsonObject().put("keys", keys).encode());
+                }
+            });
+    }
+
+    /**
+     * POST /api/v1/admin/pgp-keys — body {@code {"scope": "maven",
+     * "public_key_armored": "...", "description": "..."}}: trust one OpenPGP
+     * v4 public key in a scope ({@code maven} when none is given). A key the
+     * scope holds becomes trusted and is joined with the stored copy. Answers
+     * 201 with the scope, id and fingerprint of the key; 400 when the body is
+     * not one v4 public key.
+     * @param ctx Routing context
+     */
+    private void addPgpKey(final RoutingContext ctx) {
+        final JsonObject body = AdminAuthHandler.jsonBody(ctx);
+        if (body == null) {
+            return;
+        }
+        if (!(body.getValue("public_key_armored") instanceof String armored)
+            || armored.isBlank()) {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST", "public_key_armored is required");
+            return;
+        }
+        final Object about = body.getValue("description");
+        if (about != null && !(about instanceof String)) {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST", "description must be a string");
+            return;
+        }
+        final Optional<String> scope = AdminAuthHandler.scopeOf(
+            ctx, body.getValue("scope", AdminAuthHandler.MAVEN)
+        );
+        if (scope.isEmpty()) {
+            return;
+        }
+        final byte[] data = armored.getBytes(StandardCharsets.UTF_8);
+        final ArmoredKey key;
+        try {
+            key = ArmoredKey.parse(data);
+        } catch (final IllegalArgumentException ex) {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                "public_key_armored is not one OpenPGP v4 public key: " + ex.getMessage());
+            return;
+        }
+        final String description = (String) about;
+        final AdminMutation mutation = new AdminMutation(ctx);
+        final String actor = mutation.actor();
+        final Map<String, Object> details = new LinkedHashMap<>();
+        details.put("scope", scope.get());
+        details.put("key_id_hex", key.keyIdHex());
+        details.put("fingerprint", key.fingerprint());
+        if (description != null) {
+            details.put("description", description);
+        }
+        CompletableFuture.runAsync(
+            () -> {
+                this.keyring.add(scope.get(), data, description, actor);
+                this.sync.changed(this.keyring, scope.get());
+            },
+            HandlerExecutor.get()
+        ).whenComplete((ignored, err) -> {
+            mutation.record(
+                "pgp_key_add", "PGP_KEY_ADD", key.keyIdHex(),
+                "Admin added PGP key " + key.keyIdHex() + " to scope " + scope.get(),
+                details, err
+            );
+            if (err != null) {
+                ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
+            } else {
+                ctx.response()
+                    .setStatusCode(201)
+                    .putHeader("Content-Type", "application/json")
+                    .end(
+                        new JsonObject().put(
+                            "keys",
+                            new JsonArray().add(
+                                new JsonObject()
+                                    .put("scope", scope.get())
+                                    .put("key_id_hex", key.keyIdHex())
+                                    .put("fingerprint", key.fingerprint())
+                            )
+                        ).encode()
+                    );
+            }
+        });
+    }
+
+    /**
+     * POST /api/v1/admin/pgp-keys/:keyId/approve?scope= — trust a pending
+     * key. 404 when the scope holds no such pending key; 409
+     * {@code pgp_key_unusable} when the key may not sign.
+     * @param ctx Routing context
+     */
+    private void approvePgpKey(final RoutingContext ctx) {
+        final Optional<String> id = AdminAuthHandler.keyIdOf(ctx);
+        if (id.isEmpty()) {
+            return;
+        }
+        final Optional<String> scope =
+            AdminAuthHandler.scopeOf(ctx, ctx.request().getParam("scope"));
+        if (scope.isEmpty()) {
+            return;
+        }
+        final AdminMutation mutation = new AdminMutation(ctx);
+        final String actor = mutation.actor();
+        CompletableFuture.supplyAsync(
+            () -> {
+                final Optional<ScopedKeyring.ScopedKey> row =
+                    this.stored(scope.get()).stream()
+                        .filter(key -> key.keyIdHex().equals(id.get())).findFirst();
+                final KeyChange res;
+                if (row.isEmpty() || !ScopeSnapshot.PENDING.equals(row.get().state())) {
+                    res = KeyChange.NOT_FOUND;
+                } else if (!AdminAuthHandler.usable(row.get())) {
+                    res = KeyChange.UNUSABLE;
+                } else if (this.keyring.approve(scope.get(), id.get(), actor)) {
+                    this.sync.changed(this.keyring, scope.get());
+                    res = KeyChange.DONE;
+                } else {
+                    res = KeyChange.NOT_FOUND;
+                }
+                return res;
+            },
+            HandlerExecutor.get()
+        ).whenComplete((change, err) -> {
+            if (err != null || change == KeyChange.DONE) {
+                mutation.record(
+                    "pgp_key_approve", "PGP_KEY_APPROVE", id.get(),
+                    "Admin approved PGP key " + id.get() + " in scope " + scope.get(),
+                    Map.of("scope", scope.get(), "key_id_hex", id.get()), err
+                );
+            }
+            if (err != null) {
+                ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
+            } else if (change == KeyChange.UNUSABLE) {
+                ApiResponse.sendError(ctx, 409, "pgp_key_unusable",
+                    "Key " + id.get() + " has no key that may sign (revoked, or no signing key)"
+                        + " and is not approved");
+            } else if (change == KeyChange.NOT_FOUND) {
+                ApiResponse.sendError(ctx, 404, "NOT_FOUND",
+                    "No pending key " + id.get() + " in scope " + scope.get());
+            } else {
+                ctx.response().setStatusCode(204).end();
+            }
+        });
+    }
+
+    /**
+     * DELETE /api/v1/admin/pgp-keys/:keyId?scope=[&force=true] — drop a key,
+     * trusted or pending. 404 when the scope holds no such key; 409
+     * {@code last_trusted_key} for the last trusted key of a scope other than
+     * {@code maven} unless {@code force=true}: without a trusted key, the
+     * next key offered for the scope is pinned on first use.
+     * @param ctx Routing context
+     */
+    private void dropPgpKey(final RoutingContext ctx) {
+        final Optional<String> id = AdminAuthHandler.keyIdOf(ctx);
+        if (id.isEmpty()) {
+            return;
+        }
+        final Optional<String> scope =
+            AdminAuthHandler.scopeOf(ctx, ctx.request().getParam("scope"));
+        if (scope.isEmpty()) {
+            return;
+        }
+        final boolean force = "true".equalsIgnoreCase(ctx.request().getParam("force"));
+        final AdminMutation mutation = new AdminMutation(ctx);
+        final String actor = mutation.actor();
+        CompletableFuture.supplyAsync(
+            () -> {
+                final List<ScopedKeyring.ScopedKey> rows = this.stored(scope.get());
+                final Optional<ScopedKeyring.ScopedKey> row = rows.stream()
+                    .filter(key -> key.keyIdHex().equals(id.get())).findFirst();
+                final KeyChange res;
+                if (row.isEmpty()) {
+                    res = KeyChange.NOT_FOUND;
+                } else if (!force && !AdminAuthHandler.MAVEN.equals(scope.get())
+                    && ScopeSnapshot.TRUSTED.equals(row.get().state())
+                    && rows.stream().filter(key -> ScopeSnapshot.TRUSTED.equals(key.state()))
+                        .count() == 1L) {
+                    res = KeyChange.LAST_TRUSTED;
+                } else if (this.keyring.drop(scope.get(), id.get(), actor)) {
+                    this.sync.changed(this.keyring, scope.get());
+                    res = KeyChange.DONE;
+                } else {
+                    res = KeyChange.NOT_FOUND;
+                }
+                return res;
+            },
+            HandlerExecutor.get()
+        ).whenComplete((change, err) -> {
+            if (err != null || change == KeyChange.DONE) {
+                mutation.record(
+                    "pgp_key_drop", "PGP_KEY_DROP", id.get(),
+                    "Admin dropped PGP key " + id.get() + " from scope " + scope.get()
+                        + (force ? " (forced)" : ""),
+                    Map.of("scope", scope.get(), "key_id_hex", id.get(), "force", force), err
+                );
+            }
+            if (err != null) {
+                ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
+            } else if (change == KeyChange.LAST_TRUSTED) {
+                ApiResponse.sendError(ctx, 409, "last_trusted_key",
+                    "Key " + id.get() + " is the last trusted key of scope " + scope.get()
+                        + ": without it the next key offered for the scope is pinned on first"
+                        + " use. Add force=true to drop it");
+            } else if (change == KeyChange.NOT_FOUND) {
+                ApiResponse.sendError(ctx, 404, "NOT_FOUND",
+                    "No key " + id.get() + " in scope " + scope.get());
+            } else {
+                ctx.response().setStatusCode(204).end();
+            }
+        });
+    }
+
+    /**
+     * GET /api/v1/admin/pgp-scopes — every scope with a mark.
+     * @param ctx Routing context
+     */
+    private void listPgpScopes(final RoutingContext ctx) {
+        CompletableFuture.supplyAsync(this.keyring::marks, HandlerExecutor.get())
+            .whenComplete((marks, err) -> {
+                if (err != null) {
+                    ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
+                } else {
+                    final JsonArray scopes = new JsonArray();
+                    for (final ScopedKeyring.ScopeMark mark : marks) {
+                        scopes.add(
+                            new JsonObject()
+                                .put("scope", mark.scope())
+                                .put("mark", mark.mark().name().toLowerCase(Locale.ROOT))
+                                .put("requested_for", mark.requestedFor())
+                                .put("marked_by", mark.markedBy())
+                                .put("marked_at", AdminAuthHandler.instant(mark.markedAt()))
+                        );
+                    }
+                    ctx.response()
+                        .setStatusCode(200)
+                        .putHeader("Content-Type", "application/json")
+                        .end(new JsonObject().put("scopes", scopes).encode());
+                }
+            });
+    }
+
+    /**
+     * PUT /api/v1/admin/pgp-scopes/mark — body {@code {"scope": "...",
+     * "mark": "unsigned_allowed" | "none"}}: allow packages without a
+     * signature in a scope, or expect a signature again.
+     * @param ctx Routing context
+     */
+    private void markPgpScope(final RoutingContext ctx) {
+        final JsonObject body = AdminAuthHandler.jsonBody(ctx);
+        if (body == null) {
+            return;
+        }
+        final Object raw = body.getValue("mark");
+        final ScopedKeyring.Mark mark;
+        if ("unsigned_allowed".equals(raw)) {
+            mark = ScopedKeyring.Mark.UNSIGNED_ALLOWED;
+        } else if ("none".equals(raw)) {
+            mark = ScopedKeyring.Mark.NONE;
+        } else {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                "mark must be \"unsigned_allowed\" or \"none\"");
+            return;
+        }
+        final Optional<String> scope = AdminAuthHandler.scopeOf(ctx, body.getValue("scope"));
+        if (scope.isEmpty()) {
+            return;
+        }
+        final String name = mark.name().toLowerCase(Locale.ROOT);
+        final AdminMutation mutation = new AdminMutation(ctx);
+        final String actor = mutation.actor();
+        CompletableFuture.runAsync(
+            () -> {
+                this.keyring.setMark(scope.get(), mark, actor);
+                this.sync.changed(this.keyring, scope.get());
+            },
+            HandlerExecutor.get()
+        ).whenComplete((ignored, err) -> {
+            mutation.record(
+                "pgp_scope_mark", "PGP_SCOPE_MARK", scope.get(),
+                "Admin set the mark of PGP key scope " + scope.get() + " to " + name,
+                Map.of("scope", scope.get(), "mark", name), err
+            );
+            if (err != null) {
+                ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
+            } else {
+                ctx.response().setStatusCode(204).end();
+            }
+        });
+    }
+
+    /**
+     * The stored keys of a scope, read on a worker.
+     * @param scope Scope, in lower case
+     * @return Keys of the scope, trusted and pending
+     */
+    private List<ScopedKeyring.ScopedKey> stored(final String scope) {
+        return this.keyring.all().stream()
+            .filter(key -> key.scope().equals(scope))
+            .collect(Collectors.toList());
+    }
+
+    /**
+     * Whether a stored key may sign; a key that cannot be read may not.
+     * @param key Stored key
+     * @return Whether it may sign
+     */
+    private static boolean usable(final ScopedKeyring.ScopedKey key) {
+        boolean res;
+        try {
+            res = ArmoredKey.usable(key.armored());
+        } catch (final IllegalArgumentException ex) {
+            res = false;
+        }
+        return res;
+    }
+
+    /**
+     * A stored key as the list answers it: everything but the key material.
+     * @param key Stored key
+     * @return JSON
+     */
+    private static JsonObject json(final ScopedKeyring.ScopedKey key) {
+        return new JsonObject()
+            .put("scope", key.scope())
+            .put("key_id_hex", key.keyIdHex())
+            .put("fingerprint", key.fingerprint())
+            .put("state", key.state())
+            .put("requested_for", key.requestedFor())
+            .put("uploaded_by", key.uploadedBy())
+            .put("uploaded_at", AdminAuthHandler.instant(key.uploadedAt()))
+            .put("description", key.description());
+    }
+
+    /**
+     * An instant as the keyring routes answer it.
+     * @param instant Instant, or null
+     * @return ISO-8601 instant, or null
+     */
+    private static String instant(final Instant instant) {
+        final String res;
+        if (instant == null) {
+            res = null;
+        } else {
+            res = DateTimeFormatter.ISO_INSTANT.format(instant);
+        }
+        return res;
+    }
+
+    /**
+     * The scope a keyring route names, as the keyring keeps it (lower case).
+     * @param ctx Routing context, answered 400 when the scope is missing,
+     *  blank, too long or not a string
+     * @param raw Scope as given
+     * @return Scope, or empty when the request was refused
+     */
+    private static Optional<String> scopeOf(final RoutingContext ctx, final Object raw) {
+        Optional<String> res = Optional.empty();
+        if (raw instanceof String given) {
+            try {
+                res = Optional.of(ScopedKeyring.scope(given));
+            } catch (final IllegalArgumentException ex) {
+                ApiResponse.sendError(ctx, 400, "BAD_REQUEST", ex.getMessage());
+            }
+        } else {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST", "scope is required");
+        }
+        return res;
+    }
+
+    /**
+     * The key id of a keyring route, in upper case.
+     * @param ctx Routing context, answered 400 when the id is not 16 hex digits
+     * @return Key id, or empty when the request was refused
+     */
+    private static Optional<String> keyIdOf(final RoutingContext ctx) {
+        final String raw = ctx.pathParam("keyId");
+        Optional<String> res = Optional.empty();
+        if (raw != null && AdminAuthHandler.KEY_ID.matcher(raw).matches()) {
+            res = Optional.of(ScopedKeyring.keyIdHex(raw));
+        } else {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                "keyId must be the 16 hex digits of a key id");
+        }
+        return res;
+    }
+
+    /**
+     * The JSON object body of a request.
+     * @param ctx Routing context, answered 400 when the body is missing or
+     *  not a JSON object
+     * @return Body, or null when the request was refused
+     */
+    private static JsonObject jsonBody(final RoutingContext ctx) {
+        JsonObject body;
+        try {
+            body = ctx.body().asJsonObject();
+        } catch (final DecodeException | ClassCastException ex) {
+            body = null;
+        }
+        if (body == null) {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST", "A JSON object body is required");
+        }
+        return body;
     }
 
     /**

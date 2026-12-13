@@ -190,11 +190,9 @@ either:
 
 # PGP Signature Verifier (v2.2.0+, scoped subset)
 
-The Maven adapter ships a PGP detached-signature verifier in 2.2.0. The
-**verifier + keyring + DB migration + tests** are in place; the **admin REST
-endpoint to upload trusted public keys is deferred** to a follow-up. This is
-documented here so operators do not look for an admin UI surface that does
-not yet exist.
+The Maven adapter ships a PGP detached-signature verifier in 2.2.0. Since
+2.2.21 trusted public keys are managed through the admin REST API, per scope
+(`maven` for Maven): see [Admin: PGP Keyring](../rest-api-reference.md#14-admin-pgp-keyring).
 
 ## Components
 
@@ -208,20 +206,11 @@ not yet exist.
   HikariCP pool for repeats.
 - `InMemoryKeyringStore` — used by tests, no-DB boots, and as an L1 layer.
 
-## Loading trusted keys before the admin endpoint lands
+## Loading trusted keys
 
-Until the admin REST endpoint ships, populate the `pgp_keyring` table
-directly via SQL:
-
-```sql
-INSERT INTO pgp_keyring (key_id_hex, fingerprint, public_key_armored,
-                         uploaded_by, uploaded_at)
-VALUES ('ABCDEF0123456789',
-        'ABCDEF0123456789ABCDEF0123456789ABCDEF01',
-        '-----BEGIN PGP PUBLIC KEY BLOCK-----\n... -----END PGP PUBLIC KEY BLOCK-----',
-        'admin',
-        NOW());
-```
+Add a key to the `maven` scope with `POST /api/v1/admin/pgp-keys` (body
+`{"public_key_armored": "...", "description": "..."}`; the scope defaults to
+`maven`). Keys are no longer inserted into `pgp_keyring` by hand.
 
 The `JdbcKeyringStore` cache picks up new keys within 5 minutes (or restart
 the instance for immediate effect).

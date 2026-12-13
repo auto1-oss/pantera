@@ -267,6 +267,15 @@ public final class VertxMain {
             ).orElseGet(com.auto1.pantera.security.pgp.InMemoryScopedKeyring::new)
         );
         this.settings = new SettingsFromPath(this.config).find(quartz, sharedDs, writeDs);
+        // A change of the PGP keyring made through another node's admin API:
+        // forget the cached lookups here too, on a worker, never on the
+        // pub/sub thread.
+        this.settings.cacheInvalidationPubSub().ifPresent(
+            bus -> com.auto1.pantera.api.v1.PgpKeyringSync.subscribe(
+                bus, com.auto1.pantera.security.pgp.ScopedKeyrings::active,
+                com.auto1.pantera.http.context.HandlerExecutor.get()
+            )
+        );
         // Apply logging configuration from YAML settings
         if (settings.logging().configured()) {
             settings.logging().apply();

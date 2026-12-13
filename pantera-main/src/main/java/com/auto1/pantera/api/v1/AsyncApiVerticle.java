@@ -666,7 +666,9 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                 new AuthSettingsDao(this.dataSource),
                 new UserTokenDao(this.dataSource),
                 this.jwtTokens != null ? this.jwtTokens.blocklist() : null,
-                this.security.policy()
+                this.security.policy(),
+                com.auto1.pantera.security.pgp.ScopedKeyrings.active(),
+                this.settings.cacheInvalidationPubSub()
             ).register(router);
             new SecurityPolicySettingsHandler(
                 new AuthSettingsDao(this.dataSource), this.security.policy(),

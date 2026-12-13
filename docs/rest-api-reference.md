@@ -25,12 +25,13 @@ Repository-facing endpoints (health, version, import, artifact serving) are on p
 11. [Settings](#11-settings)
 12. [Auth Provider Management](#12-auth-provider-management)
 13. [Admin: Auth Settings](#13-admin-auth-settings)
-14. [Dashboard](#14-dashboard)
-15. [Health and System](#15-health-and-system)
-16. [Import](#16-import)
-17. [Error Format](#17-error-format)
-18. [Pagination](#18-pagination)
-19. [Admin: Cache Tools](#19-admin-cache-tools)
+14. [Admin: PGP Keyring](#14-admin-pgp-keyring)
+15. [Dashboard](#15-dashboard)
+16. [Health and System](#16-health-and-system)
+17. [Import](#17-import)
+18. [Error Format](#18-error-format)
+19. [Pagination](#19-pagination)
+20. [Admin: Cache Tools](#20-admin-cache-tools)
 
 ---
 
@@ -4008,7 +4009,280 @@ Partial updates are accepted. `sign_in_report_enabled` is `true` or `false`; `si
 
 ---
 
-## 14. Dashboard
+## 14. Admin: PGP Keyring
+
+Trusted OpenPGP public keys, kept per scope (2.2.21). A scope is `maven` (the keys that verify Maven `.asc` signatures) or `terraform:<registry host>/<namespace>` (a Terraform registry namespace, e.g. `terraform:registry.terraform.io/hashicorp`). Scope names are case-insensitive: every route takes a scope in any spelling and answers it in lower case; a blank scope answers `400`.
+
+A key reaches a scope in two ways: an admin adds it (`POST /api/v1/admin/pgp-keys`), or it is offered when a package signed with it is fetched. An offered key is pinned on first use (state `trusted`, `uploaded_by: first-use`) when the scope has no trusted key; a different key offered later is stored `pending` until an admin approves or drops it. A key that cannot sign anything (its primary key is revoked, or it has no key bound for signing) is never pinned: it is stored `pending` and logged (`event.action: pgp_key_unusable`). A key offered or added again with the fingerprint of a stored key keeps its state and takes what the new copy adds: a later expiry, a new signing subkey or a revocation. A subkey or revocation the key's own primary key did not sign changes nothing.
+
+A scope may carry a mark: `unsigned_waiting` once a package without a signature was asked for, `unsigned_allowed` once an admin allows packages without a signature.
+
+Every change applies at once on the node that served it and is announced to the other nodes of a cluster over Valkey (cache-invalidation namespace `pgp-keyring`); a node that misses the announcement reads the database again within 30 seconds. Every change is logged (`event.category=configuration`) and audited, naming the admin:
+
+| Route | `event.action` | Audit action |
+|-------|----------------|--------------|
+| `POST /api/v1/admin/pgp-keys` | `pgp_key_add` | `PGP_KEY_ADD` |
+| `POST /api/v1/admin/pgp-keys/:keyId/approve` | `pgp_key_approve` | `PGP_KEY_APPROVE` |
+| `DELETE /api/v1/admin/pgp-keys/:keyId` | `pgp_key_drop` | `PGP_KEY_DROP` |
+| `PUT /api/v1/admin/pgp-scopes/mark` | `pgp_scope_mark` | `PGP_SCOPE_MARK` |
+
+A request that is refused (`400`, `404`, `409`) changes nothing and is not audited.
+
+### GET /api/v1/admin/pgp-keys
+
+List the stored keys, trusted and pending, ordered by scope and key id. The armored key material is never returned.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Query Parameters:**
+
+| Parameter | Description |
+|-----------|-------------|
+| `scope` | Optional. Only the keys of this scope. |
+
+**Response (200):**
+
+```json
+{
+  "keys": [
+    {
+      "scope": "terraform:registry.example.com/example",
+      "key_id_hex": "DEADBEEF12345678",
+      "fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567",
+      "state": "trusted",
+      "requested_for": "registry.example.com/example/thing 1.2.3",
+      "uploaded_by": "first-use",
+      "uploaded_at": "2026-12-01T10:00:00Z",
+      "description": null
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `scope` | string | Scope, in lower case. |
+| `key_id_hex` | string | 64-bit id of the primary key, 16 upper-case hex digits. |
+| `fingerprint` | string | Fingerprint of the primary key, 40 upper-case hex digits. |
+| `state` | string | `trusted` or `pending`. |
+| `requested_for` | string or null | What offered the key on first use. |
+| `uploaded_by` | string | The admin who added the key, or `first-use`. |
+| `uploaded_at` | string (ISO-8601) | When the key was stored. |
+| `description` | string or null | What the admin wrote about the key. |
+
+**curl example:**
+
+```bash
+curl "http://localhost:8086/api/v1/admin/pgp-keys?scope=terraform:registry.example.com/example" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+---
+
+### POST /api/v1/admin/pgp-keys
+
+Trust one OpenPGP v4 public key in a scope. A key the scope already holds becomes `trusted` and is joined with the stored copy, so a revocation the stored copy carries is kept.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Request Body:**
+
+```json
+{
+  "scope": "maven",
+  "public_key_armored": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n...\n-----END PGP PUBLIC KEY BLOCK-----",
+  "description": "Release signing key"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `scope` | string | Optional, default `maven`. |
+| `public_key_armored` | string | Exactly one OpenPGP v4 public key (a primary key with its subkeys), ASCII-armored. |
+| `description` | string | Optional. |
+
+**Response (201):**
+
+```json
+{
+  "keys": [
+    {
+      "scope": "maven",
+      "key_id_hex": "DEADBEEF12345678",
+      "fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567"
+    }
+  ]
+}
+```
+
+**Response (400):** `public_key_armored` is missing or is not exactly one OpenPGP v4 public key (two keys in one block, a v3 or v6 key, anything else), the scope is blank or the body is not a JSON object.
+
+**curl example:**
+
+```bash
+jq -n --arg key "$(cat signer-public-key.asc)" \
+  '{scope: "maven", public_key_armored: $key, description: "Release signing key"}' \
+| curl -X POST http://localhost:8086/api/v1/admin/pgp-keys \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d @-
+```
+
+---
+
+### POST /api/v1/admin/pgp-keys/:keyId/approve
+
+Trust a pending key.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Path and Query Parameters:**
+
+| Parameter | Description |
+|-----------|-------------|
+| `keyId` | The `key_id_hex` of the key, 16 hex digits. |
+| `scope` | Required. Scope of the key. |
+
+**Response (204):** No content.
+
+**Response (404):** the scope holds no pending key with this id (a trusted key is not approved again).
+
+**Response (409):** the key cannot sign anything (its primary key is revoked, or it has no key bound for signing), so it is not approved:
+
+```json
+{
+  "error": "pgp_key_unusable",
+  "message": "Key DEADBEEF12345678 has no key that may sign (revoked, or no signing key) and is not approved",
+  "status": 409
+}
+```
+
+**Response (400):** `scope` is missing or blank, or `keyId` is not 16 hex digits.
+
+**curl example:**
+
+```bash
+curl -X POST "http://localhost:8086/api/v1/admin/pgp-keys/DEADBEEF12345678/approve?scope=terraform:registry.example.com/example" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+---
+
+### DELETE /api/v1/admin/pgp-keys/:keyId
+
+Drop a key, trusted or pending. To replace a leaked key, add or approve its replacement first, then drop the leaked one.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Path and Query Parameters:**
+
+| Parameter | Description |
+|-----------|-------------|
+| `keyId` | The `key_id_hex` of the key, 16 hex digits. |
+| `scope` | Required. Scope of the key. |
+| `force` | Optional. `true` drops the last trusted key of a scope. |
+
+**Response (204):** No content.
+
+**Response (404):** the scope holds no key with this id.
+
+**Response (409):** the key is the last trusted key of a scope other than `maven`. Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same.
+
+```json
+{
+  "error": "last_trusted_key",
+  "message": "Key DEADBEEF12345678 is the last trusted key of scope terraform:registry.example.com/example: without it the next key offered for the scope is pinned on first use. Add force=true to drop it",
+  "status": 409
+}
+```
+
+**Response (400):** `scope` is missing or blank, or `keyId` is not 16 hex digits.
+
+**curl example:**
+
+```bash
+curl -X DELETE "http://localhost:8086/api/v1/admin/pgp-keys/DEADBEEF12345678?scope=maven" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+---
+
+### GET /api/v1/admin/pgp-scopes
+
+List the scopes that carry a mark, ordered by scope. A scope without a mark expects a signature and is not listed.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Response (200):**
+
+```json
+{
+  "scopes": [
+    {
+      "scope": "terraform:registry.example.com/example",
+      "mark": "unsigned_waiting",
+      "requested_for": "registry.example.com/example/thing 1.2.3",
+      "marked_by": null,
+      "marked_at": "2026-12-01T10:00:00Z"
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `scope` | string | Scope, in lower case. |
+| `mark` | string | `unsigned_waiting` or `unsigned_allowed`. |
+| `requested_for` | string or null | What asked for a package without a signature. |
+| `marked_by` | string or null | The admin who set the mark; null while it waits. |
+| `marked_at` | string (ISO-8601) | When the mark was set. |
+
+**curl example:**
+
+```bash
+curl http://localhost:8086/api/v1/admin/pgp-scopes \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+---
+
+### PUT /api/v1/admin/pgp-scopes/mark
+
+Allow packages without a signature in a scope (`unsigned_allowed`), or expect a signature again (`none`, which removes the mark).
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Request Body:**
+
+```json
+{
+  "scope": "terraform:registry.example.com/example",
+  "mark": "unsigned_allowed"
+}
+```
+
+**Response (204):** No content.
+
+**Response (400):** `scope` is missing or blank, `mark` is neither `unsigned_allowed` nor `none`, or the body is not a JSON object.
+
+**curl example:**
+
+```bash
+curl -X PUT http://localhost:8086/api/v1/admin/pgp-scopes/mark \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"scope": "terraform:registry.example.com/example", "mark": "unsigned_allowed"}'
+```
+
+---
+
+## 15. Dashboard
 
 Dashboard endpoints provide aggregated statistics for the Pantera UI. Responses are served from a 30-second in-memory cache.
 
@@ -4105,7 +4379,7 @@ curl "http://localhost:8086/api/v1/dashboard/requests?period=7d" \
 
 ---
 
-## 15. Health and System
+## 16. Health and System
 
 These endpoints are served on the **repository port** (default 8080), not the management API port.
 
@@ -4196,7 +4470,7 @@ curl http://localhost:8087/metrics/vertx
 
 ---
 
-## 16. Import
+## 17. Import
 
 The import endpoint is served on the **repository port** (default 8080). It provides a bulk import mechanism for migrating artifacts from external registries into Pantera.
 
@@ -4328,7 +4602,7 @@ curl -X PUT http://localhost:8080/.import/maven-local/com/example/lib/1.0/lib-1.
 
 ---
 
-## 17. Error Format
+## 18. Error Format
 
 All API errors follow a consistent JSON format:
 
@@ -4363,7 +4637,7 @@ A `500` caused by an exception answers `message: "Internal server error"`; the e
 
 ---
 
-## 18. Pagination
+## 19. Pagination
 
 All list endpoints use a consistent pagination format:
 
@@ -4389,7 +4663,7 @@ Default page size is 20. Maximum page size is 100. Requesting a page beyond the 
 
 ---
 
-## 19. Admin: Cache Tools
+## 20. Admin: Cache Tools
 
 Diagnostics and invalidation for the negative (404) cache, plus the request
 troubleshooter. All endpoints are admin only (`api_admin_permissions:admin`), and

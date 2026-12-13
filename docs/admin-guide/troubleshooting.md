@@ -481,7 +481,7 @@ Registries that serve archives without a content-coding (Maven Central, npmjs, P
 
 Restarting a node is not a fix: with Valkey the entry lives on in L2 and is
 promoted back into the restarted node's L1 on the next request. See the
-[REST API Reference](../rest-api-reference.md#19-admin-cache-tools).
+[REST API Reference](../rest-api-reference.md#20-admin-cache-tools).
 
 ### Emitted Links Point at the Wrong Hostname
 
