@@ -20,9 +20,9 @@ Cooldown decisions use artifact metadata (publish date, version) extracted from 
 A Maven or Gradle proxy dates an artifact when it first fetches it:
 
 - **The upstream is Maven Central** (`repo1.maven.org`, `repo.maven.apache.org`): the `Last-Modified` of the upstream's response is the day the artifact was released.
-- **Any other upstream** (v2.2.15+): the date is looked up at Maven Central, once per version, and kept in the publish-date table. When Maven Central does not have the artifact, or the lookup fails, the upstream's own `Last-Modified` is used.
+- **Any other upstream** (v2.2.15+): the date is looked up at Maven Central, once per version, and kept in the publish-date table. When Maven Central does not have the artifact, the upstream's own `Last-Modified` is used. When the lookup fails (Maven Central or the publish-date table cannot be read), cooldown cannot check the version: see [When Cooldown Cannot Check](#when-cooldown-cannot-check) (up to 2.2.20 the upstream's date was used).
 
-The date that is kept with the artifact (in the search index and, for good, in the publish-date table) is the one cooldown decided with. An upstream's own date is kept only for Maven Central, or when Maven Central was asked and does not have the artifact; a date that was only a guess (the lookup failed, or cooldown is off for the repository so nobody asked) is not kept.
+The date that is kept with the artifact (in the search index and, for good, in the publish-date table) is the one cooldown decided with. An upstream's own date is kept only for Maven Central, or when Maven Central was asked and does not have the artifact; a date that was only a guess (cooldown is off for the repository, so nobody asked) is not kept.
 
 The second rule exists because an upstream that is itself a caching repository (Artifactory, Nexus) reports the day *it* cached a file. Up to 2.2.14 cooldown took that for the release date and blocked releases that were months old.
 
@@ -45,7 +45,7 @@ versions are invisible to client resolvers) as of v2.2.0.
 | docker-proxy       | `/v2/{name}/tags/list` filters the tags array; `/v2/{name}/manifests/{tag}` returns `MANIFEST_UNKNOWN` (404) when the tag is blocked or resolves to a blocked digest. |
 | go-proxy           | `/{module}/@v/list` and `/{module}/@latest`. If `@latest` is blocked, the response is rewritten to the highest non-blocked version; 403 if every version is blocked. Of a `@v/list` the newest 50 versions are evaluated; an older version cannot be inside a cooldown window. |
 | php-proxy (Composer) | `/packages/{vendor}/{pkg}.json` and `/p2/{vendor}/{pkg}.json`. The root `/packages.json` / `/repo.json` is served by the proxy itself and points Composer at `/p2/`, where versions are filtered. |
-| terraform-proxy    | Provider and module versions lists (`/v1/providers/{ns}/{type}/versions`, `/v1/modules/{ns}/{name}/{provider}/versions`): a version inside the window is removed; of the versions inside the window the newest 50 are evaluated and any younger one beyond them is removed without evaluation; a version the registry gives no release date stays, one whose date the registry cannot give now (its v2 API fails) is removed; 403 with `X-Pantera-Cooldown: all-blocked` when every version is removed. A version asked for directly (download answer, package, module archive, or a file under `/releases/`) is refused with 403 `cooldown_active` while it is inside the window, a version without a release date is allowed, and a stored version is judged again by the date the registry gives now. While cooldown cannot check, see [When Cooldown Cannot Check](#when-cooldown-cannot-check). |
+| terraform-proxy    | Provider and module versions lists (`/v1/providers/{ns}/{type}/versions`, `/v1/modules/{ns}/{name}/{provider}/versions`): a version inside the window is removed; of the versions inside the window the newest 50 are evaluated and any younger one beyond them is removed without evaluation; a version the registry gives no release date stays (a registry without the v2 API, `404`/`410`, gives no dates, and that answer is cached like any other), one whose date the registry cannot give now (its v2 API fails) is removed unless it is stored (a provider whose `SHA256SUMS` or a module whose archive is in the cache); 403 with `X-Pantera-Cooldown: all-blocked` when every version is removed (`unavailable` when cooldown could not check one of them). A version asked for directly (download answer, package, module archive, or a file under `/releases/`) is refused with 403 `cooldown_active` while it is inside the window, a version without a release date is allowed, and a stored version is judged again by the date the registry gives now. While cooldown cannot check, see [When Cooldown Cannot Check](#when-cooldown-cannot-check). |
 | file-proxy         | **No metadata filtering.** See "file-proxy scope" below. |
 
 ### file-proxy scope: artifact-fetch layer only
@@ -65,24 +65,47 @@ retention) works the same as for other adapter types.
 
 Cooldown cannot check a version when its circuit breaker is open (after
 repeated database failures, 30 seconds at a time), when the evaluation fails,
-or when the release date of the version cannot be looked up (a lookup that
-answers "no date" is not a failure). Since 2.2.21 every repository type
+or when the release date of the version cannot be looked up: the publish-date
+table or the source it asks (Maven Central, the upstream's `HEAD` of a
+file-proxy, a Docker image config) fails or times out. A lookup that answers
+"no date" is not a failure. A source that failed is not asked again for 60
+seconds (the publish-date table remembers the failure), so a failing source is
+not asked on every request. A failed read of the publish-date table itself
+counts against the circuit breaker like any database failure. Since 2.2.21 every repository type
 follows one rule: **versions already in the cache keep being served; versions
 not cached yet are refused until cooldown works again** (up to 2.2.20 they
 were let through).
 
 - **Downloads** (the files of a version on a cache miss) are refused with
   `403`, `X-Pantera-Cooldown: unavailable`, `Retry-After: 30` and
-  `event.reason: cooldown_unavailable`; nothing is fetched or stored. A cache
-  hit never reaches cooldown and is served.
+  `event.reason: cooldown_unavailable`; nothing is fetched or stored. Each
+  refusal writes one `artifact_access` audit record with outcome `failure`
+  and reason `cooldown_unavailable`. A cache hit never reaches cooldown and
+  is served. A `docker-proxy` refusal carries a Registry v2 error body
+  (`DENIED`), so the client prints the reason.
 - **Version lists and metadata** are decided by the release date alone: a
   version released before the window stays, one released inside the window is
   hidden, one whose date lookup failed is hidden, one with no date at all
   stays. A list therefore never becomes "all blocked" while it has versions
-  older than the window. A filtered document decided this way is cached for
-  30 seconds only.
+  older than the window. A list whose every version ends hidden this way
+  answers with `X-Pantera-Cooldown: unavailable` and reason
+  `cooldown_unavailable` instead of `all-blocked`. A filtered document
+  decided this way is cached for 30 seconds only. An npm packument whose
+  filtering fails outside the evaluation (database error, timeout) is decided
+  the same way, by the release dates it carries (up to 2.2.20 it was served
+  unfiltered).
+- A version allowed only because it has no release date is remembered for 60
+  seconds, not for the full verdict cache time, so a date found later is used
+  soon.
+- In a group, a member that cannot check cooldown does not end the walk: the
+  next member that has the version serves it. The refusal is the group's
+  answer only when no member serves the version, and it is never kept in the
+  group's negative cache. A Maven group keeps the `maven-metadata.xml` its
+  member served for up to 10 minutes, so a list a member decided by release
+  date can be served from the group that long after cooldown works again.
 - A block that cooldown decided but could not save in the database still
-  blocks the request; the next request decides again.
+  blocks the request; the next request decides again. A block that another
+  node saved first (the row exists already) is not a database failure.
 - A version that has no release date at all is allowed, for every type
   (`terraform-proxy` included).
 

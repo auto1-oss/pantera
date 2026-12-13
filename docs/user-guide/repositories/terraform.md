@@ -129,10 +129,10 @@ curl -fLO https://pantera.example.com/terraform-proxy/releases/terraform/1.6.6/t
 Cooldown applies to a repository whose window is set in the repository's `cooldown` block, the cooldown settings of its type, or the global settings, as for other proxies. A version is judged by its release date:
 
 - A version inside the window is removed from the versions list (of the newest 50 versions inside the window; younger ones beyond them are removed without being evaluated) and answers `403` with `event.reason: cooldown_active` when asked for directly.
-- A version the registry gives **no release date** is allowed and stays in the versions list. A version whose date the registry cannot give right now (its v2 API fails) is hidden from the list, and refused as below when asked for directly.
+- A version the registry gives **no release date** is allowed and stays in the versions list. A registry without the v2 API (`404`/`410`) gives no dates at all. A version whose date the registry cannot give right now (its v2 API fails) is hidden from the list unless it is stored, and refused as below when asked for directly.
 - When cooldown cannot check a version (its circuit breaker is open after repeated database failures, or the evaluation fails), a version whose files are already stored (a provider version whose `SHA256SUMS` is in the cache, a module whose archive is in the cache, a release file in the cache) is **served**: it was admitted earlier. A version not stored yet is **refused** with `403`, `event.reason: cooldown_unavailable`, `X-Pantera-Cooldown: unavailable` and `Retry-After: 30`; retry once cooldown works again. Versions lists keep the versions released before the window and hide the ones inside it. Every repository type follows this rule (see [When Cooldown Cannot Check](../../admin-guide/cooldown.md#when-cooldown-cannot-check)).
 - When cooldown can check, a stored version is judged again by the date the registry gives now: one the registry dates inside the window is refused.
-- When every version of a list is blocked, the list answers `403` with the header `X-Pantera-Cooldown: all-blocked`.
+- When every version of a list is blocked, the list answers `403` with the header `X-Pantera-Cooldown: all-blocked` (`unavailable` and `event.reason: cooldown_unavailable` when cooldown could not check one of them).
 
 Blocks and unblocks use the same names as the repository's artifact list, all lower case, with the version:
 
