@@ -674,6 +674,24 @@ final class JdbcCooldownService implements CooldownService {
     }
 
     /**
+     * Whether an insert failed only because the row exists already: a
+     * unique violation (SQL state {@code 23505}).
+     *
+     * @param error Failure
+     * @return True for a unique violation
+     */
+    private static boolean duplicate(final Throwable error) {
+        Throwable cause = error;
+        boolean res = false;
+        while (cause != null && !res) {
+            res = cause instanceof java.sql.SQLException sql
+                && "23505".equals(sql.getSQLState());
+            cause = cause.getCause();
+        }
+        return res;
+    }
+
+    /**
      * The cause of a completion failure.
      *
      * @param error Failure
@@ -1413,6 +1431,23 @@ final class JdbcCooldownService implements CooldownService {
                     return true;
                 })
                 .exceptionally(error -> {
+                    if (JdbcCooldownService.duplicate(error)) {
+                        // Another node inserted the same block first: the
+                        // row exists and the database did not fail. The
+                        // decided block is the answer; the next request
+                        // reads the row.
+                        throw new Uncached(
+                            CooldownResult.blocked(
+                                new CooldownBlock(
+                                    request.repoType(), request.repoName(), request.artifact(),
+                                    request.version(), CooldownReason.FRESH_RELEASE,
+                                    request.requestedAt(), until,
+                                    java.util.Collections.emptyList()
+                                )
+                            ),
+                            false, "block exists already"
+                        );
+                    }
                     EcsLogger.error("com.auto1.pantera.cooldown")
                         .message("Failed to create block (blocking anyway)")
                         .eventCategory("database")

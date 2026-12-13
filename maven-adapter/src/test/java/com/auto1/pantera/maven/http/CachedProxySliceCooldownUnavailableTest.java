@@ -66,6 +66,20 @@ final class CachedProxySliceCooldownUnavailableTest {
         );
     }
 
+    @Test
+    void refusalIsAuditedOnceAsUnavailable() throws Exception {
+        try (LogCapture audit = LogCapture.of("artifact.audit")) {
+            CachedProxySliceCooldownUnavailableTest.assertRefused(
+                CompletableFuture.completedFuture(CooldownResult.unchecked())
+            );
+            MatcherAssert.assertThat(
+                audit.action("artifact_access").stream()
+                    .map(rec -> String.valueOf(rec.get("event.reason"))).toList(),
+                new IsEqual<>(List.of("cooldown_unavailable"))
+            );
+        }
+    }
+
     private static void assertRefused(final CompletableFuture<CooldownResult> result) {
         final InMemoryStorage storage = new InMemoryStorage();
         final Response response = new CachedProxySlice(

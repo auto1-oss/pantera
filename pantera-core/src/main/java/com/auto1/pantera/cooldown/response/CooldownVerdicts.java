@@ -10,6 +10,8 @@
  */
 package com.auto1.pantera.cooldown.response;
 
+import com.auto1.pantera.audit.AuditContext;
+import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
@@ -113,15 +115,22 @@ public final class CooldownVerdicts {
     }
 
     /**
-     * Note and log the refusal of a download cooldown could not check, for
-     * an adapter that answers it in its own format (with
-     * {@link #UNAVAILABLE} and {@link #RETRY_AFTER}).
+     * Note, log and audit the refusal of a download cooldown could not check,
+     * for an adapter that answers it in its own format (with
+     * {@link #UNAVAILABLE} and {@link #RETRY_AFTER}): one
+     * {@code artifact_access} failure record with reason
+     * {@code cooldown_unavailable}.
      *
      * @param request Cooldown request of the version
      * @param headers Headers of the client's request
      */
     public static void refused(final CooldownRequest request, final Headers headers) {
         RequestReasons.instance().note(headers, CooldownVerdicts.REASON);
+        AuditLogger.access(
+            new AuditContext(headers), request.repoType(), request.repoName(),
+            request.artifact(), request.version(), 0L, request.requestedBy(),
+            AuditLogger.OUTCOME_FAILURE, AuditLogger.REASON_COOLDOWN_UNAVAILABLE
+        );
         EcsLogger.info(CooldownVerdicts.LOGGER)
             .message("Version not cached is refused: cooldown cannot check it now")
             .eventCategory("web")

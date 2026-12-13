@@ -102,6 +102,27 @@ final class CooldownVerdictsTest {
     }
 
     @Test
+    void refusalIsAudited() throws Exception {
+        try (com.auto1.pantera.http.log.LogCapture audit =
+            com.auto1.pantera.http.log.LogCapture.of("artifact.audit")) {
+            CooldownVerdicts.unavailable(CooldownVerdictsTest.request(), Headers.EMPTY);
+            final List<java.util.Map<String, Object>> access = audit.action("artifact_access");
+            MatcherAssert.assertThat("one access record", access.size(), new IsEqual<>(1));
+            MatcherAssert.assertThat(
+                "a failure", access.get(0).get("event.outcome"), new IsEqual<>("failure")
+            );
+            MatcherAssert.assertThat(
+                "why",
+                access.get(0).get("event.reason"), new IsEqual<>("cooldown_unavailable")
+            );
+            MatcherAssert.assertThat(
+                "of the version",
+                access.get(0).get("package.version"), new IsEqual<>("1.3.0")
+            );
+        }
+    }
+
+    @Test
     void listFollowsAVerdict() {
         MatcherAssert.assertThat(
             "a blocked version is hidden",

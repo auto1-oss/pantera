@@ -1123,11 +1123,17 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                     // saved vs the legacy HEAD-then-GET path.
                     drainUpstreamBody(body.publisher());
                     singleFlightGate.complete(null);
-                    this.auditPrimaryAccess(
-                        auditCtx, path, inboundHeaders, 0L,
-                        com.auto1.pantera.audit.AuditLogger.OUTCOME_FAILURE,
-                        com.auto1.pantera.audit.AuditLogger.REASON_COOLDOWN_ACTIVE
-                    );
+                    // A refusal because cooldown could not check was audited
+                    // where it was made (CooldownVerdicts); a block is here.
+                    if (!blockResp.get().headers().values(
+                        com.auto1.pantera.cooldown.response.CooldownResponseFactory.HEADER
+                    ).contains(CooldownVerdicts.UNAVAILABLE)) {
+                        this.auditPrimaryAccess(
+                            auditCtx, path, inboundHeaders, 0L,
+                            com.auto1.pantera.audit.AuditLogger.OUTCOME_FAILURE,
+                            com.auto1.pantera.audit.AuditLogger.REASON_COOLDOWN_ACTIVE
+                        );
+                    }
                     return CompletableFuture.completedFuture(blockResp.get());
                 }
                 if (com.auto1.pantera.http.log.RequestTrace.instance().traced(inboundHeaders)) {

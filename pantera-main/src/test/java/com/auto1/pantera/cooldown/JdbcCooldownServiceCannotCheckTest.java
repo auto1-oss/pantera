@@ -93,6 +93,47 @@ final class JdbcCooldownServiceCannotCheckTest {
     }
 
     @Test
+    void duplicateBlockIsNotAFault() {
+        // Another node inserted the same block first: the row exists, the
+        // version is blocked, and the database did not fail.
+        final JdbcCooldownService service = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, true, "23505"), new CooldownCache(100, Duration.ofHours(24), null),
+            new CooldownCircuitBreaker(1, Duration.ofHours(1), 1)
+        );
+        final CooldownResult first = service.evaluate(
+            JdbcCooldownServiceCannotCheckTest.request(),
+            new Dated(Instant.now().minus(Duration.ofHours(1)))
+        ).join();
+        MatcherAssert.assertThat("blocked", first.blocked(), new IsEqual<>(true));
+        final CooldownResult next = service.evaluate(
+            new CooldownRequest("npm-proxy", "npm", "other", "1.0.0", "alice", Instant.now()),
+            new Dated(Instant.now().minus(Duration.ofDays(30)))
+        ).join();
+        MatcherAssert.assertThat(
+            "the breaker stays closed", next.evaluated(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void failedInsertIsAFault() {
+        final JdbcCooldownService service = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, true), new CooldownCache(100, Duration.ofHours(24), null),
+            new CooldownCircuitBreaker(1, Duration.ofHours(1), 1)
+        );
+        service.evaluate(
+            JdbcCooldownServiceCannotCheckTest.request(),
+            new Dated(Instant.now().minus(Duration.ofHours(1)))
+        ).join();
+        MatcherAssert.assertThat(
+            service.evaluate(
+                new CooldownRequest("npm-proxy", "npm", "other", "1.0.0", "alice", Instant.now()),
+                new Dated(Instant.now().minus(Duration.ofDays(30)))
+            ).join().evaluated(),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
     void failedReleaseDateLookupIsNotAVerdict() {
         final CooldownResult res = JdbcCooldownServiceCannotCheckTest.service(
             new Jdbc(false, false)
@@ -267,9 +308,19 @@ final class JdbcCooldownServiceCannotCheckTest {
          */
         private final AtomicInteger inserts = new AtomicInteger();
 
+        /**
+         * SQL state of a failed insert, null for none.
+         */
+        private final String state;
+
         Jdbc(final boolean queries, final boolean inserts) {
+            this(queries, inserts, null);
+        }
+
+        Jdbc(final boolean queries, final boolean inserts, final String state) {
             this.queries = queries;
             this.insertsFail = inserts;
+            this.state = state;
         }
 
         DataSource source() {
@@ -318,7 +369,7 @@ final class JdbcCooldownServiceCannotCheckTest {
                             this.inserts.incrementAndGet();
                         }
                         if (insert && this.insertsFail) {
-                            throw new SQLException("insert refused");
+                            throw new SQLException("insert refused", this.state);
                         }
                         res = 1;
                     } else if ("getGeneratedKeys".equals(method.getName())) {
