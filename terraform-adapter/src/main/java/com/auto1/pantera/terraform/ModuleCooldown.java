@@ -14,6 +14,7 @@ import com.auto1.pantera.cooldown.api.CooldownBlock;
 import com.auto1.pantera.cooldown.api.CooldownDependency;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.response.CooldownResponseFactory;
 import com.auto1.pantera.http.Headers;
@@ -206,7 +207,7 @@ final class ModuleCooldown {
      * @param module Module version
      * @param date Release date
      * @param headers Request headers
-     * @return Verdict; a failed evaluation refuses
+     * @return Verdict; a failed or unchecked evaluation refuses
      */
     private CompletableFuture<Verdict> judged(
         final CooldownRequest request, final ModuleCoordinates module, final Instant date,
@@ -214,17 +215,19 @@ final class ModuleCooldown {
     ) {
         CompletableFuture<Verdict> res;
         try {
-            res = this.cooldown.evaluate(request, ModuleCooldown.inspector(date)).thenApply(
-                result -> {
-                    final Verdict out;
-                    if (result.blocked()) {
-                        out = this.blocked(module, result.block(), headers);
-                    } else {
-                        out = Verdict.allowed(Optional.of(date));
+            res = this.cooldown.evaluate(request, ModuleCooldown.inspector(date))
+                .thenApply(ModuleCooldown::evaluated)
+                .thenApply(
+                    result -> {
+                        final Verdict out;
+                        if (result.blocked()) {
+                            out = this.blocked(module, result.block(), headers);
+                        } else {
+                            out = Verdict.allowed(Optional.of(date));
+                        }
+                        return out;
                     }
-                    return out;
-                }
-            );
+                );
         } catch (final IllegalArgumentException | IllegalStateException err) {
             res = CompletableFuture.failedFuture(err);
         }
@@ -357,6 +360,26 @@ final class ModuleCooldown {
     static String user(final Headers headers) {
         final String login = new Login(headers).getValue();
         return ArtifactEvent.DEF_OWNER.equals(login) ? "anonymous" : login;
+    }
+
+    /**
+     * A result cooldown really judged. An unchecked one (the cooldown service
+     * let the version through without judging it, as while its circuit
+     * breaker is open) fails as an evaluation that failed does: what a
+     * terraform proxy fetches is kept for good, so a version it could not
+     * check is refused, never served.
+     *
+     * @param result Result of an evaluation
+     * @return The result, when cooldown judged the version
+     * @throws IllegalStateException When cooldown did not judge it
+     */
+    static CooldownResult evaluated(final CooldownResult result) {
+        if (!result.evaluated()) {
+            throw new IllegalStateException(
+                "Cooldown did not evaluate the version (its circuit breaker is open)"
+            );
+        }
+        return result;
     }
 
     /**

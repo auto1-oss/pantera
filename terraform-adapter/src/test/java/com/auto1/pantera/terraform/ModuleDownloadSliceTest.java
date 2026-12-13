@@ -136,6 +136,20 @@ final class ModuleDownloadSliceTest {
     }
 
     @Test
+    void uncheckedCooldownRefuses() throws Exception {
+        final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
+        fix.cooldown.openBreaker();
+        final ModuleFixture.Answer res = fix.ask(ModuleDownloadSliceTest.PATH);
+        MatcherAssert.assertThat(
+            "an old version cooldown did not judge is refused",
+            res.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_active"))
+        );
+    }
+
+    @Test
     void cooldownOffAsksNoDates() throws Exception {
         final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
         fix.window = Duration.ZERO;

@@ -536,10 +536,12 @@ final class JdbcCooldownService implements CooldownService {
             return CompletableFuture.completedFuture(CooldownResult.allowed());
         }
 
-        // Circuit breaker: Auto-allow if service is degraded
+        // Circuit breaker: the service is degraded, the version is not
+        // judged. Unchecked is not blocked, so most adapters serve it; one
+        // that must not serve an unchecked version refuses it.
         if (!this.circuitBreaker.shouldEvaluate()) {
             EcsLogger.warn("com.auto1.pantera.cooldown")
-                .message("Circuit breaker OPEN - auto-allowing artifact")
+                .message("Circuit breaker OPEN - artifact not evaluated, auto-allowing")
                 .eventCategory("database")
                 .eventAction("allowed")
                 .eventOutcome("success")
@@ -547,7 +549,7 @@ final class JdbcCooldownService implements CooldownService {
                 .field("package.version", request.version())
                 .field("log.source", "application")
                 .log();
-            return CompletableFuture.completedFuture(CooldownResult.allowed());
+            return CompletableFuture.completedFuture(CooldownResult.unchecked());
         }
         
         EcsLogger.debug("com.auto1.pantera.cooldown")
@@ -583,7 +585,7 @@ final class JdbcCooldownService implements CooldownService {
             return CompletableFuture.completedFuture(CooldownResult.allowed());
         }
         if (!this.circuitBreaker.shouldEvaluate()) {
-            return CompletableFuture.completedFuture(CooldownResult.allowed());
+            return CompletableFuture.completedFuture(CooldownResult.unchecked());
         }
         return this.evaluateSingleFlight.load(
             CooldownKey.of(request),

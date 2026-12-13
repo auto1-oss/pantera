@@ -596,6 +596,21 @@ final class ReleasesSliceTest {
     }
 
     @Test
+    void uncheckedCooldownFailsClosed() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.preseed();
+        fix.cooldown.openBreaker();
+        final ProviderPackageSliceTest.Answer res = fix.ask(ZIP);
+        MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
+        MatcherAssert.assertThat(
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_active"))
+        );
+        MatcherAssert.assertThat(
+            "the package is never fetched", fix.hosts.count(UPSTREAM + ZIP), new IsEqual<>(0L)
+        );
+    }
+
+    @Test
     void storedShasumsDatedAgainForCooldown() throws Exception {
         final Fixture fix = this.fixture();
         fix.preseed();

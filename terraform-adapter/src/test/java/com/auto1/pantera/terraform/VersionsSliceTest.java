@@ -132,6 +132,22 @@ final class VersionsSliceTest {
     }
 
     @Test
+    void uncheckedYoungVersionRemoved() throws Exception {
+        final Response res = VersionsSliceTest.provider(
+            Cool.breakerOpen(),
+            VersionsSliceTest.listing(
+                VersionsSliceTest.entry("1.0.0", 30), VersionsSliceTest.entry("1.1.0", 2)
+            )
+        ).response(VersionsSliceTest.get(VersionsSliceTest.PROVIDER), Headers.EMPTY, Content.EMPTY)
+            .get();
+        MatcherAssert.assertThat("served", res.status(), new IsEqual<>(RsStatus.OK));
+        MatcherAssert.assertThat(
+            "a young version cooldown did not judge is hidden",
+            VersionsSliceTest.versions(res), new IsEqual<>(List.of("1.0.0"))
+        );
+    }
+
+    @Test
     void allBlocked403() throws Exception {
         final Headers headers = Headers.from("X-Pantera-Ctx-Probe", "x");
         final Response res = VersionsSliceTest.provider(
@@ -419,8 +435,27 @@ final class VersionsSliceTest {
          */
         private final boolean allowed;
 
+        /**
+         * Whether every version comes back unjudged, as while the circuit
+         * breaker of the cooldown service is open.
+         */
+        private final boolean unchecked;
+
         Cool(final boolean allowed) {
+            this(allowed, false);
+        }
+
+        private Cool(final boolean allowed, final boolean unchecked) {
             this.allowed = allowed;
+            this.unchecked = unchecked;
+        }
+
+        /**
+         * Cooldown whose circuit breaker is open.
+         * @return Fake that judges nothing
+         */
+        static Cool breakerOpen() {
+            return new Cool(false, true);
         }
 
         @Override
@@ -436,7 +471,9 @@ final class VersionsSliceTest {
         ) {
             this.seen.add(request);
             final CompletableFuture<CooldownResult> res;
-            if (this.allowed) {
+            if (this.unchecked) {
+                res = CompletableFuture.completedFuture(CooldownResult.unchecked());
+            } else if (this.allowed) {
                 res = CompletableFuture.completedFuture(CooldownResult.allowed());
             } else {
                 res = CompletableFuture.completedFuture(

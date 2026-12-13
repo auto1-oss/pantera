@@ -606,6 +606,21 @@ final class ProviderPackageSliceTest {
     }
 
     @Test
+    void uncheckedCooldownFailsClosed() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.cooldown.openBreaker();
+        final Answer res = fix.ask(ZIP);
+        MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
+        MatcherAssert.assertThat(
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_active"))
+        );
+        MatcherAssert.assertThat(
+            "the package is never fetched", fix.hosts.count(FILES + ZIP), new IsEqual<>(0L)
+        );
+        MatcherAssert.assertThat("nothing stored", fix.storedKeys(), new IsEqual<>(List.of()));
+    }
+
+    @Test
     void replayStoresNothing() throws Exception {
         final Fixture fix = this.fixture();
         fix.pinPublisher();

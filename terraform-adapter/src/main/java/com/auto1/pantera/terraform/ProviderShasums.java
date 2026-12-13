@@ -499,8 +499,8 @@ public final class ProviderShasums {
      *
      * @param asked What was asked
      * @param date Release date
-     * @return The refusal when blocked or when cooldown cannot tell; empty
-     *  when allowed
+     * @return The refusal when blocked or when cooldown cannot tell (failed or
+     *  unchecked); empty when allowed
      */
     private CompletableFuture<Optional<ShasumsOutcome>> cooled(
         final Asked asked, final Instant date
@@ -508,6 +508,7 @@ public final class ProviderShasums {
         CompletableFuture<Optional<ShasumsOutcome>> res;
         try {
             res = this.cooldown.evaluate(asked.request(), ProviderShasums.inspector(date))
+                .thenApply(ModuleCooldown::evaluated)
                 .thenApply(
                     result -> {
                         final Optional<ShasumsOutcome> out;

@@ -241,6 +241,20 @@ final class ModuleArchiveSliceTest {
     }
 
     @Test
+    void uncheckedCooldownFetchesNothing() throws Exception {
+        final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
+        fix.cooldown.openBreaker();
+        MatcherAssert.assertThat(
+            "refused", fix.ask(ModuleArchiveSliceTest.PATH).status(),
+            new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "codeload is not asked", fix.hosts.count(ModuleFixture.ARCHIVE), new IsEqual<>(0L)
+        );
+        MatcherAssert.assertThat("nothing stored", fix.anythingStored(), new IsEqual<>(false));
+    }
+
+    @Test
     void storedArchiveServedWithoutCooldown() throws Exception {
         final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
         fix.storage.origin().save(ModuleFixture.KEY, new Content.From(new byte[] {1, 2, 3}))

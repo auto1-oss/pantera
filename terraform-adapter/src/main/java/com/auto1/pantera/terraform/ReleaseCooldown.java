@@ -163,7 +163,7 @@ final class ReleaseCooldown {
      * @param file A file of the release
      * @param date Release date
      * @param headers Request headers
-     * @return Verdict; a failed evaluation refuses
+     * @return Verdict; a failed or unchecked evaluation refuses
      */
     private CompletableFuture<ModuleCooldown.Verdict> judged(
         final CooldownRequest request, final ReleasePath file, final Instant date,
@@ -171,17 +171,19 @@ final class ReleaseCooldown {
     ) {
         CompletableFuture<ModuleCooldown.Verdict> res;
         try {
-            res = this.cooldown.evaluate(request, ModuleCooldown.inspector(date)).thenApply(
-                result -> {
-                    final ModuleCooldown.Verdict out;
-                    if (result.blocked()) {
-                        out = this.blocked(file, result.block(), headers);
-                    } else {
-                        out = ModuleCooldown.Verdict.allowed(Optional.of(date));
+            res = this.cooldown.evaluate(request, ModuleCooldown.inspector(date))
+                .thenApply(ModuleCooldown::evaluated)
+                .thenApply(
+                    result -> {
+                        final ModuleCooldown.Verdict out;
+                        if (result.blocked()) {
+                            out = this.blocked(file, result.block(), headers);
+                        } else {
+                            out = ModuleCooldown.Verdict.allowed(Optional.of(date));
+                        }
+                        return out;
                     }
-                    return out;
-                }
-            );
+                );
         } catch (final IllegalArgumentException | IllegalStateException err) {
             res = CompletableFuture.failedFuture(err);
         }

@@ -305,8 +305,8 @@ public final class VersionsSlice implements Slice {
     }
 
     /**
-     * Whether cooldown blocks a version. A failed evaluation hides the
-     * version: a release that could not be checked is not offered.
+     * Whether cooldown blocks a version. A failed or unchecked evaluation
+     * hides the version: a release that could not be checked is not offered.
      * @param artifact Artifact name
      * @param version Version
      * @param released Release date
@@ -324,7 +324,7 @@ public final class VersionsSlice implements Slice {
                 VersionsSlice.TYPE, this.rname, artifact, version, user, now
             ),
             Optional.of(released)
-        ).thenApply(res -> res.blocked()).exceptionally(
+        ).thenApply(ModuleCooldown::evaluated).thenApply(res -> res.blocked()).exceptionally(
             err -> {
                 EcsLogger.warn(VersionsSlice.LOGGER)
                     .message("Cooldown evaluation failed, the version is hidden")

@@ -25,7 +25,8 @@ public interface CooldownService {
      *
      * @param request Request details
      * @param inspector Repository-specific inspector to fetch data such as release date
-     * @return Evaluation result
+     * @return Evaluation result; {@link CooldownResult#unchecked()} when the
+     *  service let the version through without judging it
      */
     CompletableFuture<CooldownResult> evaluate(CooldownRequest request, CooldownInspector inspector);
 

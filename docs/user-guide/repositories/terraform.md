@@ -130,7 +130,7 @@ Cooldown applies to a repository whose window is set in the repository's `cooldo
 
 - A version inside the window is removed from the versions list (of the newest 50 versions inside the window; younger ones beyond them are removed without being evaluated) and answers `403` with `event.reason: cooldown_active` when asked for directly.
 - A version with **no release date** is hidden and refused (`undated`) while cooldown applies.
-- When the evaluation itself fails, the version is **refused** (it fails closed), also as `cooldown_active`.
+- When the evaluation itself fails, or cooldown could not judge the version (its circuit breaker is open after repeated database failures), the version is **refused** (it fails closed), also as `cooldown_active`, and hidden from versions lists. Other repository types let such a version through.
 - When every version of a list is blocked, the list answers `403` with the header `X-Pantera-Cooldown: all-blocked`.
 
 Blocks and unblocks use the same names as the repository's artifact list, all lower case, with the version:

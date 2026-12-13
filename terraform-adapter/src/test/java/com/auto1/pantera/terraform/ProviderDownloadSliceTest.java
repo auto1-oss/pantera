@@ -1186,10 +1186,24 @@ final class ProviderDownloadSliceTest {
         private volatile boolean detailless;
 
         /**
+         * Whether evaluations come back unchecked, as while the circuit
+         * breaker of the cooldown service is open.
+         */
+        private volatile boolean unchecked;
+
+        /**
          * Make every evaluation fail from now on.
          */
         void breakDown() {
             this.broken = true;
+        }
+
+        /**
+         * Let every version through unjudged from now on, as the cooldown
+         * service does while its circuit breaker is open.
+         */
+        void openBreaker() {
+            this.unchecked = true;
         }
 
         /**
@@ -1240,6 +1254,9 @@ final class ProviderDownloadSliceTest {
         ) {
             if (this.broken) {
                 return CompletableFuture.failedFuture(new IllegalStateException("cooldown down"));
+            }
+            if (this.unchecked) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
             }
             return inspector.releaseDate(request.artifact(), request.version()).thenApply(
                 date -> {
