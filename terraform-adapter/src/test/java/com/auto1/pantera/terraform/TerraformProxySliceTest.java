@@ -60,6 +60,35 @@ final class TerraformProxySliceTest {
         );
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "/v1/providers/../x/versions",
+        "/v1/providers/%2e%2e/x/versions",
+        "/v1/providers/%2E%2E/x/versions",
+        "/v1/providers/./x/versions",
+        "/releases/../x",
+        "/releases/consul/./1.0/f",
+        "/releases//consul/1.0/f",
+        "/modules/hashicorp/../aws/0.1.0.tar.gz"
+    })
+    void dotSegmentsAre404(final String path) throws Exception {
+        final String slot = RequestReasons.instance().open();
+        final Response res = TerraformProxySliceTest.slice(
+            (line, headers, body) -> CompletableFuture.completedFuture(
+                ResponseBuilder.ok().build()
+            )
+        ).response(
+            new RequestLine(RqMethod.GET, path),
+            Headers.from(RequestReasons.SLOT_HEADER, slot),
+            Content.EMPTY
+        ).get();
+        MatcherAssert.assertThat(path, res.status(), new IsEqual<>(RsStatus.NOT_FOUND));
+        MatcherAssert.assertThat(
+            "reason", RequestReasons.instance().close(slot),
+            new IsEqual<>(Optional.of("not_found"))
+        );
+    }
+
     @Test
     void unsupportedMethod404() throws Exception {
         MatcherAssert.assertThat(

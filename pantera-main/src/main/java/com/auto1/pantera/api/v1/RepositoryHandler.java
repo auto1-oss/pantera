@@ -635,6 +635,13 @@ public final class RepositoryHandler {
                     "terraform-proxy repositories require exactly one remote");
                 return;
             }
+            if (repo.containsKey("download_hosts")
+                && !RepositoryHandler.validDownloadHosts(repo.get("download_hosts"))) {
+                ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                    "download_hosts must be a non-empty list of bare host names "
+                    + "(no scheme, port or path)");
+                return;
+            }
         }
         if (repo.containsKey("immutable")) {
             final javax.json.JsonValue.ValueType vt = repo.get("immutable").getValueType();
@@ -1665,5 +1672,28 @@ public final class RepositoryHandler {
             res = bound;
         }
         return res;
+    }
+
+    /**
+     * Whether a {@code download_hosts} value is a non-empty list of bare host
+     * names.
+     * @param value JSON value
+     * @return True when valid
+     */
+    private static boolean validDownloadHosts(final javax.json.JsonValue value) {
+        boolean ok = value.getValueType() == javax.json.JsonValue.ValueType.ARRAY
+            && !((javax.json.JsonArray) value).isEmpty();
+        if (ok) {
+            for (final javax.json.JsonValue item : (javax.json.JsonArray) value) {
+                if (item.getValueType() != javax.json.JsonValue.ValueType.STRING
+                    || !com.auto1.pantera.adapters.terraform.TerraformProxy.isBareHost(
+                        ((javax.json.JsonString) item).getString()
+                    )) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        return ok;
     }
 }

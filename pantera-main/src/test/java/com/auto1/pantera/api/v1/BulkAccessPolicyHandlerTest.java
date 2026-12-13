@@ -180,6 +180,48 @@ public final class BulkAccessPolicyHandlerTest extends AsyncApiTestBase {
     }
 
     @Test
+    void terraformProxyKeepsAnonymousRead(final Vertx vertx, final VertxTestContext ctx)
+        throws Exception {
+        this.seed(
+            vertx, "bulk-tf",
+            new JsonObject().put(
+                "repo",
+                new JsonObject()
+                    .put("type", "terraform-proxy")
+                    .put("storage", new JsonObject().put("type", "fs").put("path", "/tmp"))
+                    .put("anonymous_read", true)
+                    .put(
+                        "remotes",
+                        new JsonArray().add(
+                            new JsonObject().put("url", "https://registry.terraform.io")
+                        )
+                    )
+            )
+        );
+        final JsonObject json = this.postBulk(
+            vertx,
+            new JsonObject()
+                .put(
+                    "selector",
+                    new JsonObject().put("type", "all")
+                        .put("names", new JsonArray().add("bulk-tf"))
+                )
+                .put("anonymous_read", false)
+        ).bodyAsJsonObject();
+        Assertions.assertEquals(0, json.getJsonArray("updated").size(), "nothing is updated");
+        Assertions.assertEquals(
+            "anonymous_read_required",
+            json.getJsonArray("skipped").getJsonObject(0).getString("reason"),
+            "with the reason"
+        );
+        Assertions.assertTrue(
+            this.fetch(vertx, "bulk-tf").getJsonObject("repo").getBoolean("anonymous_read"),
+            "the stored config is untouched"
+        );
+        ctx.completeNow();
+    }
+
+    @Test
     void readDefaultsFalseForProxy(final Vertx vertx, final VertxTestContext ctx)
         throws Exception {
         this.seed(vertx, "bulk-read-proxy", proxyBody());

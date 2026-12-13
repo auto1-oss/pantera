@@ -10,7 +10,9 @@
  */
 package com.auto1.pantera.adapters.terraform;
 
+import com.amihaiemil.eoyaml.Scalar;
 import com.amihaiemil.eoyaml.YamlMapping;
+import com.amihaiemil.eoyaml.YamlNode;
 import com.amihaiemil.eoyaml.YamlSequence;
 import com.auto1.pantera.adapters.ReadOnlyProxySlice;
 import com.auto1.pantera.asto.Content;
@@ -19,6 +21,7 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.client.ClientSlices;
+import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.scheduling.ArtifactEvent;
 import com.auto1.pantera.security.pgp.ScopedKeyrings;
@@ -27,10 +30,12 @@ import com.auto1.pantera.terraform.InMemoryShasumPins;
 import com.auto1.pantera.terraform.ShasumPins;
 import com.auto1.pantera.terraform.TerraformProxySlice;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.regex.Pattern;
 
 /**
  * Terraform and OpenTofu proxy adapter: one remote registry per repository.
@@ -45,6 +50,12 @@ public final class TerraformProxy implements Slice {
      * Key of the hosts a download may be fetched from.
      */
     static final String DOWNLOAD_HOSTS = "download_hosts";
+
+    /**
+     * A bare host name, lower-case.
+     */
+    private static final Pattern HOST =
+        Pattern.compile("[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*");
 
     /**
      * Underlying slice.
@@ -65,6 +76,14 @@ public final class TerraformProxy implements Slice {
         final Optional<Queue<ArtifactEvent>> events, final CooldownService cooldown,
         final ShasumPins pins
     ) {
+        if (cfg.remotes().size() != 1) {
+            throw new IllegalStateException(
+                String.format(
+                    "terraform-proxy repository '%s' requires exactly one remote, found %d",
+                    cfg.name(), cfg.remotes().size()
+                )
+            );
+        }
         this.slice = new ReadOnlyProxySlice(
             new TerraformProxySlice(
                 client,
@@ -103,22 +122,60 @@ public final class TerraformProxy implements Slice {
     }
 
     /**
-     * Hosts a download may be fetched from.
+     * Whether a value is a bare host name: dot-separated labels of letters,
+     * digits and hyphens, with no scheme, port, path or whitespace.
+     *
+     * @param value Candidate, compared lower-case
+     * @return True for a bare host name
+     */
+    public static boolean isBareHost(final String value) {
+        return value != null && HOST.matcher(value.toLowerCase(Locale.ROOT)).matches();
+    }
+
+    /**
+     * Hosts a download may be fetched from. Key absent: the defaults. Key
+     * present: only its valid entries, so an empty or wholly invalid list
+     * allows no host; invalid entries are skipped with a WARN, never thrown.
+     * The repository API refuses such a value on save; one that reaches here
+     * anyway (a YAML file) is handled this way.
      *
      * @param yaml Repository YAML
-     * @return The repository's {@code download_hosts}, else the defaults
+     * @return The hosts, lower-case
      */
     static Set<String> downloadHosts(final YamlMapping yaml) {
-        final YamlSequence seq = yaml == null ? null : yaml.yamlSequence(TerraformProxy.DOWNLOAD_HOSTS);
+        final YamlNode node = yaml == null ? null : yaml.value(TerraformProxy.DOWNLOAD_HOSTS);
         final Set<String> res;
-        if (seq == null || seq.isEmpty()) {
+        if (node == null) {
             res = TerraformProxySlice.DEFAULT_DOWNLOAD_HOSTS;
         } else {
             res = new LinkedHashSet<>();
-            seq.values().forEach(
-                node -> res.add(node.asScalar().value().trim().toLowerCase(java.util.Locale.ROOT))
-            );
+            if (node instanceof YamlSequence seq) {
+                for (final YamlNode item : seq.values()) {
+                    final String host = item instanceof Scalar sc ? sc.value() : null;
+                    if (TerraformProxy.isBareHost(host)) {
+                        res.add(host.toLowerCase(Locale.ROOT));
+                    } else {
+                        TerraformProxy.skipped("download_hosts entry is not a bare host name");
+                    }
+                }
+            } else {
+                TerraformProxy.skipped("download_hosts is not a list");
+            }
+            if (res.isEmpty()) {
+                TerraformProxy.skipped("download_hosts allows no host: every download is refused");
+            }
         }
         return res;
+    }
+
+    private static void skipped(final String what) {
+        EcsLogger.warn("com.auto1.pantera.adapters.terraform")
+            .message("terraform-proxy configuration: " + what)
+            .eventCategory("configuration")
+            .eventAction("repository_config_invalid")
+            .eventOutcome("failure")
+            .field("event.reason", "download_hosts")
+            .field("log.source", "application")
+            .log();
     }
 }

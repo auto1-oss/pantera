@@ -261,6 +261,13 @@ public final class BulkAccessPolicyHandler {
                     .put("name", name).put("reason", "anonymous_write_not_hosted"));
                 continue;
             }
+            if ("terraform-proxy".equals(repoSection.getString("type", ""))
+                && !newRead) {
+                // Terraform and OpenTofu clients fetch anonymously.
+                skipped.add(new JsonObject()
+                    .put("name", name).put("reason", "anonymous_read_required"));
+                continue;
+            }
             if (prevRead == newRead && prevWrite == newWrite) {
                 skipped.add(new JsonObject().put("name", name).put("reason", "no_change"));
                 continue;

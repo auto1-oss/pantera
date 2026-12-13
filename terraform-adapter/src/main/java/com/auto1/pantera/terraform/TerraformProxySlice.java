@@ -53,36 +53,41 @@ public final class TerraformProxySlice extends Slice.Wrap {
     );
 
     /**
+     * One path segment: never {@code .} or {@code ..}.
+     */
+    private static final String SEG = "(?!\\.{1,2}(?:/|$))[^/]+";
+
+    /**
      * Provider versions list.
      */
-    private static final String PROVIDER_VERSIONS = "/v1/providers/[^/]+/[^/]+/versions";
+    private static final String PROVIDER_VERSIONS = "/v1/providers/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "/versions";
 
     /**
      * Provider download answer.
      */
     private static final String PROVIDER_DOWNLOAD =
-        "/v1/providers/[^/]+/[^/]+/[^/]+/download/[^/]+/[^/]+";
+        "/v1/providers/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "/download/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG;
 
     /**
      * Provider package files.
      */
-    private static final String PROVIDER_FILE = "/providers/[^/]+/[^/]+/[^/]+/[^/]+";
+    private static final String PROVIDER_FILE = "/providers/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG;
 
     /**
      * Module versions list.
      */
-    private static final String MODULE_VERSIONS = "/v1/modules/[^/]+/[^/]+/[^/]+/versions";
+    private static final String MODULE_VERSIONS = "/v1/modules/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "/versions";
 
     /**
      * Module download answer.
      */
     private static final String MODULE_DOWNLOAD =
-        "/v1/modules/[^/]+/[^/]+/[^/]+/[^/]+/download";
+        "/v1/modules/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "/download";
 
     /**
      * Module archive.
      */
-    private static final String MODULE_ARCHIVE = "/modules/[^/]+/[^/]+/[^/]+/[^/]+\\.tar\\.gz";
+    private static final String MODULE_ARCHIVE = "/modules/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "/" + TerraformProxySlice.SEG + "\\.tar\\.gz";
 
     /**
      * Signed releases, and the listings and index of the releases tree.
@@ -136,6 +141,12 @@ public final class TerraformProxySlice extends Slice.Wrap {
         final Slice read = new HeadAsGetSlice(handler);
         final RtRule methods = new RtRule.Any(MethodRule.GET, MethodRule.HEAD);
         return new SliceRoute(
+            // Later tasks build storage keys and upstream URLs from the path,
+            // so a dot or empty segment (on the decoded path) is never routed.
+            new RtRulePath(
+                (line, headers) -> TerraformProxySlice.hasDotSegment(line.uri().getPath()),
+                (line, headers, body) -> TerraformProxySlice.notFound(headers)
+            ),
             TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_VERSIONS, read),
             TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_DOWNLOAD, read),
             TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_FILE, read),
@@ -148,6 +159,27 @@ public final class TerraformProxySlice extends Slice.Wrap {
                 (line, headers, body) -> TerraformProxySlice.notFound(headers)
             )
         );
+    }
+
+    /**
+     * Whether a decoded path has an empty, {@code .} or {@code ..} segment.
+     * A trailing slash (a listing) is not an empty segment.
+     *
+     * @param path Decoded path
+     * @return True when it must not be routed
+     */
+    private static boolean hasDotSegment(final String path) {
+        final String[] parts = path.split("/", -1);
+        boolean found = false;
+        for (int idx = 1; idx < parts.length; idx = idx + 1) {
+            final String part = parts[idx];
+            if (".".equals(part) || "..".equals(part)
+                || part.isEmpty() && idx < parts.length - 1) {
+                found = true;
+                break;
+            }
+        }
+        return found;
     }
 
     private static RtRulePath path(final RtRule methods, final String ptn, final Slice slice) {

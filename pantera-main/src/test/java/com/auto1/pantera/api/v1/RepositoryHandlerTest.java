@@ -907,6 +907,78 @@ public final class RepositoryHandlerTest extends AsyncApiTestBase {
         );
     }
 
+    @Test
+    void terraformEmptyDownloadHosts400(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        final JsonObject body = RepositoryHandlerTest.terraformBody(
+            true, "https://registry.terraform.io"
+        );
+        body.getJsonObject("repo").put("download_hosts", new io.vertx.core.json.JsonArray());
+        this.request(
+            vertx, ctx, HttpMethod.PUT, "/api/v1/repositories/tf-empty-hosts", body,
+            res -> {
+                Assertions.assertEquals(400, res.statusCode(), "refused");
+                Assertions.assertTrue(
+                    res.bodyAsJsonObject().getString("message").contains("download_hosts"),
+                    "names the key"
+                );
+            }
+        );
+    }
+
+    @Test
+    void terraformUrlDownloadHost400(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        final JsonObject body = RepositoryHandlerTest.terraformBody(
+            true, "https://registry.terraform.io"
+        );
+        body.getJsonObject("repo").put(
+            "download_hosts", new io.vertx.core.json.JsonArray().add("https://github.com")
+        );
+        this.request(
+            vertx, ctx, HttpMethod.PUT, "/api/v1/repositories/tf-url-host", body,
+            res -> {
+                Assertions.assertEquals(400, res.statusCode(), "refused");
+                Assertions.assertTrue(
+                    res.bodyAsJsonObject().getString("message").contains("download_hosts"),
+                    "names the key"
+                );
+            }
+        );
+    }
+
+    @Test
+    void terraformDownloadHostsNotAList400(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        final JsonObject body = RepositoryHandlerTest.terraformBody(
+            true, "https://registry.terraform.io"
+        );
+        body.getJsonObject("repo").put("download_hosts", "github.com");
+        this.request(
+            vertx, ctx, HttpMethod.PUT, "/api/v1/repositories/tf-str-host", body,
+            res -> Assertions.assertEquals(400, res.statusCode(), "refused")
+        );
+    }
+
+    @Test
+    void terraformValidDownloadHostsAccepted(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        final JsonObject body = RepositoryHandlerTest.terraformBody(
+            true, "https://registry.terraform.io"
+        );
+        body.getJsonObject("repo").put(
+            "download_hosts", new io.vertx.core.json.JsonArray().add("Github.com").add("cdn.example.org")
+        );
+        this.request(
+            vertx, ctx, HttpMethod.PUT, "/api/v1/repositories/tf-good-hosts", body,
+            res -> Assertions.assertEquals(200, res.statusCode(), "accepted")
+        );
+    }
+
     private static JsonObject terraformBody(final boolean anonymous, final String... urls) {
         final io.vertx.core.json.JsonArray remotes = new io.vertx.core.json.JsonArray();
         for (final String url : urls) {
