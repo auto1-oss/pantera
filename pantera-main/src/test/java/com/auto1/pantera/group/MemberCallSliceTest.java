@@ -97,6 +97,41 @@ final class MemberCallSliceTest {
         }
     }
 
+    @Test
+    void readLikePostThroughFlaggedGroupGetsGrant() {
+        final java.util.concurrent.atomic.AtomicReference<Headers> seen =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        final com.auto1.pantera.http.rt.RtRule audit = new com.auto1.pantera.http.rt.RtRule.All(
+            com.auto1.pantera.http.rt.MethodRule.POST,
+            new com.auto1.pantera.http.rt.RtRule.ByPath("/audit")
+        );
+        for (final boolean flagged : new boolean[]{true, false}) {
+            new MemberCallSlice(
+                (line, hdrs, body) -> {
+                    seen.set(hdrs);
+                    return CompletableFuture.completedFuture(ResponseBuilder.ok().build());
+                },
+                new AnonymousAccessSlice.Policy(flagged, false), MemberCallSliceTest.GROUP, audit
+            ).response(new RequestLine(RqMethod.POST, "/audit"), Headers.EMPTY, Content.EMPTY)
+                .join();
+            MatcherAssert.assertThat(
+                "a read-like POST carries the grant exactly when the group is flagged",
+                seen.get().find(AnonymousAccessSlice.GRANT).isEmpty(), new IsEqual<>(!flagged)
+            );
+        }
+        new MemberCallSlice(
+            (line, hdrs, body) -> {
+                seen.set(hdrs);
+                return CompletableFuture.completedFuture(ResponseBuilder.ok().build());
+            },
+            new AnonymousAccessSlice.Policy(true, false), MemberCallSliceTest.GROUP, audit
+        ).response(new RequestLine(RqMethod.POST, "/other"), Headers.EMPTY, Content.EMPTY).join();
+        MatcherAssert.assertThat(
+            "another POST carries none",
+            seen.get().find(AnonymousAccessSlice.GRANT).isEmpty(), new IsEqual<>(true)
+        );
+    }
+
     private static Headers call(
         final boolean flagged, final RqMethod method, final Headers headers
     ) {

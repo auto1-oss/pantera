@@ -271,6 +271,129 @@ final class NpmAccountRoutingTest {
         );
     }
 
+    @Test
+    void anonymousAuditOnReadableRepoIsServed(@TempDir final Path tmp) throws Exception {
+        final RepositorySlices slices = NpmAccountRoutingTest.slices(tmp, true);
+        for (final String repo : List.of("npm-local", "npm-proxy", "npm-group")) {
+            for (final String path : List.of(
+                "/-/npm/v1/security/advisories/bulk",
+                "/-/npm/v1/security/audits",
+                "/-/npm/v1/security/audits/quick"
+            )) {
+                MatcherAssert.assertThat(
+                    String.format("%s %s: anonymous audit is not asked for credentials", repo, path),
+                    NpmAccountRoutingTest.anonymous(slices, RqMethod.POST, repo, path) != 401,
+                    new IsEqual<>(true)
+                );
+            }
+        }
+        MatcherAssert.assertThat(
+            "a hosted repository answers the audit",
+            NpmAccountRoutingTest.anonymous(
+                slices, RqMethod.POST, "npm-local", "/-/npm/v1/security/advisories/bulk"
+            ),
+            new IsEqual<>(200)
+        );
+    }
+
+    @Test
+    void anonymousAuditOnPrivateRepo401(@TempDir final Path tmp) throws Exception {
+        final RepositorySlices slices = NpmAccountRoutingTest.slices(tmp, false);
+        for (final String repo : List.of("npm-local", "npm-proxy", "npm-group")) {
+            MatcherAssert.assertThat(
+                String.format("%s: a private repository asks for credentials", repo),
+                NpmAccountRoutingTest.anonymous(
+                    slices, RqMethod.POST, repo, "/-/npm/v1/security/advisories/bulk"
+                ),
+                new IsEqual<>(401)
+            );
+        }
+    }
+
+    @Test
+    void anonymousAuditThroughFlaggedNpmGroupIsServed(@TempDir final Path tmp) throws Exception {
+        final RepositorySlices slices = NpmAccountRoutingTest.slices(tmp, false, true);
+        MatcherAssert.assertThat(
+            "the group's flag serves the audit although its members are private",
+            NpmAccountRoutingTest.anonymous(
+                slices, RqMethod.POST, "npm-group", "/-/npm/v1/security/advisories/bulk"
+            ),
+            new IsEqual<>(200)
+        );
+        MatcherAssert.assertThat(
+            "the members stay private",
+            NpmAccountRoutingTest.anonymous(
+                slices, RqMethod.POST, "npm-local", "/-/npm/v1/security/advisories/bulk"
+            ),
+            new IsEqual<>(401)
+        );
+    }
+
+    @Test
+    void anonymousAuditThroughUnflaggedNpmGroup401(@TempDir final Path tmp) throws Exception {
+        MatcherAssert.assertThat(
+            "readable members do not open an unflagged group",
+            NpmAccountRoutingTest.anonymous(
+                NpmAccountRoutingTest.slices(tmp, true, false), RqMethod.POST, "npm-group",
+                "/-/npm/v1/security/advisories/bulk"
+            ),
+            new IsEqual<>(401)
+        );
+    }
+
+    @Test
+    void otherPostOnReadableRepoStill401(@TempDir final Path tmp) throws Exception {
+        final RepositorySlices slices = NpmAccountRoutingTest.slices(tmp, true);
+        for (final String repo : List.of("npm-local", "npm-proxy", "npm-group")) {
+            for (final String path : List.of(
+                "/-/npm/v1/security/other", "/-/npm/v1/security/audits/x",
+                "/-/npm/v1/tokens", "/@qa%2fpkg"
+            )) {
+                MatcherAssert.assertThat(
+                    String.format("%s POST %s: anonymous_read does not grant it", repo, path),
+                    NpmAccountRoutingTest.anonymous(slices, RqMethod.POST, repo, path),
+                    new IsEqual<>(401)
+                );
+            }
+            MatcherAssert.assertThat(
+                String.format("%s: a publish is no read", repo),
+                NpmAccountRoutingTest.anonymous(slices, RqMethod.PUT, repo, "/@qa%2fpkg"),
+                new IsEqual<>(401)
+            );
+        }
+    }
+
+    @Test
+    void whoamiAnonymous401(@TempDir final Path tmp) throws Exception {
+        final RepositorySlices slices = NpmAccountRoutingTest.slices(tmp, true);
+        for (final String repo : List.of("npm-local", "npm-proxy", "npm-group")) {
+            MatcherAssert.assertThat(
+                String.format("%s: anonymous is no logged-in user", repo),
+                NpmAccountRoutingTest.anonymous(slices, RqMethod.GET, repo, "/-/whoami"),
+                new IsEqual<>(401)
+            );
+        }
+    }
+
+    /**
+     * Status of a request without credentials.
+     * @param slices Slices
+     * @param method Method
+     * @param repo Repository
+     * @param path Path inside the repository
+     * @return Status code
+     * @throws Exception On error
+     */
+    private static int anonymous(
+        final RepositorySlices slices, final RqMethod method, final String repo, final String path
+    ) throws Exception {
+        return slices.slice(new Key.From(repo), 8080).response(
+            new RequestLine(method, String.format("/%s%s", repo, path)),
+            Headers.EMPTY.copy(),
+            new Content.From("{}".getBytes(StandardCharsets.UTF_8))
+        ).get(30, TimeUnit.SECONDS).status().code();
+    }
+
     /**
      * Authenticated GET, body as text.
      * @param tmp Temp dir
@@ -294,16 +417,39 @@ final class NpmAccountRoutingTest {
      * @return Repository slices
      */
     private static RepositorySlices slices(final Path tmp) {
+        return NpmAccountRoutingTest.slices(tmp, false);
+    }
+
+    /**
+     * Same, with {@code anonymous_read} on the members and the group alike.
+     * @param tmp Temp dir
+     * @param readable Whether the repositories allow anonymous reads
+     * @return Repository slices
+     */
+    private static RepositorySlices slices(final Path tmp, final boolean readable) {
+        return NpmAccountRoutingTest.slices(tmp, readable, readable);
+    }
+
+    /**
+     * Same, with {@code anonymous_read} set apart on the members and on the group.
+     * @param tmp Temp dir
+     * @param members Whether the local and proxy repositories allow anonymous reads
+     * @param group Whether the group allows anonymous reads
+     * @return Repository slices
+     */
+    private static RepositorySlices slices(
+        final Path tmp, final boolean members, final boolean group
+    ) {
         return new RepositorySlices(
             new TestSettings(),
             new Repos(
                 List.of(
                     NpmAccountRoutingTest.repo(
-                        "npm-local", NpmAccountRoutingTest.base("npm", tmp.resolve("local"))
+                        "npm-local", NpmAccountRoutingTest.flag(NpmAccountRoutingTest.base("npm", tmp.resolve("local")), members)
                     ),
                     NpmAccountRoutingTest.repo(
                         "npm-proxy",
-                        NpmAccountRoutingTest.base("npm-proxy", tmp.resolve("proxy")).add(
+                        NpmAccountRoutingTest.flag(NpmAccountRoutingTest.base("npm-proxy", tmp.resolve("proxy")), members).add(
                             "remotes",
                             Yaml.createYamlSequenceBuilder().add(
                                 Yaml.createYamlMappingBuilder()
@@ -313,7 +459,7 @@ final class NpmAccountRoutingTest {
                     ),
                     NpmAccountRoutingTest.repo(
                         "npm-group",
-                        NpmAccountRoutingTest.base("npm-group", tmp.resolve("group")).add(
+                        NpmAccountRoutingTest.flag(NpmAccountRoutingTest.base("npm-group", tmp.resolve("group")), group).add(
                             "members",
                             Yaml.createYamlSequenceBuilder()
                                 .add("npm-local").add("npm-proxy").build()
@@ -323,6 +469,22 @@ final class NpmAccountRoutingTest {
             ),
             new AliceTokens()
         );
+    }
+
+    /**
+     * Repo YAML with {@code anonymous_read} when readable.
+     * @param repo Repo YAML
+     * @param readable Whether anonymous reads are allowed
+     * @return Builder
+     */
+    private static YamlMappingBuilder flag(final YamlMappingBuilder repo, final boolean readable) {
+        final YamlMappingBuilder res;
+        if (readable) {
+            res = repo.add("anonymous_read", "true");
+        } else {
+            res = repo;
+        }
+        return res;
     }
 
     /**

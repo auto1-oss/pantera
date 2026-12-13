@@ -607,16 +607,18 @@ public class RepositorySlices {
      * @param port Server port
      * @param group Calling group's anonymous-access policy
      * @param groupName Calling group's name
+     * @param readLike Requests of the group that read in meaning
      * @return Delegating slice
      */
     private Slice currentSlice(
         final String name, final int port,
-        final AnonymousAccessSlice.Policy group, final String groupName
+        final AnonymousAccessSlice.Policy group, final String groupName,
+        final com.auto1.pantera.http.rt.RtRule readLike
     ) {
         final Key key = new Key.From(name);
         return new com.auto1.pantera.group.MemberCallSlice(
             (line, headers, body) -> this.slice(key, port, 0).response(line, headers, body),
-            group, groupName
+            group, groupName, readLike
         );
     }
 
@@ -1394,7 +1396,9 @@ public class RepositorySlices {
                 // The same member list backs the merged keys and search routes.
                 final java.util.List<String> auditMemberNames = cfg.members();
                 final java.util.List<Slice> auditMemberSlices = auditMemberNames.stream()
-                    .map(name -> this.currentSlice(name, port, anonymousPolicy(cfg), cfg.name()))
+                    .map(name -> this.currentSlice(
+                        name, port, anonymousPolicy(cfg), cfg.name(), readLike(cfg)
+                    ))
                     .collect(java.util.stream.Collectors.toList());
                 final Slice npmGroupAuditSlice = new com.auto1.pantera.npm.http.audit.GroupAuditSlice(
                     auditMemberNames, auditMemberSlices
@@ -1900,7 +1904,7 @@ public class RepositorySlices {
         // are never served as anonymous (see neverGranted).
         final Slice gated = new AnonymousAccessSlice(
             withContentLength, anonymousPolicy(cfg), cfg.name(), credentialBootstrap(cfg),
-            neverGranted(cfg)
+            neverGranted(cfg), readLike(cfg)
         );
         // Docker clients parse OCI error bodies and the adapter advertises
         // a Basic+Bearer challenge: give the body-less 401/413 produced by
@@ -1953,6 +1957,26 @@ public class RepositorySlices {
             res = (line, headers) -> line.method() == com.auto1.pantera.http.rq.RqMethod.PUT
                 && new com.auto1.pantera.http.rq.RqParams(line.uri()).value("signature")
                     .isPresent();
+        } else {
+            res = (line, headers) -> false;
+        }
+        return res;
+    }
+
+    /**
+     * Requests that read in meaning although their method is not a read, for
+     * the anonymous-access gate and the member calls of a group: the
+     * {@code POST}s of {@code npm audit} on an npm repository
+     * ({@code LocalAuditSlice.READ_LIKE}), so {@code anonymous_read} covers
+     * them. Nothing is read-like on any other type.
+     *
+     * @param cfg Repo config
+     * @return Rule of the requests that count as reads
+     */
+    private static com.auto1.pantera.http.rt.RtRule readLike(final RepoConfig cfg) {
+        final com.auto1.pantera.http.rt.RtRule res;
+        if (cfg.type().startsWith("npm")) {
+            res = com.auto1.pantera.npm.http.audit.LocalAuditSlice.READ_LIKE;
         } else {
             res = (line, headers) -> false;
         }
@@ -2517,7 +2541,7 @@ public class RepositorySlices {
         }
         final AnonymousAccessSlice.Policy policy = anonymousPolicy(cfg);
         return (name, port, depth) -> new com.auto1.pantera.group.MemberCallSlice(
-            members.slice(name, port, depth), policy, cfg.name()
+            members.slice(name, port, depth), policy, cfg.name(), readLike(cfg)
         );
     }
 

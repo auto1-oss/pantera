@@ -18,6 +18,7 @@ import com.auto1.pantera.http.headers.Authorization;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
+import com.auto1.pantera.http.rt.RtRule;
 import com.auto1.pantera.http.slice.EcsLoggingSlice;
 import com.auto1.pantera.security.AnonymousAccessSlice;
 import java.util.ArrayList;
@@ -63,6 +64,12 @@ public final class MemberCallSlice implements Slice {
     private final String name;
 
     /**
+     * Requests that read although their method is not a read (the group's
+     * {@code npm audit}).
+     */
+    private final RtRule readLike;
+
+    /**
      * Ctor.
      * @param origin Member repository slice
      * @param group The calling group's anonymous-access policy
@@ -71,9 +78,25 @@ public final class MemberCallSlice implements Slice {
     public MemberCallSlice(
         final Slice origin, final AnonymousAccessSlice.Policy group, final String name
     ) {
+        this(origin, group, name, (line, headers) -> false);
+    }
+
+    /**
+     * Ctor.
+     * @param origin Member repository slice
+     * @param group The calling group's anonymous-access policy
+     * @param name The calling group's name
+     * @param readLike Requests treated as reads whatever their method; the
+     *     same rule the members' gate uses ({@code AnonymousAccessSlice})
+     */
+    public MemberCallSlice(
+        final Slice origin, final AnonymousAccessSlice.Policy group, final String name,
+        final RtRule readLike
+    ) {
         this.origin = origin;
         this.group = group;
         this.name = name;
+        this.readLike = readLike;
     }
 
     @Override
@@ -95,7 +118,8 @@ public final class MemberCallSlice implements Slice {
             kept.add(new Header(EcsLoggingSlice.INTERNAL_ROUTING_HEADER, "true"));
         }
         if (!credentials && this.group.anonymousRead()
-            && MemberCallSlice.READS.contains(line.method().value())) {
+            && (MemberCallSlice.READS.contains(line.method().value())
+            || line.method() != RqMethod.DELETE && this.readLike.apply(line, headers))) {
             kept.add(new Header(AnonymousAccessSlice.GRANT, this.name));
         }
         return this.origin.response(line, new Headers(kept), body);

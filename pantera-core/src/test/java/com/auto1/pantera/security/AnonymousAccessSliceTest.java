@@ -291,6 +291,72 @@ class AnonymousAccessSliceTest {
     }
 
     @Test
+    void readLikePostGetsGrantWhenAnonymousReadAllowed() {
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        final Response res = AnonymousAccessSliceTest.readLike(
+            AnonymousAccessSlice.Policy.proxyDefault(), "POST /audit HTTP/1.1", seen
+        );
+        MatcherAssert.assertThat(
+            "a POST that reads in meaning is served on a readable repository",
+            res.status().code(),
+            new IsEqual<>(200)
+        );
+        MatcherAssert.assertThat(
+            "with the grant",
+            seen.get().values(AnonymousAccessSlice.GRANT),
+            new IsEqual<>(List.of("test-repo"))
+        );
+    }
+
+    @Test
+    void readLikePostOnPrivateRepoIs401() {
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        final Response res = AnonymousAccessSliceTest.readLike(
+            AnonymousAccessSlice.Policy.hostedDefault(), "POST /audit HTTP/1.1", seen
+        );
+        MatcherAssert.assertThat(
+            "a private repository still asks for credentials",
+            res.status().code(),
+            new IsEqual<>(401)
+        );
+        MatcherAssert.assertThat(
+            "and the request never reaches the slice",
+            seen.get(),
+            new IsNull<>()
+        );
+    }
+
+    @Test
+    void readLikeRuleDoesNotCoverOtherRequests() {
+        for (final String request : List.of(
+            "POST /other HTTP/1.1", "PUT /audit HTTP/1.1", "DELETE /audit HTTP/1.1"
+        )) {
+            final AtomicReference<Headers> seen = new AtomicReference<>();
+            MatcherAssert.assertThat(
+                request + " is no read: anonymous_read does not grant it",
+                AnonymousAccessSliceTest.readLike(
+                    AnonymousAccessSlice.Policy.proxyDefault(), request, seen
+                ).status().code(),
+                new IsEqual<>(401)
+            );
+        }
+    }
+
+    private static Response readLike(
+        final AnonymousAccessSlice.Policy policy, final String request,
+        final AtomicReference<Headers> seen
+    ) {
+        return new AnonymousAccessSlice(
+            (line, hdrs, body) -> {
+                seen.set(hdrs);
+                return CompletableFuture.completedFuture(ResponseBuilder.ok().build());
+            },
+            policy, "test-repo", (line, hdrs) -> false, (line, hdrs) -> false,
+            new RtRule.All(MethodRule.POST, new RtRule.ByPath("/audit"))
+        ).response(RequestLine.from(request), new Headers(), Content.EMPTY).join();
+    }
+
+    @Test
     void ungrantedRequestPassesWithoutGrant() {
         final AtomicReference<Headers> seen = new AtomicReference<>();
         final Response res = AnonymousAccessSliceTest.ungranted(

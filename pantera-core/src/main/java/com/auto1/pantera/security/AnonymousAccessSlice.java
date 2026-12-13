@@ -189,6 +189,13 @@ public final class AnonymousAccessSlice implements Slice {
     private final RtRule ungranted;
 
     /**
+     * Requests that read in meaning although their method is not a read
+     * ({@code npm audit} posts its package list): they are checked against
+     * the read policy and granted like a read.
+     */
+    private final RtRule readLike;
+
+    /**
      * Construct an enforcement decorator.
      *
      * @param origin   Wrapped slice (typically the per-adapter slice).
@@ -234,6 +241,28 @@ public final class AnonymousAccessSlice implements Slice {
         final Slice origin, final Policy policy, final String repoName,
         final RtRule selfAuthenticating, final RtRule ungranted
     ) {
+        this(origin, policy, repoName, selfAuthenticating, ungranted, (line, headers) -> false);
+    }
+
+    /**
+     * Construct an enforcement decorator with credential-bootstrap routes,
+     * requests that are never granted and requests that read in meaning.
+     *
+     * @param origin   Wrapped slice (typically the per-adapter slice).
+     * @param policy   Per-repo policy.
+     * @param repoName Repository name for log correlation.
+     * @param selfAuthenticating Requests that validate credentials carried
+     *     in the request themselves and are passed through unchanged.
+     * @param ungranted Requests never served as {@code anonymous}, whatever
+     *     the flags.
+     * @param readLike Requests treated as reads whatever their method (the
+     *     {@code POST}s of {@code npm audit}); never a {@code DELETE}.
+     */
+    public AnonymousAccessSlice(
+        final Slice origin, final Policy policy, final String repoName,
+        final RtRule selfAuthenticating, final RtRule ungranted, final RtRule readLike
+    ) {
+        this.readLike = readLike;
         this.origin = origin;
         this.policy = policy;
         this.repoName = repoName;
@@ -255,7 +284,8 @@ public final class AnonymousAccessSlice implements Slice {
             }
             return this.origin.response(line, checked, body);
         }
-        final boolean isRead = isRead(line);
+        final boolean isRead = isRead(line)
+            || line.method() != RqMethod.DELETE && this.readLike.apply(line, headers);
         final boolean grantable = !this.ungranted.apply(line, headers);
         if (isRead && grantable && AnonymousAccessSlice.memberCallGrant(headers)) {
             // A group's read of its member: the group's flag decided.
