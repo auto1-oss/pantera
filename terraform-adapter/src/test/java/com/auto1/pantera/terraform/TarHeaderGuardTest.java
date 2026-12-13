@@ -30,8 +30,9 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * The tar headers of a module archive, bounded before the tar reader holds
- * them: every refusal comes before the reader asked for much more than the
+ * The tar headers of a module archive: only the headers {@code git archive}
+ * writes pass, checked on the raw blocks before the tar reader parses them,
+ * and every refusal comes before the reader asked for much more than the
  * header bytes one entry may have.
  *
  * @since 2.2.21
@@ -61,11 +62,14 @@ final class TarHeaderGuardTest {
     private static final long MOST = 1024L * 1024L + 512L * 1024L;
 
     @ParameterizedTest
-    @ValueSource(chars = {'5', '0'})
-    void directoryDataLengthIsTheReaders(final char type) {
+    @CsvSource(delimiter = '|', value = {
+        "5|a directory with data",
+        "0|ends with /"
+    })
+    void directoryDataLengthIsTheReaders(final char type, final String why) {
         // The reader reads no data after a directory (type 5, or any entry
         // whose name ends in /), whatever its header's size says: the long
-        // name that follows is a header to it.
+        // name that follows would be a header to it.
         final RawTar tar = new RawTar();
         TarHeaderGuardTest.refused(
             tar,
@@ -77,7 +81,7 @@ final class TarHeaderGuardTest {
                 Stream.<byte[]>of(RawTar.header("short", '0', 0L)),
                 RawTar.end()
             ),
-            "type 'L'"
+            why
         );
     }
 
@@ -85,7 +89,7 @@ final class TarHeaderGuardTest {
     @CsvSource(delimiter = '|', value = {
         "'3 abc='|malformed",
         "'NL'|malformed",
-        "''|sets the size of an entry",
+        "''|the key size",
         "'4 aNL'|malformed",
         "'x5 a=bNL'|The archive is refused"
     })
@@ -123,7 +127,7 @@ final class TarHeaderGuardTest {
                 RawTar.entry(TOP + "f", '0', new byte[10]),
                 RawTar.end()
             ),
-            "type 'L'"
+            "of type 'L'"
         );
     }
 
@@ -141,7 +145,19 @@ final class TarHeaderGuardTest {
                 RawTar.entry(TOP + "f", '0', new byte[10]),
                 RawTar.end()
             ),
-            "the tar headers of one entry hold more than"
+            "a tar header of type 'x' holds"
+        );
+        TarHeaderGuardTest.refused(
+            new RawTar(),
+            RawTar.of(
+                RawTar.entry(TOP, '5', new byte[0]),
+                IntStream.range(0, 400).boxed().flatMap(
+                    idx -> Stream.<byte[]>of(RawTar.header("PaxHeaders/x", 'x', 0L))
+                ),
+                RawTar.entry(TOP + "f", '0', new byte[10]),
+                RawTar.end()
+            ),
+            "two PAX headers"
         );
     }
 
@@ -161,7 +177,7 @@ final class TarHeaderGuardTest {
                 RawTar.entry(TOP + "f", '0', new byte[10]),
                 RawTar.end()
             ),
-            "a second global PAX header"
+            "a tar header of type 'g' holds"
         );
         TarHeaderGuardTest.refused(
             new RawTar(),
@@ -179,7 +195,23 @@ final class TarHeaderGuardTest {
                 RawTar.entry(TOP + "b", '0', new byte[10]),
                 RawTar.end()
             ),
-            "a second global PAX header"
+            "only as the first header"
+        );
+        TarHeaderGuardTest.refused(
+            new RawTar(),
+            RawTar.of(
+                RawTar.entry(
+                    "pax_global_header", 'g',
+                    RawTar.record("comment", "abc").getBytes(StandardCharsets.UTF_8)
+                ),
+                RawTar.entry(
+                    "pax_global_header", 'g',
+                    RawTar.record("comment", "def").getBytes(StandardCharsets.UTF_8)
+                ),
+                RawTar.entry(TOP, '5', new byte[0]),
+                RawTar.end()
+            ),
+            "only as the first header"
         );
     }
 
@@ -213,12 +245,24 @@ final class TarHeaderGuardTest {
     }
 
     @Test
-    void namesUpToFourKibKept() throws Exception {
-        final String name = TOP + "n".repeat(4096 - TOP.length());
-        final String target = "t".repeat(4096);
+    void paxHeadersUpToFourKibKept() throws Exception {
+        // A PAX header of 4096 bytes: one path or link path record.
+        final String name = TOP + "n".repeat(4085 - TOP.length());
+        final String target = "t".repeat(4081);
+        MatcherAssert.assertThat(
+            "the records fill 4096 bytes",
+            List.of(
+                RawTar.record("path", name).length(), RawTar.record("linkpath", target).length()
+            ),
+            new IsEqual<>(List.of(4096, 4096))
+        );
         final List<String> names = Tgz.read(
             TarHeaderGuardTest.repacked(
                 RawTar.of(
+                    RawTar.entry(
+                        "pax_global_header", 'g',
+                        RawTar.record("comment", "0123abc").getBytes(StandardCharsets.UTF_8)
+                    ),
                     RawTar.entry(TOP, '5', new byte[0]),
                     RawTar.entry(
                         "PaxHeaders/a", 'x',
@@ -227,45 +271,51 @@ final class TarHeaderGuardTest {
                     RawTar.entry("a", '0', new byte[10]),
                     RawTar.entry(
                         "PaxHeaders/b", 'x',
-                        RawTar.record("linkpath", target).getBytes(StandardCharsets.UTF_8)
+                        (RawTar.record("linkpath", target)).getBytes(StandardCharsets.UTF_8)
                     ),
                     RawTar.entry(TOP + "b", '2', new byte[0]),
                     RawTar.entry(
-                        "././@LongLink", 'L',
-                        (TOP + "c".repeat(4096 - TOP.length())).getBytes(StandardCharsets.UTF_8)
+                        "PaxHeaders/c", 'x',
+                        RawTar.record("mtime", "1700000000.5").getBytes(StandardCharsets.UTF_8)
                     ),
-                    RawTar.entry("c", '0', new byte[10]),
+                    RawTar.entry(TOP + "c", '0', new byte[10]),
                     RawTar.end()
                 )
             )
         ).names();
         MatcherAssert.assertThat(
-            "names of 4096 bytes pass",
+            "what git archive writes passes",
             names,
             new IsEqual<>(
                 List.of(
-                    "file " + name.substring(TOP.length()),
-                    "link b -> " + target,
-                    "file " + "c".repeat(4096 - TOP.length())
+                    "file " + name.substring(TOP.length()), "link b -> " + target, "file c"
                 )
             )
         );
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"path", "linkpath", "long name"})
-    void nameOfFourKibAndOneRefused(final String how) {
-        final String name = TOP + "n".repeat(4097 - TOP.length());
+    @CsvSource(delimiter = '|', value = {
+        "path|a tar header of type 'x' holds 4097 bytes",
+        "linkpath|a tar header of type 'x' holds 4097 bytes",
+        "long name|of type 'L'"
+    })
+    void longerHeadersRefused(final String how, final String why) {
         final Stream<byte[]> entry;
         if ("long name".equals(how)) {
             entry = RawTar.of(
-                RawTar.entry("././@LongLink", 'L', name.getBytes(StandardCharsets.UTF_8)),
+                RawTar.entry(
+                    "././@LongLink", 'L',
+                    (TOP + "n".repeat(200)).getBytes(StandardCharsets.UTF_8)
+                ),
                 RawTar.entry("a", '0', new byte[10])
             );
         } else if ("path".equals(how)) {
             entry = RawTar.of(
                 RawTar.entry(
-                    "PaxHeaders/a", 'x', RawTar.record("path", name).getBytes(StandardCharsets.UTF_8)
+                    "PaxHeaders/a", 'x',
+                    RawTar.record("path", TOP + "n".repeat(4086 - TOP.length()))
+                        .getBytes(StandardCharsets.UTF_8)
                 ),
                 RawTar.entry("a", '0', new byte[10])
             );
@@ -273,7 +323,7 @@ final class TarHeaderGuardTest {
             entry = RawTar.of(
                 RawTar.entry(
                     "PaxHeaders/a", 'x',
-                    RawTar.record("linkpath", "t".repeat(4097)).getBytes(StandardCharsets.UTF_8)
+                    RawTar.record("linkpath", "t".repeat(4082)).getBytes(StandardCharsets.UTF_8)
                 ),
                 RawTar.entry(TOP + "a", '2', new byte[0])
             );
@@ -281,7 +331,229 @@ final class TarHeaderGuardTest {
         TarHeaderGuardTest.refused(
             new RawTar(),
             RawTar.of(RawTar.entry(TOP, '5', new byte[0]), entry, RawTar.end()),
-            "4096"
+            why
+        );
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "1|of type '1'",
+        "3|of type '3'",
+        "4|of type '4'",
+        "6|of type '6'",
+        "7|of type '7'",
+        "K|of type 'K'",
+        "L|of type 'L'",
+        "S|of type 'S'",
+        "V|of type 'V'",
+        "M|of type 'M'",
+        "X|of type 'X'",
+        "D|of type 'D'",
+        "A|of type 'A'"
+    })
+    void typesGitArchiveDoesNotWriteRefused(final char type, final String why) {
+        TarHeaderGuardTest.refused(
+            new RawTar(),
+            RawTar.of(
+                RawTar.entry(TOP, '5', new byte[0]),
+                Stream.<byte[]>of(RawTar.header(TOP + "x", type, 0L)),
+                RawTar.entry(TOP + "f", '0', new byte[10]),
+                RawTar.end()
+            ),
+            why
+        );
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "comment|the key comment",
+        "uname|the key uname",
+        "GNU.sparse.map|the key GNU.sparse.map",
+        "SCHILY.xattr.x|the key SCHILY.xattr.x"
+    })
+    void entryPaxKeysGitArchiveDoesNotWriteRefused(final String key, final String why) {
+        TarHeaderGuardTest.refused(
+            new RawTar(),
+            RawTar.of(
+                RawTar.entry(TOP, '5', new byte[0]),
+                RawTar.entry(
+                    "PaxHeaders/f", 'x', RawTar.record(key, "v").getBytes(StandardCharsets.UTF_8)
+                ),
+                RawTar.entry(TOP + "f", '0', new byte[10]),
+                RawTar.end()
+            ),
+            why
+        );
+        TarHeaderGuardTest.refused(
+            new RawTar(),
+            RawTar.of(
+                RawTar.entry(
+                    "pax_global_header", 'g',
+                    RawTar.record("path", "x").getBytes(StandardCharsets.UTF_8)
+                ),
+                RawTar.entry(TOP, '5', new byte[0]),
+                RawTar.end()
+            ),
+            "the key path"
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hidden-g", "hidden-size", "hidden-path", "hidden-sparse"})
+    void headerHiddenBehindALongLinkNamedLikeADirectoryRefused(final String mode) {
+        // A long-link header named k/ is a directory to the reader, which then
+        // takes its "data" for the next header.
+        final byte[] hidden;
+        if ("hidden-g".equals(mode)) {
+            hidden = RawTar.record("c", "a".repeat(200)).getBytes(StandardCharsets.UTF_8);
+        } else if ("hidden-size".equals(mode)) {
+            hidden = RawTar.record("size", "0").getBytes(StandardCharsets.UTF_8);
+        } else if ("hidden-path".equals(mode)) {
+            hidden = RawTar.record("path", TOP + "a".repeat(200_000) + "/f")
+                .getBytes(StandardCharsets.UTF_8);
+        } else {
+            hidden = (RawTar.record("GNU.sparse.map", "0,1") + RawTar.record("GNU.sparse.size", "1"))
+                .getBytes(StandardCharsets.UTF_8);
+        }
+        final char type;
+        if ("hidden-g".equals(mode)) {
+            type = 'g';
+        } else {
+            type = 'x';
+        }
+        TarHeaderGuardTest.refused(
+            new RawTar(),
+            RawTar.of(
+                RawTar.entry(TOP, '5', new byte[0]),
+                Stream.<byte[]>of(RawTar.header("k/", 'K', 512L)),
+                RawTar.entry("PaxHeaders/x", type, hidden),
+                RawTar.entry(TOP + "f", '0', new byte[1024]),
+                RawTar.end()
+            ),
+            "of type 'K'"
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"global-chain", "global-cpu"})
+    void largeGlobalHeaderRefused(final String mode) {
+        final StringBuilder records = new StringBuilder();
+        for (int idx = 0; records.length() < 1024 * 1024 - 2048; idx += 1) {
+            records.append(RawTar.record("k" + Integer.toString(idx, 36), "v"));
+        }
+        final Stream<byte[]> after;
+        if ("global-chain".equals(mode)) {
+            after = RawTar.of(
+                IntStream.range(0, 400).boxed().flatMap(
+                    idx -> Stream.<byte[]>of(RawTar.header("PaxHeaders/x", 'x', 0L))
+                ),
+                RawTar.entry(TOP + "f", '0', new byte[10])
+            );
+        } else {
+            after = IntStream.range(0, 1000).boxed().flatMap(
+                idx -> RawTar.entry(TOP + "f" + idx, '0', new byte[0])
+            );
+        }
+        TarHeaderGuardTest.refused(
+            new RawTar(),
+            RawTar.of(
+                RawTar.entry(
+                    "pax_global_header", 'g', records.toString().getBytes(StandardCharsets.UTF_8)
+                ),
+                RawTar.entry(TOP, '5', new byte[0]),
+                after,
+                RawTar.end()
+            ),
+            "a tar header of type 'g' holds"
+        );
+    }
+
+    @Test
+    void headersGitArchiveDoesNotWriteRefused() {
+        final byte[] gnu = RawTar.header(TOP + "f", '0', 0L);
+        System.arraycopy("ustar  \0".getBytes(StandardCharsets.US_ASCII), 0, gnu, 257, 8);
+        TarHeaderGuardTest.refused(
+            new RawTar(),
+            RawTar.of(
+                RawTar.entry(TOP, '5', new byte[0]), Stream.<byte[]>of(gnu), RawTar.end()
+            ),
+            "cannot be read"
+        );
+        final byte[] sum = RawTar.header(TOP + "f", '0', 0L);
+        sum[0] = 'T';
+        TarHeaderGuardTest.refused(
+            new RawTar(),
+            RawTar.of(
+                RawTar.entry(TOP, '5', new byte[0]), Stream.<byte[]>of(sum), RawTar.end()
+            ),
+            "cannot be read"
+        );
+        TarHeaderGuardTest.refused(
+            new RawTar(),
+            RawTar.of(
+                RawTar.entry(TOP, '5', new byte[0]),
+                Stream.<byte[]>of(RawTar.header(TOP + "l", '2', 512L), new byte[512]),
+                RawTar.end()
+            ),
+            "a symbolic link with data"
+        );
+        TarHeaderGuardTest.refused(
+            new RawTar(),
+            RawTar.of(
+                RawTar.entry(TOP, '5', new byte[0]),
+                RawTar.entry(
+                    "PaxHeaders/x", 'x', RawTar.record("path", TOP + "x").getBytes(StandardCharsets.UTF_8)
+                ),
+                RawTar.end()
+            ),
+            "a PAX header without its entry"
+        );
+        TarHeaderGuardTest.refused(
+            new RawTar(),
+            RawTar.of(
+                RawTar.entry(TOP, '5', new byte[0]),
+                RawTar.entry(
+                    "PaxHeaders/x", 'x', RawTar.record("path", TOP + "d/").getBytes(StandardCharsets.UTF_8)
+                ),
+                RawTar.entry("ignored", '0', new byte[512]),
+                RawTar.end()
+            ),
+            "ends with /"
+        );
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"a|1", "\u0101|2"})
+    void linkTreeBoundedPerArchive(final String first, final int width) {
+        // Every entry in a directory of its own, named with 3000 characters:
+        // the names of the directories kept for the link checks are bounded
+        // (8 MiB, counted as Java holds them: one byte a character, or two).
+        final int dirs = 8 * 1024 * 1024 / (3000 * width) + 50;
+        final RawTar tar = new RawTar();
+        TarHeaderGuardTest.refused(
+            tar,
+            RawTar.of(
+                RawTar.entry(TOP, '5', new byte[0]),
+                IntStream.range(0, dirs).boxed().flatMap(
+                    idx -> {
+                        final String seg = first + "a".repeat(3000 - 1 - 8)
+                            + String.format("%08d", idx);
+                        return RawTar.of(
+                            RawTar.entry(
+                                "PaxHeaders/p", 'x',
+                                RawTar.record("path", TOP + seg + "/f")
+                                    .getBytes(StandardCharsets.UTF_8)
+                            ),
+                            Stream.<byte[]>of(RawTar.header("x", '0', 0L))
+                        );
+                    }
+                ),
+                RawTar.end()
+            ),
+            "its directories and links are too many or too long",
+            // Each directory takes 4096 bytes of the archive: the refusal
+            // comes once the budget is reached, before the last ones.
+            (long) (dirs - 25) * 4096L
         );
     }
 
@@ -294,6 +566,21 @@ final class TarHeaderGuardTest {
      * @param why Part of the refusal's message
      */
     private static void refused(final RawTar tar, final Stream<byte[]> pieces, final String why) {
+        TarHeaderGuardTest.refused(tar, pieces, why, TarHeaderGuardTest.MOST);
+    }
+
+    /**
+     * Assert that an archive is refused, for the reason expected, before the
+     * reader asked for more than a number of bytes.
+     *
+     * @param tar Counter of the archive
+     * @param pieces The archive
+     * @param why Part of the refusal's message
+     * @param most Most bytes it may have asked for
+     */
+    private static void refused(
+        final RawTar tar, final Stream<byte[]> pieces, final String why, final long most
+    ) {
         final Exception err = Assertions.assertThrows(
             Exception.class,
             () -> new StripTopDirectory(tar.body(pieces)).start()
@@ -312,7 +599,7 @@ final class TarHeaderGuardTest {
         );
         MatcherAssert.assertThat(
             String.format("asked for %d bytes before the refusal", tar.sent()),
-            tar.sent() <= TarHeaderGuardTest.MOST, new IsEqual<>(true)
+            tar.sent() <= most, new IsEqual<>(true)
         );
     }
 

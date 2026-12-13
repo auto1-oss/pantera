@@ -36,16 +36,18 @@ import java.util.Map;
  *   the root to the link and on through its target: it would resolve from
  *   where that other link points. Links read later count too: a link is
  *   refused where an earlier walk climbed back up through its path.</li>
- *   <li>A hard link must not point through or at a symbolic link, read
- *   before or after it.</li>
  * </ul>
+ *
+ * <p>Hard links never get here: {@link TarHeaderGuard} refuses them, as
+ * {@code git archive} writes none.</p>
  *
  * <p>Paths are compared folded, as a file system that ignores case or
  * normalisation compares them: Unicode NFC, case folded, trailing dots and
  * spaces dropped. So {@code D} and {@code d} are one path, and folding can
- * only refuse more. The directories of every entry are kept, as a tree: at
- * most {@value #MAX_NODES} paths, and {@value #MAX_TEXT} characters of link
- * names and targets.</p>
+ * only refuse more. The directories of every entry are kept, as a tree of
+ * folded segments: at most {@value #MAX_NODES} paths and {@value #MAX_KEYS}
+ * bytes of segments, and {@value #MAX_TEXT} characters of link names and
+ * targets; beyond those the archive is refused.</p>
  *
  * @since 2.2.21
  */
@@ -60,6 +62,12 @@ final class ArchiveLinks {
      * Most characters of link names and targets.
      */
     static final int MAX_TEXT = 1024 * 1024;
+
+    /**
+     * Most bytes of the path segments kept, as Java holds them: one byte a
+     * character, or two when a segment has a character beyond Latin-1.
+     */
+    static final long MAX_KEYS = 8L * 1024L * 1024L;
 
     /**
      * Parent directory.
@@ -80,6 +88,11 @@ final class ArchiveLinks {
      * Characters of link names and targets.
      */
     private long text;
+
+    /**
+     * Bytes of the path segments kept.
+     */
+    private long keys;
 
     /**
      * Check a symbolic link.
@@ -110,53 +123,18 @@ final class ArchiveLinks {
                 name, node.climbed
             );
         }
-        if (node.hard != null) {
-            throw ArchiveLinks.refused(
-                "the link %s makes the hard link %s point through or at a symbolic link",
-                name, node.hard
-            );
-        }
-        if (node.below != null) {
-            throw ArchiveLinks.refused(
-                "the link %s takes the place of a directory that has entries, such as %s",
-                name, node.below
+        if (node.below) {
+            throw new StripTopDirectory.Refused(
+                String.format(
+                    "the link %s takes the place of a directory that has entries",
+                    ArchiveLinks.shown(name)
+                )
             );
         }
         node.link = name;
         final List<String> walk = new ArrayList<>(path.subList(0, path.size() - 1));
         walk.addAll(ArchiveLinks.segments(target));
         this.walked(name, target, walk);
-    }
-
-    /**
-     * Check a hard link.
-     *
-     * @param name Its path, without the top directory
-     * @param target Its target, a path without the top directory and without
-     *  a {@code ..} segment
-     * @throws StripTopDirectory.Refused When it points through or at a
-     *  symbolic link
-     */
-    void hardlink(final String name, final String target) throws StripTopDirectory.Refused {
-        this.entry(name);
-        if (ArchiveLinks.ambiguous(target)) {
-            throw ArchiveLinks.refused(
-                "the hard link %s has an ambiguous segment in its target: %s", name, target
-            );
-        }
-        this.counted(name, target);
-        Node node = this.root;
-        for (final String seg : ArchiveLinks.segments(target)) {
-            node = this.child(node, seg);
-            if (node.link != null) {
-                throw ArchiveLinks.refused(
-                    "the hard link %s points through or at a symbolic link: %s", name, target
-                );
-            }
-            if (node.hard == null) {
-                node.hard = name;
-            }
-        }
     }
 
     /**
@@ -177,9 +155,7 @@ final class ArchiveLinks {
                     "the entry %s is written through the link %s", name, node.link
                 );
             }
-            if (node.below == null) {
-                node.below = name;
-            }
+            node.below = true;
         }
     }
 
@@ -298,8 +274,15 @@ final class ArchiveLinks {
         Node res = node.child(key);
         if (res == null) {
             this.nodes += 1;
-            if (this.nodes > ArchiveLinks.MAX_NODES) {
-                throw new StripTopDirectory.Refused("its directories and links are too many");
+            if (key.chars().allMatch(chr -> chr <= 0xFF)) {
+                this.keys += key.length();
+            } else {
+                this.keys += 2L * key.length();
+            }
+            if (this.nodes > ArchiveLinks.MAX_NODES || this.keys > ArchiveLinks.MAX_KEYS) {
+                throw new StripTopDirectory.Refused(
+                    "its directories and links are too many or too long"
+                );
             }
             res = new Node();
             node.put(key, res);
@@ -390,14 +373,9 @@ final class ArchiveLinks {
         private String climbed;
 
         /**
-         * The first hard link that points through or at this path, if any.
+         * Whether an entry was read under this path.
          */
-        private String hard;
-
-        /**
-         * The first entry under this path, if any.
-         */
-        private String below;
+        private boolean below;
 
         /**
          * A child.

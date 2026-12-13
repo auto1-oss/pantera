@@ -300,10 +300,6 @@ final class StripTopDirectory {
          */
         private TarHeaderGuard guard;
 
-        /**
-         * Whether the reader has an entry.
-         */
-        private boolean started;
 
         /**
          * The gzip stream of the re-packed archive.
@@ -418,6 +414,15 @@ final class StripTopDirectory {
                 if (!this.closed.get()) {
                     emitter.onError(err);
                 }
+            } catch (final Error err) {
+                // The body ends with the Error, so nobody waits for it; the
+                // Error goes on, after the upstream body was given back.
+                final boolean listening = !this.closed.get();
+                this.close();
+                if (listening) {
+                    emitter.onError(err);
+                }
+                throw err;
             }
         }
 
@@ -436,7 +441,9 @@ final class StripTopDirectory {
         /**
          * Re-pack until a number of bytes waits to be handed out or the
          * archive ended. A failure of the archive itself is a refusal; a
-         * failure of the upstream is passed on as it is.
+         * failure of the upstream is passed on as it is. An Error is left to
+         * the caller ({@link StripTopDirectory#start()}, {@link #emit}),
+         * which gives the upstream body back and ends what waits.
          *
          * @param target Bytes wanted
          * @param before What to do first
@@ -451,10 +458,6 @@ final class StripTopDirectory {
                 }
             } catch (final IOException | RuntimeException err) {
                 throw this.failure(err);
-            } catch (final Error err) {
-                // Still give the upstream body back before the Error goes on.
-                this.close();
-                throw err;
             }
         }
 
@@ -496,18 +499,9 @@ final class StripTopDirectory {
                     this.output.write(this.buffer, 0, read);
                 }
             } else {
-                if (this.started) {
-                    // What the reader holds of the entry is read through it,
-                    // so the next headers start where the reader says.
-                    int read;
-                    do {
-                        read = this.input.read(this.buffer);
-                    } while (read >= 0);
-                }
                 this.guard.arm();
                 final TarArchiveEntry entry = this.input.getNextEntry();
                 this.guard.disarm();
-                this.started = true;
                 if (entry == null) {
                     this.end();
                 } else {
@@ -567,11 +561,6 @@ final class StripTopDirectory {
                     path = name;
                     link = this.symlink(name, entry.getLinkName());
                     flag = TarConstants.LF_SYMLINK;
-                    break;
-                case HARDLINK:
-                    path = name;
-                    link = this.hardlink(name, entry.getLinkName());
-                    flag = TarConstants.LF_LINK;
                     break;
                 default:
                     path = name;
@@ -724,38 +713,6 @@ final class StripTopDirectory {
         }
 
         /**
-         * Check a hard link: its target is a path in the archive, under the
-         * top directory, and not through or at a symbolic link
-         * ({@link ArchiveLinks}).
-         *
-         * @param name Name of the link, without the top directory
-         * @param target Target as read
-         * @return Target without the top directory
-         * @throws Refused When it leaves the top directory
-         */
-        private String hardlink(final String name, final String target) throws Refused {
-            final String prefix = this.top + "/";
-            if (!target.startsWith(prefix) || target.indexOf('\\') >= 0) {
-                throw new Refused(
-                    String.format(
-                        "the hard link %s points at %s", Repack.shown(name), Repack.shown(target)
-                    )
-                );
-            }
-            final String rest = target.substring(prefix.length());
-            if (ArchiveLinks.segments(rest).isEmpty() || rest.startsWith("/")
-                || StripTopDirectory.dotdot(rest)) {
-                throw new Refused(
-                    String.format(
-                        "the hard link %s points at %s", Repack.shown(name), Repack.shown(target)
-                    )
-                );
-            }
-            this.links.hardlink(name, rest);
-            return rest;
-        }
-
-        /**
          * The end of the archive: read the rest of the stream (the gzip
          * trailer is checked), and only then end the re-packed archive.
          *
@@ -784,26 +741,16 @@ final class StripTopDirectory {
          * @throws Refused For any kind but a file, a directory or a link
          */
         private static Kind kind(final TarArchiveEntry entry) throws Refused {
+            // TarHeaderGuard lets no other type through; this only keeps the
+            // copy honest should it ever change.
             final byte flag = entry.getLinkFlag();
             final Kind res;
-            if (entry.isSparse()) {
-                throw new Refused("an entry is a sparse file: " + Repack.shown(entry.getName()));
-            } else if (flag == TarConstants.LF_DIR) {
+            if (flag == TarConstants.LF_DIR) {
                 res = Kind.DIR;
             } else if (flag == TarConstants.LF_NORMAL || flag == TarConstants.LF_OLDNORM) {
-                if (entry.getName().endsWith("/")) {
-                    res = Kind.DIR;
-                } else {
-                    res = Kind.FILE;
-                }
+                res = Kind.FILE;
             } else if (flag == TarConstants.LF_SYMLINK) {
                 res = Kind.SYMLINK;
-            } else if (flag == TarConstants.LF_LINK) {
-                res = Kind.HARDLINK;
-            } else if (flag == TarConstants.LF_CHR || flag == TarConstants.LF_BLK) {
-                throw new Refused("an entry is a device: " + Repack.shown(entry.getName()));
-            } else if (flag == TarConstants.LF_FIFO) {
-                throw new Refused("an entry is a FIFO: " + Repack.shown(entry.getName()));
             } else {
                 throw new Refused(
                     String.format(
@@ -879,12 +826,7 @@ final class StripTopDirectory {
         /**
          * A symbolic link.
          */
-        SYMLINK,
-
-        /**
-         * A hard link.
-         */
-        HARDLINK
+        SYMLINK
     }
 
     /**

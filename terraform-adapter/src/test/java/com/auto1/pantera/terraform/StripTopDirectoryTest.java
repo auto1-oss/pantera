@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Test for {@link StripTopDirectory}.
@@ -61,7 +62,6 @@ final class StripTopDirectoryTest {
             .dir(TOP + "modules/vpc/")
             .file(TOP + "modules/vpc/main.tf", "variable \"cidr\" {}\n")
             .symlink(TOP + "modules/vpc/shared.tf", "../../main.tf")
-            .hardlink(TOP + "copy.tf", TOP + "main.tf")
             .bytes();
         final StripTopDirectory strip = new StripTopDirectory(StripTopDirectoryTest.chunked(tgz));
         final byte[] out = StripTopDirectoryTest.collect(strip);
@@ -75,8 +75,7 @@ final class StripTopDirectoryTest {
                     "dir modules/",
                     "dir modules/vpc/",
                     "file modules/vpc/main.tf",
-                    "link modules/vpc/shared.tf -> ../../main.tf",
-                    "hard copy.tf -> main.tf"
+                    "link modules/vpc/shared.tf -> ../../main.tf"
                 )
             )
         );
@@ -165,6 +164,46 @@ final class StripTopDirectoryTest {
     }
 
     @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void errorWhileStreamingEndsTheBody() throws Exception {
+        final byte[] tgz = new Tgz().dir(TOP)
+            .file(TOP + "big.bin", Tgz.noise(29L, 3 * 1024 * 1024)).bytes();
+        final java.util.concurrent.atomic.AtomicBoolean cancelled =
+            new java.util.concurrent.atomic.AtomicBoolean();
+        final int slice = 8192;
+        final org.reactivestreams.Publisher<ByteBuffer> upstream = subscriber -> subscriber.onSubscribe(
+            new org.reactivestreams.Subscription() {
+                private int sent;
+
+                @Override
+                public void request(final long count) {
+                    if (this.sent * slice >= 2 * 1024 * 1024) {
+                        throw new OutOfMemoryError("injected");
+                    }
+                    final int from = this.sent * slice;
+                    this.sent += 1;
+                    subscriber.onNext(ByteBuffer.wrap(tgz, from, Math.min(slice, tgz.length - from)));
+                }
+
+                @Override
+                public void cancel() {
+                    cancelled.set(true);
+                }
+            }
+        );
+        final io.reactivex.Flowable<ByteBuffer> body = new StripTopDirectory(upstream).start()
+            .get(30, TimeUnit.SECONDS);
+        final Throwable err = body.ignoreElements().blockingGet();
+        MatcherAssert.assertThat(
+            "the body ends with the Error, not never", err instanceof OutOfMemoryError,
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "and the upstream body is cancelled", cancelled.get(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
     void symlinkThroughSymlinkRefused() {
         StripTopDirectoryTest.refused(
             new Tgz().dir(TOP)
@@ -228,11 +267,6 @@ final class StripTopDirectoryTest {
                 .symlink(TOP + "d", "sub").bytes(),
             "takes the place of a directory"
         );
-        StripTopDirectoryTest.refused(
-            new Tgz().dir(TOP).file(TOP + "main.tf", "x").symlink(TOP + "d", ".")
-                .hardlink(TOP + "d/copy.tf", TOP + "main.tf").bytes(),
-            "is written through the link"
-        );
     }
 
     @Test
@@ -251,8 +285,9 @@ final class StripTopDirectoryTest {
         );
     }
 
-    @Test
-    void errorStillCancelsTheUpstream() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void errorStillCancelsTheUpstream(final boolean fatal) {
         final byte[] tgz = new Tgz().dir(TOP).file(TOP + "main.tf", "x").bytes();
         final java.util.concurrent.atomic.AtomicBoolean cancelled =
             new java.util.concurrent.atomic.AtomicBoolean();
@@ -265,6 +300,8 @@ final class StripTopDirectoryTest {
                     this.asked += 1;
                     if (this.asked == 1) {
                         subscriber.onNext(ByteBuffer.wrap(tgz, 0, 20));
+                    } else if (fatal) {
+                        throw new OutOfMemoryError("injected");
                     } else {
                         throw new AssertionError("an Error, not an exception");
                     }
@@ -281,8 +318,7 @@ final class StripTopDirectoryTest {
             () -> new StripTopDirectory(upstream).start().get(30, TimeUnit.SECONDS)
         );
         MatcherAssert.assertThat(
-            "the Error is passed on", err.getCause() instanceof AssertionError,
-            new IsEqual<>(true)
+            "the Error is passed on", err.getCause() instanceof Error, new IsEqual<>(true)
         );
         MatcherAssert.assertThat(
             "and the upstream body is cancelled first", cancelled.get(), new IsEqual<>(true)
@@ -316,29 +352,17 @@ final class StripTopDirectoryTest {
     }
 
     @ParameterizedTest
-    @CsvSource(delimiter = '|', value = {
-        "../evil.tf|points at",
-        "other/evil.tf|points at",
-        "/etc/passwd|points at",
-        "terraform-example-net-0123abc/../evil.tf|points at",
-        "terraform-example-net-0123abc/link|through or at a symbolic link",
-        "terraform-example-net-0123abc/LINK|through or at a symbolic link"
+    @ValueSource(strings = {
+        "terraform-example-net-0123abc/main.tf",
+        "../evil.tf",
+        "terraform-example-net-0123abc/link"
     })
-    void escapingHardlinkRefused(final String target, final String why) {
-        final byte[] tgz = new Tgz().dir(TOP).file(TOP + "main.tf", "x")
-            .symlink(TOP + "link", "main.tf")
-            .hardlink(TOP + "copy.tf", target).bytes();
-        StripTopDirectoryTest.refused(tgz, why);
-    }
-
-    @Test
-    void symlinkAfterHardlinkThroughItRefused() {
+    void hardLinkRefused(final String target) {
+        // git archive writes no hard links: none is read.
         StripTopDirectoryTest.refused(
-            new Tgz().dir(TOP).dir(TOP + "d/").file(TOP + "d/main.tf", "x")
-                .hardlink(TOP + "copy.tf", TOP + "d/main.tf")
-                .symlink(TOP + "D", ".")
-                .bytes(),
-            "through or at a symbolic link"
+            new Tgz().dir(TOP).file(TOP + "main.tf", "x").symlink(TOP + "link", "main.tf")
+                .hardlink(TOP + "copy.tf", target).bytes(),
+            "of type '1'"
         );
     }
 
@@ -361,9 +385,9 @@ final class StripTopDirectoryTest {
 
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
-        "51|is a device",
-        "52|is a device",
-        "54|is a FIFO",
+        "51|of type '3'",
+        "52|of type '4'",
+        "54|of type '6'",
         "55|of type '7'"
     })
     void deviceEntryRefused(final int flag, final String why) {
@@ -412,7 +436,7 @@ final class StripTopDirectoryTest {
         StripTopDirectoryTest.refused(
             new Tgz().dir(TOP).longName(TOP + "abcdefgh/".repeat(233_017) + "main.tf")
                 .file(TOP + "main.tf", "x").bytes(),
-            "a tar header of type 'L' holds"
+            "of type 'L'"
         );
     }
 
@@ -420,7 +444,7 @@ final class StripTopDirectoryTest {
     void longNamesUnderTheCapKept() throws Exception {
         final String deep = "a/".repeat(200) + "main.tf";
         final String target = "../" + "a/".repeat(199) + "main.tf";
-        for (final Tgz tgz : List.of(new Tgz(), new Tgz().gnu())) {
+        for (final Tgz tgz : List.of(new Tgz())) {
             final Tgz.Read read = Tgz.read(
                 StripTopDirectoryTest.collect(
                     new StripTopDirectory(
@@ -440,10 +464,18 @@ final class StripTopDirectoryTest {
     }
 
     @Test
+    void gnuLongNamesRefused() {
+        StripTopDirectoryTest.refused(
+            new Tgz().gnu().dir(TOP).file(TOP + "a/".repeat(200) + "main.tf", "x").bytes(),
+            "of type 'L'"
+        );
+    }
+
+    @Test
     void paxSizeRefused() {
         StripTopDirectoryTest.refused(
             new Tgz().dir(TOP).paxed(TOP + "main.tf", "x", "size", "1").bytes(),
-            "sets the size of an entry"
+            "the key size"
         );
     }
 
