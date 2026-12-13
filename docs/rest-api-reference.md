@@ -568,7 +568,13 @@ Create a new repository or update an existing one. If the repository exists, the
 | `repo.metadata_paths` | array of strings | No | `file-proxy` only: globs (relative to the repository root) of the files refreshed in the background once their cached copy is older than `repo.metadata_max_age`. Absent: the global `file_proxy_metadata_paths` applies (see [`/admin/file-proxy-metadata-settings`](#get-apiv1adminfile-proxy-metadata-settings)) |
 | `repo.metadata_max_age` | string | No | `file-proxy` only: ISO-8601 duration (e.g. `PT30M`). Absent: the global `file_proxy_metadata_max_age` applies |
 
-Supported `repo.type` values: `file`, `file-proxy`, `file-group`, `maven`, `maven-proxy`, `maven-group`, `gradle`, `gradle-proxy`, `gradle-group`, `npm`, `npm-proxy`, `npm-group`, `pypi`, `pypi-proxy`, `pypi-group`, `docker`, `docker-proxy`, `docker-group`, `go`, `go-proxy`, `go-group`, `php`, `php-proxy`, `php-group`, `gem`, `gem-group`, `helm`, `rpm`, `nuget`, `deb`, `conda`, `conan`, `hexpm`.
+Supported `repo.type` values: `file`, `file-proxy`, `file-group`, `maven`, `maven-proxy`, `maven-group`, `gradle`, `gradle-proxy`, `gradle-group`, `npm`, `npm-proxy`, `npm-group`, `pypi`, `pypi-proxy`, `pypi-group`, `docker`, `docker-proxy`, `docker-group`, `go`, `go-proxy`, `go-group`, `php`, `php-proxy`, `php-group`, `gem`, `gem-group`, `helm`, `rpm`, `nuget`, `deb`, `conda`, `conan`, `hexpm`, `terraform-proxy`.
+
+A `terraform-proxy` (a Terraform / OpenTofu registry proxy, see [Terraform repositories](user-guide/repositories/terraform.md)) is refused with `400` unless it has `anonymous_read: true`, exactly one entry in `remotes`, and, when `download_hosts` is given, a non-empty list of bare host names (no scheme, port or path).
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `repo.download_hosts` | array of strings | No | `terraform-proxy` only: the hosts a provider package, module archive or HashiCorp release may be downloaded from. Absent: `releases.hashicorp.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `codeload.github.com`. Entries are bare host names; an invalid or empty list answers `400` |
 
 **Response (200):** Empty body on success.
 
@@ -1023,7 +1029,9 @@ With `anonymous_write: true`, a repository that is not hosted is skipped entirel
 }
 ```
 
-`skipped[].reason` is `not_found`, `no_change`, `anonymous_write_not_hosted` or `save_failed: <message>`.
+`skipped[].reason` is `not_found`, `no_change`, `anonymous_write_not_hosted`, `anonymous_read_required` or `save_failed: <message>`.
+
+A `terraform-proxy` repository must keep `anonymous_read: true` (Terraform and OpenTofu fetch provider packages without credentials): a request that would set it to `false` skips the repository with the reason `anonymous_read_required`, whatever else the request changes.
 
 **Response (400):** a missing or invalid `selector`, a flag that is not a boolean, or neither flag given (`at least one of anonymous_read or anonymous_write must be set`).
 
@@ -4204,7 +4212,7 @@ Drop a key, trusted or pending. To replace a leaked key, add or approve its repl
 
 **Response (404):** the scope holds no key with this id.
 
-**Response (409):** the key is the last trusted key of a scope other than `maven`. Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same. The check reads the scope before the drop: two drops of the two last trusted keys of a scope sent at the same moment can both pass it and leave the scope without a trusted key. Drop keys of one scope one at a time.
+**Response (409):** the key is the last trusted key of a `terraform:` scope (`maven` and `releases:` scopes pin nothing on first use and never answer 409). Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same. The check reads the scope before the drop: two drops of the two last trusted keys of a scope sent at the same moment can both pass it and leave the scope without a trusted key. Drop keys of one scope one at a time.
 
 ```json
 {

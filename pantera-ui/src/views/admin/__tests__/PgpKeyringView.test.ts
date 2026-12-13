@@ -93,6 +93,17 @@ afterEach(() => {
 })
 
 describe('PgpKeyringView', () => {
+  it('scopeHintListsThreeForms: the page and the add dialog name maven, terraform and releases scopes', async () => {
+    await mountPage([TRUSTED_MAVEN])
+    const forms = ['maven', 'terraform:<registry host>/<namespace>', 'releases:releases.hashicorp.com']
+    const page = document.body.textContent ?? ''
+    for (const f of forms) expect(page, f).toContain(f)
+    await click(q('pgp-add'))
+    const dialog = q('pgp-scope')!.parentElement!.textContent ?? ''
+    for (const f of forms) expect(dialog, f).toContain(f)
+  })
+
+
   it('pendingShownFirst: the waiting table comes before the trusted keys', async () => {
     await mountPage([TRUSTED_MAVEN, PENDING], [WAITING])
     const waiting = q('pgp-waiting')!

@@ -45,6 +45,7 @@ versions are invisible to client resolvers) as of v2.2.0.
 | docker-proxy       | `/v2/{name}/tags/list` filters the tags array; `/v2/{name}/manifests/{tag}` returns `MANIFEST_UNKNOWN` (404) when the tag is blocked or resolves to a blocked digest. |
 | go-proxy           | `/{module}/@v/list` and `/{module}/@latest`. If `@latest` is blocked, the response is rewritten to the highest non-blocked version; 403 if every version is blocked. Of a `@v/list` the newest 50 versions are evaluated; an older version cannot be inside a cooldown window. |
 | php-proxy (Composer) | `/packages/{vendor}/{pkg}.json` and `/p2/{vendor}/{pkg}.json`. The root `/packages.json` / `/repo.json` is served by the proxy itself and points Composer at `/p2/`, where versions are filtered. |
+| terraform-proxy    | Provider and module versions lists (`/v1/providers/{ns}/{type}/versions`, `/v1/modules/{ns}/{name}/{provider}/versions`): a version inside the window, or with no release date, is removed; of the versions inside the window the newest 50 are evaluated and any younger one beyond them is removed without evaluation; 403 with `X-Pantera-Cooldown: all-blocked` when every version is removed. A version asked for directly (download answer, package, module archive, or a file under `/releases/`) is refused with 403 (`cooldown_active`, or `undated` without a date). A failed evaluation refuses (fails closed). |
 | file-proxy         | **No metadata filtering.** See "file-proxy scope" below. |
 
 ### file-proxy scope: artifact-fetch layer only
@@ -244,6 +245,7 @@ How the blocked entries are named, per format where it is not obvious:
 | maven-proxy, gradle-proxy | dotted `groupId.artifactId` (`software.amazon.awssdk.annotations`); the unblock endpoint also accepts `groupId:artifactId` and normalises it -- one entry covers the version's jar, pom, `.module` and classifier jars | version directory; a timestamped SNAPSHOT upload uses its timestamped version |
 | go-proxy | module path | canonical Go version with the leading `v` (`v1.2.3`) -- the same entry covers `@v/list`, `@latest` and the `.info`/`.mod`/`.zip` downloads |
 | docker-proxy | image name without the repository prefix; on a Docker Hub upstream a single-segment name is its official image (`nginx` and `library/nginx` are both `library/nginx`) | tag, or manifest digest (`sha256:…`) |
+| terraform-proxy | provider `<ns>/<type>`, module `<ns>/<name>/<provider>`, release `<product>`; all lower case | version as in the registry (`5.31.0`) -- one entry covers every platform zip of a provider version |
 | file-proxy | request path | `latest` |
 
 Unblocking a docker **tag** also releases the digests the tag points to at that

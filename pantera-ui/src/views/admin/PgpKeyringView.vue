@@ -169,9 +169,11 @@ onMounted(load)
         <div>
           <h1 class="text-2xl font-bold text-gray-900 dark:text-white">PGP Keyring</h1>
           <p class="text-sm text-gray-500 dark:text-gray-400 mt-1">
-            Public keys that verify package signatures, kept per scope: <code>maven</code>, or
-            <code>terraform:&lt;registry host&gt;/&lt;namespace&gt;</code>. The first key a Terraform
+            Public keys that verify package signatures, kept per scope: <code>maven</code>,
+            <code>terraform:&lt;registry host&gt;/&lt;namespace&gt;</code> or
+            <code>releases:releases.hashicorp.com</code>. The first key a Terraform provider
             namespace offers is trusted on first use; a different key later waits here for approval.
+            HashiCorp's key for <code>/releases/</code> is never pinned on first use: add it here.
           </p>
         </div>
         <Button label="Add key" icon="pi pi-plus" data-testid="pgp-add" @click="openAdd" />
@@ -355,8 +357,9 @@ onMounted(load)
             <label class="block text-sm font-medium mb-1">Scope</label>
             <InputText v-model="scope" class="w-full font-mono" data-testid="pgp-scope" placeholder="maven" />
             <small class="text-gray-500">
-              <code>maven</code>, or <code>terraform:&lt;registry host&gt;/&lt;namespace&gt;</code>, e.g.
-              <code>terraform:registry.example.com/example</code>. Case does not matter.
+              <code>maven</code>, <code>terraform:&lt;registry host&gt;/&lt;namespace&gt;</code>, e.g.
+              <code>terraform:registry.example.com/example</code>, or
+              <code>releases:releases.hashicorp.com</code>. Case does not matter.
             </small>
           </div>
 

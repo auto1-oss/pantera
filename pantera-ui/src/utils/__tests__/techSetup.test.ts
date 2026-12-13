@@ -27,6 +27,14 @@ describe('SETUP_TECHS', () => {
   })
 })
 
+describe('terraform', () => {
+  it('is a Set Me Up technology for terraform-proxy only', () => {
+    expect([techForRepoType('terraform-proxy')?.key, techForRepoType('terraform')?.key])
+      .toEqual(['terraform', undefined])
+    expect(getTechDef('terraform')?.publishable).toBe(false)
+  })
+})
+
 describe('techForRepoType', () => {
   it('maps every mode of a type to its technology', () => {
     expect(['npm', 'npm-proxy', 'npm-group', 'deb'].map(t => techForRepoType(t)?.key))

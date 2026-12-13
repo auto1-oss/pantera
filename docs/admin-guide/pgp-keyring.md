@@ -69,7 +69,7 @@ To replace a key that leaked or was revoked:
 1. **Add key** (or approve the pending key) for the replacement, in the same scope.
 2. **Drop** the leaked key.
 
-Do it in this order. In a scope other than `maven`, dropping the **last trusted key** is refused by the API with `409 last_trusted_key`. The page then asks you to confirm: without a trusted key the scope is pinned on first use again, and the next key the registry advertises would be trusted automatically. Confirm only to re-pin on purpose; the page then repeats the call with `force=true`. Drop the keys of one scope one at a time. In `releases:releases.hashicorp.com` nothing is pinned again: without a trusted key, releases that are not cached yet are refused until you add one.
+Do it in this order. In a `terraform:` scope, dropping the **last trusted key** is refused by the API with `409 last_trusted_key`. The page then asks you to confirm: without a trusted key the scope is pinned on first use again, and the next key the registry advertises would be trusted automatically. Confirm only to re-pin on purpose; the page then repeats the call with `force=true`. Drop the keys of one scope one at a time. In `maven` and `releases:releases.hashicorp.com` nothing is pinned on first use, so the last key is dropped without the confirmation; in the releases scope, releases that are not cached yet are refused until you add a key.
 
 ## Pre-seeding a publisher's key
 

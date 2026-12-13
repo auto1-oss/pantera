@@ -202,3 +202,39 @@ describe('RepoConfigForm — anonymous read on a group', () => {
     hosted.unmount()
   })
 })
+
+describe('RepoConfigForm — terraform-proxy', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  it('terraformForcesAnonymousRead: anonymous read is on, disabled and explained', async () => {
+    const wrapper = mountForm({
+      repo: {
+        type: 'terraform-proxy',
+        storage: { type: 'fs', path: '/var/pantera/data' },
+        remotes: [{ url: 'https://registry.terraform.io' }],
+        anonymous_read: false,
+      },
+    })
+    await flushPromises()
+    const exposed = wrapper.vm as unknown as { anonymousRead: boolean }
+    expect(exposed.anonymousRead).toBe(true)
+    expect(lastEmittedRepo(wrapper).anonymous_read).toBe(true)
+
+    const box = wrapper.find('#anonRead')
+    expect(box.attributes('disabled'), 'the checkbox is disabled').toBeDefined()
+    expect(wrapper.text()).toContain('Terraform and OpenTofu fetch provider packages without credentials')
+  })
+
+  it('leaves the checkbox enabled for other proxy types', async () => {
+    const wrapper = mountForm({
+      repo: {
+        type: 'maven-proxy',
+        storage: { type: 'fs', path: '/var/pantera/data' },
+        remotes: [{ url: 'https://repo1.maven.org/maven2' }],
+      },
+    })
+    await flushPromises()
+    expect(wrapper.find('#anonRead').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).not.toContain('Terraform and OpenTofu fetch')
+  })
+})

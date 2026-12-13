@@ -347,6 +347,14 @@ const isGroup = computed(() => repoType.value.endsWith('-group'))
 // 400 for a proxy or a group.
 const isHosted = computed(() => !isProxy.value && !isGroup.value)
 
+// Terraform and OpenTofu fetch provider packages from the download URLs the
+// registry names, without credentials, so the server refuses a terraform-proxy
+// saved without anonymous reads. The box is forced on and cannot be cleared.
+const isTerraform = computed(() => repoType.value === 'terraform-proxy')
+watch(isTerraform, forced => {
+  if (forced) anonymousRead.value = true
+})
+
 // Anonymous read on a group decides for everything read through it, whatever
 // the members' own flags say. Turning it on asks first, listing the members.
 const anonReadGroupVisible = ref(false)
@@ -506,7 +514,7 @@ function decomposeConfig(raw: RepoConfigEnvelope) {
   // must explicitly enable anonymous reads (typical for curlable
   // public-mirror proxies) or anonymous writes (rare; usually wrong).
   // Matches the backend RepositorySlices.anonymousPolicy contract.
-  anonymousRead.value  = repo.anonymous_read  ?? false
+  anonymousRead.value  = isTerraform.value || (repo.anonymous_read ?? false)
   anonymousWrite.value = repo.anonymous_write ?? false
 
   // Missing ⇒ immutable (server default). Tolerate a string "false" from
@@ -683,7 +691,7 @@ function buildConfig(): RepoConfigEnvelope {
   // the effective default policy (e.g. switching from -proxy to hosted would
   // silently close down anonymous reads). Emitting the current resolved
   // values makes the operator's intent persistent.
-  repo.anonymous_read  = anonymousRead.value
+  repo.anonymous_read  = anonymousRead.value || isTerraform.value
   repo.anonymous_write = isHosted.value && anonymousWrite.value
 
   // Emitted explicitly for every type it governs, so the operator's choice is
@@ -1313,6 +1321,7 @@ defineExpose({
             :model-value="anonymousRead"
             :binary="true"
             input-id="anonRead"
+            :disabled="isTerraform"
             @update:model-value="onAnonymousReadChange"
           />
           <label for="anonRead" class="text-sm cursor-pointer">
@@ -1327,6 +1336,11 @@ defineExpose({
         </div>
         <p v-else class="text-xs text-gray-400">
           Anonymous uploads are allowed on hosted repositories only.
+        </p>
+        <p v-if="isTerraform" class="text-xs text-gray-400">
+          Terraform and OpenTofu fetch provider packages without credentials, so anonymous reads
+          are always on for this type. Access is still limited by network policy and by the
+          cooldown and signature checks.
         </p>
         <p v-if="isGroup" class="text-xs text-gray-400">
           On a group this setting decides for everything read through it; the

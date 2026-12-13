@@ -834,6 +834,7 @@ All repository files live under the `repo:` top-level key.
 | `file` | Local | Generic binary / file storage |
 | `file-proxy` | Proxy | Proxies remote file servers |
 | `file-group` | Group | Virtual group of file repositories |
+| `terraform-proxy` | Proxy | Proxies one Terraform or OpenTofu registry, with cooldown, signature checks and signed HashiCorp releases -- see [Terraform and OpenTofu](user-guide/repositories/terraform.md) |
 | `php` | Local | PHP Composer (Packagist) repository |
 | `php-proxy` | Proxy | Proxies remote Composer repositories |
 | `php-group` | Group | Virtual group of Composer repositories |
@@ -1016,7 +1017,7 @@ artifact from search. Docker deletes through the registry API
 (`/v2/.../manifests|blobs/...`).
 
 On `file-proxy`, `maven-proxy`, `gradle-proxy`, `npm-proxy`, `pypi-proxy`,
-`go-proxy` and `php-proxy`, the same request evicts the cached copy (file or
+`go-proxy`, `php-proxy` and `terraform-proxy`, the same request evicts the cached copy (file or
 subtree, checksum and metadata sidecars, search index rows, and the
 repository's negative-cache and metadata-cache entries for the path) without
 contacting the upstream. `docker-proxy` and group repositories answer `405`.
@@ -1038,6 +1039,7 @@ A proxy repository caches artifacts from one or more remote upstream servers.
 | `anonymous_write` | boolean | No | `false` | Not allowed on a proxy: the API answers `400` (`anonymous_write is allowed on hosted repositories only`); a stored `true` is ignored with a `WARN` (`anonymous_write_not_hosted`) |
 | `tag_refresh_seconds` | int | No | global `docker_tag_refresh_seconds` (`3600`) | `docker-proxy` only. Seconds this repository serves a cached image tag before it asks the upstream for the tag's digest again; `0` checks on every request. An integer from `0` to `31536000`; the repository API and UI refuse any other value with `400`, and a value in a YAML file that is not one is ignored with a `WARN` (`event.action=repository_config_invalid`), so the global setting applies. Leave it out to use the global setting -- see [Docker proxy tag refresh](#docker-proxy-tag-refresh-auth_settings-table) for what the check does. |
 | `metadata_paths` | list of strings | No | global `file_proxy_metadata_paths` (`["**/index.json"]`) | `file-proxy` only. Globs (`PathMatcher` syntax, relative to the repository root, no leading slash) of the files refreshed in the background once their cached copy is older than `metadata_max_age`; `**/index.json` matches `index.json` and `a/b/index.json`. The repository API and UI refuse a glob that does not compile with `400`; in a YAML file an invalid value is ignored with a `WARN` (`event.action=repository_config_invalid`) and the global setting applies. See [File proxy metadata refresh](#file-proxy-metadata-refresh-auth_settings-table). |
+| `download_hosts` | list of strings | No | `releases.hashicorp.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `codeload.github.com` | `terraform-proxy` only. Bare host names (no scheme, port or path; compared in lower case) a provider package, module archive or HashiCorp release may be downloaded from; a redirect is followed only to an allowed host. A list you set replaces the defaults. The repository API and UI refuse an empty or invalid list with `400`; in a YAML file only the valid entries count (an empty list allows no host, every download is refused) and a `WARN` (`event.action=repository_config_invalid`, `event.reason=download_hosts`) is logged. A `terraform-proxy` needs `anonymous_read: true` and exactly one remote: the API refuses it with `400` otherwise. See [Terraform and OpenTofu](user-guide/repositories/terraform.md#download-hosts). |
 | `metadata_max_age` | ISO-8601 duration | No | global `file_proxy_metadata_max_age` (`PT2H`) | `file-proxy` only. Age of the cached copy of a metadata path that starts a background refresh, for example `PT30M` or `P1D`. Must be positive; invalid values are handled as for `metadata_paths`. |
 
 Each entry in `remotes`:
