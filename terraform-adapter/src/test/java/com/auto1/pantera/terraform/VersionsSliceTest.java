@@ -102,7 +102,7 @@ final class VersionsSliceTest {
     }
 
     @Test
-    void undatedRemoved() throws Exception {
+    void undatedKept() throws Exception {
         final Response res = VersionsSliceTest.provider(
             new Cool(false),
             "{\"versions\":[{\"version\":\"1.0.0\",\"discovered\":\"2026-01-01T00:00:00Z\"},"
@@ -110,7 +110,27 @@ final class VersionsSliceTest {
         ).response(VersionsSliceTest.get(VersionsSliceTest.PROVIDER), Headers.EMPTY, Content.EMPTY)
             .get();
         MatcherAssert.assertThat(
-            "undated is hidden", VersionsSliceTest.versions(res), new IsEqual<>(List.of("1.0.0"))
+            "a version the registry gives no date stays",
+            VersionsSliceTest.versions(res), new IsEqual<>(List.of("1.0.0", "1.1.0"))
+        );
+    }
+
+    @Test
+    void undatedHiddenWhileTheDatesCannotBeRead() throws Exception {
+        final String body =
+            "{\"versions\":[{\"version\":\"1.0.0\",\"discovered\":\"2026-01-01T00:00:00Z\"},"
+                + "{\"version\":\"1.1.0\"}]}";
+        final Response res = VersionsSliceTest.over(
+            (line, headers, none) -> CompletableFuture.completedFuture(
+                line.uri().getPath().startsWith("/v2/")
+                    ? ResponseBuilder.internalError().build()
+                    : ResponseBuilder.ok().body(body.getBytes(StandardCharsets.UTF_8)).build()
+            )
+        ).response(VersionsSliceTest.get(VersionsSliceTest.PROVIDER), Headers.EMPTY, Content.EMPTY)
+            .get();
+        MatcherAssert.assertThat(
+            "a version whose date lookup failed is hidden, the old one stays",
+            VersionsSliceTest.versions(res), new IsEqual<>(List.of("1.0.0"))
         );
     }
 

@@ -131,6 +131,51 @@ final class RegistryClientTest {
     }
 
     @Test
+    void listingSaysWhenItsDatesCannotBeRead() throws Exception {
+        final Fake up = new Fake()
+            .with(RegistryClientTest.P_VERSIONS, "tf-versions.json")
+            .status(RegistryClientTest.P_V2, RsStatus.INTERNAL_ERROR);
+        MatcherAssert.assertThat(
+            RegistryClientTest.client(up, new Tick()).providerListing("example", "demo").get()
+                .dated(),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void registryWithoutDatesIsNoFailure() throws Exception {
+        final Fake up = new Fake()
+            .with(RegistryClientTest.P_VERSIONS, "tf-versions.json")
+            .status(RegistryClientTest.P_V2, RsStatus.NOT_FOUND);
+        final RegistryClient client = RegistryClientTest.client(up, new Tick());
+        MatcherAssert.assertThat(
+            "a registry without the v2 API gives no dates: the list is dated as it is",
+            client.providerListing("example", "demo").get().dated(),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "and a version without a date has none",
+            client.providerRelease("example", "demo", "2.0.0").get(),
+            new IsEqual<>(Optional.empty())
+        );
+    }
+
+    @Test
+    void providerReleaseFailsWhileTheDatesCannotBeRead() throws Exception {
+        final Fake up = new Fake()
+            .with(RegistryClientTest.P_VERSIONS, "tf-versions.json")
+            .status(RegistryClientTest.P_V2, RsStatus.INTERNAL_ERROR);
+        final ExecutionException err = org.junit.jupiter.api.Assertions.assertThrows(
+            ExecutionException.class,
+            () -> RegistryClientTest.client(up, new Tick())
+                .providerRelease("example", "demo", "2.0.0").get()
+        );
+        MatcherAssert.assertThat(
+            err.getCause() instanceof RegistryClient.DatesUnavailable, new IsEqual<>(true)
+        );
+    }
+
+    @Test
     void v2CachedTenMinutes() throws Exception {
         final Fake up = new Fake()
             .with(RegistryClientTest.P_VERSIONS, "tf-versions.json")

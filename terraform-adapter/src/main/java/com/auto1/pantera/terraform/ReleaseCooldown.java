@@ -12,6 +12,7 @@ package com.auto1.pantera.terraform;
 
 import com.auto1.pantera.cooldown.api.CooldownBlock;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.response.CooldownResponseFactory;
 import com.auto1.pantera.http.Headers;
@@ -34,11 +35,11 @@ import java.util.function.Supplier;
  * <p>While cooldown applies to the repository and the release (named
  * {@code <product>}, as its row in the search index), the release date is
  * the {@code Last-Modified} releases.hashicorp.com gives its
- * {@code SHA256SUMS}. No date: 403
- * {@code undated}. A blocked release, with or without the block's details:
- * 403 {@code cooldown_active}. A failed evaluation: 403
- * {@code cooldown_active} (fails closed). A date that cannot be asked for is
- * answered as releases.hashicorp.com's failure.</p>
+ * {@code SHA256SUMS}. No date: allowed. A blocked release, with or without
+ * the block's details: 403 {@code cooldown_active}. A failed evaluation, or
+ * one that gave no verdict: the file is not stored, so it is refused with 403
+ * {@code cooldown_unavailable}. A date that cannot be asked for is answered
+ * as releases.hashicorp.com's failure.</p>
  *
  * @since 2.2.21
  */
@@ -55,14 +56,9 @@ final class ReleaseCooldown {
     private static final String LOGGER = "com.auto1.pantera.terraform";
 
     /**
-     * Reason: cooldown blocks the release, or could not tell.
+     * Reason: cooldown blocks the release.
      */
     private static final String COOLDOWN = "cooldown_active";
-
-    /**
-     * Reason: no release date while cooldown applies.
-     */
-    private static final String UNDATED = "undated";
 
     /**
      * Cooldown.
@@ -145,7 +141,10 @@ final class ReleaseCooldown {
                             )
                         );
                     } else if (found.isEmpty()) {
-                        next = CompletableFuture.completedFuture(this.undated(file, headers));
+                        // No Last-Modified: the release has no date, allowed.
+                        next = CompletableFuture.completedFuture(
+                            ModuleCooldown.Verdict.allowed(Optional.empty())
+                        );
                     } else {
                         next = this.judged(request, file, found.get(), headers);
                     }
@@ -163,38 +162,26 @@ final class ReleaseCooldown {
      * @param file A file of the release
      * @param date Release date
      * @param headers Request headers
-     * @return Verdict; a failed or unchecked evaluation refuses
+     * @return Verdict; a failed or unchecked evaluation refuses the file,
+     *  which is not stored
      */
     private CompletableFuture<ModuleCooldown.Verdict> judged(
         final CooldownRequest request, final ReleasePath file, final Instant date,
         final Headers headers
     ) {
-        CompletableFuture<ModuleCooldown.Verdict> res;
+        CompletableFuture<CooldownResult> res;
         try {
-            res = this.cooldown.evaluate(request, ModuleCooldown.inspector(date))
-                .thenApply(ModuleCooldown::evaluated)
-                .thenApply(
-                    result -> {
-                        final ModuleCooldown.Verdict out;
-                        if (result.blocked()) {
-                            out = this.blocked(file, result.block(), headers);
-                        } else {
-                            out = ModuleCooldown.Verdict.allowed(Optional.of(date));
-                        }
-                        return out;
-                    }
-                );
+            res = this.cooldown.evaluate(request, ModuleCooldown.inspector(date));
         } catch (final IllegalArgumentException | IllegalStateException err) {
             res = CompletableFuture.failedFuture(err);
         }
         return res.exceptionally(
             err -> {
                 EcsLogger.warn(ReleaseCooldown.LOGGER)
-                    .message("Cooldown evaluation failed, the HashiCorp release is refused")
+                    .message("Cooldown evaluation failed, the HashiCorp release is not checked")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
-                    .field("event.reason", ReleaseCooldown.COOLDOWN)
                     .field("repository.name", this.rname)
                     .field("package.name", file.artifact())
                     .field("package.version", file.version())
@@ -202,18 +189,26 @@ final class ReleaseCooldown {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                RequestReasons.instance().note(headers, ReleaseCooldown.COOLDOWN);
-                return ModuleCooldown.Verdict.refused(
-                    ResponseBuilder.forbidden().jsonBody(
-                        ModuleCooldown.errors(
-                            String.format(
-                                "%s %s cannot be checked against cooldown now; retry later",
-                                file.artifact(), file.version()
-                            )
-                        )
-                    ).build(),
-                    ReleaseCooldown.COOLDOWN
-                );
+                return CooldownResult.unchecked();
+            }
+        ).thenCompose(
+            result -> {
+                final CompletableFuture<ModuleCooldown.Verdict> out;
+                if (result.blocked()) {
+                    out = CompletableFuture.completedFuture(
+                        this.blocked(file, result.block(), headers)
+                    );
+                } else if (result.evaluated()) {
+                    out = CompletableFuture.completedFuture(
+                        ModuleCooldown.Verdict.allowed(Optional.of(date))
+                    );
+                } else {
+                    out = ModuleCooldown.unchecked(
+                        request, headers, () -> CompletableFuture.completedFuture(false),
+                        Optional.of(date)
+                    );
+                }
+                return out;
             }
         );
     }
@@ -258,42 +253,5 @@ final class ReleaseCooldown {
                 ).build()
         );
         return ModuleCooldown.Verdict.refused(answer, ReleaseCooldown.COOLDOWN);
-    }
-
-    /**
-     * Refusal of a release without a release date.
-     *
-     * @param file A file of the release
-     * @param headers Request headers
-     * @return Verdict
-     */
-    private ModuleCooldown.Verdict undated(final ReleasePath file, final Headers headers) {
-        EcsLogger.info(ReleaseCooldown.LOGGER)
-            .message(
-                "HashiCorp release has no release date (its SHA256SUMS has no Last-Modified)"
-                    + " and is refused while cooldown is on"
-            )
-            .eventCategory("web")
-            .eventAction("proxy_request")
-            .eventOutcome("failure")
-            .field("event.reason", ReleaseCooldown.UNDATED)
-            .field("repository.name", this.rname)
-            .field("package.name", file.artifact())
-            .field("package.version", file.version())
-            .requestContext(headers)
-            .field("log.source", "application")
-            .log();
-        RequestReasons.instance().note(headers, ReleaseCooldown.UNDATED);
-        return ModuleCooldown.Verdict.refused(
-            ResponseBuilder.forbidden().jsonBody(
-                ModuleCooldown.errors(
-                    String.format(
-                        "%s %s has no release date; cooldown cannot judge it",
-                        file.artifact(), file.version()
-                    )
-                )
-            ).build(),
-            ReleaseCooldown.UNDATED
-        );
     }
 }

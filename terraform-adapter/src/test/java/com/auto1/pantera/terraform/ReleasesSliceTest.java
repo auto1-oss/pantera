@@ -568,15 +568,17 @@ final class ReleasesSliceTest {
     }
 
     @Test
-    void undatedRelease403() throws Exception {
+    void undatedReleaseServed() throws Exception {
         final Fixture fix = this.fixture();
         fix.preseed();
         fix.released = Optional.empty();
-        final ProviderPackageSliceTest.Answer res = fix.ask(ZIP);
-        MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
-        MatcherAssert.assertThat("why", res.reason(), new IsEqual<>(Optional.of("undated")));
         MatcherAssert.assertThat(
-            "the package is never fetched", fix.hosts.count(UPSTREAM + ZIP), new IsEqual<>(0L)
+            "a release whose SHA256SUMS has no Last-Modified is allowed",
+            fix.ask(ZIP).status(), new IsEqual<>(RsStatus.OK)
+        );
+        fix.awaitStored(ZIP);
+        MatcherAssert.assertThat(
+            "and stored", fix.stored(ZIP), new IsEqual<>(Optional.of(Fixture.content(ZIP)))
         );
     }
 
@@ -588,7 +590,7 @@ final class ReleasesSliceTest {
         final ProviderPackageSliceTest.Answer res = fix.ask(ZIP);
         MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
         MatcherAssert.assertThat(
-            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_active"))
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_unavailable"))
         );
         MatcherAssert.assertThat(
             "the package is never fetched", fix.hosts.count(UPSTREAM + ZIP), new IsEqual<>(0L)
@@ -603,7 +605,7 @@ final class ReleasesSliceTest {
         final ProviderPackageSliceTest.Answer res = fix.ask(ZIP);
         MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
         MatcherAssert.assertThat(
-            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_active"))
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_unavailable"))
         );
         MatcherAssert.assertThat(
             "the package is never fetched", fix.hosts.count(UPSTREAM + ZIP), new IsEqual<>(0L)

@@ -18,8 +18,10 @@ import com.auto1.pantera.cooldown.api.CooldownBlock;
 import com.auto1.pantera.cooldown.api.CooldownDependency;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.response.CooldownResponseFactory;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -84,10 +86,13 @@ import javax.json.Json;
  *   by the registry's date and the {@code Last-Modified} remembered for it,
  *   and only when neither is known (after a restart) is the download host
  *   asked for the date again. So the answer for a stored version asks the
- *   registry for its download answer and nothing else. No date: 403
- *   {@code undated}. A blocked version, with or without the block's
- *   details: 403 {@code cooldown_active}. A failed evaluation: 403
- *   {@code cooldown_active} (fails closed).</li>
+ *   registry for its download answer and nothing else. No date: allowed. A
+ *   blocked version, with or without the block's details: 403
+ *   {@code cooldown_active}. When cooldown cannot check the version (its
+ *   evaluation failed or gave no verdict, or the registry could not give its
+ *   dates now and the {@code SHA256SUMS} has no date either) a version whose
+ *   {@code SHA256SUMS} is stored was admitted earlier and goes on, and one
+ *   whose is not is 403 {@code cooldown_unavailable}.</li>
  *   <li>{@link ProviderTrust} against the scope
  *   {@code terraform:<registry host>/<namespace>}: a refusal is a 403 with
  *   its reason; a keyring that cannot be read is 503
@@ -132,12 +137,7 @@ public final class ProviderShasums {
     private static final String LOGGER = "com.auto1.pantera.terraform";
 
     /**
-     * Reason: no release date while cooldown applies.
-     */
-    private static final String UNDATED = "undated";
-
-    /**
-     * Reason: cooldown blocks the version, or could not tell.
+     * Reason: cooldown blocks the version.
      */
     private static final String COOLDOWN = "cooldown_active";
 
@@ -430,17 +430,32 @@ public final class ProviderShasums {
     ) {
         final CompletableFuture<ShasumsOutcome> res;
         if (applies) {
-            res = released.thenCompose(
+            // The registry's dates that could not be read now are unknown,
+            // not absent: the version may still be dated by its SHA256SUMS.
+            final java.util.concurrent.atomic.AtomicBoolean unread =
+                new java.util.concurrent.atomic.AtomicBoolean();
+            res = released.exceptionally(
+                err -> {
+                    if (new FailureCause(err).root() instanceof RegistryClient.DatesUnavailable) {
+                        unread.set(true);
+                        return Optional.empty();
+                    }
+                    throw new java.util.concurrent.CompletionException(err);
+                }
+            ).thenCompose(
                 registered -> this.modified(asked, info, mat, registered).thenApply(
                     modified -> ProviderShasums.newest(registered, modified)
                 )
             ).thenCompose(
                 date -> {
                     final CompletableFuture<ShasumsOutcome> next;
-                    if (date.isEmpty()) {
-                        next = CompletableFuture.completedFuture(this.undated(asked));
+                    if (date.isEmpty() && unread.get()) {
+                        next = this.unchecked(asked, info, mat);
+                    } else if (date.isEmpty()) {
+                        // Nobody gives the version a date: allowed.
+                        next = this.trusted(asked, info, mat, date);
                     } else {
-                        next = this.cooled(asked, date.get()).thenCompose(
+                        next = this.cooled(asked, date.get(), mat.stored()).thenCompose(
                             blocked -> blocked.<CompletableFuture<ShasumsOutcome>>map(
                                 CompletableFuture::completedFuture
                             ).orElseGet(() -> this.trusted(asked, info, mat, date))
@@ -499,38 +514,26 @@ public final class ProviderShasums {
      *
      * @param asked What was asked
      * @param date Release date
-     * @return The refusal when blocked or when cooldown cannot tell (failed or
-     *  unchecked); empty when allowed
+     * @param stored Whether the version's {@code SHA256SUMS} is stored
+     * @return The refusal when blocked, or when cooldown cannot tell (failed or
+     *  unchecked) and the version is not stored; empty when allowed
      */
     private CompletableFuture<Optional<ShasumsOutcome>> cooled(
-        final Asked asked, final Instant date
+        final Asked asked, final Instant date, final boolean stored
     ) {
-        CompletableFuture<Optional<ShasumsOutcome>> res;
+        CompletableFuture<CooldownResult> res;
         try {
-            res = this.cooldown.evaluate(asked.request(), ProviderShasums.inspector(date))
-                .thenApply(ModuleCooldown::evaluated)
-                .thenApply(
-                    result -> {
-                        final Optional<ShasumsOutcome> out;
-                        if (result.blocked()) {
-                            out = Optional.of(this.blocked(asked, result.block()));
-                        } else {
-                            out = Optional.empty();
-                        }
-                        return out;
-                    }
-                );
+            res = this.cooldown.evaluate(asked.request(), ProviderShasums.inspector(date));
         } catch (final IllegalArgumentException | IllegalStateException err) {
             res = CompletableFuture.failedFuture(err);
         }
         return res.exceptionally(
             err -> {
                 EcsLogger.warn(ProviderShasums.LOGGER)
-                    .message("Cooldown evaluation failed, the version is refused")
+                    .message("Cooldown evaluation failed, the version is not checked")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
-                    .field("event.reason", ProviderShasums.COOLDOWN)
                     .field("repository.name", this.rname)
                     .field("package.name", asked.artifact())
                     .field("package.version", asked.version())
@@ -538,16 +541,54 @@ public final class ProviderShasums {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return Optional.of(
-                    this.refusal(
-                        asked, RsStatus.FORBIDDEN, ProviderShasums.COOLDOWN,
-                        String.format(
-                            "%s %s cannot be checked against cooldown now; retry later",
-                            asked.artifact(), asked.version()
-                        )
-                    )
-                );
+                return CooldownResult.unchecked();
             }
+        ).thenApply(
+            result -> {
+                final Optional<ShasumsOutcome> out;
+                if (result.blocked()) {
+                    out = Optional.of(this.blocked(asked, result.block()));
+                } else if (CooldownVerdicts.refusesDownload(result, stored)) {
+                    out = Optional.of(this.unavailable(asked));
+                } else {
+                    out = Optional.empty();
+                }
+                return out;
+            }
+        );
+    }
+
+    /**
+     * A version cooldown cannot check: one whose {@code SHA256SUMS} is stored
+     * was admitted earlier and goes on; one whose is not is refused.
+     *
+     * @param asked What was asked
+     * @param info Download answer
+     * @param mat Files
+     * @return Outcome
+     */
+    private CompletableFuture<ShasumsOutcome> unchecked(
+        final Asked asked, final DownloadInfo info, final Material mat
+    ) {
+        final CompletableFuture<ShasumsOutcome> res;
+        if (mat.stored()) {
+            res = this.trusted(asked, info, mat, Optional.empty());
+        } else {
+            res = CompletableFuture.completedFuture(this.unavailable(asked));
+        }
+        return res;
+    }
+
+    /**
+     * Refusal of a version cooldown cannot check and that is not stored.
+     *
+     * @param asked What was asked
+     * @return Refusal
+     */
+    private ShasumsOutcome unavailable(final Asked asked) {
+        return new ShasumsOutcome.Refusal(
+            ModuleCooldown.unavailable(asked.request(), asked.headers()),
+            CooldownVerdicts.REASON
         );
     }
 
@@ -799,8 +840,7 @@ public final class ProviderShasums {
     private CompletableFuture<Optional<Instant>> released(
         final String ns, final String type, final String version
     ) {
-        return this.registry.providerReleases(ns, type)
-            .thenApply(dates -> Optional.ofNullable(dates.get(version)));
+        return this.registry.providerRelease(ns, type, version);
     }
 
     /**
@@ -853,34 +893,6 @@ public final class ProviderShasums {
                 ).build()
         );
         return new ShasumsOutcome.Refusal(answer, ProviderShasums.COOLDOWN);
-    }
-
-    /**
-     * Refusal of a version without a release date.
-     *
-     * @param asked What was asked
-     * @return Refusal
-     */
-    private ShasumsOutcome undated(final Asked asked) {
-        EcsLogger.info(ProviderShasums.LOGGER)
-            .message("Provider version has no release date and is refused while cooldown is on")
-            .eventCategory("web")
-            .eventAction("proxy_request")
-            .eventOutcome("failure")
-            .field("event.reason", ProviderShasums.UNDATED)
-            .field("repository.name", this.rname)
-            .field("package.name", asked.artifact())
-            .field("package.version", asked.version())
-            .requestContext(asked.headers())
-            .field("log.source", "application")
-            .log();
-        return this.refusal(
-            asked, RsStatus.FORBIDDEN, ProviderShasums.UNDATED,
-            String.format(
-                "%s %s has no release date; cooldown cannot judge it",
-                asked.artifact(), asked.version()
-            )
-        );
     }
 
     /**

@@ -60,8 +60,11 @@ import javax.json.JsonValue;
  * is too large or not the expected JSON fails with {@link IOException}.
  * Release dates of the registry's v2 API, and the dates of a provider's
  * versions list ({@link #providerReleases}, in a cache of their own), are
- * cached per package for ten minutes; a failed v2 call leaves the dates empty
- * and is not cached beyond sixty seconds.</p>
+ * cached per package for ten minutes. A registry that answers the v2 call
+ * with 404 or 410 has no dates to give: its versions have none. A v2 call
+ * that failed otherwise leaves the dates unknown ({@link Listing#dated()} is
+ * false, {@link #providerRelease} fails with {@link DatesUnavailable}) and is
+ * not cached beyond sixty seconds.</p>
  *
  * @since 2.2.21
  */
@@ -72,10 +75,47 @@ public final class RegistryClient {
      * A versions list: the registry's JSON answer and its parsed versions.
      * @param body The answer as received
      * @param versions Versions in the registry's order, dated where known
+     * @param dated Whether the release dates could be read: when false, a
+     *  version without a date has one the registry could not give now
      * @param <T> Version type
      * @since 2.2.21
      */
-    public record Listing<T>(JsonObject body, List<T> versions) { }
+    public record Listing<T>(JsonObject body, List<T> versions, boolean dated) {
+
+        /**
+         * A list whose dates were read.
+         * @param body The answer as received
+         * @param versions Versions in the registry's order, dated where known
+         */
+        public Listing(final JsonObject body, final List<T> versions) {
+            this(body, versions, true);
+        }
+    }
+
+    /**
+     * The registry could not give the release dates of a package now (its
+     * v2 call failed): a version's date is unknown, not absent.
+     * @since 2.2.21
+     */
+    public static final class DatesUnavailable extends IllegalStateException {
+
+        private static final long serialVersionUID = 1L;
+
+        /**
+         * Ctor.
+         * @param pkg Package whose dates are unavailable
+         */
+        DatesUnavailable(final String pkg) {
+            super("Release dates of " + pkg + " cannot be read from the registry now");
+        }
+    }
+
+    /**
+     * Release dates of a provider's versions list.
+     * @param known Dates by version; an undated version is absent
+     * @param dated Whether the dates could be read
+     */
+    private record Releases(Map<String, Instant> known, boolean dated) { }
 
     /**
      * Where a module version's archive is, as the registry answered.
@@ -155,7 +195,7 @@ public final class RegistryClient {
      * its own: a load reads the v2 dates through {@link #dates}, and a
      * Caffeine load must not touch other entries of its own cache.
      */
-    private final AsyncCache<String, Map<String, Instant>> releases;
+    private final AsyncCache<String, Releases> releases;
 
     /**
      * Ctor for registry.terraform.io only; use the 3-arg form for any other
@@ -223,24 +263,28 @@ public final class RegistryClient {
         return this.json(path).thenCompose(
             body -> {
                 final List<ProviderVersion> raw = RegistryClient.providers(body);
-                final CompletableFuture<List<ProviderVersion>> result;
+                final CompletableFuture<Listing<ProviderVersion>> result;
                 if (raw.stream().allMatch(ver -> ver.released().isPresent())) {
-                    result = CompletableFuture.completedFuture(raw);
+                    result = CompletableFuture.completedFuture(new Listing<>(body, raw));
                 } else {
                     result = this.datesOf(
                         String.format("p:%s/%s", lower(ns), lower(type)),
                         String.format("/v2/providers/%s/%s?include=provider-versions", ns, type),
                         "provider-versions"
                     ).thenApply(
-                        known -> raw.stream().map(
-                            ver -> ver.released().isPresent() ? ver : new ProviderVersion(
-                                ver.version(), ver.protocols(), ver.platforms(),
-                                Optional.ofNullable(known.get(ver.version()))
-                            )
-                        ).toList()
+                        known -> new Listing<>(
+                            body,
+                            raw.stream().map(
+                                ver -> ver.released().isPresent() ? ver : new ProviderVersion(
+                                    ver.version(), ver.protocols(), ver.platforms(),
+                                    known.map(dates -> dates.get(ver.version()))
+                                )
+                            ).toList(),
+                            known.isPresent()
+                        )
                     );
                 }
-                return result.thenApply(list -> new Listing<>(body, list));
+                return result;
             }
         );
     }
@@ -259,24 +303,64 @@ public final class RegistryClient {
     public CompletableFuture<Map<String, Instant>> providerReleases(
         final String ns, final String type
     ) {
+        return this.releases(ns, type).thenApply(Releases::known);
+    }
+
+    /**
+     * Release date of a provider version, as its versions list gives it
+     * (see {@link #providerReleases}).
+     * @param ns Namespace
+     * @param type Type
+     * @param version Version
+     * @return The date; empty when the version has none; fails with
+     *  {@link DatesUnavailable} when the version has no date while the
+     *  registry could not give its dates
+     */
+    public CompletableFuture<Optional<Instant>> providerRelease(
+        final String ns, final String type, final String version
+    ) {
+        return this.releases(ns, type).thenCompose(
+            found -> {
+                final Optional<Instant> date = Optional.ofNullable(found.known().get(version));
+                final CompletableFuture<Optional<Instant>> res;
+                if (date.isEmpty() && !found.dated()) {
+                    res = CompletableFuture.failedFuture(
+                        new DatesUnavailable(String.format("%s/%s", ns, type))
+                    );
+                } else {
+                    res = CompletableFuture.completedFuture(date);
+                }
+                return res;
+            }
+        );
+    }
+
+    /**
+     * Release dates of a provider's versions, cached as
+     * {@link #providerReleases} says.
+     * @param ns Namespace
+     * @param type Type
+     * @return Dates, and whether they could be read
+     */
+    private CompletableFuture<Releases> releases(final String ns, final String type) {
         RegistryClient.name(ns);
         RegistryClient.name(type);
         final String key = String.format("%s/%s", lower(ns), lower(type));
-        final CompletableFuture<Map<String, Instant>> loaded = this.releases.get(
+        final CompletableFuture<Releases> loaded = this.releases.get(
             key,
-            (none, exec) -> this.providerVersions(ns, type).thenApply(
-                versions -> {
+            (none, exec) -> this.providerListing(ns, type).thenApply(
+                listing -> {
                     final Map<String, Instant> res = new HashMap<>(0);
-                    for (final ProviderVersion ver : versions) {
+                    for (final ProviderVersion ver : listing.versions()) {
                         ver.released().ifPresent(when -> res.put(ver.version(), when));
                     }
-                    return res;
+                    return new Releases(res, listing.dated());
                 }
             )
         );
         return loaded.whenComplete(
             (found, err) -> {
-                if (err == null && this.failed.getIfPresent("p:" + key) != null) {
+                if (err == null && !found.dated()) {
                     this.releases.asMap().remove(key, loaded);
                 }
             }
@@ -356,9 +440,9 @@ public final class RegistryClient {
                         }
                     }
                 }
-                final CompletableFuture<List<ModuleVersion>> result;
+                final CompletableFuture<Listing<ModuleVersion>> result;
                 if (raw.stream().allMatch(ver -> ver.released().isPresent())) {
-                    result = CompletableFuture.completedFuture(raw);
+                    result = CompletableFuture.completedFuture(new Listing<>(body, raw));
                 } else {
                     result = this.datesOf(
                         String.format("m:%s/%s/%s", lower(ns), lower(name), lower(provider)),
@@ -367,14 +451,19 @@ public final class RegistryClient {
                         ),
                         "module-versions"
                     ).thenApply(
-                        known -> raw.stream().map(
-                            ver -> ver.released().isPresent() ? ver : new ModuleVersion(
-                                ver.version(), Optional.ofNullable(known.get(ver.version()))
-                            )
-                        ).toList()
+                        known -> new Listing<>(
+                            body,
+                            raw.stream().map(
+                                ver -> ver.released().isPresent() ? ver : new ModuleVersion(
+                                    ver.version(),
+                                    known.map(dates -> dates.get(ver.version()))
+                                )
+                            ).toList(),
+                            known.isPresent()
+                        )
                     );
                 }
-                return result.thenApply(list -> new Listing<>(body, list));
+                return result;
             }
         );
     }
@@ -444,13 +533,14 @@ public final class RegistryClient {
      * @param key Cache key
      * @param path Request path
      * @param kind Type of the included entries
-     * @return Dates by version, empty when the registry could not tell
+     * @return Dates by version (none from a registry that answers 404 or 410:
+     *  it has no dates); empty when the registry could not tell
      */
-    private CompletableFuture<Map<String, Instant>> datesOf(
+    private CompletableFuture<Optional<Map<String, Instant>>> datesOf(
         final String key, final String path, final String kind
     ) {
         if (this.failed.getIfPresent(key) != null) {
-            return CompletableFuture.completedFuture(Map.of());
+            return CompletableFuture.completedFuture(Optional.empty());
         }
         return this.dates.get(
             key,
@@ -476,24 +566,42 @@ public final class RegistryClient {
             )
         ).handle(
             (res, err) -> {
-                final Map<String, Instant> result;
+                final Optional<Map<String, Instant>> result;
                 if (err == null) {
-                    result = res;
+                    result = Optional.of(res);
+                } else if (RegistryClient.absent(err)) {
+                    // A registry without the v2 API gives no dates at all.
+                    result = Optional.of(Map.of());
                 } else {
                     this.failed.put(key, Boolean.TRUE);
                     EcsLogger.warn(RegistryClient.LOGGER)
-                        .message("Release dates unavailable, versions stay undated")
+                        .message("Release dates unavailable; cooldown cannot check the undated versions")
                         .eventCategory("web")
                         .eventAction("registry_dates")
                         .eventOutcome("failure")
                         .field("url.path", path.substring(0, path.indexOf('?')))
                         .error(err)
                         .log();
-                    result = Map.of();
+                    result = Optional.empty();
                 }
                 return result;
             }
         );
+    }
+
+    /**
+     * Whether a failed call is the registry's "not found": 404 or 410.
+     * @param err Failure
+     * @return True when the registry answered 404 or 410
+     */
+    private static boolean absent(final Throwable err) {
+        Throwable cause = err;
+        while (cause instanceof java.util.concurrent.CompletionException
+            && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause instanceof UpstreamStatusException status
+            && (status.status() == 404 || status.status() == 410);
     }
 
     /**

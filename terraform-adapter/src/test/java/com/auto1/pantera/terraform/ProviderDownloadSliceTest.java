@@ -281,13 +281,56 @@ final class ProviderDownloadSliceTest {
     }
 
     @Test
-    void undated403() throws Exception {
+    void undatedServed() throws Exception {
         final Fixture fix = new Fixture();
+        fix.released = Optional.empty();
+        fix.modified = Optional.empty();
+        MatcherAssert.assertThat(
+            "a version nobody gives a date is allowed",
+            fix.ask().status(), new IsEqual<>(RsStatus.OK)
+        );
+    }
+
+    @Test
+    void undatedRefusedWhileTheRegistryDatesCannotBeRead() throws Exception {
+        final Fixture fix = new Fixture();
+        fix.dated = Dated.V2_FAILING;
         fix.released = Optional.empty();
         fix.modified = Optional.empty();
         final Answer res = fix.ask();
         MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
-        MatcherAssert.assertThat("why", res.reason(), new IsEqual<>(Optional.of("undated")));
+        MatcherAssert.assertThat(
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_unavailable"))
+        );
+        MatcherAssert.assertThat(
+            "nothing stored", fix.storage.list(Key.ROOT).join().isEmpty(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void uncheckedCooldownRefusesAVersionNotStored() throws Exception {
+        final Fixture fix = new Fixture();
+        fix.cooldown.openBreaker();
+        final Answer res = fix.ask();
+        MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
+        MatcherAssert.assertThat(
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_unavailable"))
+        );
+        MatcherAssert.assertThat(
+            "nothing stored", fix.storage.list(Key.ROOT).join().isEmpty(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void uncheckedCooldownServesAStoredVersion() throws Exception {
+        final Fixture fix = new Fixture();
+        MatcherAssert.assertThat("first", fix.ask().status(), new IsEqual<>(RsStatus.OK));
+        fix.cooldown.openBreaker();
+        fix.later(Duration.ofMinutes(11));
+        MatcherAssert.assertThat(
+            "a stored version was admitted earlier and is served",
+            fix.ask().status(), new IsEqual<>(RsStatus.OK)
+        );
     }
 
     @Test
@@ -614,7 +657,9 @@ final class ProviderDownloadSliceTest {
         fix.cooldown.broken = true;
         final Answer res = fix.ask();
         MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
-        MatcherAssert.assertThat("why", res.reason(), new IsEqual<>(Optional.of("cooldown_active")));
+        MatcherAssert.assertThat(
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_unavailable"))
+        );
         MatcherAssert.assertThat("nothing stored", fix.storage.list(Key.ROOT).join().isEmpty(), new IsEqual<>(true));
     }
 

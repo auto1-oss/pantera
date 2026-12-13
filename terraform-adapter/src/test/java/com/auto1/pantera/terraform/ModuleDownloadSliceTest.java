@@ -10,6 +10,7 @@
  */
 package com.auto1.pantera.terraform;
 
+import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.memory.InMemoryStorage;
 import com.auto1.pantera.http.RsStatus;
 import java.time.Duration;
@@ -114,12 +115,25 @@ final class ModuleDownloadSliceTest {
     }
 
     @Test
-    void undatedVersionRefusedWhileCooldownApplies() throws Exception {
+    void undatedVersionAllowed() throws Exception {
         final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
         fix.released = Optional.empty();
+        MatcherAssert.assertThat(
+            "a version the registry gives no date is answered",
+            fix.ask(ModuleDownloadSliceTest.PATH).status(), new IsEqual<>(RsStatus.NO_CONTENT)
+        );
+    }
+
+    @Test
+    void undatedVersionRefusedWhileTheDatesCannotBeRead() throws Exception {
+        final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
+        fix.released = Optional.empty();
+        fix.v2Down = true;
         final ModuleFixture.Answer res = fix.ask(ModuleDownloadSliceTest.PATH);
         MatcherAssert.assertThat("403", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
-        MatcherAssert.assertThat("why", res.reason(), new IsEqual<>(Optional.of("undated")));
+        MatcherAssert.assertThat(
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_unavailable"))
+        );
     }
 
     @Test
@@ -128,10 +142,10 @@ final class ModuleDownloadSliceTest {
         fix.cooldown.breakDown();
         final ModuleFixture.Answer res = fix.ask(ModuleDownloadSliceTest.PATH);
         MatcherAssert.assertThat(
-            "fails closed", res.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+            "a version not stored is refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN)
         );
         MatcherAssert.assertThat(
-            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_active"))
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_unavailable"))
         );
     }
 
@@ -141,11 +155,42 @@ final class ModuleDownloadSliceTest {
         fix.cooldown.openBreaker();
         final ModuleFixture.Answer res = fix.ask(ModuleDownloadSliceTest.PATH);
         MatcherAssert.assertThat(
-            "an old version cooldown did not judge is refused",
+            "a version not stored that cooldown did not judge is refused",
             res.status(), new IsEqual<>(RsStatus.FORBIDDEN)
         );
         MatcherAssert.assertThat(
-            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_active"))
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_unavailable"))
+        );
+        MatcherAssert.assertThat(
+            "the marker", res.header("X-Pantera-Cooldown"), new IsEqual<>(Optional.of("unavailable"))
+        );
+        MatcherAssert.assertThat(
+            "a short Retry-After", res.header("Retry-After"), new IsEqual<>(Optional.of("30"))
+        );
+    }
+
+    @Test
+    void uncheckedCooldownAnswersForAStoredVersion() throws Exception {
+        final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
+        fix.storage.origin().save(ModuleFixture.KEY, new Content.From(new byte[] {1, 2, 3}))
+            .join();
+        fix.cooldown.openBreaker();
+        MatcherAssert.assertThat(
+            "a stored version was admitted earlier and is answered",
+            fix.ask(ModuleDownloadSliceTest.PATH).status(), new IsEqual<>(RsStatus.NO_CONTENT)
+        );
+    }
+
+    @Test
+    void storedVersionBlockedWhileCooldownCanCheck() throws Exception {
+        final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
+        fix.storage.origin().save(ModuleFixture.KEY, new Content.From(new byte[] {1, 2, 3}))
+            .join();
+        fix.released = Optional.of(ModuleFixture.NOW.minus(Duration.ofDays(1)));
+        MatcherAssert.assertThat(
+            "a stored version re-dated as young is refused",
+            fix.ask(ModuleDownloadSliceTest.PATH).reason(),
+            new IsEqual<>(Optional.of("cooldown_active"))
         );
     }
 

@@ -11,6 +11,7 @@
 package com.auto1.pantera.terraform;
 
 import com.auto1.pantera.asto.Content;
+import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.http.Headers;
@@ -32,7 +33,9 @@ import javax.json.Json;
  * {@code GET /v1/modules/{ns}/{name}/{provider}/{version}/download}.
  *
  * <p>Cooldown first ({@link ModuleCooldown}): a blocked version is 403 and
- * the registry is not asked where it is. Then the registry's download
+ * the registry is not asked where it is. While cooldown cannot check the
+ * version, it is answered when its archive is stored (admitted earlier) and
+ * refused (403 {@code cooldown_unavailable}) when it is not. Then the registry's download
  * answer: its location must be a GitHub repository at a ref
  * ({@link GitHubSource}; a relative location is resolved against the
  * registry's download URL first), else 502
@@ -78,17 +81,25 @@ public final class ModuleDownloadSlice implements Slice {
     private final String rname;
 
     /**
+     * Storage of the cache: where the module archives are.
+     */
+    private final Storage storage;
+
+    /**
      * Ctor.
      *
      * @param registry Registry
      * @param gate Cooldown of module versions
+     * @param storage Storage of the cache
      * @param rname Repository name
      */
     ModuleDownloadSlice(
-        final RegistryClient registry, final ModuleCooldown gate, final String rname
+        final RegistryClient registry, final ModuleCooldown gate, final Storage storage,
+        final String rname
     ) {
         this.registry = registry;
         this.gate = gate;
+        this.storage = storage;
         this.rname = rname;
     }
 
@@ -102,7 +113,10 @@ public final class ModuleDownloadSlice implements Slice {
         final CompletableFuture<Response> res;
         if (found.isPresent()) {
             final ModuleCoordinates module = found.get();
-            res = this.gate.check(module, module.downloadPath(), headers).thenCompose(
+            res = this.gate.check(
+                module, module.downloadPath(), headers,
+                () -> this.storage.exists(module.key())
+            ).thenCompose(
                 verdict -> {
                     final CompletableFuture<Response> next;
                     if (verdict.refusal().isPresent()) {

@@ -14,8 +14,10 @@ import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.metadata.VersionComparators;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -51,11 +53,14 @@ import javax.json.JsonValue;
 /**
  * Versions list of a provider or a module, filtered by cooldown. The list is
  * fetched from the registry through {@link RegistryClient} and nothing is
- * stored. A version without a release date is removed; of the versions
- * released inside the cooldown window the newest fifty are evaluated, a
- * blocked one is removed, and any younger version beyond those fifty is
- * removed without evaluation, so a long list never lets a fresh release
- * through. The answer keeps the registry's JSON with only the
+ * stored. A version the registry gives no release date stays; one whose date
+ * the registry could not give now (its v2 call failed) is removed. Of the
+ * versions released inside the cooldown window the newest fifty are
+ * evaluated, a blocked one is removed, and any younger version beyond those
+ * fifty is removed without evaluation, so a long list never lets a fresh
+ * release through. While cooldown cannot check a version the list decides by
+ * the date alone ({@link CooldownVerdicts#listHides}): a version inside the
+ * window is removed. The answer keeps the registry's JSON with only the
  * {@code versions} arrays filtered. When every version is removed the answer
  * is 403 with {@code X-Pantera-Cooldown: all-blocked}.
  *
@@ -163,7 +168,8 @@ public final class VersionsSlice implements Slice {
                     lst -> new RegistryClient.Listing<>(
                         lst.body(),
                         lst.versions().stream()
-                            .map(ver -> new Dated(ver.version(), ver.released())).toList()
+                            .map(ver -> new Dated(ver.version(), ver.released())).toList(),
+                        lst.dated()
                     )
                 );
             } else {
@@ -172,7 +178,8 @@ public final class VersionsSlice implements Slice {
                     lst -> new RegistryClient.Listing<>(
                         lst.body(),
                         lst.versions().stream()
-                            .map(ver -> new Dated(ver.version(), ver.released())).toList()
+                            .map(ver -> new Dated(ver.version(), ver.released())).toList(),
+                        lst.dated()
                     )
                 );
             }
@@ -225,7 +232,11 @@ public final class VersionsSlice implements Slice {
             final Map<String, Instant> dates = new HashMap<>(0);
             for (final Dated ver : lst.versions()) {
                 if (ver.released().isEmpty()) {
-                    removed.add(ver.version());
+                    // No date at all stays; a date the registry could not
+                    // give now is one cooldown cannot check.
+                    if (!lst.dated()) {
+                        removed.add(ver.version());
+                    }
                 } else if (ver.released().get().isAfter(cutoff)) {
                     young.add(ver.version());
                     dates.put(ver.version(), ver.released().get());
@@ -237,7 +248,7 @@ public final class VersionsSlice implements Slice {
             removed.addAll(young.subList(asked.size(), young.size()));
             final List<CompletableFuture<Boolean>> blocks = new ArrayList<>(asked.size());
             for (final String version : asked) {
-                blocks.add(this.blocked(artifact, version, dates.get(version), user, now));
+                blocks.add(this.blocked(artifact, version, dates.get(version), user, now, span));
             }
             result = CompletableFuture.allOf(blocks.toArray(new CompletableFuture[0]))
                 .thenApply(
@@ -305,29 +316,32 @@ public final class VersionsSlice implements Slice {
     }
 
     /**
-     * Whether cooldown blocks a version. A failed or unchecked evaluation
-     * hides the version: a release that could not be checked is not offered.
+     * Whether a version is removed. A failed or unchecked evaluation decides
+     * by the release date alone: the version is inside the window, so it is
+     * not offered.
      * @param artifact Artifact name
      * @param version Version
      * @param released Release date
      * @param user Requesting user
      * @param now Now
+     * @param span Cooldown window in force
      * @return True when it must be removed
      * @checkstyle ParameterNumberCheck (10 lines)
      */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
     private CompletableFuture<Boolean> blocked(
         final String artifact, final String version, final Instant released,
-        final String user, final Instant now
+        final String user, final Instant now, final Duration span
     ) {
         return this.cooldown.evaluateWithKnownDate(
             new CooldownRequest(
                 VersionsSlice.TYPE, this.rname, artifact, version, user, now
             ),
             Optional.of(released)
-        ).thenApply(ModuleCooldown::evaluated).thenApply(res -> res.blocked()).exceptionally(
+        ).exceptionally(
             err -> {
                 EcsLogger.warn(VersionsSlice.LOGGER)
-                    .message("Cooldown evaluation failed, the version is hidden")
+                    .message("Cooldown evaluation failed, the version is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -337,8 +351,12 @@ public final class VersionsSlice implements Slice {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return true;
+                return CooldownResult.unchecked();
             }
+        ).thenCompose(
+            res -> CooldownVerdicts.listHides(
+                res, () -> CompletableFuture.completedFuture(Optional.of(released)), span, now
+            )
         );
     }
 

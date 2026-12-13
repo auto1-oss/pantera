@@ -17,10 +17,10 @@ import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.response.CooldownResponseFactory;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
-import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.cache.UpstreamMiss;
 import com.auto1.pantera.http.headers.Login;
 import com.auto1.pantera.http.log.EcsLogger;
@@ -44,11 +44,14 @@ import javax.json.JsonObject;
  * <p>While cooldown applies to the repository and the module, the release
  * date is the one the registry's versions list gives the version, as for
  * the filtered list. A version the list does not have is 404
- * {@code not_found}; a version without a date is 403 {@code undated}; a
+ * {@code not_found}; a version the registry gives no date is allowed; a
  * blocked one, with or without the block's details, is 403
- * {@code cooldown_active}; a failed evaluation is 403
- * {@code cooldown_active} (fails closed); a list that cannot be read is
- * answered as the registry's failure.</p>
+ * {@code cooldown_active}. When cooldown cannot check the version (its
+ * evaluation failed or gave no verdict, or the registry could not give the
+ * dates now) a version that is stored was admitted earlier and is allowed,
+ * and one that is not is 403 {@code cooldown_unavailable}
+ * ({@link #unavailable}); a list that cannot be read is answered as the
+ * registry's failure.</p>
  *
  * @since 2.2.21
  */
@@ -65,14 +68,9 @@ final class ModuleCooldown {
     private static final String LOGGER = "com.auto1.pantera.terraform";
 
     /**
-     * Reason: cooldown blocks the version, or could not tell.
+     * Reason: cooldown blocks the version.
      */
     private static final String COOLDOWN = "cooldown_active";
-
-    /**
-     * Reason: no release date while cooldown applies.
-     */
-    private static final String UNDATED = "undated";
 
     /**
      * Registry.
@@ -137,6 +135,25 @@ final class ModuleCooldown {
     CompletableFuture<Verdict> check(
         final ModuleCoordinates module, final String path, final Headers headers
     ) {
+        return this.check(
+            module, path, headers, () -> CompletableFuture.completedFuture(false)
+        );
+    }
+
+    /**
+     * Judge a module version that may be stored.
+     *
+     * @param module Module version
+     * @param path Path of the request, for logs
+     * @param headers Request headers: reason slot, login
+     * @param stored Whether the version's archive is stored, asked only when
+     *  cooldown cannot check the version
+     * @return The verdict; never fails
+     */
+    CompletableFuture<Verdict> check(
+        final ModuleCoordinates module, final String path, final Headers headers,
+        final Supplier<CompletableFuture<Boolean>> stored
+    ) {
         final CooldownRequest request = new CooldownRequest(
             ModuleCooldown.TYPE, this.rname, module.artifact(), module.version(),
             ModuleCooldown.user(headers), this.clock.instant()
@@ -147,12 +164,12 @@ final class ModuleCooldown {
             || !this.cooldown.applies(request)) {
             res = CompletableFuture.completedFuture(Verdict.allowed(Optional.empty()));
         } else {
-            res = this.registry.moduleVersions(module.ns(), module.name(), module.provider())
+            res = this.registry.moduleListing(module.ns(), module.name(), module.provider())
                 .handle(
-                    (versions, err) -> {
+                    (listing, err) -> {
                         final CompletableFuture<Verdict> next;
                         if (err == null) {
-                            next = this.dated(request, module, versions, headers);
+                            next = this.dated(request, module, listing, headers, stored);
                         } else {
                             next = CompletableFuture.completedFuture(
                                 Verdict.refused(
@@ -175,15 +192,18 @@ final class ModuleCooldown {
      *
      * @param request Cooldown request
      * @param module Module version
-     * @param versions The registry's versions
+     * @param listing The registry's versions
      * @param headers Request headers
+     * @param stored Whether the version is stored
      * @return Verdict
+     * @checkstyle ParameterNumberCheck (10 lines)
      */
     private CompletableFuture<Verdict> dated(
         final CooldownRequest request, final ModuleCoordinates module,
-        final List<ModuleVersion> versions, final Headers headers
+        final RegistryClient.Listing<ModuleVersion> listing, final Headers headers,
+        final Supplier<CompletableFuture<Boolean>> stored
     ) {
-        final Optional<ModuleVersion> found = versions.stream()
+        final Optional<ModuleVersion> found = listing.versions().stream()
             .filter(ver -> ver.version().equals(module.version()))
             .findFirst();
         final CompletableFuture<Verdict> res;
@@ -192,10 +212,13 @@ final class ModuleCooldown {
             res = CompletableFuture.completedFuture(
                 Verdict.refused(ResponseBuilder.notFound().build(), "not_found")
             );
+        } else if (found.get().released().isEmpty() && listing.dated()) {
+            // The registry gives the version no date: allowed.
+            res = CompletableFuture.completedFuture(Verdict.allowed(Optional.empty()));
         } else if (found.get().released().isEmpty()) {
-            res = CompletableFuture.completedFuture(this.undated(module, headers));
+            res = ModuleCooldown.unchecked(request, headers, stored, Optional.empty());
         } else {
-            res = this.judged(request, module, found.get().released().get(), headers);
+            res = this.judged(request, module, found.get().released().get(), headers, stored);
         }
         return res;
     }
@@ -207,38 +230,28 @@ final class ModuleCooldown {
      * @param module Module version
      * @param date Release date
      * @param headers Request headers
-     * @return Verdict; a failed or unchecked evaluation refuses
+     * @param stored Whether the version is stored
+     * @return Verdict; a failed or unchecked evaluation is judged by
+     *  {@link #unchecked}
+     * @checkstyle ParameterNumberCheck (10 lines)
      */
     private CompletableFuture<Verdict> judged(
         final CooldownRequest request, final ModuleCoordinates module, final Instant date,
-        final Headers headers
+        final Headers headers, final Supplier<CompletableFuture<Boolean>> stored
     ) {
-        CompletableFuture<Verdict> res;
+        CompletableFuture<CooldownResult> res;
         try {
-            res = this.cooldown.evaluate(request, ModuleCooldown.inspector(date))
-                .thenApply(ModuleCooldown::evaluated)
-                .thenApply(
-                    result -> {
-                        final Verdict out;
-                        if (result.blocked()) {
-                            out = this.blocked(module, result.block(), headers);
-                        } else {
-                            out = Verdict.allowed(Optional.of(date));
-                        }
-                        return out;
-                    }
-                );
+            res = this.cooldown.evaluate(request, ModuleCooldown.inspector(date));
         } catch (final IllegalArgumentException | IllegalStateException err) {
             res = CompletableFuture.failedFuture(err);
         }
         return res.exceptionally(
             err -> {
                 EcsLogger.warn(ModuleCooldown.LOGGER)
-                    .message("Cooldown evaluation failed, the module version is refused")
+                    .message("Cooldown evaluation failed, the module version is not checked")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
-                    .field("event.reason", ModuleCooldown.COOLDOWN)
                     .field("repository.name", this.rname)
                     .field("package.name", module.artifact())
                     .field("package.version", module.version())
@@ -246,20 +259,84 @@ final class ModuleCooldown {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                RequestReasons.instance().note(headers, ModuleCooldown.COOLDOWN);
-                return Verdict.refused(
-                    ResponseBuilder.forbidden().jsonBody(
-                        ModuleCooldown.errors(
-                            String.format(
-                                "%s %s cannot be checked against cooldown now; retry later",
-                                module.artifact(), module.version()
-                            )
-                        )
-                    ).build(),
-                    ModuleCooldown.COOLDOWN
-                );
+                return CooldownResult.unchecked();
+            }
+        ).thenCompose(
+            result -> {
+                final CompletableFuture<Verdict> out;
+                if (result.blocked()) {
+                    out = CompletableFuture.completedFuture(
+                        this.blocked(module, result.block(), headers)
+                    );
+                } else if (result.evaluated()) {
+                    out = CompletableFuture.completedFuture(Verdict.allowed(Optional.of(date)));
+                } else {
+                    out = ModuleCooldown.unchecked(request, headers, stored, Optional.of(date));
+                }
+                return out;
             }
         );
+    }
+
+    /**
+     * The verdict on a version cooldown could not check: a stored version
+     * was admitted earlier and is allowed, one that is not stored is refused.
+     *
+     * @param request Cooldown request
+     * @param headers Request headers
+     * @param stored Whether the version is stored
+     * @param date Release date, when known
+     * @return Verdict
+     */
+    static CompletableFuture<Verdict> unchecked(
+        final CooldownRequest request, final Headers headers,
+        final Supplier<CompletableFuture<Boolean>> stored, final Optional<Instant> date
+    ) {
+        CompletableFuture<Boolean> held;
+        try {
+            held = stored.get();
+        } catch (final RuntimeException err) {
+            held = CompletableFuture.failedFuture(err);
+        }
+        return held.exceptionally(err -> false).thenApply(
+            found -> {
+                final Verdict res;
+                if (found) {
+                    res = Verdict.allowed(date);
+                } else {
+                    res = Verdict.refused(
+                        ModuleCooldown.unavailable(request, headers), CooldownVerdicts.REASON
+                    );
+                }
+                return res;
+            }
+        );
+    }
+
+    /**
+     * Refusal of a version cooldown cannot check and that is not stored:
+     * 403 with {@code X-Pantera-Cooldown: unavailable}, a short
+     * {@code Retry-After} and the registry error document; reason
+     * {@code cooldown_unavailable}.
+     *
+     * @param request Cooldown request
+     * @param headers Request headers
+     * @return Refusal
+     */
+    static Response unavailable(final CooldownRequest request, final Headers headers) {
+        CooldownVerdicts.refused(request, headers);
+        return ResponseBuilder.forbidden()
+            .header("Retry-After", String.valueOf(CooldownVerdicts.RETRY_AFTER))
+            .header(CooldownResponseFactory.HEADER, CooldownVerdicts.UNAVAILABLE)
+            .jsonBody(
+                ModuleCooldown.errors(
+                    String.format(
+                        "%s %s cannot be checked against cooldown now and is not cached;"
+                            + " retry later",
+                        request.artifact(), request.version()
+                    )
+                )
+            ).build();
     }
 
     /**
@@ -306,40 +383,6 @@ final class ModuleCooldown {
     }
 
     /**
-     * Refusal of a version without a release date.
-     *
-     * @param module Module version
-     * @param headers Request headers
-     * @return Verdict
-     */
-    private Verdict undated(final ModuleCoordinates module, final Headers headers) {
-        EcsLogger.info(ModuleCooldown.LOGGER)
-            .message("Module version has no release date and is refused while cooldown is on")
-            .eventCategory("web")
-            .eventAction("proxy_request")
-            .eventOutcome("failure")
-            .field("event.reason", ModuleCooldown.UNDATED)
-            .field("repository.name", this.rname)
-            .field("package.name", module.artifact())
-            .field("package.version", module.version())
-            .requestContext(headers)
-            .field("log.source", "application")
-            .log();
-        RequestReasons.instance().note(headers, ModuleCooldown.UNDATED);
-        return Verdict.refused(
-            ResponseBuilder.from(RsStatus.FORBIDDEN).jsonBody(
-                ModuleCooldown.errors(
-                    String.format(
-                        "%s %s has no release date; cooldown cannot judge it",
-                        module.artifact(), module.version()
-                    )
-                )
-            ).build(),
-            ModuleCooldown.UNDATED
-        );
-    }
-
-    /**
      * Registry error document.
      *
      * @param text Message
@@ -360,26 +403,6 @@ final class ModuleCooldown {
     static String user(final Headers headers) {
         final String login = new Login(headers).getValue();
         return ArtifactEvent.DEF_OWNER.equals(login) ? "anonymous" : login;
-    }
-
-    /**
-     * A result cooldown really judged. An unchecked one (the cooldown service
-     * let the version through without judging it, as while its circuit
-     * breaker is open) fails as an evaluation that failed does: what a
-     * terraform proxy fetches is kept for good, so a version it could not
-     * check is refused, never served.
-     *
-     * @param result Result of an evaluation
-     * @return The result, when cooldown judged the version
-     * @throws IllegalStateException When cooldown did not judge it
-     */
-    static CooldownResult evaluated(final CooldownResult result) {
-        if (!result.evaluated()) {
-            throw new IllegalStateException(
-                "Cooldown did not evaluate the version (its circuit breaker is open)"
-            );
-        }
-        return result;
     }
 
     /**
@@ -438,9 +461,9 @@ final class ModuleCooldown {
         }
 
         /**
-         * Whether cooldown refused the version.
+         * Whether cooldown blocked the version.
          *
-         * @return True for a block or an evaluation that failed
+         * @return True for a block
          */
         boolean cooled() {
             return ModuleCooldown.COOLDOWN.equals(this.reason);

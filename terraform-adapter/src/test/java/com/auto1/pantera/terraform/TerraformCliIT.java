@@ -863,8 +863,8 @@ final class TerraformCliIT {
 
     /**
      * Cooldown of a window: a version released inside the window is blocked
-     * until the window has passed; a version without a date is allowed (the
-     * proxy refuses undated versions itself).
+     * until the window has passed; a version without a date is allowed, as
+     * the proxy allows it.
      *
      * @since 2.2.21
      */

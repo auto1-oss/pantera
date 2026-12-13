@@ -134,6 +134,11 @@ final class ModuleFixture {
     Duration window = Duration.ofDays(7);
 
     /**
+     * Whether the registry's v2 API (release dates) fails.
+     */
+    boolean v2Down;
+
+    /**
      * What codeload answers for the archive.
      */
     Supplier<Response> archive = () -> ModuleFixture.tgz(ModuleFixture.repository().bytes());
@@ -331,6 +336,8 @@ final class ModuleFixture {
                     )
                 ).build()
             ).build();
+        } else if (this.v2Down && path.startsWith("/v2/")) {
+            res = ResponseBuilder.internalError().build();
         } else if ("/v1/modules/example/net/aws/1.0.0/download".equals(path)) {
             if (this.tofu) {
                 res = ResponseBuilder.ok().jsonBody(

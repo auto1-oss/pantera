@@ -598,7 +598,7 @@ final class ProviderPackageSliceTest {
         final Answer res = fix.ask(ZIP);
         MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
         MatcherAssert.assertThat(
-            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_active"))
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_unavailable"))
         );
         MatcherAssert.assertThat(
             "the package is never fetched", fix.hosts.count(FILES + ZIP), new IsEqual<>(0L)
@@ -612,7 +612,7 @@ final class ProviderPackageSliceTest {
         final Answer res = fix.ask(ZIP);
         MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
         MatcherAssert.assertThat(
-            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_active"))
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_unavailable"))
         );
         MatcherAssert.assertThat(
             "the package is never fetched", fix.hosts.count(FILES + ZIP), new IsEqual<>(0L)
