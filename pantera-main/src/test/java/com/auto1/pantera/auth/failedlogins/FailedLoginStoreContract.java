@@ -156,7 +156,7 @@ abstract class FailedLoginStoreContract {
         );
         MatcherAssert.assertThat(
             "the time of the success is the store's, kept on the row of the user",
-            store.read("alice", FailedLoginStore.USER_WIDE).state().lastSuccess(),
+            store.read("alice", FailedLoginStore.USER_WIDE).state().fullLockCountStart(),
             new IsEqual<>(seen.now())
         );
     }
@@ -191,6 +191,55 @@ abstract class FailedLoginStoreContract {
         MatcherAssert.assertThat(
             "and the user stays locked at every address",
             store.read("alice", "E").fullLock(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void lockedAddressesKeepCountingAfterSuccess() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(true, 3);
+        for (final String address : List.of("A", "B")) {
+            for (int idx = 0; idx < 3; idx += 1) {
+                store.fail("alice", address, policy, FailedLoginStoreContract.ORIGIN);
+            }
+            this.elapse(Duration.ofSeconds(1L));
+            store.succeeded("alice", "D");
+            this.elapse(Duration.ofSeconds(1L));
+        }
+        MatcherAssert.assertThat(
+            "A and B were locked before the user signed in and still count: C completes the set",
+            store.fail("alice", "C", policy, FailedLoginStoreContract.ORIGIN).fullLock(),
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void unlockingFullLockDoesNotRecountOldFailures() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.policy(true, 3);
+        for (final String address : List.of("A", "B", "C")) {
+            store.fail("alice", address, policy, FailedLoginStoreContract.ORIGIN);
+        }
+        this.elapse(Duration.ofSeconds(1L));
+        MatcherAssert.assertThat(
+            "the unlock hands back the lock of every address",
+            store.unlockFullLock("ALICE").locked(), new IsEqual<>(true)
+        );
+        this.elapse(Duration.ofSeconds(1L));
+        MatcherAssert.assertThat(
+            "A, B and C failed before the unlock: one more failure at D sets no full lock",
+            store.fail("alice", "D", policy, FailedLoginStoreContract.ORIGIN).fullLock(),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "the addresses keep their counts",
+            store.read("alice", "A").state().failures(), new IsEqual<>(1)
+        );
+        store.fail("alice", "E", policy, FailedLoginStoreContract.ORIGIN);
+        MatcherAssert.assertThat(
+            "the count started again at the unlock: D, E and F lock the user everywhere",
+            store.fail("alice", "F", policy, FailedLoginStoreContract.ORIGIN).fullLock(),
+            new IsEqual<>(true)
         );
     }
 

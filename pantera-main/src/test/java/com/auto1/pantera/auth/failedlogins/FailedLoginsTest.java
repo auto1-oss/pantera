@@ -427,6 +427,47 @@ final class FailedLoginsTest {
     }
 
     @Test
+    void lockedAddressesKeepCountingAfterSuccess() {
+        final FailedLogins node = this.node();
+        for (final String guesser : List.of("203.0.113.1", "203.0.113.2")) {
+            for (int idx = 0; idx < 3; idx += 1) {
+                node.failed("alice", FailedLoginsTest.origin(guesser));
+            }
+            this.tick();
+            node.succeeded("alice", FailedLoginsTest.HOME);
+            this.tick();
+        }
+        node.failed("alice", FailedLoginsTest.origin("203.0.113.3"));
+        MatcherAssert.assertThat(
+            "a guesser locked at two addresses who fails at a third locks the user everywhere,"
+                + " though the user signed in between",
+            List.of(node.fullyLocked("alice"), node.locked("alice", FailedLoginsTest.HOME)),
+            new IsEqual<>(List.of(true, true))
+        );
+    }
+
+    @Test
+    void unlockingFullLockDoesNotRecountOldFailures() {
+        final FailedLogins node = this.node();
+        FailedLoginsTest.fullLock(node, "alice");
+        this.tick();
+        MatcherAssert.assertThat(
+            "the administrator removes the lock of every address",
+            node.unlock("alice", FailedLoginStore.USER_WIDE, "admin"), new IsEqual<>(true)
+        );
+        this.tick();
+        node.failed("alice", FailedLoginsTest.origin("203.0.113.4"));
+        MatcherAssert.assertThat(
+            "the failures before the unlock do not count again: one more sets no full lock",
+            List.of(
+                String.valueOf(node.fullyLocked("alice")),
+                String.valueOf(node.admission("alice", "203.0.113.9"))
+            ),
+            new IsEqual<>(List.of("false", String.valueOf(Admission.OPEN)))
+        );
+    }
+
+    @Test
     void successWithNoFailureSinceTheLastOneChangesNothing() {
         final FailedLogins node = this.node();
         node.failed("alice", FailedLoginsTest.origin(FailedLoginsTest.OTHER));
@@ -437,7 +478,7 @@ final class FailedLoginsTest {
         node.succeeded("alice", FailedLoginsTest.HOME);
         MatcherAssert.assertThat(
             "the first success is recorded, the second has nothing to end and writes nothing",
-            this.store.read("alice", FailedLoginStore.USER_WIDE).state().lastSuccess(),
+            this.store.read("alice", FailedLoginStore.USER_WIDE).state().fullLockCountStart(),
             new IsEqual<>(first)
         );
     }

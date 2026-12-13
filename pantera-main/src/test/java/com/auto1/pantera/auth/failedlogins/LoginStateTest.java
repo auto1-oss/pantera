@@ -311,6 +311,38 @@ final class LoginStateTest {
     }
 
     @Test
+    void lockInForceCountsTowardsTheFullLockWhateverCameAfterIt() {
+        final LoginState user = LoginState.NONE.succeeded(LoginStateTest.NOW.plusSeconds(1L));
+        MatcherAssert.assertThat(
+            "a lock in force counts after the user's last success, two days later too",
+            LoginStateTest.failures(3, LoginStateTest.POLICY).countsTowardsFullLock(
+                user, LoginStateTest.NOW.plus(Duration.ofDays(2L)), LoginStateTest.POLICY
+            ),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "an expired lock counts as its failures do: not when they came before the success",
+            LoginStateTest.failures(3, LoginStateTest.AUTO_UNLOCK).countsTowardsFullLock(
+                user, LoginStateTest.NOW.plus(Duration.ofMinutes(30L)), LoginStateTest.AUTO_UNLOCK
+            ),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void restartedStateHoldsNothingButTheStartOfTheCount() {
+        final LoginState user = LoginStateTest.failures(3, LoginStateTest.POLICY)
+            .unconfirmed(LoginStateTest.NOW, LoginStateTest.POLICY);
+        MatcherAssert.assertThat(
+            "no lock, no count, no pause; the count towards the full lock starts at that time",
+            user.restarted(LoginStateTest.NOW.plusSeconds(5L)),
+            new IsEqual<>(
+                new LoginState(0, null, null, 0, null, LoginStateTest.NOW.plusSeconds(5L))
+            )
+        );
+    }
+
+    @Test
     void successIsKeptAndForgetsWhatTheRowOfTheUserCounted() {
         final LoginState user = LoginState.NONE
             .failed(LoginStateTest.NOW, LoginStateTest.POLICY)

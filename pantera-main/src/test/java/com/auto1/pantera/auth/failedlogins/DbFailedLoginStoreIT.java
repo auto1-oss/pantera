@@ -102,7 +102,7 @@ final class DbFailedLoginStoreIT extends FailedLoginStoreContract {
                     "last_failure_at = last_failure_at - make_interval(secs => ?),",
                     "locked_at = locked_at - make_interval(secs => ?),",
                     "last_second_factor_at = last_second_factor_at - make_interval(secs => ?),",
-                    "last_success_at = last_success_at - make_interval(secs => ?)"
+                    "full_lock_count_start = full_lock_count_start - make_interval(secs => ?)"
                 )
             )) {
             final double secs = time.toSeconds();
@@ -182,7 +182,7 @@ final class DbFailedLoginStoreIT extends FailedLoginStoreContract {
                     () -> DbFailedLoginStoreIT.loop(
                         running, errors, rounds,
                         () -> {
-                            store.forget("alice", FailedLoginStore.USER_WIDE);
+                            store.unlockFullLock("alice");
                             store.forget("alice", "10.0.0.1");
                         }
                     )

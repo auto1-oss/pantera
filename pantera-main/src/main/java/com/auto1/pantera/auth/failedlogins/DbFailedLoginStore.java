@@ -34,12 +34,14 @@ import javax.sql.DataSource;
  * user-wide row, creating it when it is missing, and then the row of its
  * address: concurrent failures, on one node or on several, are each counted,
  * and the failure that completes the set of addresses sees the others.
- * A success, forgetting a name and unlocking every name take the user-wide
- * row the same way first, so transactions do not wait for each other in a
- * circle, a full lock set meanwhile is not left behind, and a failure is
- * either before a success or after it. The time of the last success is kept
- * on the user-wide row ({@code last_success_at}). All times are the
- * database's ({@code clock_timestamp()}), never a node's.</p>
+ * A success, the unlock of every address, forgetting a name and unlocking
+ * every name take the user-wide row the same way first, so transactions do
+ * not wait for each other in a circle, a full lock set meanwhile is not
+ * left behind, and a failure is either before a success or an unlock or
+ * after it. The start of the count towards the
+ * full lock (the last success, or the last unlock of every address) is
+ * kept on the user-wide row ({@code full_lock_count_start}). All times are
+ * the database's ({@code clock_timestamp()}), never a node's.</p>
  *
  * @since 2.2.15
  */
@@ -52,7 +54,7 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     private static final String READ = String.join(
         " ",
         "SELECT clock_timestamp() AS now, f.failures, f.last_failure_at, f.locked_at,",
-        "f.second_factor_failures, f.last_second_factor_at, f.last_success_at,",
+        "f.second_factor_failures, f.last_second_factor_at, f.full_lock_count_start,",
         "COALESCE((SELECT w.locked_at IS NOT NULL FROM login_failures w",
         "WHERE w.username = ? AND w.address = '*'), FALSE) AS full_lock",
         "FROM (SELECT 1) one LEFT JOIN login_failures f ON f.username = ? AND f.address = ?"
@@ -69,7 +71,7 @@ public final class DbFailedLoginStore implements FailedLoginStore {
         "INSERT INTO login_failures (username, address) VALUES (?, ?)",
         "ON CONFLICT (username, address) DO UPDATE SET username = EXCLUDED.username",
         "RETURNING clock_timestamp() AS now, failures, last_failure_at, locked_at,",
-        "second_factor_failures, last_second_factor_at, last_success_at"
+        "second_factor_failures, last_second_factor_at, full_lock_count_start"
     );
 
     /**
@@ -78,7 +80,7 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     private static final String TOTAL = String.join(
         " ",
         "SELECT failures, last_failure_at, locked_at,",
-        "second_factor_failures, last_second_factor_at, last_success_at",
+        "second_factor_failures, last_second_factor_at, full_lock_count_start",
         "FROM login_failures WHERE username = ?"
     );
 
@@ -104,14 +106,14 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     /**
      * Rows of a name that can count towards the full lock: with failures,
      * not the empty address and not the user-wide row. Whether they are
-     * recent enough to count, after the last success of the user among
-     * other things, is the rule of {@link LoginState}, applied to what this
-     * returns.
+     * locked or recent enough to count (after the start of the count kept
+     * on the user-wide row, among other things), is the rule of
+     * {@link LoginState}, applied to what this returns.
      */
     private static final String ADDRESSES = String.join(
         " ",
         "SELECT failures, last_failure_at, locked_at,",
-        "second_factor_failures, last_second_factor_at, last_success_at",
+        "second_factor_failures, last_second_factor_at, full_lock_count_start",
         "FROM login_failures",
         "WHERE username = ? AND address NOT IN ('*', '') AND failures > 0"
     );
@@ -159,17 +161,17 @@ public final class DbFailedLoginStore implements FailedLoginStore {
         " ",
         "DELETE FROM login_failures WHERE username = ?",
         "RETURNING failures, last_failure_at, locked_at,",
-        "second_factor_failures, last_second_factor_at, last_success_at"
+        "second_factor_failures, last_second_factor_at, full_lock_count_start"
     );
 
     /**
-     * Writes the user-wide row of a name after a successful login. The lock
-     * is not written: a success ends none.
+     * Writes the state of the user-wide row of a name: after a successful
+     * login (which leaves a lock as it is) or the unlock of every address.
      */
-    private static final String WRITE_SUCCESS = String.join(
+    private static final String WRITE_USER = String.join(
         " ",
-        "UPDATE login_failures SET failures = ?, last_failure_at = ?,",
-        "second_factor_failures = ?, last_second_factor_at = ?, last_success_at = ?",
+        "UPDATE login_failures SET failures = ?, last_failure_at = ?, locked_at = ?,",
+        "second_factor_failures = ?, last_second_factor_at = ?, full_lock_count_start = ?",
         "WHERE username = ? AND address = '*'"
     );
 
@@ -180,7 +182,7 @@ public final class DbFailedLoginStore implements FailedLoginStore {
         " ",
         "DELETE FROM login_failures WHERE username = ? AND address = ?",
         "RETURNING failures, last_failure_at, locked_at,",
-        "second_factor_failures, last_second_factor_at, last_success_at"
+        "second_factor_failures, last_second_factor_at, full_lock_count_start"
     );
 
     /**
@@ -189,7 +191,7 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     private static final String LOCKED = String.join(
         " ",
         "SELECT username, address, failures, last_failure_at, locked_at,",
-        "second_factor_failures, last_second_factor_at, last_success_at,",
+        "second_factor_failures, last_second_factor_at, full_lock_count_start,",
         "client_ip, user_agent, sign_in_path, credential",
         "FROM login_failures WHERE locked_at IS NOT NULL",
         "ORDER BY locked_at, username, address"
@@ -201,7 +203,7 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     private static final String ENTRY = String.join(
         " ",
         "SELECT username, address, failures, last_failure_at, locked_at,",
-        "second_factor_failures, last_second_factor_at, last_success_at,",
+        "second_factor_failures, last_second_factor_at, full_lock_count_start,",
         "client_ip, user_agent, sign_in_path, credential",
         "FROM login_failures WHERE username = ?",
         "ORDER BY (locked_at IS NULL), locked_at, last_failure_at DESC NULLS LAST, address",
@@ -411,7 +413,7 @@ public final class DbFailedLoginStore implements FailedLoginStore {
                     DbFailedLoginStore.removed(conn, DbFailedLoginStore.FORGET_ONE, key, addr);
                     final LoginState after = wide.state().succeeded(wide.now());
                     if (!after.equals(wide.state())) {
-                        DbFailedLoginStore.writeSuccess(conn, key, after);
+                        DbFailedLoginStore.writeUser(conn, key, after);
                     }
                     return new Seen(after, wide.now(), after.locked());
                 },
@@ -423,6 +425,28 @@ public final class DbFailedLoginStore implements FailedLoginStore {
             );
         }
         return res;
+    }
+
+    @Override
+    public LoginState unlockFullLock(final String name) {
+        final Optional<String> counted = new Counted(name).name();
+        LoginState state = LoginState.NONE;
+        if (counted.isPresent()) {
+            final String key = counted.get();
+            state = this.transaction(
+                conn -> {
+                    final Seen wide = DbFailedLoginStore.lock(
+                        conn, key, FailedLoginStore.USER_WIDE
+                    );
+                    DbFailedLoginStore.writeUser(
+                        conn, key, wide.state().restarted(wide.now())
+                    );
+                    return wide.state();
+                },
+                "Failed to unlock a user at every address"
+            );
+        }
+        return state;
     }
 
     @Override
@@ -569,23 +593,24 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     }
 
     /**
-     * Write the user-wide row of a name after a successful login.
+     * Write the state of the user-wide row of a name, its lock included.
      *
      * @param conn Connection of the transaction
      * @param name Counted name
-     * @param after State of the row after the success
+     * @param after State of the row
      * @throws SQLException When the database fails
      */
-    private static void writeSuccess(
+    private static void writeUser(
         final Connection conn, final String name, final LoginState after
     ) throws SQLException {
-        try (PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.WRITE_SUCCESS)) {
+        try (PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.WRITE_USER)) {
             stmt.setInt(1, after.failures());
             stmt.setTimestamp(2, DbFailedLoginStore.timestamp(after.lastFailure()));
-            stmt.setInt(3, after.unconfirmed());
-            stmt.setTimestamp(4, DbFailedLoginStore.timestamp(after.lastUnconfirmed()));
-            stmt.setTimestamp(5, DbFailedLoginStore.timestamp(after.lastSuccess()));
-            stmt.setString(6, name);
+            stmt.setTimestamp(3, DbFailedLoginStore.timestamp(after.lockedAt()));
+            stmt.setInt(4, after.unconfirmed());
+            stmt.setTimestamp(5, DbFailedLoginStore.timestamp(after.lastUnconfirmed()));
+            stmt.setTimestamp(6, DbFailedLoginStore.timestamp(after.fullLockCountStart()));
+            stmt.setString(7, name);
             stmt.executeUpdate();
         }
     }
@@ -698,7 +723,7 @@ public final class DbFailedLoginStore implements FailedLoginStore {
      *
      * @param conn Connection of the transaction
      * @param name Counted name
-     * @param wide State of the user-wide row, with the last success
+     * @param wide State of the user-wide row, with the start of the count
      * @param now Current time
      * @param policy Policy
      * @return Number of addresses, without the empty one and the user-wide row
@@ -752,7 +777,7 @@ public final class DbFailedLoginStore implements FailedLoginStore {
                 DbFailedLoginStore.instant(res.getTimestamp("locked_at")),
                 res.getInt("second_factor_failures"),
                 DbFailedLoginStore.instant(res.getTimestamp("last_second_factor_at")),
-                DbFailedLoginStore.instant(res.getTimestamp("last_success_at"))
+                DbFailedLoginStore.instant(res.getTimestamp("full_lock_count_start"))
             );
         }
         return state;

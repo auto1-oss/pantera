@@ -83,7 +83,8 @@ public interface FailedLoginStore {
      * <p>When the policy has the full lock and the account lock on and the
      * name has failures that count towards it
      * ({@link LoginState#countsTowardsFullLock(LoginState, Instant, FailedLoginsConfig)}:
-     * among them, only failures after the user's last success) at
+     * every address whose lock is in force, and the others only with failures
+     * after the start of the count kept on the {@link #USER_WIDE} row) at
      * {@link FailedLoginsConfig#fullLockAddresses()} addresses or more, the
      * {@link #USER_WIDE} row is locked in the same transaction. The
      * {@link #USER_WIDE} row is the lock of the name: every change of a name
@@ -138,8 +139,9 @@ public interface FailedLoginStore {
      * taken as a failure takes it): the row of that address is forgotten,
      * whatever it holds, and the row of the user, created when it is
      * missing, becomes {@link LoginState#succeeded(Instant)} of what it was,
-     * at the store's time. That time ends the part every failure before it
-     * has in the full lock
+     * at the store's time. That time starts the count towards the full lock
+     * again: a failure before it at an address that is not locked no longer
+     * counts towards it
      * ({@link LoginState#countsTowardsFullLock(LoginState, Instant, FailedLoginsConfig)}).
      * The rows of the other addresses keep their counts and their locks.
      *
@@ -151,6 +153,21 @@ public interface FailedLoginStore {
      *  time and whether the user is locked for every address
      */
     Seen succeeded(String name, String address);
+
+    /**
+     * End the lock of every address of a name, as an administrator does,
+     * in one change under the lock of the name: the row of the user stays,
+     * created when it is missing, and becomes
+     * {@link LoginState#restarted(Instant)} at the store's time, so no lock,
+     * no unconfirmed second factors, and the count towards the full lock
+     * starts again: the failures of addresses before it that are not locked
+     * do not count towards it again. The rows of the addresses keep their
+     * counts and their locks, and a lock in force still counts.
+     *
+     * @param name User name
+     * @return The state of the row of the user that was there
+     */
+    LoginState unlockFullLock(String name);
 
     /**
      * What is kept for a name: its count, its lock and where its last
@@ -243,7 +260,8 @@ public interface FailedLoginStore {
     /**
      * The state of a name that is kept in several rows, seen as one: the
      * failures added up, the earliest lock, the latest failure, the most
-     * unconfirmed second factors, the latest success.
+     * unconfirmed second factors, the latest start of the count towards the
+     * full lock.
      *
      * @param rows States of the rows
      * @return Combined state, {@link LoginState#NONE} for no rows
@@ -254,11 +272,11 @@ public interface FailedLoginStore {
         Instant lock = null;
         int unconfirmed = 0;
         Instant lastUnconfirmed = null;
-        Instant success = null;
+        Instant start = null;
         for (final LoginState row : rows) {
-            if (row.lastSuccess() != null
-                && (success == null || row.lastSuccess().isAfter(success))) {
-                success = row.lastSuccess();
+            if (row.fullLockCountStart() != null
+                && (start == null || row.fullLockCountStart().isAfter(start))) {
+                start = row.fullLockCountStart();
             }
             failures += row.failures();
             if (row.lastFailure() != null && (last == null || row.lastFailure().isAfter(last))) {
@@ -277,7 +295,7 @@ public interface FailedLoginStore {
         }
         return new LoginState(
             (int) Math.min(failures, Integer.MAX_VALUE), last, lock, unconfirmed, lastUnconfirmed,
-            success
+            start
         );
     }
 

@@ -1,12 +1,14 @@
 -- V157__login_success_at.sql
--- The time of a user's last successful password login, kept on the
--- user-wide row (address '*') of login_failures, with the database clock.
--- A failure at an address counts towards the lock at every address (the
--- full lock, failed_logins_full_lock_addresses) only when it came after
--- that time: a success ends the part the failures before it had in the
--- full lock. It does not clear their counts: the delay and the lock of
--- each address go on as before, so a user's own successes from one
--- address never reset the count of a guesser at another.
+-- The start of the count towards the lock at every address (the full
+-- lock, failed_logins_full_lock_addresses), kept on the user-wide row
+-- (address '*') of login_failures with the database clock: the time of the
+-- user's last successful password login, or of the last time an
+-- administrator unlocked the full lock. A failure at an address that is
+-- not locked counts towards the full lock only when it came after that
+-- time; an address whose lock is in force always counts. Neither a success
+-- nor that unlock clears the counts of the other addresses: their delay
+-- and lock go on, so a user's own successes from one address never reset
+-- the count of a guesser at another.
 --
--- NULL: no success recorded since the row was created.
-ALTER TABLE login_failures ADD COLUMN IF NOT EXISTS last_success_at TIMESTAMPTZ;
+-- NULL: the count was not started again since the row was created.
+ALTER TABLE login_failures ADD COLUMN IF NOT EXISTS full_lock_count_start TIMESTAMPTZ;

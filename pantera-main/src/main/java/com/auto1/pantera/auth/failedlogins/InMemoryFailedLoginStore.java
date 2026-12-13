@@ -215,6 +215,28 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
     }
 
     @Override
+    public LoginState unlockFullLock(final String name) {
+        final Instant now = this.clock.get();
+        final Optional<String> counted = new Counted(name).name();
+        LoginState state = LoginState.NONE;
+        if (counted.isPresent()) {
+            synchronized (this.lock) {
+                final Map<String, Entry> rows =
+                    this.entries.computeIfAbsent(counted.get(), key -> new HashMap<>());
+                final Entry held = rows.getOrDefault(
+                    FailedLoginStore.USER_WIDE, new Entry(LoginState.NONE, LoginOrigin.UNKNOWN)
+                );
+                rows.put(
+                    FailedLoginStore.USER_WIDE,
+                    new Entry(held.state().restarted(now), held.origin())
+                );
+                state = held.state();
+            }
+        }
+        return state;
+    }
+
+    @Override
     public Optional<LockedName> entry(final String name) {
         final Optional<String> counted = new Counted(name).name();
         Optional<LockedName> res = Optional.empty();
@@ -350,7 +372,7 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
                 new Entry(
                     new LoginState(
                         base.failures(), base.lastFailure(), now,
-                        base.unconfirmed(), base.lastUnconfirmed(), base.lastSuccess()
+                        base.unconfirmed(), base.lastUnconfirmed(), base.fullLockCountStart()
                     ),
                     origin
                 )
@@ -364,7 +386,7 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
      * Addresses with failures that count towards the full lock.
      *
      * @param rows Rows of the name
-     * @param wide State of the user-wide row, with the last success
+     * @param wide State of the user-wide row, with the start of the count
      * @param now Current time
      * @param policy Policy
      * @return Number of addresses, without the empty one and the user-wide row

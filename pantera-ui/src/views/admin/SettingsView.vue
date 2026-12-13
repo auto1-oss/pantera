@@ -2132,8 +2132,11 @@ const SectionHeader = (props: { id: SectionId; dirty: boolean }) => {
                   />
                   <span class="text-xs text-gray-400">
                     Default: 0. A failed login later than this after the previous one
-                    starts a new count. 0 = never: failures count until a successful
-                    password login or an unlock. Ends no lock.
+                    starts a new count. 0 = never: the failures of an address count until
+                    a successful password login from that address or an unlock. Towards
+                    locking the user everywhere, only failures of the last 24 hours after
+                    the user's last successful sign-in count, and every locked address.
+                    Ends no lock.
                   </span>
                 </div>
               </div>

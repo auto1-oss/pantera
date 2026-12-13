@@ -381,17 +381,18 @@ public final class FailedLogins {
     /**
      * A password login from a client address succeeded: the failures of
      * that address and the unconfirmed second factors of the user are
-     * forgotten, and the time of the success is recorded for the user, so
-     * that the failures of other addresses before it no longer count
-     * towards the lock of every address: typos made between sign-ins never
-     * add up to it. Those failures keep counting for the delay and the lock
-     * of their own address: the right password from one machine says
-     * nothing about the guesses of another, and a build that signs in
-     * every few seconds must not reset them. A success ends no lock.
+     * forgotten, and the count towards the lock of every address starts
+     * again at the time of the success, so that the failures of other
+     * addresses before it no longer count towards that lock unless their
+     * address is locked: typos made between sign-ins never add up to it.
+     * Those failures keep counting for the delay and the lock of their own
+     * address: the right password from one machine says nothing about the
+     * guesses of another, and a build that signs in every few seconds must
+     * not reset them. A success ends no lock.
      *
      * <p>Nothing is written when the success has nothing to change: no
-     * failure at its address, and no failure since the last recorded
-     * success ({@link LoginState#changedBySuccess(LoginState)}).</p>
+     * failure at its address, and no failure since the count last started
+     * again ({@link LoginState#changedBySuccess(LoginState)}).</p>
      *
      * @param name User name
      * @param address Client address of the login, null or empty when unknown
@@ -569,7 +570,10 @@ public final class FailedLogins {
      * Remove the lock and the failures of a name at one address, or all of
      * them. Unlocking an address leaves the lock of every address in force,
      * and unlocking {@link FailedLoginStore#USER_WIDE} leaves the locks of
-     * the addresses.
+     * the addresses: it ends the lock of every address and the pause, and
+     * starts the count towards that lock again, so the failures before it
+     * at addresses that are not locked do not count towards it again
+     * ({@link FailedLoginStore#unlockFullLock(String)}).
      *
      * @param name User name
      * @param address Address of the row to remove, as an admin names it:
@@ -588,7 +592,11 @@ public final class FailedLogins {
             this.count(name, false);
         } else {
             row = FailedLoginStore.rowOf(address);
-            was = this.store.forget(name, row);
+            if (FailedLoginStore.USER_WIDE.equals(row)) {
+                was = this.store.unlockFullLock(name);
+            } else {
+                was = this.store.forget(name, row);
+            }
             this.mark(name, row, false);
             if (this.store.total(name).failures() == 0) {
                 this.count(name, false);
