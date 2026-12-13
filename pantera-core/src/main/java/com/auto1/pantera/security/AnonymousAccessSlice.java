@@ -57,10 +57,15 @@ import java.util.stream.Collectors;
  *         credentials.</li>
  *       <li>If the request method is write-like (anything else) and
  *         {@link Policy#anonymousWrite()} is {@code false}, same
- *         {@code 401 Unauthorized} treatment.</li>
+ *         {@code 401 Unauthorized} treatment. {@code anonymous_write}
+ *         covers uploads only: a {@code DELETE} without credentials always
+ *         gets the {@code 401}.</li>
  *       <li>Otherwise, pass on with {@link #GRANT} set to this repository's
  *         name, so the authorization slices below serve the request as
- *         {@code anonymous} instead of challenging it.</li>
+ *         {@code anonymous} instead of challenging it. A request the
+ *         repository never grants (the docker {@code /v2/} ping) is passed
+ *         on without the grant, so the slice below asks for
+ *         credentials.</li>
  *     </ul>
  *   </li>
  * </ul>
@@ -85,7 +90,8 @@ public final class AnonymousAccessSlice implements Slice {
      * anonymous-access flag allowed it. Only this slice sets it, on a
      * request without an {@code Authorization} header; the authorization
      * slices ({@code AuthzSlice}, {@code CombinedAuthzSlice}) honour it
-     * through {@link #granted(Headers)} instead of answering {@code 401}.
+     * through {@link #granted(RequestLine, Headers)} instead of answering
+     * {@code 401}. It never covers a {@code DELETE}.
      * {@code EcsLoggingSlice} drops one a client sends.
      */
     public static final String GRANT = "X-Pantera-Anonymous";
@@ -175,6 +181,14 @@ public final class AnonymousAccessSlice implements Slice {
     private final RtRule selfAuthenticating;
 
     /**
+     * Requests this repository never serves as {@code anonymous}, whatever
+     * its flags. Where the flags allow them they are passed on without a
+     * {@link #GRANT}, so the slice below answers them as it answers a request
+     * without credentials.
+     */
+    private final RtRule ungranted;
+
+    /**
      * Construct an enforcement decorator.
      *
      * @param origin   Wrapped slice (typically the per-adapter slice).
@@ -200,10 +214,31 @@ public final class AnonymousAccessSlice implements Slice {
         final Slice origin, final Policy policy, final String repoName,
         final RtRule selfAuthenticating
     ) {
+        this(origin, policy, repoName, selfAuthenticating, (line, headers) -> false);
+    }
+
+    /**
+     * Construct an enforcement decorator with credential-bootstrap routes and
+     * requests that are never granted.
+     *
+     * @param origin   Wrapped slice (typically the per-adapter slice).
+     * @param policy   Per-repo policy.
+     * @param repoName Repository name for log correlation.
+     * @param selfAuthenticating Requests that validate credentials carried
+     *     in the request themselves and are passed through unchanged.
+     * @param ungranted Requests never served as {@code anonymous}, whatever
+     *     the flags (the docker {@code /v2/} ping: its {@code 200} tells a
+     *     client that it needs no credentials for anything).
+     */
+    public AnonymousAccessSlice(
+        final Slice origin, final Policy policy, final String repoName,
+        final RtRule selfAuthenticating, final RtRule ungranted
+    ) {
         this.origin = origin;
         this.policy = policy;
         this.repoName = repoName;
         this.selfAuthenticating = selfAuthenticating;
+        this.ungranted = ungranted;
     }
 
     @Override
@@ -221,31 +256,40 @@ public final class AnonymousAccessSlice implements Slice {
             return this.origin.response(line, checked, body);
         }
         final boolean isRead = isRead(line);
-        if (isRead && AnonymousAccessSlice.memberCallGrant(headers)) {
+        final boolean grantable = !this.ungranted.apply(line, headers);
+        if (isRead && grantable && AnonymousAccessSlice.memberCallGrant(headers)) {
             // A group's read of its member: the group's flag decided.
             return this.origin.response(line, headers, body);
         }
-        final boolean allowed = isRead ? this.policy.anonymousRead()
-            : this.policy.anonymousWrite();
+        final String kind;
+        final boolean allowed;
+        if (isRead) {
+            kind = "read";
+            allowed = this.policy.anonymousRead();
+        } else if (line.method() == RqMethod.DELETE) {
+            // anonymous_write covers uploads: a delete needs credentials.
+            kind = "delete";
+            allowed = false;
+        } else {
+            kind = "write";
+            allowed = this.policy.anonymousWrite();
+        }
         if (allowed) {
-            return this.origin.response(
-                line,
-                AnonymousAccessSlice.withoutGrant(headers).add(AnonymousAccessSlice.GRANT, this.repoName),
-                body
-            );
+            final Headers passed = AnonymousAccessSlice.withoutGrant(headers);
+            if (grantable) {
+                passed.add(AnonymousAccessSlice.GRANT, this.repoName);
+            }
+            return this.origin.response(line, passed, body);
         }
         EcsLogger.info("com.auto1.pantera.security")
             .message(
-                "Rejecting anonymous "
-                    + (isRead ? "read" : "write")
-                    + " on private repo"
+                "Rejecting anonymous " + kind
+                    + ("delete".equals(kind) ? ": a delete needs credentials" : " on private repo")
             )
             .eventCategory("authentication")
             .eventAction("anonymous_reject")
             .eventOutcome("failure")
-            .field("event.reason", isRead
-                ? "anonymous_read_disabled"
-                : "anonymous_write_disabled")
+            .field("event.reason", "anonymous_" + kind + "_disabled")
             .field("http.request.method", line.method().value())
             .field("url.path", LogSanitizer.sanitizeUrl(line.uri().getPath()))
             .field("repository.name", this.repoName)
@@ -265,14 +309,16 @@ public final class AnonymousAccessSlice implements Slice {
 
     /**
      * Whether a request without credentials may be served as
-     * {@code anonymous}: it carries {@link #GRANT} and no
-     * {@code Authorization} header.
+     * {@code anonymous}: it carries {@link #GRANT}, no {@code Authorization}
+     * header, and is not a {@code DELETE}.
      *
+     * @param line Request line
      * @param headers Request headers
      * @return True when the request is granted
      */
-    public static boolean granted(final Headers headers) {
-        return !headers.find(AnonymousAccessSlice.GRANT).isEmpty()
+    public static boolean granted(final RequestLine line, final Headers headers) {
+        return line.method() != RqMethod.DELETE
+            && !headers.find(AnonymousAccessSlice.GRANT).isEmpty()
             && !hasAuthorization(headers);
     }
 

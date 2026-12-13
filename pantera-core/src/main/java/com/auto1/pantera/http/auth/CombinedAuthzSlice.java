@@ -131,7 +131,7 @@ public final class CombinedAuthzSlice implements Slice {
             );
         }
         if (result.status() == AuthScheme.AuthStatus.NO_CREDENTIALS) {
-            if (AnonymousAccessSlice.granted(headers)) {
+            if (AnonymousAccessSlice.granted(line, headers)) {
                 // The repository's anonymous-access flag allowed this request
                 // without credentials: serve it as anonymous.
                 return this.origin.response(

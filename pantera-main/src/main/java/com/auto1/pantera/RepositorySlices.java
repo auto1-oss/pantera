@@ -1890,9 +1890,11 @@ public class RepositorySlices {
         // anon read (curlable maven/npm clients); hosted repos require
         // auth for both directions.
         // A few client requests cannot carry an Authorization header and
-        // are validated downstream instead (see credentialBootstrap).
+        // are validated downstream instead (see credentialBootstrap); a few
+        // are never served as anonymous (see neverGranted).
         final Slice gated = new AnonymousAccessSlice(
-            withContentLength, anonymousPolicy(cfg), cfg.name(), credentialBootstrap(cfg)
+            withContentLength, anonymousPolicy(cfg), cfg.name(), credentialBootstrap(cfg),
+            neverGranted(cfg)
         );
         // Docker clients parse OCI error bodies and the adapter advertises
         // a Basic+Bearer challenge: give the body-less 401/413 produced by
@@ -1945,6 +1947,35 @@ public class RepositorySlices {
             res = (line, headers) -> line.method() == com.auto1.pantera.http.rq.RqMethod.PUT
                 && new com.auto1.pantera.http.rq.RqParams(line.uri()).value("signature")
                     .isPresent();
+        } else {
+            res = (line, headers) -> false;
+        }
+        return res;
+    }
+
+    /**
+     * Requests a repository never serves as {@code anonymous}, whatever its
+     * {@code anonymous_read} flag: the anonymous-access gate passes them on
+     * without the grant, so the adapter asks for credentials as it always
+     * did. That is the docker {@code /v2/} ping of a repository on its own
+     * port (on the main port {@code DockerRoutingSlice} answers it): a
+     * {@code 200} tells a docker client that it needs no credentials, so
+     * {@code docker login} would accept anything and {@code docker push}
+     * would never send any.
+     *
+     * @param cfg Repo config
+     * @return Rule of the requests never granted
+     */
+    private static com.auto1.pantera.http.rt.RtRule neverGranted(final RepoConfig cfg) {
+        final com.auto1.pantera.http.rt.RtRule res;
+        if (cfg.type().startsWith("docker")) {
+            res = new com.auto1.pantera.http.rt.RtRule.All(
+                new com.auto1.pantera.http.rt.RtRule.Any(
+                    com.auto1.pantera.http.rt.MethodRule.GET,
+                    com.auto1.pantera.http.rt.MethodRule.HEAD
+                ),
+                new com.auto1.pantera.http.rt.RtRule.ByPath("^/v2/?$")
+            );
         } else {
             res = (line, headers) -> false;
         }

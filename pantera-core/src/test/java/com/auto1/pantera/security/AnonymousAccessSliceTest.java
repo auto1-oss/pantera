@@ -219,11 +219,35 @@ class AnonymousAccessSliceTest {
     }
 
     @Test
+    void grantStrippedFromSelfAuthenticatingRequest() {
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        new AnonymousAccessSlice(
+            (line, hdrs, body) -> {
+                seen.set(hdrs);
+                return CompletableFuture.completedFuture(ResponseBuilder.created().build());
+            },
+            AnonymousAccessSlice.Policy.proxyDefault(), "test-repo",
+            new RtRule.All(
+                MethodRule.PUT, new RtRule.ByPath(".*/-/user/org\\.couchdb\\.user:.+")
+            )
+        ).response(
+            RequestLine.from("PUT /npm/-/user/org.couchdb.user:alice HTTP/1.1"),
+            new Headers().add("x-pantera-anonymous", "other-repo"),
+            Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(
+            "a request that brings its own credentials carries no grant",
+            seen.get().find(AnonymousAccessSlice.GRANT).isEmpty(),
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
     void grantStampedWhenAnonymousReadAllowed() {
         final AtomicReference<Headers> seen = new AtomicReference<>();
         final Response res = AnonymousAccessSliceTest.capture(
             AnonymousAccessSlice.Policy.proxyDefault(), "GET /a.jar HTTP/1.1",
-            new Headers(), seen
+            new Headers().add("x-pantera-anonymous", "other"), seen
         );
         MatcherAssert.assertThat(
             "an anonymous read the repository allows reaches the slice",
@@ -231,14 +255,95 @@ class AnonymousAccessSliceTest {
             new IsEqual<>(200)
         );
         MatcherAssert.assertThat(
-            "the request carries the grant of this repository, once",
+            "the request carries the grant of this repository, once, not the one it came with",
             seen.get().values(AnonymousAccessSlice.GRANT),
             new IsEqual<>(List.of("test-repo"))
         );
         MatcherAssert.assertThat(
             "the authorization slices see the grant",
-            AnonymousAccessSlice.granted(seen.get()),
+            AnonymousAccessSlice.granted(RequestLine.from("GET /a.jar HTTP/1.1"), seen.get()),
             new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void anonymousDeleteRefusedWithAnonymousWrite() {
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        final Response res = AnonymousAccessSliceTest.capture(
+            new AnonymousAccessSlice.Policy(true, true), "DELETE /a.jar HTTP/1.1",
+            new Headers(), seen
+        );
+        MatcherAssert.assertThat(
+            "anonymous_write covers uploads, never a delete",
+            res.status().code(),
+            new IsEqual<>(401)
+        );
+        MatcherAssert.assertThat(
+            "the client is asked for credentials",
+            res.headers().find("WWW-Authenticate").isEmpty(),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "the delete never reaches the slice",
+            seen.get(),
+            new IsNull<>()
+        );
+    }
+
+    @Test
+    void ungrantedRequestPassesWithoutGrant() {
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        final Response res = AnonymousAccessSliceTest.ungranted(
+            AnonymousAccessSlice.Policy.proxyDefault(), "GET /v2/ HTTP/1.1",
+            new Headers()
+                .add(AnonymousAccessSlice.GRANT, "the-group")
+                .add(EcsLoggingSlice.INTERNAL_ROUTING_HEADER, "true"),
+            seen
+        );
+        MatcherAssert.assertThat(
+            "a read the flag allows still reaches the slice",
+            res.status().code(),
+            new IsEqual<>(200)
+        );
+        MatcherAssert.assertThat(
+            "without a grant, so the slice below asks for credentials",
+            seen.get().find(AnonymousAccessSlice.GRANT).isEmpty(),
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void ungrantedMemberCallKeepsOwnPolicy() {
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        final Response res = AnonymousAccessSliceTest.ungranted(
+            AnonymousAccessSlice.Policy.hostedDefault(), "GET /v2/ HTTP/1.1",
+            new Headers()
+                .add(AnonymousAccessSlice.GRANT, "the-group")
+                .add(EcsLoggingSlice.INTERNAL_ROUTING_HEADER, "true"),
+            seen
+        );
+        MatcherAssert.assertThat(
+            "a group's grant does not pass a request that is never granted",
+            res.status().code(),
+            new IsEqual<>(401)
+        );
+        MatcherAssert.assertThat(
+            "the request never reaches the slice",
+            seen.get(),
+            new IsNull<>()
+        );
+    }
+
+    @Test
+    void otherReadsStillGrantedWithUngrantedRule() {
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        AnonymousAccessSliceTest.ungranted(
+            AnonymousAccessSlice.Policy.proxyDefault(),
+            "GET /v2/app/manifests/1.0 HTTP/1.1", new Headers(), seen
+        );
+        MatcherAssert.assertThat(
+            seen.get().values(AnonymousAccessSlice.GRANT),
+            new IsEqual<>(List.of("test-repo"))
         );
     }
 
@@ -346,12 +451,49 @@ class AnonymousAccessSliceTest {
         MatcherAssert.assertThat(
             "a grant on a request with credentials counts for nothing",
             AnonymousAccessSlice.granted(
+                RequestLine.from("GET /a.jar HTTP/1.1"),
                 new Headers()
                     .add(AnonymousAccessSlice.GRANT, "test-repo")
                     .add("authorization", "Bearer x")
             ),
             new IsEqual<>(false)
         );
+    }
+
+    @Test
+    void grantedNeverForDelete() {
+        MatcherAssert.assertThat(
+            "a grant never covers a delete",
+            AnonymousAccessSlice.granted(
+                RequestLine.from("DELETE /a.jar HTTP/1.1"),
+                new Headers().add(AnonymousAccessSlice.GRANT, "test-repo")
+            ),
+            new IsEqual<>(false)
+        );
+    }
+
+    /**
+     * Serve through a gate that never grants {@code GET /v2/}.
+     * @param policy Policy
+     * @param requestLine Request line
+     * @param headers Request headers
+     * @param seen Headers the inner slice was called with
+     * @return Response
+     */
+    private static Response ungranted(
+        final AnonymousAccessSlice.Policy policy,
+        final String requestLine,
+        final Headers headers,
+        final AtomicReference<Headers> seen
+    ) {
+        final Slice inner = (line, hdrs, body) -> {
+            seen.set(hdrs);
+            return CompletableFuture.completedFuture(ResponseBuilder.ok().build());
+        };
+        return new AnonymousAccessSlice(
+            inner, policy, "test-repo", (line, hdrs) -> false,
+            new RtRule.All(MethodRule.GET, new RtRule.ByPath("^/v2/?$"))
+        ).response(RequestLine.from(requestLine), headers, Content.EMPTY).join();
     }
 
     private static Response capture(

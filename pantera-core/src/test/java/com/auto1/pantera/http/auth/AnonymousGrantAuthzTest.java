@@ -25,6 +25,7 @@ import com.auto1.pantera.security.perms.AdapterBasicPermission;
 import com.auto1.pantera.security.perms.EmptyPermissions;
 import com.auto1.pantera.security.policy.Policy;
 import java.security.Permission;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
@@ -168,7 +169,47 @@ final class AnonymousGrantAuthzTest {
             Content.EMPTY
         ).join();
         MatcherAssert.assertThat(
-            this.seen.get().values(AuthzSlice.LOGIN_HDR).size(), new IsEqual<>(1)
+            this.seen.get().values(AuthzSlice.LOGIN_HDR), new IsEqual<>(List.of("anonymous"))
+        );
+    }
+
+    @Test
+    void combinedAuthzChallengesGrantedDelete() {
+        final Slice slice = new CombinedAuthzSlice(
+            this.ok(), denyAllBasic(), denyAllTokens(),
+            new OperationControl(denyAll(), read())
+        );
+        final Response res = slice.response(
+            new RequestLine(RqMethod.DELETE, "/x"),
+            new Headers().add(AnonymousAccessSlice.GRANT, "repo"), Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(
+            "a grant never covers a delete", res.status(), new IsEqual<>(RsStatus.UNAUTHORIZED)
+        );
+        MatcherAssert.assertThat(
+            "the challenge is sent",
+            res.headers().find("WWW-Authenticate").isEmpty(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "the origin is never called", this.seen.get(), new IsNull<>()
+        );
+    }
+
+    @Test
+    void authzSliceChallengesGrantedDelete() {
+        final Slice slice = new AuthzSlice(
+            this.ok(), new CombinedAuthScheme(denyAllBasic(), denyAllTokens()),
+            new OperationControl(denyAll(), read())
+        );
+        final Response res = slice.response(
+            new RequestLine(RqMethod.DELETE, "/x"),
+            new Headers().add(AnonymousAccessSlice.GRANT, "repo"), Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(
+            "a grant never covers a delete", res.status(), new IsEqual<>(RsStatus.UNAUTHORIZED)
+        );
+        MatcherAssert.assertThat(
+            "the origin is never called", this.seen.get(), new IsNull<>()
         );
     }
 
