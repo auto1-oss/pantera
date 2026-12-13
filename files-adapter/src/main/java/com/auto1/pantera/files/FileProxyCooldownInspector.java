@@ -14,11 +14,11 @@ import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.cooldown.api.CooldownDependency;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.http.Headers;
-import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
+import com.auto1.pantera.publishdate.SourceStatus;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -37,10 +37,12 @@ import java.util.stream.StreamSupport;
  * {@code Last-Modified}, so this inspector asks for it with a {@code HEAD}
  * of the same path. It is only consulted when no cooldown row exists yet,
  * so an existing block answers without an upstream round trip. When the
- * upstream answers without a usable date it falls back to the given
- * inspector. A {@code HEAD} that fails, or that the upstream answers with a
- * server error or 429, is a failed lookup: the future fails, and cooldown
- * cannot check the file.</p>
+ * upstream answers "not found" ({@code 404}, {@code 410}) or a success
+ * without a usable date it falls back to the given inspector. A
+ * {@code HEAD} that fails or times out, or that the upstream answers with
+ * anything else ({@code 429}, another {@code 4xx}, a {@code 5xx}, a
+ * redirect; {@link SourceStatus}), is a failed lookup: the future fails,
+ * and cooldown cannot check the file.</p>
  *
  * @since 2.2.9
  */
@@ -78,14 +80,14 @@ final class FileProxyCooldownInspector implements CooldownInspector {
             ).thenCompose(
                 resp -> resp.body().asBytesFuture().thenApply(
                     ignored -> {
-                        if (resp.status().serverError()
-                            || resp.status() == RsStatus.TOO_MANY_REQUESTS) {
+                        final int status = resp.status().code();
+                        if (SourceStatus.failed(status)) {
                             throw new IllegalStateException(
-                                "HEAD " + artifact + " answered " + resp.status().code()
+                                "HEAD " + artifact + " answered " + status
                             );
                         }
-                        return resp.status().success()
-                            ? lastModified(resp.headers()) : Optional.<Instant>empty();
+                        return SourceStatus.notFound(status)
+                            ? Optional.<Instant>empty() : lastModified(resp.headers());
                     }
                 )
             );

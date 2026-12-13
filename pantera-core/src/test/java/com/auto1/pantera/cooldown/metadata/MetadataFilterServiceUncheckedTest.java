@@ -166,6 +166,82 @@ final class MetadataFilterServiceUncheckedTest {
     }
 
     @Test
+    void failedDateVersionReleasedByAnAdministratorStaysListed() throws Exception {
+        // 4.0.0 has a block row that an administrator released: its row is
+        // the verdict, as on a download, and no date is needed for it.
+        final Filter filter = new Filter();
+        final Allowing cooldown = new Allowing(
+            CompletableFuture.completedFuture(Optional.of(CooldownResult.allowed()))
+        );
+        final byte[] out = MetadataFilterServiceUncheckedTest.service(cooldown).filterMetadata(
+            "npm-proxy", "npm", "left-pad", "raw".getBytes(StandardCharsets.UTF_8),
+            MetadataFilterServiceUncheckedTest.failedDateList(), filter, new Rewriter()
+        ).get();
+        MatcherAssert.assertThat(
+            "the released version stays",
+            new String(out, StandardCharsets.UTF_8), new IsEqual<>("1.0.0,3.0.0,4.0.0")
+        );
+        MatcherAssert.assertThat(
+            "only its block row was asked for, never a verdict without a date",
+            cooldown.asked.contains("4.0.0"), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void failedDateVersionWithAnActiveBlockIsHiddenAsBlocked() throws Exception {
+        final Filter filter = new Filter();
+        final Capturing cache = new Capturing();
+        final Instant until = Instant.now().plus(Duration.ofDays(3));
+        new MetadataFilterService(
+            new Allowing(
+                CompletableFuture.completedFuture(
+                    Optional.of(
+                        CooldownResult.blocked(
+                            new CooldownBlock(
+                                "npm-proxy", "npm", "left-pad", "4.0.0",
+                                com.auto1.pantera.cooldown.api.CooldownReason.FRESH_RELEASE,
+                                Instant.now(), until, List.of()
+                            )
+                        )
+                    )
+                )
+            ),
+            new CooldownSettings(true, MetadataFilterServiceUncheckedTest.WINDOW),
+            new CooldownCache(), cache, ForkJoinPool.commonPool(), 50
+        ).filterMetadata(
+            "npm-proxy", "npm", "left-pad", "raw".getBytes(StandardCharsets.UTF_8),
+            MetadataFilterServiceUncheckedTest.failedDateList(), filter, new Rewriter()
+        ).get();
+        MatcherAssert.assertThat(filter.hidden, new IsEqual<>(Set.of("4.0.0")));
+        MatcherAssert.assertThat(
+            "a verdict: the list is kept until the block ends",
+            cache.entry.earliestBlockedUntil(), new IsEqual<>(Optional.of(until))
+        );
+    }
+
+    @Test
+    void failedDateVersionWhoseRowCannotBeReadIsHidden() throws Exception {
+        final Filter filter = new Filter();
+        final Capturing cache = new Capturing();
+        new MetadataFilterService(
+            new Allowing(CompletableFuture.failedFuture(new IllegalStateException("db down"))),
+            new CooldownSettings(true, MetadataFilterServiceUncheckedTest.WINDOW),
+            new CooldownCache(), cache, ForkJoinPool.commonPool(), 50
+        ).filterMetadata(
+            "npm-proxy", "npm", "left-pad", "raw".getBytes(StandardCharsets.UTF_8),
+            MetadataFilterServiceUncheckedTest.failedDateList(), filter, new Rewriter()
+        ).get();
+        MatcherAssert.assertThat(filter.hidden, new IsEqual<>(Set.of("4.0.0")));
+        MatcherAssert.assertThat(
+            "unchecked: kept briefly",
+            cache.entry.earliestBlockedUntil().orElseThrow().isAfter(
+                Instant.now().plusSeconds(CooldownVerdicts.RETRY_AFTER)
+            ),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
     void allHiddenWhileCooldownCannotCheckSaysSo() {
         final java.util.concurrent.CompletionException err = org.junit.jupiter.api.Assertions
             .assertThrows(
@@ -204,6 +280,17 @@ final class MetadataFilterServiceUncheckedTest {
         );
         MatcherAssert.assertThat(
             "cooldown was not asked", filter.hidden, new IsEqual<>(Set.of("2.0.0"))
+        );
+    }
+
+    /**
+     * 1.0.0 old, 3.0.0 without a date, 4.0.0 whose date lookup fails.
+     * @return Parser
+     */
+    private static Parser failedDateList() {
+        return new Parser(
+            List.of("1.0.0", "3.0.0", "4.0.0"),
+            Map.of("1.0.0", Instant.now().minus(Duration.ofDays(30)))
         );
     }
 
@@ -284,6 +371,26 @@ final class MetadataFilterServiceUncheckedTest {
          * Versions asked about.
          */
         private final Set<String> asked = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+        /**
+         * What the block row of a version says.
+         */
+        private final CompletableFuture<Optional<CooldownResult>> row;
+
+        Allowing() {
+            this(CompletableFuture.completedFuture(Optional.empty()));
+        }
+
+        Allowing(final CompletableFuture<Optional<CooldownResult>> row) {
+            this.row = row;
+        }
+
+        @Override
+        public CompletableFuture<Optional<CooldownResult>> storedVerdict(
+            final CooldownRequest request
+        ) {
+            return this.row;
+        }
 
         @Override
         public CompletableFuture<CooldownResult> evaluate(

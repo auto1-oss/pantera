@@ -465,6 +465,34 @@ final class JdbcCooldownServiceCannotCheckTest {
     }
 
     @Test
+    void storedVerdictWithoutARowIsEmpty() {
+        MatcherAssert.assertThat(
+            JdbcCooldownServiceCannotCheckTest.service(new Jdbc(false, false))
+                .storedVerdict(JdbcCooldownServiceCannotCheckTest.request()).join(),
+            new IsEqual<>(Optional.empty())
+        );
+    }
+
+    @Test
+    void storedVerdictThatCannotBeReadFailsAndCountsAgainstTheBreaker() {
+        final JdbcCooldownService service = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(true, false), new CooldownCache(100, Duration.ofHours(24), null),
+            new CooldownCircuitBreaker(1, Duration.ofHours(1), 1)
+        );
+        MatcherAssert.assertThat(
+            "the row cannot be read",
+            service.storedVerdict(JdbcCooldownServiceCannotCheckTest.request())
+                .handle((row, err) -> err != null).join(),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the breaker is open: no row is read",
+            service.storedVerdict(JdbcCooldownServiceCannotCheckTest.request()).join(),
+            new IsEqual<>(Optional.empty())
+        );
+    }
+
+    @Test
     void failedEvaluationIsNotAVerdict() {
         final CooldownResult res = JdbcCooldownServiceCannotCheckTest.service(
             new Jdbc(true, false)

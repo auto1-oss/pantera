@@ -11,6 +11,7 @@
 package com.auto1.pantera.publishdate.sources;
 
 import com.auto1.pantera.publishdate.PublishDateSource;
+import com.auto1.pantera.publishdate.SourceStatus;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.client.WebClient;
 

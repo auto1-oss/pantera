@@ -20,7 +20,9 @@ Cooldown decisions use artifact metadata (publish date, version) extracted from 
 A Maven or Gradle proxy dates an artifact when it first fetches it:
 
 - **The upstream is Maven Central** (`repo1.maven.org`, `repo.maven.apache.org`): the `Last-Modified` of the upstream's response is the day the artifact was released.
-- **Any other upstream** (v2.2.15+): the date is looked up at Maven Central, once per version, and kept in the publish-date table. When Maven Central does not have the artifact (it answers `404` or `410`), the upstream's own `Last-Modified` is used. When the lookup fails (Maven Central answers `429`, another `4xx` or a `5xx`, times out or cannot be reached, or the publish-date table cannot be read), cooldown cannot check the version: see [When Cooldown Cannot Check](#when-cooldown-cannot-check) (up to 2.2.20 a failed or rate-limited lookup read as "not there" and the upstream's date was used).
+- **Any other upstream** (v2.2.15+): the date is looked up at Maven Central, once per version, and kept in the publish-date table. When Maven Central does not have the artifact (it answers `404` or `410`), a second source is asked: the JFrog storage API of `groovy.jfrog.io` (repository `plugins-release`), whose date is used when it has the artifact. When neither has it (both answer `404` or `410`), the upstream's own `Last-Modified` is used. When a lookup fails (Maven Central or the second source answers `429`, another `4xx` such as `401` or `403`, or a `5xx`, times out or cannot be reached, or the publish-date table cannot be read), cooldown cannot check the version: see [When Cooldown Cannot Check](#when-cooldown-cannot-check) (up to 2.2.20 a failed or rate-limited lookup read as "not there" and the upstream's date was used). The second source is asked only after Maven Central's "not found", never when Maven Central failed.
+
+> **Operations note.** A Maven artifact that is not on Maven Central, proxied from an upstream that is not Maven Central, can only be dated once `groovy.jfrog.io` has answered `404` for it. If that host stops answering `404` for paths it does not have (it asks for credentials, rate-limits or is unreachable), such versions cannot be checked: a version not cached yet is refused with `403` and `cooldown_unavailable` until the host answers again, and its listing hides it; versions already cached keep being served. The refusals show up as `event.reason: cooldown_unavailable` together with a `publish_date_fetch` failure record naming the package.
 
 The date that is kept with the artifact (in the search index and, for good, in the publish-date table) is the one cooldown decided with. An upstream's own date is kept only for Maven Central, or when Maven Central was asked and does not have the artifact; a date that was only a guess (cooldown is off for the repository, so nobody asked) is not kept.
 
@@ -101,7 +103,10 @@ were let through).
 - A version allowed because its date source answered that it has no release
   date is a verdict like any other and is remembered for the full verdict
   cache time. A version whose date lookup failed is never allowed that way:
-  a list hides it without asking cooldown, and nothing is remembered for it.
+  a list decides it by its block row alone, as a download does. A block in
+  force hides it, a block an administrator released (or one that ended)
+  keeps it, and without a row it cannot be checked and is hidden. Nothing is
+  remembered for it.
 - In a group, a member that cannot check cooldown does not end the walk: the
   next member that has the version serves it. The refusal is the group's
   answer only when no member serves the version, and it is never kept in the

@@ -906,6 +906,73 @@ final class JdbcCooldownServiceTest {
     }
 
     @Test
+    void adminUnblockedVersionWhoseDateBackfillFailedStaysListed() throws Exception {
+        // 2.0.0 and 3.0.0 were blocked; an administrator released 2.0.0.
+        // 4.0.0 has no row. The date source is down: the backfill of every
+        // undated version fails. The rows decide, as they do a download.
+        final Instant young = Instant.now().minus(Duration.ofHours(5));
+        for (final String version : List.of("2.0.0", "3.0.0")) {
+            MatcherAssert.assertThat(
+                version + " is blocked first",
+                this.service.evaluateWithKnownDate(
+                    new CooldownRequest(
+                        "npm-proxy", "npm_proxy", "listed-pkg", version, "alice", Instant.now()
+                    ),
+                    Optional.of(young)
+                ).join().blocked(),
+                new IsEqual<>(true)
+            );
+        }
+        this.service.unblock("npm-proxy", "npm_proxy", "listed-pkg", "2.0.0", "admin").join();
+        final com.auto1.pantera.publishdate.PublishDateRegistry before =
+            com.auto1.pantera.publishdate.PublishDateRegistries.instance();
+        com.auto1.pantera.publishdate.PublishDateRegistries.installDefault(
+            new com.auto1.pantera.publishdate.PublishDateRegistry() {
+                @Override
+                public CompletableFuture<Optional<Instant>> publishDate(
+                    final String type, final String name, final String version
+                ) {
+                    return CompletableFuture.failedFuture(
+                        new com.auto1.pantera.publishdate.PublishDateUnavailable(
+                            "source down", new IllegalStateException("429")
+                        )
+                    );
+                }
+
+                @Override
+                public CompletableFuture<Optional<Instant>> publishDate(
+                    final String type, final String name, final String version,
+                    final Mode mode
+                ) {
+                    final CompletableFuture<Optional<Instant>> res;
+                    if (mode == Mode.CACHE_ONLY) {
+                        res = CompletableFuture.completedFuture(Optional.empty());
+                    } else {
+                        res = this.publishDate(type, name, version);
+                    }
+                    return res;
+                }
+            }
+        );
+        try {
+            final byte[] out = new com.auto1.pantera.cooldown.metadata.MetadataFilterService(
+                this.freshService(), CooldownSettings.defaults(), new CooldownCache(),
+                new FilteredMetadataCache(), java.util.concurrent.ForkJoinPool.commonPool(), 50
+            ).filterMetadata(
+                "npm-proxy", "npm_proxy", "listed-pkg", new byte[0],
+                new Listed(), new Listed(), new Listed()
+            ).get();
+            MatcherAssert.assertThat(
+                "old kept, released kept; blocked and unchecked hidden",
+                new String(out, java.nio.charset.StandardCharsets.UTF_8),
+                new IsEqual<>("1.0.0,2.0.0")
+            );
+        } finally {
+            com.auto1.pantera.publishdate.PublishDateRegistries.installDefault(before);
+        }
+    }
+
+    @Test
     void unblockAllSurvivesDecisionCacheLoss() {
         final Instant released = Instant.now().minus(Duration.ofHours(3));
         for (int idx = 0; idx < 3; idx++) {
@@ -1240,6 +1307,56 @@ final class JdbcCooldownServiceTest {
                 return CompletableFuture.completedFuture(List.of());
             }
         };
+    }
+
+    /**
+     * Versions 1.0.0 (released 30 days ago) to 4.0.0 (no inline date); a
+     * filter and a writer of them as well (comma-joined).
+     */
+    private static final class Listed implements
+        com.auto1.pantera.cooldown.metadata.MetadataParser<List<String>>,
+        com.auto1.pantera.cooldown.metadata.MetadataFilter<List<String>>,
+        com.auto1.pantera.cooldown.metadata.MetadataRewriter<List<String>> {
+
+        @Override
+        public List<String> parse(final byte[] bytes) {
+            return List.of("1.0.0", "2.0.0", "3.0.0", "4.0.0");
+        }
+
+        @Override
+        public List<String> extractVersions(final List<String> metadata) {
+            return metadata;
+        }
+
+        @Override
+        public Optional<String> getLatestVersion(final List<String> metadata) {
+            return Optional.of("1.0.0");
+        }
+
+        @Override
+        public java.util.Map<String, Instant> extractReleaseDates(final List<String> metadata) {
+            return java.util.Map.of("1.0.0", Instant.now().minus(Duration.ofDays(30)));
+        }
+
+        @Override
+        public List<String> filter(final List<String> metadata, final Set<String> hidden) {
+            return metadata.stream().filter(ver -> !hidden.contains(ver)).toList();
+        }
+
+        @Override
+        public List<String> updateLatest(final List<String> metadata, final String latest) {
+            return metadata;
+        }
+
+        @Override
+        public byte[] rewrite(final List<String> metadata) {
+            return String.join(",", metadata).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        }
+
+        @Override
+        public String contentType() {
+            return "application/json";
+        }
     }
 
     private JdbcCooldownService freshService() {

@@ -8,7 +8,7 @@
  *
  * Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
  */
-package com.auto1.pantera.publishdate.sources;
+package com.auto1.pantera.publishdate;
 
 /**
  * What the HTTP status of a date source's answer means. Only a definitive
@@ -16,11 +16,12 @@ package com.auto1.pantera.publishdate.sources;
  * version. Any other answer that is not a success (a {@code 429}, another
  * {@code 4xx}, a {@code 5xx}, a redirect that was not followed) is a failed
  * lookup: cooldown cannot check the version, and a chain of sources does not
- * ask the next one.
+ * ask the next one. Every source of a release date over HTTP (the
+ * {@link PublishDateSource}s, the file-proxy's {@code HEAD}) follows it.
  *
  * @since 2.2.21
  */
-final class SourceStatus {
+public final class SourceStatus {
 
     /**
      * Not instantiated.
@@ -34,7 +35,7 @@ final class SourceStatus {
      * @param status HTTP status
      * @return True for {@code 404} and {@code 410}
      */
-    static boolean notFound(final int status) {
+    public static boolean notFound(final int status) {
         return status == 404 || status == 410;
     }
 
@@ -44,7 +45,7 @@ final class SourceStatus {
      * @param status HTTP status
      * @return True when the answer says nothing about the version
      */
-    static boolean failed(final int status) {
+    public static boolean failed(final int status) {
         return !SourceStatus.notFound(status) && (status < 200 || status >= 300);
     }
 }

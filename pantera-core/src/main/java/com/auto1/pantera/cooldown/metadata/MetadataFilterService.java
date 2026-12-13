@@ -859,14 +859,30 @@ public final class MetadataFilterService implements CooldownMetadataService {
         );
         final Optional<Instant> knownDate = Optional.ofNullable(releaseDates.get(version));
         if (knownDate.isEmpty() && datesFailed.contains(version)) {
-            // The date lookup failed or did not finish: cooldown cannot
-            // check the version. It is hidden, and the list is kept only
-            // until cooldown may check again. It is never evaluated without
-            // a date: the evaluation would read "no date" from the
-            // publish-date table, allow the version and remember that, and
-            // a download of it would then be let through unchecked.
-            return CompletableFuture.completedFuture(
-                new VersionBlockResult(version, true, null, true)
+            // The date lookup failed or did not finish. Only the version's
+            // block row can decide it, as it decides a download: a block in
+            // force hides it, a block an administrator released (or that
+            // ended) keeps it. Without a row, or when the row cannot be
+            // read, cooldown cannot check the version: it is hidden, and
+            // the list is kept only until cooldown may check again. It is
+            // never evaluated without a date: that would read "no date"
+            // from the publish-date table, allow the version and remember
+            // it, and a download would then be let through unchecked.
+            return cooldown.storedVerdict(request).handle(
+                (row, err) -> {
+                    final VersionBlockResult res;
+                    if (err != null || row == null || row.isEmpty()
+                        || !row.get().evaluated() && !row.get().blocked()) {
+                        res = new VersionBlockResult(version, true, null, true);
+                    } else {
+                        res = new VersionBlockResult(
+                            version, row.get().blocked(),
+                            row.get().block().map(CooldownBlock::blockedUntil).orElse(null),
+                            false
+                        );
+                    }
+                    return res;
+                }
             );
         }
         return cooldown.evaluateWithKnownDate(request, knownDate)

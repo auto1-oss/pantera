@@ -80,6 +80,23 @@ public interface CooldownService {
     }
 
     /**
+     * The verdict of the block row stored for a version, read without any
+     * release-date lookup: blocked for a block in force, allowed for one an
+     * administrator released or that has ended. A list asks this for a
+     * version whose date lookup failed: the row decides it as it would a
+     * download, and without a row the version cannot be checked.
+     *
+     * @param request Request
+     * @return The row's verdict; empty when there is no row, or none can be
+     *  read now (the future may also fail then)
+     */
+    default CompletableFuture<Optional<CooldownResult>> storedVerdict(
+        final CooldownRequest request
+    ) {
+        return CompletableFuture.completedFuture(Optional.empty());
+    }
+
+    /**
      * Manually unblock specific artifact version.
      *
      * @param repoType Repository type

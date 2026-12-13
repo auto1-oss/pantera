@@ -27,11 +27,14 @@ import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * The release date of a proxied file: a HEAD that fails, or that the
- * upstream answers with a server error, is a failed lookup (cooldown cannot
- * check the file); a HEAD answered without a date is "no date".
+ * upstream answers with anything but a success or "not found" (404, 410),
+ * is a failed lookup (cooldown cannot check the file); a HEAD answered
+ * "not found" or without a date is "no date".
  *
  * @since 2.2.21
  */
@@ -56,6 +59,34 @@ final class FileProxyCooldownInspectorTest {
                 ResponseBuilder.from(RsStatus.SERVICE_UNAVAILABLE).build().headers(),
                 RsStatus.SERVICE_UNAVAILABLE
             ).releaseDate("/tools/cli.tar.gz", "latest").get()
+        );
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+        value = RsStatus.class,
+        names = {
+            "BAD_REQUEST", "UNAUTHORIZED", "FORBIDDEN", "METHOD_NOT_ALLOWED",
+            "TOO_MANY_REQUESTS", "MOVED_PERMANENTLY", "MOVED_TEMPORARILY",
+            "TEMPORARY_REDIRECT", "NOT_MODIFIED"
+        }
+    )
+    void answerThatIsNotNotFoundIsAFailedLookup(final RsStatus status) {
+        Assertions.assertThrows(
+            ExecutionException.class,
+            () -> FileProxyCooldownInspectorTest.inspector(Headers.EMPTY, status)
+                .releaseDate("/tools/cli.tar.gz", "latest").get(),
+            () -> "a " + status.code() + " is a failed lookup, not 'no date'"
+        );
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = RsStatus.class, names = {"NOT_FOUND", "GONE"})
+    void notFoundIsNoDate(final RsStatus status) throws Exception {
+        MatcherAssert.assertThat(
+            FileProxyCooldownInspectorTest.inspector(Headers.EMPTY, status)
+                .releaseDate("/tools/cli.tar.gz", "latest").get(),
+            new IsEqual<>(Optional.empty())
         );
     }
 

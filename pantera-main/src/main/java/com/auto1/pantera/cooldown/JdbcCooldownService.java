@@ -574,6 +574,50 @@ final class JdbcCooldownService implements CooldownService {
     }
 
     @Override
+    public CompletableFuture<Optional<CooldownResult>> storedVerdict(
+        final CooldownRequest request
+    ) {
+        final CompletableFuture<Optional<CooldownResult>> res;
+        if (!this.applies(request)) {
+            res = CompletableFuture.completedFuture(Optional.of(CooldownResult.allowed()));
+        } else if (!this.circuitBreaker.shouldEvaluate()) {
+            // The database is not asked while the breaker is open: no row
+            // can be read, the version cannot be checked.
+            res = CompletableFuture.completedFuture(Optional.empty());
+        } else {
+            // The row alone, as evaluateFromDatabase reads it before any
+            // release-date lookup; nothing is remembered in the decision
+            // cache, and no date is looked up.
+            res = CompletableFuture.supplyAsync(
+                () -> this.checkExistingBlockWithTimestamp(request), this.executor
+            ).thenCompose(
+                row -> {
+                    final CompletableFuture<Optional<CooldownResult>> found;
+                    if (row.isEmpty()) {
+                        found = CompletableFuture.completedFuture(Optional.empty());
+                    } else if (row.get().blocked) {
+                        found = this.getBlockResult(request).thenApply(Optional::of);
+                    } else {
+                        found = CompletableFuture.completedFuture(
+                            Optional.of(CooldownResult.allowed())
+                        );
+                    }
+                    return found;
+                }
+            ).whenComplete(
+                (row, err) -> {
+                    if (err == null) {
+                        this.circuitBreaker.recordSuccess();
+                    } else {
+                        this.circuitBreaker.recordFailure();
+                    }
+                }
+            );
+        }
+        return res;
+    }
+
+    @Override
     public boolean applies(final CooldownRequest request) {
         return this.effectiveEnabled(request)
             && !this.settings.exempt(request.repoName(), request.artifact());
