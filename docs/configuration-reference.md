@@ -1395,7 +1395,7 @@ repo:
 
 Multiple repositories can share the same HTTP/3 port.
 
-**Experimental.** HTTP/3 is not for production use until requests with a body are served (they are answered `501` today) and a real QUIC smoke test passes.
+**Experimental.** HTTP/3 is experimental: do not enable it on a server that clients depend on until request bodies are served (they are answered `501` today) and a real QUIC smoke test has passed.
 
 **Client address.** An HTTP/3 request carries the address of the QUIC connection's peer, and follows the same rule as HTTP/1.1/2: the peer, or, with `trust_forwarded_headers` on, the right-most `X-Forwarded-For` entry, else `X-Real-IP`, else the peer. Behind a network load balancer, HTTP/3 (UDP) sees the real client only when the load balancer preserves client addresses on its UDP listener; otherwise every request shows the load balancer's address, so enable client IP preservation there. `PANTERA_HTTP3_PROXY_PROTOCOL=true` makes the HTTP/3 listener parse a PROXY prelude, but UDP load balancers do not send PROXY headers, so leave it off unless something in front of the listener sends one.
 
