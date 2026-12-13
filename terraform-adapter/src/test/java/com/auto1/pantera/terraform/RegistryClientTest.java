@@ -176,6 +176,59 @@ final class RegistryClientTest {
     }
 
     @Test
+    void releaseDatesOfManyProvidersLoadedWithAnswersAlreadyComplete() throws Exception {
+        // Every answer of this registry is complete before it is returned, so
+        // a release-date load runs its v2 lookup inside the load itself: the
+        // two must not share a cache, whose table grows while it loads.
+        final Slice up = (line, headers, body) -> {
+            final String path = line.uri().getPath();
+            final String text;
+            if (path.startsWith("/v1/providers/")) {
+                text = "{\"versions\":[{\"version\":\"2.0.0\"}]}";
+            } else {
+                text = "{\"included\":[{\"type\":\"provider-versions\",\"attributes\":"
+                    + "{\"version\":\"2.0.0\",\"published-at\":\"2026-03-01T10:00:00Z\"}}]}";
+            }
+            return CompletableFuture.completedFuture(
+                ResponseBuilder.ok().body(text.getBytes(StandardCharsets.UTF_8)).build()
+            );
+        };
+        final RegistryClient client = RegistryClientTest.client(up, new Tick());
+        // A versions list caches its v2 dates alone, as the versions route
+        // does: the next table growth of a shared cache then falls inside a
+        // release-date load ("Recursive update").
+        client.providerVersions("example", "listed").get();
+        for (int idx = 0; idx < 64; idx = idx + 1) {
+            MatcherAssert.assertThat(
+                "the release date of provider " + idx,
+                client.providerReleases("example", "demo" + idx).get().get("2.0.0"),
+                new IsEqual<>(Instant.parse("2026-03-01T10:00:00Z"))
+            );
+        }
+    }
+
+    @Test
+    void releaseDatesNotKeptWhileV2Fails() throws Exception {
+        final Fake up = new Fake()
+            .with(RegistryClientTest.P_VERSIONS, "tf-versions.json")
+            .status(RegistryClientTest.P_V2, RsStatus.INTERNAL_ERROR);
+        final Tick clock = new Tick();
+        final RegistryClient client = RegistryClientTest.client(up, clock);
+        MatcherAssert.assertThat(
+            "undated while v2 fails",
+            client.providerReleases("example", "demo").get().containsKey("2.0.0"),
+            new IsEqual<>(false)
+        );
+        up.with(RegistryClientTest.P_V2, "v2-provider.json");
+        clock.advance(Duration.ofSeconds(61));
+        MatcherAssert.assertThat(
+            "dated once v2 answers again, not ten minutes later",
+            client.providerReleases("example", "demo").get().get("2.0.0"),
+            new IsEqual<>(Instant.parse("2026-03-01T10:00:00Z"))
+        );
+    }
+
+    @Test
     void failedV2CachedSixtySeconds() throws Exception {
         final Fake up = new Fake()
             .with(RegistryClientTest.P_VERSIONS, "tf-versions.json")

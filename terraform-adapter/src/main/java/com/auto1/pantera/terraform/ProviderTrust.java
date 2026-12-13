@@ -280,11 +280,15 @@ public final class ProviderTrust {
         String note = "";
         if (this.replay) {
             if (trust == ScopedKeyring.Trust.TRUSTED && !held) {
-                note = "a first-use pin is not made by a replay";
+                note = ProviderTrust.replayed("would pin the registry's key on first use");
             } else if (trust == ScopedKeyring.Trust.TRUSTED) {
-                note = "a refresh of the pinned key is not made by a replay";
+                note = ProviderTrust.replayed(
+                    "would refresh the pinned key from the registry's copy"
+                );
             } else if (trust == ScopedKeyring.Trust.PENDING && !waiting) {
-                note = "the key would be stored pending";
+                note = ProviderTrust.replayed(
+                    "would store the registry's key as pending for an administrator"
+                );
             }
         } else if (trust == ScopedKeyring.Trust.TRUSTED && !held) {
             ProviderTrust.report(scope, key, requestedFor, true);
@@ -307,7 +311,12 @@ public final class ProviderTrust {
         if (mark == ScopedKeyring.Mark.UNSIGNED_ALLOWED) {
             res = new Unsigned();
         } else if (mark == ScopedKeyring.Mark.NONE && this.replay) {
-            res = new Refused(ProviderTrust.UNSIGNED, "a replay does not mark the scope");
+            res = new Refused(
+                ProviderTrust.UNSIGNED,
+                ProviderTrust.replayed(
+                    "would mark the namespace as waiting for an administrator"
+                )
+            );
         } else {
             if (mark == ScopedKeyring.Mark.NONE) {
                 this.keyring.unsignedWaiting(scope, requestedFor);
@@ -327,6 +336,17 @@ public final class ProviderTrust {
             res = new Refused(ProviderTrust.UNSIGNED);
         }
         return res;
+    }
+
+    /**
+     * Note of a replay's refusal: what a client's request would have done,
+     * and that the replay changed nothing.
+     *
+     * @param would What a client's request would have done
+     * @return Note
+     */
+    private static String replayed(final String would) {
+        return "a client's request " + would + "; this replay changed nothing";
     }
 
     /**
@@ -519,7 +539,8 @@ public final class ProviderTrust {
      *
      * @param reason {@code untrusted_key}, {@code unsigned}, {@code tampered}
      *  or {@code malformed}
-     * @param note What a replay did not do, empty otherwise
+     * @param note For a replay, what a client's request would have done and
+     *  that the replay changed nothing; empty otherwise
      * @since 2.2.21
      */
     public record Refused(String reason, String note) implements Verdict {

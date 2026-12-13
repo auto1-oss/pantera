@@ -59,8 +59,9 @@ import javax.json.JsonValue;
  * {@link com.auto1.pantera.http.cache.UpstreamMiss#failed} to map. A body that
  * is too large or not the expected JSON fails with {@link IOException}.
  * Release dates of the registry's v2 API, and the dates of a provider's
- * versions list ({@link #providerReleases}), are cached per package for ten
- * minutes; a failed v2 call leaves the dates empty and is not cached.</p>
+ * versions list ({@link #providerReleases}, in a cache of their own), are
+ * cached per package for ten minutes; a failed v2 call leaves the dates empty
+ * and is not cached beyond sixty seconds.</p>
  *
  * @since 2.2.21
  */
@@ -138,6 +139,13 @@ public final class RegistryClient {
     private final Cache<String, Boolean> failed;
 
     /**
+     * Release dates of providers' versions lists, by provider. A cache of
+     * its own: a load reads the v2 dates through {@link #dates}, and a
+     * Caffeine load must not touch other entries of its own cache.
+     */
+    private final AsyncCache<String, Map<String, Instant>> releases;
+
+    /**
      * Ctor for registry.terraform.io only; use the 3-arg form for any other
      * registry.
      * @param upstream Slice of the registry
@@ -168,6 +176,11 @@ public final class RegistryClient {
             .expireAfterWrite(RegistryClient.FAIL_TTL)
             .maximumSize(10_000L)
             .build();
+        this.releases = Caffeine.newBuilder()
+            .ticker(() -> clock.millis() * 1_000_000L)
+            .expireAfterWrite(RegistryClient.V2_TTL)
+            .maximumSize(10_000L)
+            .buildAsync();
     }
 
     /**
@@ -223,8 +236,10 @@ public final class RegistryClient {
     /**
      * Release dates of a provider's versions, as its versions list gives
      * them (see {@link #providerListing}), cached for ten minutes per
-     * provider with the v2 dates: the download answer of a version needs its
-     * date on every request. A failed listing is not cached.
+     * provider: the download answer of a version needs its date on every
+     * request. A failed listing is not cached, and neither are dates built
+     * while the provider's v2 call was failing: those are the undated
+     * fallback, kept only as long as the failure is (sixty seconds).
      * @param ns Namespace
      * @param type Type
      * @return Dates by version; an undated version is absent
@@ -234,8 +249,9 @@ public final class RegistryClient {
     ) {
         RegistryClient.name(ns);
         RegistryClient.name(type);
-        return this.dates.get(
-            String.format("r:%s/%s", lower(ns), lower(type)),
+        final String key = String.format("%s/%s", lower(ns), lower(type));
+        final CompletableFuture<Map<String, Instant>> loaded = this.releases.get(
+            key,
             (none, exec) -> this.providerVersions(ns, type).thenApply(
                 versions -> {
                     final Map<String, Instant> res = new HashMap<>(0);
@@ -245,6 +261,13 @@ public final class RegistryClient {
                     return res;
                 }
             )
+        );
+        return loaded.whenComplete(
+            (found, err) -> {
+                if (err == null && this.failed.getIfPresent("p:" + key) != null) {
+                    this.releases.asMap().remove(key, loaded);
+                }
+            }
         );
     }
 

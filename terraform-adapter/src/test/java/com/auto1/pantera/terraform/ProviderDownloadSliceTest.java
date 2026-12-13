@@ -389,12 +389,18 @@ final class ProviderDownloadSliceTest {
             "a replay makes no first-use pin", res.status(), new IsEqual<>(RsStatus.FORBIDDEN)
         );
         MatcherAssert.assertThat("why", res.reason(), new IsEqual<>(Optional.of("untrusted_key")));
+        final String text = res.json().getJsonArray("errors").getString(0);
         MatcherAssert.assertThat(
-            "the answer says so",
-            res.json().getJsonArray("errors").getString(0).contains(
-                "a first-use pin is not made by a replay"
-            ),
+            "the answer says what a client's request would do",
+            text.contains("a client's request would pin the registry's key on first use"),
             new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "and that the replay changed nothing",
+            text.contains("this replay changed nothing"), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "and claims no key that waits", text.contains("waits"), new IsEqual<>(false)
         );
         MatcherAssert.assertThat(
             "nothing stored", fix.storage.list(Key.ROOT).join().isEmpty(), new IsEqual<>(true)
@@ -417,6 +423,26 @@ final class ProviderDownloadSliceTest {
             "and still stores nothing",
             fix.storage.list(Key.ROOT).join().isEmpty(), new IsEqual<>(true)
         );
+    }
+
+    @Test
+    void releaseDatesNotKeptAfterAFailedV2() throws Exception {
+        final Fixture fix = new Fixture();
+        fix.dated = Dated.V2_FAILING;
+        fix.released = Optional.of(NOW.minus(Duration.ofDays(2)));
+        fix.modified = Optional.of(NOW.minus(Duration.ofDays(30)));
+        MatcherAssert.assertThat(
+            "while the registry's dates fail only the old Last-Modified is known",
+            fix.ask().status(), new IsEqual<>(RsStatus.OK)
+        );
+        fix.dated = Dated.V2;
+        fix.later(Duration.ofSeconds(61));
+        final Answer res = fix.ask();
+        MatcherAssert.assertThat(
+            "a minute later the registry's young date is seen",
+            res.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat("why", res.reason(), new IsEqual<>(Optional.of("cooldown_active")));
     }
 
     @Test
@@ -790,6 +816,11 @@ final class ProviderDownloadSliceTest {
         private Duration window = ProviderDownloadSliceTest.WINDOW;
 
         /**
+         * Where the registry's release date comes from.
+         */
+        private Dated dated = Dated.V1;
+
+        /**
          * Release date the registry gives.
          */
         private Optional<Instant> released = Optional.of(NOW.minus(Duration.ofDays(30)));
@@ -1013,10 +1044,32 @@ final class ProviderDownloadSliceTest {
                 final JsonObjectBuilder ver = Json.createObjectBuilder()
                     .add("version", "1.0.0")
                     .add("protocols", Json.createArrayBuilder().add("5.0"));
-                this.released.ifPresent(when -> ver.add("discovered", when.toString()));
+                if (this.dated == Dated.V1) {
+                    this.released.ifPresent(when -> ver.add("discovered", when.toString()));
+                }
                 res = ResponseBuilder.ok().jsonBody(
                     Json.createObjectBuilder()
                         .add("versions", Json.createArrayBuilder().add(ver)).build()
+                ).build();
+            } else if ("/v2/providers/example/demo".equals(path)
+                && this.dated == Dated.V2_FAILING) {
+                res = ResponseBuilder.internalError().build();
+            } else if ("/v2/providers/example/demo".equals(path)) {
+                final JsonArrayBuilder included = Json.createArrayBuilder();
+                this.released.ifPresent(
+                    when -> included.add(
+                        Json.createObjectBuilder()
+                            .add("type", "provider-versions")
+                            .add(
+                                "attributes",
+                                Json.createObjectBuilder()
+                                    .add("version", "1.0.0")
+                                    .add("published-at", when.toString())
+                            )
+                    )
+                );
+                res = ResponseBuilder.ok().jsonBody(
+                    Json.createObjectBuilder().add("included", included).build()
                 ).build();
             } else if (PATH.equals(path)) {
                 res = ResponseBuilder.ok().jsonBody(this.download()).build();
@@ -1082,6 +1135,26 @@ final class ProviderDownloadSliceTest {
             this.modified.ifPresent(when -> res.header(new LastModified(when)));
             return CompletableFuture.completedFuture(res.build());
         }
+    }
+
+    /**
+     * Where the registry's release dates come from.
+     *
+     * @since 2.2.21
+     */
+    enum Dated {
+        /**
+         * The versions list ({@code discovered}), as OpenTofu's registry.
+         */
+        V1,
+        /**
+         * The v2 API, as registry.terraform.io.
+         */
+        V2,
+        /**
+         * The v2 API, failing.
+         */
+        V2_FAILING
     }
 
     /**

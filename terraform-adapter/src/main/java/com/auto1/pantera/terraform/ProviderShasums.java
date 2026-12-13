@@ -983,7 +983,9 @@ public final class ProviderShasums {
     }
 
     /**
-     * Message of a refused signature, with what a replay did not do.
+     * Message of a refused signature. A replay's refusal says what a
+     * client's request would have done and that the replay changed nothing,
+     * never that a key waits.
      *
      * @param asked What was asked
      * @param refused Refusal
@@ -993,24 +995,25 @@ public final class ProviderShasums {
         final String reason = refused.reason();
         final String what = asked.artifact() + " " + asked.version();
         final String res;
-        if (ProviderTrust.UNSIGNED.equals(reason)) {
+        final String note = refused.note();
+        if (ProviderTrust.UNSIGNED.equals(reason) && note.isEmpty()) {
             res = what + " is not signed, and its namespace does not allow unsigned providers;"
                 + " an administrator decides in the PGP keyring";
-        } else if (ProviderTrust.UNTRUSTED.equals(reason)) {
+        } else if (ProviderTrust.UNSIGNED.equals(reason)) {
+            res = what + " is not signed, and its namespace does not allow unsigned providers: "
+                + note;
+        } else if (ProviderTrust.UNTRUSTED.equals(reason) && note.isEmpty()) {
             res = what + " is not signed by a key this registry trusts for its namespace;"
                 + " a new key waits for an administrator in the PGP keyring";
+        } else if (ProviderTrust.UNTRUSTED.equals(reason)) {
+            res = what + " is not signed by a key this registry trusts for its namespace: "
+                + note;
         } else if (ProviderTrust.TAMPERED.equals(reason)) {
             res = "The signature of " + what + " does not match its SHA256SUMS";
         } else {
             res = "The signature of " + what + " cannot be read";
         }
-        final String text;
-        if (refused.note().isEmpty()) {
-            text = res;
-        } else {
-            text = res + " (" + refused.note() + ")";
-        }
-        return text;
+        return res;
     }
 
     /**

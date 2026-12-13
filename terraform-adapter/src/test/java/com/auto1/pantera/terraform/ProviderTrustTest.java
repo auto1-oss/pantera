@@ -359,7 +359,9 @@ final class ProviderTrustTest {
             verdict,
             new IsEqual<>(
                 new ProviderTrust.Refused(
-                    "untrusted_key", "a first-use pin is not made by a replay"
+                    "untrusted_key",
+                    "a client's request would pin the registry's key on first use;"
+                        + " this replay changed nothing"
                 )
             )
         );
@@ -379,7 +381,11 @@ final class ProviderTrustTest {
                 List.of(ProviderTrustTest.offered(second)), ASKED
             ),
             new IsEqual<>(
-                new ProviderTrust.Refused("untrusted_key", "the key would be stored pending")
+                new ProviderTrust.Refused(
+                    "untrusted_key",
+                    "a client's request would store the registry's key as pending for an"
+                        + " administrator; this replay changed nothing"
+                )
             )
         );
         MatcherAssert.assertThat("nothing offered", this.keyring.offers(), new IsEqual<>(before));
@@ -397,7 +403,11 @@ final class ProviderTrustTest {
             new ProviderTrust(this.keyring).replay()
                 .verify(SCOPE, SUMS, Optional.empty(), List.of(), ASKED),
             new IsEqual<>(
-                new ProviderTrust.Refused("unsigned", "a replay does not mark the scope")
+                new ProviderTrust.Refused(
+                    "unsigned",
+                    "a client's request would mark the namespace as waiting for an"
+                        + " administrator; this replay changed nothing"
+                )
             )
         );
         MatcherAssert.assertThat(
