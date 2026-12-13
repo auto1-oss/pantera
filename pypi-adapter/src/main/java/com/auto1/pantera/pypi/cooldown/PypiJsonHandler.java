@@ -15,7 +15,9 @@ import com.auto1.pantera.asto.Remaining;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -546,7 +548,8 @@ public final class PypiJsonHandler {
      * set. Uses {@code evaluateWithKnownDate} with release dates
      * extracted from {@code releases[ver][].upload_time_iso_8601} —
      * skips the inspector entirely (no DB or upstream lookup needed).
-     * Per-version evaluation errors → "allowed".
+     * A version cooldown cannot check (no verdict, or a failed evaluation)
+     * is judged by its release date alone ({@link CooldownVerdicts#listHides}).
      */
     private CompletableFuture<Set<String>> blockedVersions(
         final String pkg, final List<String> candidates,
@@ -584,10 +587,9 @@ public final class PypiJsonHandler {
             Instant.now()
         );
         return this.cooldown.evaluateWithKnownDate(req, Optional.ofNullable(releaseDate))
-            .thenApply(result -> result.blocked())
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.pypi")
-                    .message("Cooldown evaluation failed; treating version as allowed")
+                    .message("Cooldown evaluation failed; the version is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -597,8 +599,14 @@ public final class PypiJsonHandler {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return false;
-            });
+                return CooldownResult.unchecked();
+            })
+            .thenCompose(
+                result -> CooldownVerdicts.listHides(
+                    this.cooldown, req, result,
+                    () -> CompletableFuture.completedFuture(Optional.ofNullable(releaseDate))
+                )
+            );
     }
 
     /**

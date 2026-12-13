@@ -23,6 +23,7 @@ import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
 import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Response;
@@ -571,6 +572,11 @@ public final class FileProxySlice implements Slice {
                         CooldownResponseRegistry.instance()
                             .getOrThrow(this.rtype)
                             .forbidden(result.block().orElseThrow())
+                    );
+                }
+                if (CooldownVerdicts.refusesDownload(result, false)) {
+                    return CompletableFuture.completedFuture(
+                        CooldownVerdicts.unavailable(request, headers)
                     );
                 }
                 final long startTime = System.currentTimeMillis();

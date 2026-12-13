@@ -102,11 +102,83 @@ final class FileProxySliceCooldownTest {
         );
     }
 
+    @Test
+    void uncachedFileIsRefusedWhileCooldownCannotCheck() {
+        final Upstream upstream = new Upstream(Instant.now().minus(Duration.ofDays(30)));
+        final Response resp = new FileProxySlice(
+            upstream, Cache.NOP, Optional.empty(), "files_proxy", "file-proxy",
+            new UncheckedCooldown(), "http://upstream.invalid/",
+            Optional.of(new InMemoryStorage())
+        ).response(new RequestLine(RqMethod.GET, PATH), Headers.EMPTY, Content.EMPTY).join();
+        resp.body().asBytesFuture().join();
+        MatcherAssert.assertThat("refused with 403", resp.status().code(), new IsEqual<>(403));
+        MatcherAssert.assertThat(
+            "marker",
+            resp.headers().values(CooldownResponseFactory.HEADER),
+            new IsEqual<>(List.of("unavailable"))
+        );
+        MatcherAssert.assertThat("the file is never fetched", upstream.gets(), new IsEqual<>(0L));
+    }
+
+    @Test
+    void cachedFileIsServedWhileCooldownCannotCheck() {
+        final InMemoryStorage storage = new InMemoryStorage();
+        storage.save(
+            new com.auto1.pantera.asto.Key.From(PATH.substring(1)),
+            new Content.From("cached".getBytes(StandardCharsets.UTF_8))
+        ).join();
+        final Upstream upstream = new Upstream(Instant.now());
+        final Response resp = new FileProxySlice(
+            upstream, Cache.NOP, Optional.empty(), "files_proxy", "file-proxy",
+            new UncheckedCooldown(), "http://upstream.invalid/", Optional.of(storage)
+        ).response(new RequestLine(RqMethod.GET, PATH), Headers.EMPTY, Content.EMPTY).join();
+        MatcherAssert.assertThat(
+            "the cached copy is served",
+            new String(resp.body().asBytesFuture().join(), StandardCharsets.UTF_8),
+            new IsEqual<>("cached")
+        );
+        MatcherAssert.assertThat("upstream not asked", upstream.gets(), new IsEqual<>(0L));
+    }
+
     private static FileProxySlice slice(final Slice upstream) {
         return new FileProxySlice(
             upstream, Cache.NOP, Optional.empty(), "files_proxy", "file-proxy",
             new WindowCooldown(), "http://upstream.invalid/", Optional.of(new InMemoryStorage())
         );
+    }
+
+    /**
+     * Cooldown that cannot check anything.
+     */
+    private static final class UncheckedCooldown implements CooldownService {
+        @Override
+        public CompletableFuture<CooldownResult> evaluate(
+            final CooldownRequest request, final CooldownInspector inspector
+        ) {
+            return CompletableFuture.completedFuture(CooldownResult.unchecked());
+        }
+
+        @Override
+        public CompletableFuture<Void> unblock(
+            final String repoType, final String repoName,
+            final String artifact, final String version, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Void> unblockAll(
+            final String repoType, final String repoName, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<List<CooldownBlock>> activeBlocks(
+            final String repoType, final String repoName
+        ) {
+            return CompletableFuture.completedFuture(List.of());
+        }
     }
 
     /**

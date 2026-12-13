@@ -19,6 +19,7 @@ import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.metadata.AllVersionsBlockedException;
 import com.auto1.pantera.cooldown.metadata.CooldownMetadataService;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -1348,10 +1349,11 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
      * separate HEAD probe via {@link com.auto1.pantera.publishdate.RegistryBackedInspector}.
      *
      * <p>Returns {@code Optional.of(403)} when the artifact must be
-     * blocked; {@code Optional.empty()} when the artifact is allowed
-     * (or cooldown is not configured, the request is not cooldown-
-     * eligible, or the header is missing/unparseable — fail-open for
-     * availability, matching {@code evaluateCooldownOrProceed}).
+     * blocked, and when cooldown cannot check it (no verdict, or the
+     * evaluation failed: the artifact is not cached, so it is refused with
+     * {@code X-Pantera-Cooldown: unavailable}); {@code Optional.empty()} when
+     * the artifact is allowed (or cooldown is not configured, the request is
+     * not cooldown-eligible, or the header is missing/unparseable).
      *
      * <p>Also the cooldown gate of a HEAD cache miss ({@link HeadProxySlice}),
      * fed with the upstream HEAD response headers, so HEAD answers the same
@@ -1414,15 +1416,18 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                         )
                     );
                 }
+                if (CooldownVerdicts.refusesDownload(result, false)) {
+                    return Optional.of(
+                        CooldownVerdicts.unavailable(request.get(), inboundHeaders)
+                    );
+                }
                 return Optional.<Response>empty();
             })
             .exceptionally(err -> {
-                // Fail-open on evaluator errors (same posture as
-                // BaseCachedProxySlice.evaluateCooldownOrProceed): availability
-                // wins over strictness — a broken cooldown service must not
-                // block legitimate artifact serving.
+                // A failed evaluation cannot check the artifact, which is
+                // not cached (this gate runs on a miss only): refused.
                 EcsLogger.warn("com.auto1.pantera.maven.http")
-                    .message("Header-time cooldown evaluate failed; proceeding without block")
+                    .message("Header-time cooldown evaluate failed; the artifact is refused")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate_failure")
                     .eventOutcome("failure")
@@ -1432,7 +1437,7 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return Optional.empty();
+                return Optional.of(CooldownVerdicts.unavailable(request.get(), inboundHeaders));
             });
     }
 

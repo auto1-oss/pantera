@@ -16,8 +16,10 @@ import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.composer.MinifiedMetadata;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.metadata.MetadataParseException;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -373,8 +375,10 @@ public final class ComposerPackageMetadataHandler {
      * a {@code DbPublishDateRegistry} lookup with no source registered
      * for {@code composer}/{@code php} repo types and fail open).
      * Mirrors the npm/PyPI packument-inline shortcut introduced in
-     * {@code dbdde1736}. Swallows per-version errors to "allowed" so a
-     * transient cooldown-service hiccup never denies an entire response.
+     * {@code dbdde1736}. A version cooldown cannot check (no verdict, or a
+     * failed evaluation) is judged by its release date alone
+     * ({@link CooldownVerdicts#listHides}), so a cooldown outage never
+     * denies an entire response.
      */
     private CompletableFuture<Set<String>> blockedVersions(
         final String pkg, final List<String> candidates,
@@ -412,10 +416,9 @@ public final class ComposerPackageMetadataHandler {
             Instant.now()
         );
         return this.cooldown.evaluateWithKnownDate(req, Optional.ofNullable(releaseDate))
-            .thenApply(result -> result.blocked())
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.composer")
-                    .message("Cooldown evaluation failed; treating version as allowed")
+                    .message("Cooldown evaluation failed; the version is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -425,8 +428,14 @@ public final class ComposerPackageMetadataHandler {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return false;
-            });
+                return CooldownResult.unchecked();
+            })
+            .thenCompose(
+                result -> CooldownVerdicts.listHides(
+                    this.cooldown, req, result,
+                    () -> CompletableFuture.completedFuture(Optional.ofNullable(releaseDate))
+                )
+            );
     }
 
     /**

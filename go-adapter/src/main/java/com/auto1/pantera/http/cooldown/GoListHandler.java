@@ -16,9 +16,11 @@ import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.metadata.MetadataParseException;
 import com.auto1.pantera.cooldown.metadata.VersionComparators;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -324,8 +326,8 @@ public final class GoListHandler {
 
     /**
      * Evaluate every candidate against cooldown and collect the blocked
-     * set. Evaluation errors are treated as "not blocked" so a transient
-     * inspector failure cannot cascade to denying every list response.
+     * set. A version cooldown cannot check is judged by its release date
+     * alone, so a cooldown outage cannot deny every list response.
      */
     private CompletableFuture<Set<String>> blockedVersions(
         final String module, final List<String> versions, final String user
@@ -363,7 +365,9 @@ public final class GoListHandler {
 
     /**
      * Ask the cooldown service whether {@code version} is currently
-     * blocked for this repo. Swallows per-version errors to "allowed".
+     * hidden for this repo. A version cooldown cannot check (no verdict,
+     * or a failed evaluation) is judged by its release date alone
+     * ({@link CooldownVerdicts#listHides}).
      */
     private CompletableFuture<Boolean> isBlocked(
         final String module, final String version, final String user
@@ -377,10 +381,9 @@ public final class GoListHandler {
             Instant.now()
         );
         return this.cooldown.evaluate(req, this.inspector)
-            .thenApply(result -> result.blocked())
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.http.cooldown")
-                    .message("Cooldown evaluation failed; treating version as allowed")
+                    .message("Cooldown evaluation failed; the version is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -390,8 +393,14 @@ public final class GoListHandler {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return false;
-            });
+                return CooldownResult.unchecked();
+            })
+            .thenCompose(
+                result -> CooldownVerdicts.listHides(
+                    this.cooldown, req, result,
+                    () -> this.inspector.releaseDate(module, version)
+                )
+            );
     }
 
     /**

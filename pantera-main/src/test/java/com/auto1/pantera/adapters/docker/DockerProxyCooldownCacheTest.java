@@ -237,6 +237,46 @@ final class DockerProxyCooldownCacheTest {
 
     @Test
     @Timeout(120)
+    void uncheckedCooldownServesWhatIsStoredAndRefusesTheRest() throws Exception {
+        final Fixture fixture = new Fixture(false);
+        final String tag = "/manifests/" + DockerProxyCooldownCacheTest.TAG;
+        MatcherAssert.assertThat("allowed first", fixture.get(tag), new IsEqual<>(RsStatus.OK));
+        final ManifestReference ref = ManifestReference.from(DockerProxyCooldownCacheTest.TAG);
+        DockerProxyCooldownCacheTest.eventually(
+            () -> fixture.cached().manifests().get(ref).join().isPresent()
+        );
+        fixture.cooldown.unchecked.set(true);
+        MatcherAssert.assertThat(
+            "the stored tag is served while cooldown cannot check",
+            fixture.get(tag), new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat(
+            "and so is its stored digest",
+            fixture.get("/manifests/" + DockerProxyCooldownCacheTest.MANIFEST_DIGEST),
+            new IsEqual<>(RsStatus.OK)
+        );
+        final Response multi = fixture.ask(
+            RqMethod.GET, "/manifests/" + DockerProxyCooldownCacheTest.MULTI
+        );
+        MatcherAssert.assertThat(
+            "a tag not stored is refused", multi.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "as cooldown unavailable",
+            DockerProxyCooldownCacheTest.header(multi, "X-Pantera-Cooldown"),
+            new IsEqual<>("unavailable")
+        );
+        MatcherAssert.assertThat(
+            "and not stored",
+            fixture.cached().manifests().get(
+                ManifestReference.from(DockerProxyCooldownCacheTest.MULTI)
+            ).join().isPresent(),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    @Timeout(120)
     void allowedImageIndexIsStoredAndIndexed() throws Exception {
         final Fixture fixture = new Fixture(false);
         MatcherAssert.assertThat(
@@ -797,6 +837,11 @@ final class DockerProxyCooldownCacheTest {
         private final List<String> versions;
 
         /**
+         * Whether cooldown cannot check anything.
+         */
+        private final AtomicBoolean unchecked = new AtomicBoolean(false);
+
+        /**
          * Ctor.
          *
          * @param blocks Whether the image is blocked at first
@@ -812,7 +857,9 @@ final class DockerProxyCooldownCacheTest {
         ) {
             this.versions.add(request.version());
             final CooldownResult res;
-            if (this.blocks.get()) {
+            if (this.unchecked.get()) {
+                res = CooldownResult.unchecked();
+            } else if (this.blocks.get()) {
                 final Instant now = Instant.now();
                 res = CooldownResult.blocked(
                     new CooldownBlock(

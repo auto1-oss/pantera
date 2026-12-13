@@ -24,6 +24,7 @@ import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.cache.ProxyCacheWriter;
 import com.auto1.pantera.http.cache.UpstreamMiss;
 import com.auto1.pantera.http.log.FailureCause;
@@ -434,6 +435,11 @@ final class CachedProxySlice implements Slice {
                             CooldownResponseRegistry.instance()
                                 .getOrThrow(this.rtype)
                                 .forbidden(result.block().orElseThrow())
+                        );
+                    }
+                    if (CooldownVerdicts.refusesDownload(result, false)) {
+                        return CompletableFuture.completedFuture(
+                            CooldownVerdicts.unavailable(request, headers)
                         );
                     }
                     EcsLogger.debug("com.auto1.pantera.http")

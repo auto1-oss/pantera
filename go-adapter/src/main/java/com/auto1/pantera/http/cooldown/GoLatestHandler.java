@@ -16,9 +16,11 @@ import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.metadata.MetadataParseException;
 import com.auto1.pantera.cooldown.metadata.VersionComparators;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -415,9 +417,9 @@ public final class GoLatestHandler {
 
     /**
      * Ask the cooldown service whether {@code version} is currently
-     * blocked for this repo. Swallows per-version evaluation errors by
-     * treating them as "not blocked" — a transient inspector failure
-     * must not cascade to denying every Go resolution.
+     * hidden for this repo. A version cooldown cannot check (no verdict,
+     * or a failed evaluation) is judged by its release date alone
+     * ({@link CooldownVerdicts#listHides}).
      */
     private CompletableFuture<Boolean> isBlocked(
         final String module, final String version, final String user
@@ -431,10 +433,9 @@ public final class GoLatestHandler {
             Instant.now()
         );
         return this.cooldown.evaluate(req, this.inspector)
-            .thenApply(result -> result.blocked())
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.http.cooldown")
-                    .message("Cooldown evaluation failed; treating version as allowed")
+                    .message("Cooldown evaluation failed; the version is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -444,8 +445,14 @@ public final class GoLatestHandler {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return false;
-            });
+                return CooldownResult.unchecked();
+            })
+            .thenCompose(
+                result -> CooldownVerdicts.listHides(
+                    this.cooldown, req, result,
+                    () -> this.inspector.releaseDate(module, version)
+                )
+            );
     }
 
     /**

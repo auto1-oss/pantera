@@ -53,17 +53,19 @@ final class DockerProxyCooldownSliceTest {
     private static final String MANIFEST = "{\"schemaVersion\":2}";
 
     @Test
-    void evaluationFailureStillServesTheManifestBody() {
+    void evaluationFailureServesTheStoredManifestBody() {
         final Slice slice = new DockerProxyCooldownSlice(
             new OneShotManifest(), "my-docker", "docker-proxy",
-            new Failing(), new DockerProxyCooldownInspector(), null
+            new Failing(), new DockerProxyCooldownInspector(), null,
+            new CooldownImageName("my-docker", new OfficialImageName(false)),
+            (name, digest) -> CompletableFuture.completedFuture(DIGEST.equals(digest))
         );
         final Response resp = slice.response(
             new RequestLine(RqMethod.GET, "/v2/my-docker/nginx/manifests/" + DIGEST),
             Headers.EMPTY, Content.EMPTY
         ).join();
         MatcherAssert.assertThat(
-            "fail-open answer is the upstream 200",
+            "a manifest the cache holds is served",
             resp.status().code(),
             new IsEqual<>(200)
         );
@@ -72,6 +74,44 @@ final class DockerProxyCooldownSliceTest {
             new String(resp.body().asBytesFuture().join(), StandardCharsets.UTF_8),
             new IsEqual<>(MANIFEST)
         );
+    }
+
+    @Test
+    void evaluationFailureRefusesAManifestNotStored() {
+        final Response resp = new DockerProxyCooldownSlice(
+            new OneShotManifest(), "my-docker", "docker-proxy",
+            new Failing(), new DockerProxyCooldownInspector(), null
+        ).response(
+            new RequestLine(RqMethod.GET, "/v2/my-docker/nginx/manifests/" + DIGEST),
+            Headers.EMPTY, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat("403", resp.status().code(), new IsEqual<>(403));
+        MatcherAssert.assertThat(
+            "marker",
+            resp.headers().values("X-Pantera-Cooldown"), new IsEqual<>(List.of("unavailable"))
+        );
+    }
+
+    @Test
+    void uncheckedServesAStoredManifestAndRefusesOneNotStored() {
+        final Response stored = new DockerProxyCooldownSlice(
+            new OneShotManifest(), "my-docker", "docker-proxy",
+            new Unchecked(), new DockerProxyCooldownInspector(), null,
+            new CooldownImageName("my-docker", new OfficialImageName(false)),
+            (name, digest) -> CompletableFuture.completedFuture(true)
+        ).response(
+            new RequestLine(RqMethod.GET, "/v2/my-docker/nginx/manifests/" + DIGEST),
+            Headers.EMPTY, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat("stored: served", stored.status().code(), new IsEqual<>(200));
+        final Response fresh = new DockerProxyCooldownSlice(
+            new OneShotManifest(), "my-docker", "docker-proxy",
+            new Unchecked(), new DockerProxyCooldownInspector(), null
+        ).response(
+            new RequestLine(RqMethod.GET, "/v2/my-docker/nginx/manifests/" + DIGEST),
+            Headers.EMPTY, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat("not stored: refused", fresh.status().code(), new IsEqual<>(403));
     }
 
     @Test
@@ -118,6 +158,18 @@ final class DockerProxyCooldownSliceTest {
                     ))
                     .build()
             );
+        }
+    }
+
+    /**
+     * Cooldown that cannot check anything.
+     */
+    private static final class Unchecked extends Recording {
+        @Override
+        public CompletableFuture<CooldownResult> evaluate(
+            final CooldownRequest request, final CooldownInspector inspector
+        ) {
+            return CompletableFuture.completedFuture(CooldownResult.unchecked());
         }
     }
 

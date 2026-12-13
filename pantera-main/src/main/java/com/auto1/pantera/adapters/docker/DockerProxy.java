@@ -6,7 +6,9 @@ package com.auto1.pantera.adapters.docker;
 
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.SubStorage;
+import com.auto1.pantera.docker.Digest;
 import com.auto1.pantera.docker.Docker;
+import com.auto1.pantera.docker.ManifestReference;
 import com.auto1.pantera.docker.asto.AstoDocker;
 import com.auto1.pantera.docker.asto.RegistryRoot;
 import com.auto1.pantera.docker.cache.CacheDocker;
@@ -18,6 +20,7 @@ import com.auto1.pantera.cooldown.CooldownLinkedVersions;
 import com.auto1.pantera.docker.composite.MultiReadDocker;
 import com.auto1.pantera.docker.cooldown.CooldownImageName;
 import com.auto1.pantera.docker.cooldown.ManifestCooldown;
+import com.auto1.pantera.docker.cooldown.StoredManifests;
 import com.auto1.pantera.docker.misc.OfficialImageName;
 import com.auto1.pantera.docker.http.DockerSlice;
 import com.auto1.pantera.docker.http.PathPatterns;
@@ -444,8 +447,31 @@ public final class DockerProxy implements Slice {
             cooldown,
             inspector,
             docker,
-            names
+            names,
+            DockerProxy.stored(cfg)
         );
+    }
+
+    /**
+     * Whether the repository's cache storage holds a manifest; nothing is
+     * held without storage. A read that fails holds nothing.
+     *
+     * @param cfg Repository configuration
+     * @return Stored manifests
+     */
+    private static StoredManifests stored(final RepoConfig cfg) {
+        return cfg.storageOpt().<StoredManifests>map(
+            storage -> {
+                final Docker local = new TrimmedDocker(
+                    new AstoDocker(cfg.name(), new SubStorage(RegistryRoot.V2, storage)),
+                    cfg.name()
+                );
+                return (name, digest) -> local.repo(name).manifests()
+                    .get(ManifestReference.from(new Digest.FromString(digest)))
+                    .thenApply(Optional::isPresent)
+                    .exceptionally(err -> false);
+            }
+        ).orElse(StoredManifests.NONE);
     }
 
     /**

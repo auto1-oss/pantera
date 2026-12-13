@@ -15,9 +15,11 @@ import com.auto1.pantera.asto.Remaining;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.metadata.MetadataParseException;
 import com.auto1.pantera.cooldown.metadata.MetadataRewriteException;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -509,9 +511,10 @@ public final class PypiSimpleHandler {
      * {@code DbPublishDateRegistry} where no upstream
      * {@code PublishDateSource} is registered for {@code pypi}/{@code
      * pypi-proxy} and silently fail open). Mirrors the npm/composer
-     * packument-inline shortcut from commit {@code dbdde1736}. Per-version
-     * errors swallowed to "allowed" so a transient cooldown-service
-     * hiccup never denies an entire index.
+     * packument-inline shortcut from commit {@code dbdde1736}. A version
+     * cooldown cannot check (no verdict, or a failed evaluation) is judged
+     * by its release date alone ({@link CooldownVerdicts#listHides}), so a
+     * cooldown outage never denies an entire index.
      */
     private CompletableFuture<Set<String>> blockedVersions(
         final String pkg, final List<String> candidates,
@@ -549,10 +552,9 @@ public final class PypiSimpleHandler {
             Instant.now()
         );
         return this.cooldown.evaluateWithKnownDate(req, Optional.ofNullable(releaseDate))
-            .thenApply(result -> result.blocked())
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.pypi")
-                    .message("Cooldown evaluation failed; treating version as allowed")
+                    .message("Cooldown evaluation failed; the version is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -562,8 +564,14 @@ public final class PypiSimpleHandler {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return false;
-            });
+                return CooldownResult.unchecked();
+            })
+            .thenCompose(
+                result -> CooldownVerdicts.listHides(
+                    this.cooldown, req, result,
+                    () -> CompletableFuture.completedFuture(Optional.ofNullable(releaseDate))
+                )
+            );
     }
 
     /**
