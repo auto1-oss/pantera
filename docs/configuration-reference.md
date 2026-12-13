@@ -1395,6 +1395,8 @@ repo:
 
 Multiple repositories can share the same HTTP/3 port.
 
+**Client address.** An HTTP/3 request carries the address of the QUIC connection's peer, and follows the same rule as HTTP/1.1/2: the peer, or, with `trust_forwarded_headers` on, the right-most `X-Forwarded-For` entry, else `X-Real-IP`, else the peer. Behind a network load balancer, HTTP/3 (UDP) sees the real client only when the load balancer preserves client addresses on its UDP listener; otherwise every request shows the load balancer's address, so enable client IP preservation there. The PROXY protocol is TCP-only and does not apply to HTTP/3.
+
 **Client-side (outbound proxy requests):**
 
 | Environment variable | Default | Description |

@@ -1619,10 +1619,9 @@ public final class VertxMain {
                                     // exactly as the HTTP/1.1/2 listeners do via
                                     // VertxSliceServer. Without it the dedicated HTTP/3
                                     // listener would honour those forged headers.
+                                    // The peer is the QUIC connection's address.
                                     final Http3Server server = new Http3Server(
-                                        new EcsLoggingSlice(
-                                            new LoggingSlice(slice), null, null, true
-                                        ), prt,
+                                        peer -> VertxMain.http3Entry(slice, peer), prt,
                                         new SslFactoryFromYaml(repo.repoYaml()).build()
                                     );
                                     server.start();
@@ -1716,9 +1715,7 @@ public final class VertxMain {
                             // wrapper that strips client-sent internal headers and
                             // re-stamps request context, matching the HTTP/1.1/2 path.
                             final Http3Server server = new Http3Server(
-                                new EcsLoggingSlice(
-                                    new LoggingSlice(slice), null, null, true
-                                ), prt,
+                                peer -> VertxMain.http3Entry(slice, peer), prt,
                                 new SslFactoryFromYaml(cfg.repoYaml()).build()
                             );
                             server.start();
@@ -1852,6 +1849,18 @@ public final class VertxMain {
      * mistakes its predecessor's lease for its own.
      * @return Node id
      */
+    /**
+     * Entry slice of an HTTP/3 listener: the client-facing wrapper with the QUIC
+     * peer, and forwarding headers decided by {@code trust_forwarded_headers}
+     * like on HTTP/1.1/2.
+     * @param slice Repository slice
+     * @param peer Address of the QUIC peer, null when unknown
+     * @return Entry slice
+     */
+    static Slice http3Entry(final Slice slice, final String peer) {
+        return new EcsLoggingSlice(new LoggingSlice(slice), peer, null, false);
+    }
+
     private static String nodeId() {
         String host;
         try {
