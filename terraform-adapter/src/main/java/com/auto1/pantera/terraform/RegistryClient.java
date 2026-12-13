@@ -19,6 +19,7 @@ import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.github.benmanes.caffeine.cache.AsyncCache;
+import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import hu.akarnokd.rxjava2.interop.SingleInterop;
 import io.reactivex.Flowable;
@@ -76,6 +77,11 @@ public final class RegistryClient {
     private static final Duration V2_TTL = Duration.ofMinutes(10);
 
     /**
+     * How long a failed v2 call is remembered.
+     */
+    private static final Duration FAIL_TTL = Duration.ofSeconds(60);
+
+    /**
      * Logger name.
      */
     private static final String LOGGER = "com.auto1.pantera.terraform";
@@ -97,6 +103,11 @@ public final class RegistryClient {
     private static final Pattern PLATFORM = Pattern.compile("[a-z0-9_]{1,32}");
 
     /**
+     * Hex SHA-256.
+     */
+    private static final Pattern SHA256 = Pattern.compile("[0-9A-Fa-f]{64}");
+
+    /**
      * Registry.
      */
     private final Slice upstream;
@@ -112,7 +123,13 @@ public final class RegistryClient {
     private final AsyncCache<String, Map<String, Instant>> dates;
 
     /**
-     * Ctor for a registry at the public Terraform address.
+     * Packages whose v2 call failed lately.
+     */
+    private final Cache<String, Boolean> failed;
+
+    /**
+     * Ctor for registry.terraform.io only; use the 3-arg form for any other
+     * registry.
      * @param upstream Slice of the registry
      * @param clock Clock of the date cache
      */
@@ -136,6 +153,11 @@ public final class RegistryClient {
             .expireAfterWrite(RegistryClient.V2_TTL)
             .maximumSize(10_000L)
             .buildAsync();
+        this.failed = Caffeine.newBuilder()
+            .ticker(() -> clock.millis() * 1_000_000L)
+            .expireAfterWrite(RegistryClient.FAIL_TTL)
+            .maximumSize(10_000L)
+            .build();
     }
 
     /**
@@ -216,28 +238,43 @@ public final class RegistryClient {
         final String path = String.format("/v1/modules/%s/%s/%s/versions", ns, name, provider);
         return this.json(path).thenCompose(
             body -> {
-                final List<String> versions = new ArrayList<>(0);
-                final JsonArray modules = RegistryClient.array(body, "modules");
-                for (final JsonValue module : modules) {
+                final List<ModuleVersion> raw = new ArrayList<>(0);
+                for (final JsonValue module : RegistryClient.array(body, "modules")) {
                     if (module.getValueType() == JsonValue.ValueType.OBJECT) {
                         for (final JsonValue ver : RegistryClient.array(
                             module.asJsonObject(), "versions"
                         )) {
-                            RegistryClient.text(ver, "version").ifPresent(versions::add);
+                            RegistryClient.text(ver, "version").ifPresent(
+                                id -> raw.add(
+                                    new ModuleVersion(
+                                        id,
+                                        RegistryClient.text(ver, "discovered")
+                                            .flatMap(RegistryClient::instant)
+                                    )
+                                )
+                            );
                         }
                     }
                 }
-                return this.datesOf(
-                    String.format("m:%s/%s/%s", lower(ns), lower(name), lower(provider)),
-                    String.format(
-                        "/v2/modules/%s/%s/%s?include=module-versions", ns, name, provider
-                    ),
-                    "module-versions"
-                ).thenApply(
-                    known -> versions.stream().map(
-                        ver -> new ModuleVersion(ver, Optional.ofNullable(known.get(ver)))
-                    ).toList()
-                );
+                final CompletableFuture<List<ModuleVersion>> result;
+                if (raw.stream().allMatch(ver -> ver.released().isPresent())) {
+                    result = CompletableFuture.completedFuture(raw);
+                } else {
+                    result = this.datesOf(
+                        String.format("m:%s/%s/%s", lower(ns), lower(name), lower(provider)),
+                        String.format(
+                            "/v2/modules/%s/%s/%s?include=module-versions", ns, name, provider
+                        ),
+                        "module-versions"
+                    ).thenApply(
+                        known -> raw.stream().map(
+                            ver -> ver.released().isPresent() ? ver : new ModuleVersion(
+                                ver.version(), Optional.ofNullable(known.get(ver.version()))
+                            )
+                        ).toList()
+                    );
+                }
+                return result;
             }
         );
     }
@@ -292,6 +329,9 @@ public final class RegistryClient {
     private CompletableFuture<Map<String, Instant>> datesOf(
         final String key, final String path, final String kind
     ) {
+        if (this.failed.getIfPresent(key) != null) {
+            return CompletableFuture.completedFuture(Map.of());
+        }
         return this.dates.get(
             key,
             (none, exec) -> this.json(path).thenApply(
@@ -320,6 +360,7 @@ public final class RegistryClient {
                 if (err == null) {
                     result = res;
                 } else {
+                    this.failed.put(key, Boolean.TRUE);
                     EcsLogger.warn(RegistryClient.LOGGER)
                         .message("Release dates unavailable, versions stay undated")
                         .eventCategory("web")
@@ -345,10 +386,13 @@ public final class RegistryClient {
         final String prefix = this.base.toString().replaceAll("/+$", "");
         final URI request = URI.create(prefix + path);
         Optional<DownloadInfo> result = Optional.empty();
-        final Optional<String> file = RegistryClient.text(body, "filename");
+        final Optional<String> file = RegistryClient.text(body, "filename")
+            .filter(RegistryClient::bareName);
         final Optional<URI> pkg = this.url(body, "download_url", request);
         final Optional<URI> sums = this.url(body, "shasums_url", request);
-        final Optional<String> shasum = RegistryClient.text(body, "shasum");
+        final Optional<String> shasum = RegistryClient.text(body, "shasum")
+            .filter(val -> RegistryClient.SHA256.matcher(val).matches())
+            .map(RegistryClient::lower);
         final boolean signed = RegistryClient.text(body, "shasums_signature_url").isPresent();
         final Optional<URI> sig = this.url(body, "shasums_signature_url", request);
         if (file.isPresent() && pkg.isPresent() && sums.isPresent() && shasum.isPresent()
@@ -469,6 +513,7 @@ public final class RegistryClient {
                 .handle(
                     (bytes, err) -> {
                         if (err != null) {
+                            body.discard();
                             throw new java.util.concurrent.CompletionException(
                                 new IOException("Registry answer could not be read", err)
                             );
@@ -604,6 +649,16 @@ public final class RegistryClient {
             res = Optional.empty();
         }
         return res;
+    }
+
+    /**
+     * Whether a text is a bare file name.
+     * @param val Text
+     * @return True for a name without separators, dot segments or NUL
+     */
+    private static boolean bareName(final String val) {
+        return !val.isEmpty() && val.length() <= 255 && !val.contains("/")
+            && !val.contains("\\") && !val.contains("..") && val.indexOf('\0') < 0;
     }
 
     /**

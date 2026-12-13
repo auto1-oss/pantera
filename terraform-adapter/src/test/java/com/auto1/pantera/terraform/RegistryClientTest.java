@@ -152,17 +152,87 @@ final class RegistryClientTest {
     }
 
     @Test
-    void failedV2IsNotCached() throws Exception {
+    void failedV2CachedSixtySeconds() throws Exception {
         final Fake up = new Fake()
             .with(RegistryClientTest.P_VERSIONS, "tf-versions.json")
             .status(RegistryClientTest.P_V2, RsStatus.BAD_GATEWAY);
-        final RegistryClient client = RegistryClientTest.client(up, new Tick());
+        final Tick clock = new Tick();
+        final RegistryClient client = RegistryClientTest.client(up, clock);
         client.providerVersions("example", "demo").get();
         up.with(RegistryClientTest.P_V2, "v2-provider.json");
+        clock.advance(Duration.ofSeconds(59));
         MatcherAssert.assertThat(
-            "retried at once and dated",
+            "still undated inside the window",
+            client.providerVersions("example", "demo").get().get(0).released(),
+            new IsEqual<>(Optional.empty())
+        );
+        MatcherAssert.assertThat(
+            "no second hit", up.hits(RegistryClientTest.P_V2), new IsEqual<>(1)
+        );
+        clock.advance(Duration.ofSeconds(2));
+        MatcherAssert.assertThat(
+            "retried after the window and dated",
             client.providerVersions("example", "demo").get().get(0).released().isPresent(),
             new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void openTofuModulesDatedByDiscovered() throws Exception {
+        final Fake up = new Fake()
+            .with("/v1/modules/example/vpc/aws/versions", "tofu-module-versions.json");
+        final List<ModuleVersion> got = RegistryClientTest.client(up, new Tick())
+            .moduleVersions("example", "vpc", "aws").get();
+        MatcherAssert.assertThat(
+            "discovered is the date",
+            got.get(1).released(),
+            new IsEqual<>(Optional.of(Instant.parse("2026-05-02T00:00:00Z")))
+        );
+        MatcherAssert.assertThat(
+            "v2 is not asked", up.hits(RegistryClientTest.M_V2), new IsEqual<>(0)
+        );
+    }
+
+    @Test
+    void badFilenameRefused() throws Exception {
+        final Fake up = new Fake().with(RegistryClientTest.P_DOWNLOAD, "download-bad-filename.json");
+        MatcherAssert.assertThat(
+            RegistryClientTest.client(up, new Tick())
+                .providerDownload("example", "demo", "2.0.0", "linux", "amd64").get(),
+            new IsEqual<>(Optional.empty())
+        );
+    }
+
+    @Test
+    void badShasumRefused() throws Exception {
+        final Fake up = new Fake().with(RegistryClientTest.P_DOWNLOAD, "download-bad-shasum.json");
+        MatcherAssert.assertThat(
+            RegistryClientTest.client(up, new Tick())
+                .providerDownload("example", "demo", "2.0.0", "linux", "amd64").get(),
+            new IsEqual<>(Optional.empty())
+        );
+    }
+
+    @Test
+    void unknownSizeOversizedBodyIsUpstreamFailure() {
+        final java.nio.ByteBuffer chunk = java.nio.ByteBuffer.allocate(1024 * 1024);
+        final Fake up = new Fake().raw(
+            RegistryClientTest.P_VERSIONS,
+            ResponseBuilder.ok().body(
+                new Content.From(
+                    io.reactivex.Flowable.range(0, 20).map(
+                        none -> chunk.duplicate()
+                    )
+                )
+            ).build()
+        );
+        final ExecutionException err = org.junit.jupiter.api.Assertions.assertThrows(
+            ExecutionException.class,
+            () -> RegistryClientTest.client(up, new Tick())
+                .providerVersions("example", "demo").get()
+        );
+        MatcherAssert.assertThat(
+            "an upstream failure", err.getCause(), new IsInstanceOf(IOException.class)
         );
     }
 
@@ -189,7 +259,7 @@ final class RegistryClientTest {
                 Optional.of(URI.create("https://releases.example.com/demo/2.0.0/SHA256SUMS.sig"))
             )
         );
-        MatcherAssert.assertThat("shasum", info.shasum(), new IsEqual<>("abc123"));
+        MatcherAssert.assertThat("shasum lower-cased", info.shasum(), new IsEqual<>("abc0000000000000000000000000000000000000000000000000000000000123"));
         MatcherAssert.assertThat(
             "protocols", info.protocols(), new IsEqual<>(List.of("5.0"))
         );
@@ -203,7 +273,7 @@ final class RegistryClientTest {
             new IsEqual<>(true)
         );
         MatcherAssert.assertThat(
-            "raw kept", info.raw().getString("shasum"), new IsEqual<>("abc123")
+            "raw kept", info.raw().getString("shasum"), new IsEqual<>("abc0000000000000000000000000000000000000000000000000000000000123".toUpperCase().replace("ABC", "ABC"))
         );
     }
 

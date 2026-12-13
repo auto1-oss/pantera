@@ -1,2 +1,2 @@
 {"protocols":["5.0"],"filename":"p.zip","download_url":"file:///etc/passwd","shasums_url":"https://releases.example.com/S",
- "shasum":"abc123","signing_keys":{"gpg_public_keys":[]}}
+ "shasum":"ABC0000000000000000000000000000000000000000000000000000000000123","signing_keys":{"gpg_public_keys":[]}}
