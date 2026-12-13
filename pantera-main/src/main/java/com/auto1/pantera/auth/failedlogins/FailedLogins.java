@@ -218,8 +218,11 @@ public final class FailedLogins {
                 this.store.forget(name, addr);
                 this.mark(name, addr, false);
                 FailedLogins.unlockedByTime(name, addr, policy);
+                // The address starts again; the pause of the user still holds.
+                res = LoginState.NONE.admission(user, now, policy);
+            } else {
+                res = seen.state().admission(user, now, policy);
             }
-            res = seen.state().admission(user, now, policy);
         }
         return res;
     }

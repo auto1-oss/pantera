@@ -496,6 +496,27 @@ final class FailedLoginsTest {
     }
 
     @Test
+    void expiredLockOfAnAddressKeepsTheSecondFactorPause() {
+        this.policy.set(new FailedLoginsConfig(0, 1, 60, 3, 30, 0, false));
+        final FailedLogins node = this.node();
+        FailedLoginsTest.lock(node, "alice");
+        this.clock.set(this.clock.get().plusSeconds(25L * 60L));
+        final com.auto1.pantera.http.auth.LoginSource phone =
+            new com.auto1.pantera.http.auth.LoginSource(
+                FailedLoginsTest.OTHER, "Mozilla/5.0", "ui"
+            );
+        for (int idx = 0; idx < FailedLoginsConfig.DEFAULT_SECOND_FACTOR_LIMIT; idx += 1) {
+            node.secondFactorFailed("alice", phone);
+        }
+        this.clock.set(this.clock.get().plusSeconds(5L * 60L));
+        MatcherAssert.assertThat(
+            "the lock of the address has ended, the pause of the user has not",
+            node.admission("alice", FailedLoginsTest.HOME).kind(),
+            new IsEqual<>(Admission.Kind.PAUSED)
+        );
+    }
+
+    @Test
     void failedPasswordLoginsRefusalsAndUnlocksGoToTheReport() {
         final com.auto1.pantera.auth.signin.SignInFailures report =
             new com.auto1.pantera.auth.signin.SignInFailures(
