@@ -98,9 +98,10 @@ were let through).
   filtering fails outside the evaluation (database error, timeout) is decided
   the same way, by the release dates it carries (up to 2.2.20 it was served
   unfiltered).
-- A version allowed only because it has no release date is remembered for 60
-  seconds, not for the full verdict cache time, so a date found later is used
-  soon.
+- A version allowed because its date source answered that it has no release
+  date is a verdict like any other and is remembered for the full verdict
+  cache time. A version whose date lookup failed is never allowed that way:
+  a list hides it without asking cooldown, and nothing is remembered for it.
 - In a group, a member that cannot check cooldown does not end the walk: the
   next member that has the version serves it. The refusal is the group's
   answer only when no member serves the version, and it is never kept in the

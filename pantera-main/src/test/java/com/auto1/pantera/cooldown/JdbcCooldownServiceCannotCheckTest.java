@@ -194,7 +194,9 @@ final class JdbcCooldownServiceCannotCheckTest {
     }
 
     @Test
-    void noReleaseDateIsRememberedBriefly() {
+    void noReleaseDateIsRememberedLikeAnyAllowedVersion() {
+        // "No date" is an answer of the date source, not a failure: the
+        // allowed verdict is kept for the full time, like any other.
         PublishDateRegistries.installDefault(
             (type, name, version) -> CompletableFuture.completedFuture(Optional.empty())
         );
@@ -205,9 +207,29 @@ final class JdbcCooldownServiceCannotCheckTest {
         ).evaluate(request, new Dated(null)).join();
         MatcherAssert.assertThat("allowed", res.blocked(), new IsEqual<>(false));
         MatcherAssert.assertThat(
-            "remembered for a minute at most",
+            "remembered for the full time",
             cache.expiresIn(request.repoName(), request.artifact(), request.version())
-                .orElseThrow().compareTo(Duration.ofSeconds(60)) <= 0,
+                .orElseThrow().compareTo(Duration.ofHours(23)) > 0,
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void noReleaseDateFromTheTableIsRememberedLikeAnyAllowedVersion() {
+        PublishDateRegistries.installDefault(
+            (type, name, version) -> CompletableFuture.completedFuture(Optional.empty())
+        );
+        final CooldownCache cache = new CooldownCache(100, Duration.ofHours(24), null);
+        final CooldownRequest request = JdbcCooldownServiceCannotCheckTest.request();
+        final CooldownResult res = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, false), cache, JdbcCooldownServiceCannotCheckTest.closed()
+        ).evaluateWithKnownDate(request, Optional.empty()).join();
+        MatcherAssert.assertThat("allowed", res.blocked(), new IsEqual<>(false));
+        MatcherAssert.assertThat("a verdict", res.evaluated(), new IsEqual<>(true));
+        MatcherAssert.assertThat(
+            "remembered for the full time",
+            cache.expiresIn(request.repoName(), request.artifact(), request.version())
+                .orElseThrow().compareTo(Duration.ofHours(23)) > 0,
             new IsEqual<>(true)
         );
     }

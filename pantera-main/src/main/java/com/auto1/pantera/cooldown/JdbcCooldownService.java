@@ -1405,14 +1405,13 @@ final class JdbcCooldownService implements CooldownService {
                         .field("package.version", request.version())
                         .field("log.source", "application")
                         .log();
-                    // Allowed, and remembered briefly only: a date may be
-                    // published for the version later.
-                    this.cache.putBriefly(
+                    // "No date" is an answer, not a failure (a failed lookup
+                    // fails the future above): allowed, and remembered like
+                    // any allowed version.
+                    this.cache.put(
                         request.repoName(), request.artifact(), request.version(), false
                     );
-                    return CompletableFuture.<Boolean>failedFuture(
-                        new Uncached(CooldownResult.allowed(), false, "no release date")
-                    );
+                    return CompletableFuture.completedFuture(false);
                 });
         }
         final Instant now = request.requestedAt();
@@ -1918,10 +1917,9 @@ final class JdbcCooldownService implements CooldownService {
     /**
      * A result that is answered but not remembered in the decision cache as
      * an ordinary decision: the version could not be checked (its release
-     * date could not be looked up), a block was decided and could not be
-     * saved, or a version without a release date was allowed (remembered
-     * briefly, {@link CooldownCache#putBriefly}). It travels as the failure
-     * of the cache lookup, which remembers results only, and {@link #settled}
+     * date could not be looked up), or a block was decided and could not be
+     * saved (or another node saved it first). It travels as the failure of
+     * the cache lookup, which remembers results only, and {@link #settled}
      * answers it.
      *
      * @since 2.2.21

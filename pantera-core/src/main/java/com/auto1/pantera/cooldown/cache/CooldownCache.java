@@ -47,11 +47,6 @@ import org.checkerframework.checker.index.qual.NonNegative;
 public final class CooldownCache implements Cleanable<String> {
 
     /**
-     * How long a decision remembered briefly stays: a minute.
-     */
-    public static final Duration BRIEF = Duration.ofSeconds(60);
-
-    /**
      * L1 cache for block decisions (in-memory, hot data).
      * Key: cooldown:{repo_name}:{artifact}:{version}:block
      * Value: true (blocked) | false (allowed)
@@ -151,37 +146,10 @@ public final class CooldownCache implements Cleanable<String> {
         this.l2AllowedTtlSeconds = l2AllowedTtl.getSeconds();
         
         // L1 Boolean cache: Simple true/false for block decisions
-        // TTL: Configurable for allowed entries; a decision remembered
-        // briefly (putBriefly) carries its own, shorter time.
-        final long nanos = l1AllowedTtl.toNanos();
+        // TTL: Configurable for allowed entries
         this.decisions = Caffeine.newBuilder()
             .maximumSize(decisionMaxSize)
-            .expireAfter(
-                new Expiry<String, Boolean>() {
-                    @Override
-                    public long expireAfterCreate(
-                        final String key, final Boolean value, final long now
-                    ) {
-                        return nanos;
-                    }
-
-                    @Override
-                    public long expireAfterUpdate(
-                        final String key, final Boolean value, final long now,
-                        final long current
-                    ) {
-                        return nanos;
-                    }
-
-                    @Override
-                    public long expireAfterRead(
-                        final String key, final Boolean value, final long now,
-                        final long current
-                    ) {
-                        return current;
-                    }
-                }
-            )
+            .expireAfterWrite(l1AllowedTtl)
             .recordStats()
             .build();
         
@@ -338,29 +306,6 @@ public final class CooldownCache implements Cleanable<String> {
     }
 
     /**
-     * Remember a decision for {@link #BRIEF} only, in L1 and L2: an allowed
-     * version without a release date, whose date may be published later.
-     *
-     * @param repoName Repository name
-     * @param artifact Artifact name
-     * @param version Version
-     * @param blocked True if blocked, false if allowed
-     */
-    public void putBriefly(
-        final String repoName,
-        final String artifact,
-        final String version,
-        final boolean blocked
-    ) {
-        final String key = blockKey(repoName, artifact, version);
-        this.decisions.policy().expireVariably().orElseThrow()
-            .put(key, blocked, CooldownCache.BRIEF);
-        if (this.twoTier) {
-            this.putL2Boolean(key, blocked, CooldownCache.BRIEF.getSeconds());
-        }
-    }
-
-    /**
      * How long L1 still remembers the decision on a version.
      *
      * @param repoName Repository name
@@ -371,8 +316,9 @@ public final class CooldownCache implements Cleanable<String> {
     public Optional<Duration> expiresIn(
         final String repoName, final String artifact, final String version
     ) {
-        return this.decisions.policy().expireVariably().orElseThrow()
-            .getExpiresAfter(blockKey(repoName, artifact, version));
+        final var expiry = this.decisions.policy().expireAfterWrite().orElseThrow();
+        return expiry.ageOf(blockKey(repoName, artifact, version))
+            .map(age -> expiry.getExpiresAfter().minus(age));
     }
 
     /**
