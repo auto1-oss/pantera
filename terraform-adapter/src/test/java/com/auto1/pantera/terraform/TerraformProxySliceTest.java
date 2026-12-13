@@ -166,9 +166,7 @@ final class TerraformProxySliceTest {
                 TerraformProxySlice.DEFAULT_DOWNLOAD_HOSTS, Optional.empty(),
                 () -> java.time.Duration.ofDays(7)
             ).response(
-                new RequestLine(
-                    RqMethod.GET, "/v1/providers/hashicorp/aws/1.0.0/download/linux/amd64"
-                ),
+                new RequestLine(RqMethod.GET, "/v1/modules/hashicorp/consul/aws/0.1.0/download"),
                 Headers.EMPTY,
                 Content.EMPTY
             ).get().status(),
@@ -224,6 +222,32 @@ final class TerraformProxySliceTest {
             "the repository's own remote is asked, not registry.terraform.io",
             hosts,
             new IsEqual<>(List.of("registry.opentofu.org/v1/providers/example/demo/versions"))
+        );
+    }
+
+    @Test
+    void providerDownloadRouteServed() throws Exception {
+        final FakeHosts hosts = new FakeHosts();
+        final Response res = new TerraformProxySlice(
+            hosts, URI.create("https://registry.example.com"),
+            new InMemoryStorage(), "tf", NoopCooldownService.INSTANCE,
+            new WatchedKeyring(), new InMemoryShasumPins(),
+            Set.of("releases.example.com"), Optional.empty(),
+            () -> java.time.Duration.ofDays(7)
+        ).response(
+            new RequestLine(RqMethod.HEAD, "/v1/providers/example/demo/1.0.0/download/linux/amd64"),
+            Headers.EMPTY, Content.EMPTY
+        ).get();
+        MatcherAssert.assertThat(
+            "the registry's answer is missing, so is ours",
+            res.status(), new IsEqual<>(RsStatus.NOT_FOUND)
+        );
+        MatcherAssert.assertThat(
+            "the download answer is asked from the repository's remote",
+            hosts.asked().get(0),
+            new IsEqual<>(
+                "https://registry.example.com/v1/providers/example/demo/1.0.0/download/linux/amd64"
+            )
         );
     }
 

@@ -69,6 +69,15 @@ SOFTWARE.
       <version>2.2.21</version>
       <scope>test</scope>
     </dependency>
+    <!-- TestPgpKeys: keys generated and SHA256SUMS signed in the tests. -->
+    <dependency>
+      <groupId>com.auto1.pantera</groupId>
+      <artifactId>pantera-core</artifactId>
+      <version>2.2.21</version>
+      <type>test-jar</type>
+      <classifier>pgp-contract</classifier>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
   <build>
     <testResources>

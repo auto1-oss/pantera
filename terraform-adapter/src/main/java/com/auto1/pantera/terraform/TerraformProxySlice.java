@@ -40,9 +40,10 @@ import java.util.function.Supplier;
 /**
  * Terraform and OpenTofu registry proxy: the routes of the registry
  * protocol under a repository. Every read route answers GET and HEAD; the
- * versions lists are served by {@link VersionsSlice}, the other handlers are
- * stubs answering 404 until their tasks land, and any other request is a 404
- * as well.
+ * versions lists are served by {@link VersionsSlice}, the provider download
+ * answer by {@link ProviderDownloadSlice}, the other handlers are stubs
+ * answering 404 until their tasks land, and any other request is a 404 as
+ * well.
  *
  * @since 2.2.21
  */
@@ -122,12 +123,14 @@ public final class TerraformProxySlice extends Slice.Wrap {
         final ShasumPins pins, final Set<String> downloadHosts,
         final Optional<Queue<ArtifactEvent>> events, final Supplier<Duration> window
     ) {
-        // The other handlers use these once their tasks land.
+        // The other handlers use pins and events once their tasks land.
         this(
             new RegistryClient(
                 new UriClientSlice(clients, registry), Clock.systemUTC(), registry
             ),
-            cooldown, rname, window
+            new DownloadHosts(clients, downloadHosts, registry),
+            storage, rname, cooldown, new ProviderTrust(keyring), window,
+            String.valueOf(registry.getHost())
         );
     }
 
@@ -135,17 +138,29 @@ public final class TerraformProxySlice extends Slice.Wrap {
      * Ctor over a registry client.
      *
      * @param registry Registry client, built on the repository's own remote
-     * @param cooldown Cooldown service
+     * @param hosts Hosts files may be fetched from
+     * @param storage Storage of the cache
      * @param rname Repository name
+     * @param cooldown Cooldown service
+     * @param trust Signature check against the keyring
      * @param window Cooldown window in force
+     * @param host Host of the registry, for the key scopes
+     * @checkstyle ParameterNumberCheck (10 lines)
      */
     private TerraformProxySlice(
-        final RegistryClient registry, final CooldownService cooldown, final String rname,
-        final Supplier<Duration> window
+        final RegistryClient registry, final DownloadHosts hosts, final Storage storage,
+        final String rname, final CooldownService cooldown, final ProviderTrust trust,
+        final Supplier<Duration> window, final String host
     ) {
         super(
             TerraformProxySlice.routes(
                 TerraformProxySlice.stub(),
+                new ProviderDownloadSlice(
+                    new ProviderShasums(
+                        registry, hosts, storage, trust, cooldown, window, rname, host
+                    ),
+                    rname
+                ),
                 new VersionsSlice(
                     registry, cooldown, rname, VersionsSlice.Kind.PROVIDER, window,
                     Clock.systemUTC()
@@ -164,7 +179,7 @@ public final class TerraformProxySlice extends Slice.Wrap {
      * @param handler Handler of the read routes
      */
     TerraformProxySlice(final Slice handler) {
-        super(TerraformProxySlice.routes(handler, handler, handler));
+        super(TerraformProxySlice.routes(handler, handler, handler, handler));
     }
 
     /**
@@ -177,9 +192,10 @@ public final class TerraformProxySlice extends Slice.Wrap {
     }
 
     private static Slice routes(
-        final Slice handler, final Slice providers, final Slice modules
+        final Slice handler, final Slice download, final Slice providers, final Slice modules
     ) {
         final Slice read = new HeadAsGetSlice(handler);
+        final Slice pdownload = new HeadAsGetSlice(download);
         final Slice pversions = new HeadAsGetSlice(providers);
         final Slice mversions = new HeadAsGetSlice(modules);
         final RtRule methods = new RtRule.Any(MethodRule.GET, MethodRule.HEAD);
@@ -191,7 +207,7 @@ public final class TerraformProxySlice extends Slice.Wrap {
                 (line, headers, body) -> TerraformProxySlice.notFound(headers)
             ),
             TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_VERSIONS, pversions),
-            TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_DOWNLOAD, read),
+            TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_DOWNLOAD, pdownload),
             TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_FILE, read),
             TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_VERSIONS, mversions),
             TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_DOWNLOAD, read),

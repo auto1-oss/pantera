@@ -214,6 +214,11 @@ Every access record (logger `http.access`, `event.action: http_request`) with a 
 | `bulkhead_full` | The repository had no free permit within its wait bound (503). |
 | `circuit_open` | The circuit breaker of the upstream, or of every remaining group member, is open. |
 | `cooldown_active` | Cooldown blocks the artifact. |
+| `untrusted_key`, `unsigned`, `tampered`, `malformed` | A `terraform-proxy` refused a provider version (403): its `SHA256SUMS` is not signed by a key the repository trusts for the namespace (a new key waits in the PGP keyring), has no signature while the namespace expects one, does not match its signature or the registry's download answer, or cannot be read (v2.2.21+). |
+| `undated` | A `terraform-proxy` refused a provider version that has no release date while cooldown applies (403) (v2.2.21+). |
+| `download_host_not_allowed` | The registry named a download URL, or a redirect led to a host, that is not in the repository's `download_hosts` (502) (v2.2.21+). |
+| `keyring_unavailable` | The PGP keyring could not be read, so the signature was not judged (503) (v2.2.21+). |
+| `upstream_malformed` | The registry's download answer lacks a field or names a URL that is not allowed (502) (v2.2.21+). |
 | `skipped_by_routing_rule` | A group answered 404 and asked no member: every member is limited by [routing rules](../configuration-reference.md#routing-rules) to other paths (v2.2.15+). When at least one member was asked, the record carries that member's reason instead. |
 | `login_delayed` | Logins of that user are delayed after failed logins (403 with `Retry-After`). No provider was asked. See [Failed Logins](failed-logins.md) (v2.2.15+). |
 | `second_factor_failed` | The identity provider accepted the password, but the second factor was not confirmed: the push was denied or not answered, or the code was wrong (401, the generic "Sign-in failed"). Not a failed login; it counts toward the pause (v2.2.15+). |
