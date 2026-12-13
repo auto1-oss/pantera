@@ -192,7 +192,9 @@ either:
 
 The Maven adapter ships a PGP detached-signature verifier in 2.2.0. Since
 2.2.21 trusted public keys are managed through the admin REST API, per scope
-(`maven` for Maven): see [Admin: PGP Keyring](../rest-api-reference.md#14-admin-pgp-keyring).
+(`maven` for Maven). The model (scopes, pin on first use, approvals,
+dropping a leaked key) is in the [PGP Keyring guide](../admin-guide/pgp-keyring.md);
+the routes are in [Admin: PGP Keyring](../rest-api-reference.md#14-admin-pgp-keyring).
 
 ## Components
 
@@ -210,7 +212,8 @@ The Maven adapter ships a PGP detached-signature verifier in 2.2.0. Since
 
 Add a key to the `maven` scope with `POST /api/v1/admin/pgp-keys` (body
 `{"public_key_armored": "...", "description": "..."}`; the scope defaults to
-`maven`). Keys are no longer inserted into `pgp_keyring` by hand.
+`maven`), or use the **PGP Keyring** page of the admin UI. Keys are never
+inserted into `pgp_keyring` by hand.
 
 The `JdbcKeyringStore` cache picks up new keys within 5 minutes (or restart
 the instance for immediate effect).

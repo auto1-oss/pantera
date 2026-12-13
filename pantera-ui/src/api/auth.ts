@@ -1,6 +1,7 @@
 import { getApiClient } from './client'
 import type {
-  AuthProvidersResponse, DockerSettings, FileProxyMetadataSettings, TokenResponse, UserInfo,
+  AuthProvidersResponse, DockerSettings, FileProxyMetadataSettings, PgpKey, PgpKeyAdded, PgpScopeMark,
+  TokenResponse, UserInfo,
 } from '@/types'
 
 export async function getProviders(): Promise<AuthProvidersResponse> {
@@ -291,4 +292,40 @@ export async function revokeAllUserTokens(username: string): Promise<{ revoked_c
     `/admin/revoke-user/${username}`
   )
   return data
+}
+
+export async function listPgpKeys(scope?: string): Promise<PgpKey[]> {
+  const { data } = await getApiClient().get<{ keys: PgpKey[] }>(
+    '/admin/pgp-keys', { params: scope ? { scope } : {} },
+  )
+  return data.keys
+}
+
+export async function uploadPgpKey(
+  scope: string, publicKeyArmored: string, description: string,
+): Promise<PgpKeyAdded[]> {
+  const { data } = await getApiClient().post<{ keys: PgpKeyAdded[] }>('/admin/pgp-keys', {
+    scope, public_key_armored: publicKeyArmored, description,
+  })
+  return data.keys
+}
+
+export async function approvePgpKey(scope: string, keyId: string): Promise<void> {
+  await getApiClient().post(`/admin/pgp-keys/${keyId}/approve`, null, { params: { scope } })
+}
+
+/** `force` drops the last trusted key of a scope other than `maven`. */
+export async function deletePgpKey(scope: string, keyId: string, force = false): Promise<void> {
+  await getApiClient().delete(`/admin/pgp-keys/${keyId}`, {
+    params: force ? { scope, force: true } : { scope },
+  })
+}
+
+export async function listPgpScopes(): Promise<PgpScopeMark[]> {
+  const { data } = await getApiClient().get<{ scopes: PgpScopeMark[] }>('/admin/pgp-scopes')
+  return data.scopes
+}
+
+export async function markPgpScope(scope: string, mark: 'unsigned_allowed' | 'none'): Promise<void> {
+  await getApiClient().put('/admin/pgp-scopes/mark', { scope, mark })
 }

@@ -478,3 +478,34 @@ export interface RepoRestoreResult {
   repo_key: string
   rejoined_groups: string[]
 }
+
+/** One key of the PGP keyring (`GET /admin/pgp-keys`). */
+export interface PgpKey {
+  /** Lower case: `maven` or `terraform:<registry host>/<namespace>`. */
+  scope: string
+  key_id_hex: string
+  fingerprint: string
+  state: 'trusted' | 'pending'
+  /** What offered the key on first use. */
+  requested_for: string | null
+  /** The admin who added the key, or `first-use`. */
+  uploaded_by: string
+  uploaded_at: string
+  description: string | null
+}
+
+/** A scope that carries a mark (`GET /admin/pgp-scopes`). */
+export interface PgpScopeMark {
+  scope: string
+  mark: 'unsigned_waiting' | 'unsigned_allowed'
+  requested_for: string | null
+  marked_by: string | null
+  marked_at: string
+}
+
+/** One key of the answer of `POST /admin/pgp-keys`. */
+export interface PgpKeyAdded {
+  scope: string
+  key_id_hex: string
+  fingerprint: string
+}
