@@ -761,16 +761,18 @@ public final class RegistryClient {
     /**
      * Validate a namespace, type, name or provider.
      * @param val Segment
+     * @throws IllegalArgumentException When it is not valid
      */
-    private static void name(final String val) {
+    static void name(final String val) {
         RegistryClient.check(RegistryClient.NAME, val, "name");
     }
 
     /**
      * Validate a version.
      * @param val Segment
+     * @throws IllegalArgumentException When it is not valid
      */
-    private static void version(final String val) {
+    static void version(final String val) {
         RegistryClient.check(RegistryClient.VERSION, val, "version");
         if (val.contains("..")) {
             throw new IllegalArgumentException("Invalid version");
@@ -780,8 +782,9 @@ public final class RegistryClient {
     /**
      * Validate an operating system or architecture.
      * @param val Segment
+     * @throws IllegalArgumentException When it is not valid
      */
-    private static void platform(final String val) {
+    static void platform(final String val) {
         RegistryClient.check(RegistryClient.PLATFORM, val, "platform");
     }
 

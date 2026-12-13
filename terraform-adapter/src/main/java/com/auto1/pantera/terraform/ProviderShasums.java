@@ -651,7 +651,7 @@ public final class ProviderShasums {
             final ShasumsOutcome ready = new ShasumsOutcome.Ready(
                 info, judged.verdict(), scope, asked.archiveKey(), asked.sumsKey(),
                 mat.signature().map(sig -> asked.signatureKey()), sums.get(), date,
-                judged.signers()
+                judged.signers(), mat.sums(), mat.signature()
             );
             if (mat.stored() || RequestTrace.instance().traced(asked.headers())) {
                 res = CompletableFuture.completedFuture(ready);
@@ -1218,9 +1218,7 @@ public final class ProviderShasums {
          * @return Key
          */
         Key archiveKey() {
-            return new Key.From(
-                "providers", this.ns, this.type, this.version, this.packageName()
-            );
+            return new Key.From(this.directory(), this.packageName());
         }
 
         /**
@@ -1230,8 +1228,7 @@ public final class ProviderShasums {
          */
         Key sumsKey() {
             return new Key.From(
-                "providers", this.ns, this.type, this.version,
-                String.format("terraform-provider-%s_%s_SHA256SUMS", this.type, this.version)
+                this.directory(), TerraformArtifact.providerShasums(this.type, this.version)
             );
         }
 
@@ -1242,9 +1239,17 @@ public final class ProviderShasums {
          */
         Key signatureKey() {
             return new Key.From(
-                "providers", this.ns, this.type, this.version,
-                String.format("terraform-provider-%s_%s_SHA256SUMS.sig", this.type, this.version)
+                this.directory(), TerraformArtifact.providerSignature(this.type, this.version)
             );
+        }
+
+        /**
+         * Directory of the version under this repository.
+         *
+         * @return {@code providers/<ns>/<type>/<version>}
+         */
+        String directory() {
+            return TerraformArtifact.providerDirectory(this.ns, this.type, this.version);
         }
 
         /**

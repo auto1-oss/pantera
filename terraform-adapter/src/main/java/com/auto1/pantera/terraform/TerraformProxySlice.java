@@ -41,9 +41,9 @@ import java.util.function.Supplier;
  * Terraform and OpenTofu registry proxy: the routes of the registry
  * protocol under a repository. Every read route answers GET and HEAD; the
  * versions lists are served by {@link VersionsSlice}, the provider download
- * answer by {@link ProviderDownloadSlice}, the other handlers are stubs
- * answering 404 until their tasks land, and any other request is a 404 as
- * well.
+ * answer by {@link ProviderDownloadSlice}, the provider package files by
+ * {@link ProviderPackageSlice}, the other handlers are stubs answering 404
+ * until their tasks land, and any other request is a 404 as well.
  *
  * @since 2.2.21
  */
@@ -116,21 +116,19 @@ public final class TerraformProxySlice extends Slice.Wrap {
      *  cooldown is off
      * @checkstyle ParameterNumberCheck (10 lines)
      */
-    @SuppressWarnings("PMD.UnusedFormalParameter")
     public TerraformProxySlice(
         final ClientSlices clients, final URI registry, final Storage storage,
         final String rname, final CooldownService cooldown, final ScopedKeyring keyring,
         final ShasumPins pins, final Set<String> downloadHosts,
         final Optional<Queue<ArtifactEvent>> events, final Supplier<Duration> window
     ) {
-        // The other handlers use pins and events once their tasks land.
         this(
             new RegistryClient(
                 new UriClientSlice(clients, registry), Clock.systemUTC(), registry
             ),
             new DownloadHosts(clients, downloadHosts, registry),
-            storage, rname, cooldown, new ProviderTrust(keyring), window,
-            String.valueOf(registry.getHost())
+            new Wiring(storage, rname, cooldown, new ProviderTrust(keyring), pins, events),
+            window, String.valueOf(registry.getHost())
         );
     }
 
@@ -139,35 +137,53 @@ public final class TerraformProxySlice extends Slice.Wrap {
      *
      * @param registry Registry client, built on the repository's own remote
      * @param hosts Hosts files may be fetched from
-     * @param storage Storage of the cache
-     * @param rname Repository name
-     * @param cooldown Cooldown service
-     * @param trust Signature check against the keyring
+     * @param wiring What the handlers share
      * @param window Cooldown window in force
      * @param host Host of the registry, for the key scopes
+     */
+    private TerraformProxySlice(
+        final RegistryClient registry, final DownloadHosts hosts, final Wiring wiring,
+        final Supplier<Duration> window, final String host
+    ) {
+        this(
+            registry, hosts, wiring, window,
+            new ProviderShasums(
+                registry, hosts, wiring.storage(), wiring.trust(), wiring.cooldown(), window,
+                wiring.rname(), host
+            )
+        );
+    }
+
+    /**
+     * Ctor over the checked sums, which the download answer and the package
+     * files share.
+     *
+     * @param registry Registry client, built on the repository's own remote
+     * @param hosts Hosts files may be fetched from
+     * @param wiring What the handlers share
+     * @param window Cooldown window in force
+     * @param shasums Checked sums of the provider versions
      * @checkstyle ParameterNumberCheck (10 lines)
      */
     private TerraformProxySlice(
-        final RegistryClient registry, final DownloadHosts hosts, final Storage storage,
-        final String rname, final CooldownService cooldown, final ProviderTrust trust,
-        final Supplier<Duration> window, final String host
+        final RegistryClient registry, final DownloadHosts hosts, final Wiring wiring,
+        final Supplier<Duration> window, final ProviderShasums shasums
     ) {
         super(
             TerraformProxySlice.routes(
                 TerraformProxySlice.stub(),
-                new ProviderDownloadSlice(
-                    new ProviderShasums(
-                        registry, hosts, storage, trust, cooldown, window, rname, host
-                    ),
-                    rname
+                new ProviderDownloadSlice(shasums, wiring.rname()),
+                new ProviderPackageSlice(
+                    shasums, registry, hosts, wiring.storage(), wiring.pins(), wiring.events(),
+                    wiring.rname()
                 ),
                 new VersionsSlice(
-                    registry, cooldown, rname, VersionsSlice.Kind.PROVIDER, window,
-                    Clock.systemUTC()
+                    registry, wiring.cooldown(), wiring.rname(), VersionsSlice.Kind.PROVIDER,
+                    window, Clock.systemUTC()
                 ),
                 new VersionsSlice(
-                    registry, cooldown, rname, VersionsSlice.Kind.MODULE, window,
-                    Clock.systemUTC()
+                    registry, wiring.cooldown(), wiring.rname(), VersionsSlice.Kind.MODULE,
+                    window, Clock.systemUTC()
                 )
             )
         );
@@ -179,7 +195,7 @@ public final class TerraformProxySlice extends Slice.Wrap {
      * @param handler Handler of the read routes
      */
     TerraformProxySlice(final Slice handler) {
-        super(TerraformProxySlice.routes(handler, handler, handler, handler));
+        super(TerraformProxySlice.routes(handler, handler, handler, handler, handler));
     }
 
     /**
@@ -192,10 +208,12 @@ public final class TerraformProxySlice extends Slice.Wrap {
     }
 
     private static Slice routes(
-        final Slice handler, final Slice download, final Slice providers, final Slice modules
+        final Slice handler, final Slice download, final Slice files, final Slice providers,
+        final Slice modules
     ) {
         final Slice read = new HeadAsGetSlice(handler);
         final Slice pdownload = new HeadAsGetSlice(download);
+        final Slice pfiles = new HeadAsGetSlice(files);
         final Slice pversions = new HeadAsGetSlice(providers);
         final Slice mversions = new HeadAsGetSlice(modules);
         final RtRule methods = new RtRule.Any(MethodRule.GET, MethodRule.HEAD);
@@ -208,7 +226,7 @@ public final class TerraformProxySlice extends Slice.Wrap {
             ),
             TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_VERSIONS, pversions),
             TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_DOWNLOAD, pdownload),
-            TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_FILE, read),
+            TerraformProxySlice.path(methods, TerraformProxySlice.PROVIDER_FILE, pfiles),
             TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_VERSIONS, mversions),
             TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_DOWNLOAD, read),
             TerraformProxySlice.path(methods, TerraformProxySlice.MODULE_ARCHIVE, read),
@@ -248,5 +266,23 @@ public final class TerraformProxySlice extends Slice.Wrap {
     private static CompletableFuture<Response> notFound(final Headers headers) {
         RequestReasons.instance().note(headers, "not_found");
         return CompletableFuture.completedFuture(ResponseBuilder.notFound().build());
+    }
+
+    /**
+     * What the handlers of a repository share.
+     *
+     * @param storage Storage of the cache
+     * @param rname Repository name
+     * @param cooldown Cooldown service
+     * @param trust Signature check against the keyring
+     * @param pins Pins of the package sums
+     * @param events Artifact events queue
+     * @since 2.2.21
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    private record Wiring(
+        Storage storage, String rname, CooldownService cooldown, ProviderTrust trust,
+        ShasumPins pins, Optional<Queue<ArtifactEvent>> events
+    ) {
     }
 }

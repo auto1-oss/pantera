@@ -10,13 +10,14 @@
  */
 package com.auto1.pantera.terraform;
 
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * {@link ShasumPins} held in memory, for tests and for a server without a
- * database.
+ * database: a restart forgets them.
  *
  * @since 2.2.21
  */
@@ -32,15 +33,43 @@ public final class InMemoryShasumPins implements ShasumPins {
         final String scope, final String provider, final String version,
         final String platform, final String shasum
     ) {
+        final String sum = ShasumPins.sum(shasum);
         final String held = this.pins.putIfAbsent(
-            String.join("\u0000", scope, provider, version, platform), shasum
+            InMemoryShasumPins.key(scope, provider, version, platform), sum
         );
         final Optional<String> res;
-        if (held == null || held.equals(shasum)) {
+        if (held == null || held.equals(sum)) {
             res = Optional.empty();
         } else {
             res = Optional.of(held);
         }
         return res;
+    }
+
+    @Override
+    public Optional<String> pinned(
+        final String scope, final String provider, final String version, final String platform
+    ) {
+        return Optional.ofNullable(
+            this.pins.get(InMemoryShasumPins.key(scope, provider, version, platform))
+        );
+    }
+
+    /**
+     * Key of a pin.
+     *
+     * @param scope Scope
+     * @param provider Provider
+     * @param version Version
+     * @param platform Platform
+     * @return Key; scope, provider and platform in lower case
+     */
+    private static String key(
+        final String scope, final String provider, final String version, final String platform
+    ) {
+        return String.join(
+            "\u0000", scope.toLowerCase(Locale.ROOT), provider.toLowerCase(Locale.ROOT), version,
+            platform.toLowerCase(Locale.ROOT)
+        );
     }
 }

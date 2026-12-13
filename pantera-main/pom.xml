@@ -211,6 +211,15 @@ SOFTWARE.
             <classifier>pgp-contract</classifier>
             <scope>test</scope>
         </dependency>
+        <!-- ShasumPinsContract, run against the database pins. -->
+        <dependency>
+            <groupId>com.auto1.pantera</groupId>
+            <artifactId>terraform-adapter</artifactId>
+            <version>2.2.21</version>
+            <type>test-jar</type>
+            <classifier>pins-contract</classifier>
+            <scope>test</scope>
+        </dependency>
         <!-- Hamcrest is required in the main code for github auth -->
         <dependency>
             <groupId>org.hamcrest</groupId>

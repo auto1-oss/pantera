@@ -11,11 +11,13 @@
 package com.auto1.pantera.terraform;
 
 import com.auto1.pantera.asto.Key;
+import com.auto1.pantera.asto.memory.InMemoryStorage;
 import com.auto1.pantera.audit.AuditEvent;
 import com.auto1.pantera.audit.AuditServiceRegistry;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.log.RequestTrace;
+import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.security.pgp.ScopedKeyring;
 import java.util.List;
 import java.util.Optional;
@@ -31,7 +33,8 @@ import org.junit.jupiter.api.Test;
  * A Troubleshoot replay asks a terraform-proxy what a client would get. It
  * must leave the repository as it found it: the provider download answer
  * stores no SHA256SUMS or signature, pins no key, stores no pending key,
- * marks no scope and writes no audit event.
+ * marks no scope and writes no audit event; the package files store no
+ * package, no SHA256SUMS or signature, pin no sum and queue no event.
  *
  * @since 2.2.21
  */
@@ -50,6 +53,7 @@ final class TerraformProxyReplayTest {
     @BeforeAll
     static void keys() {
         ProviderDownloadSliceTest.keys();
+        ProviderPackageSliceTest.keys();
     }
 
     @AfterEach
@@ -98,6 +102,56 @@ final class TerraformProxyReplayTest {
         MatcherAssert.assertThat(
             "both stored", fix.storage().list(Key.ROOT).join().size(), new IsEqual<>(2)
         );
+    }
+
+    @Test
+    void packageFilesReplayChangesNothing() throws Exception {
+        final ProviderPackageSliceTest.Fixture fix =
+            new ProviderPackageSliceTest.Fixture(new InMemoryStorage());
+        fix.pinPublisher();
+        final String dir = "/providers/example/demo/1.0.0/";
+        for (final String file : List.of(
+            "terraform-provider-demo_1.0.0_linux_amd64.zip",
+            "terraform-provider-demo_1.0.0_SHA256SUMS",
+            "terraform-provider-demo_1.0.0_SHA256SUMS.sig"
+        )) {
+            MatcherAssert.assertThat(
+                String.format("%s is served", file),
+                fix.askPath(RqMethod.GET, dir + file, TerraformProxyReplayTest.replay()).status(),
+                new IsEqual<>(RsStatus.OK)
+            );
+        }
+        MatcherAssert.assertThat(
+            "nothing stored", fix.storage.origin().list(Key.ROOT).join().isEmpty(),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void unsignedPackageReplayPinsNothing() throws Exception {
+        final ProviderPackageSliceTest.Fixture fix =
+            new ProviderPackageSliceTest.Fixture(new InMemoryStorage());
+        fix.unsigned();
+        MatcherAssert.assertThat(
+            "served",
+            fix.askPath(
+                RqMethod.GET,
+                "/providers/example/demo/1.0.0/terraform-provider-demo_1.0.0_linux_amd64.zip",
+                TerraformProxyReplayTest.replay()
+            ).status(),
+            new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat(
+            "no sum pinned",
+            fix.pins.pinned(SCOPE, "example/demo", "1.0.0", "linux_amd64"),
+            new IsEqual<>(Optional.empty())
+        );
+        MatcherAssert.assertThat(
+            "nothing stored", fix.storage.origin().list(Key.ROOT).join().isEmpty(),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat("no event", fix.events.isEmpty(), new IsEqual<>(true));
     }
 
     private static Headers replay() {

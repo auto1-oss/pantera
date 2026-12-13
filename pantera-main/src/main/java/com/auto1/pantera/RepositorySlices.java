@@ -300,6 +300,13 @@ public class RepositorySlices {
     private final ArtifactDeletion deletion;
 
     /**
+     * Pins of the Terraform provider package sums, shared by every
+     * terraform-proxy repository: in the database when there is one (every
+     * node sees the same pins), else in memory.
+     */
+    private final com.auto1.pantera.terraform.ShasumPins shasumPins;
+
+    /**
      * @param settings Pantera settings
      * @param repos Repositories
      * @param tokens Tokens: authentication and generation
@@ -359,6 +366,7 @@ public class RepositorySlices {
         this.deletion = new ArtifactDeletion(
             settings == null ? null : settings.artifactIndex(), this.metaCache
         );
+        this.shasumPins = RepositorySlices.shasumPins(settings);
         this.repos = repos;
         this.tokens = tokens;
         this.cooldown = cooldown;
@@ -988,6 +996,25 @@ public class RepositorySlices {
     }
 
     /**
+     * Pins of the Terraform provider package sums: in the database when
+     * there is one.
+     *
+     * @param settings Settings, null in some tests
+     * @return Pins
+     */
+    private static com.auto1.pantera.terraform.ShasumPins shasumPins(final Settings settings) {
+        final Optional<javax.sql.DataSource> database;
+        if (settings == null) {
+            database = Optional.empty();
+        } else {
+            database = settings.artifactsDatabase();
+        }
+        return database.<com.auto1.pantera.terraform.ShasumPins>map(
+            com.auto1.pantera.db.dao.JdbcShasumPins::new
+        ).orElseGet(com.auto1.pantera.terraform.InMemoryShasumPins::new);
+    }
+
+    /**
      * Cooldown window of a terraform-proxy repository, read on every
      * request so a change of the settings applies at once.
      *
@@ -1084,7 +1111,7 @@ public class RepositorySlices {
                             new TimeoutSlice(
                                 new com.auto1.pantera.adapters.terraform.TerraformProxy(
                                     clientSlices, cfg, artifactEvents(), this.cooldown,
-                                    () -> terraformWindow(cfg.name())
+                                    this.shasumPins, () -> terraformWindow(cfg.name())
                                 ),
                                 settings.httpClientSettings().proxyTimeout()
                             ),

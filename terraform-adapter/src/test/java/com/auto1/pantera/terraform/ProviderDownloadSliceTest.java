@@ -1163,7 +1163,7 @@ final class ProviderDownloadSliceTest {
      *
      * @since 2.2.21
      */
-    private static final class Cool implements CooldownService {
+    static final class Cool implements CooldownService {
 
         /**
          * Dates evaluated.
@@ -1184,6 +1184,13 @@ final class ProviderDownloadSliceTest {
          * Whether a block comes without its details.
          */
         private volatile boolean detailless;
+
+        /**
+         * Make every evaluation fail from now on.
+         */
+        void breakDown() {
+            this.broken = true;
+        }
 
         @Override
         public CompletableFuture<CooldownResult> evaluateWithKnownDate(

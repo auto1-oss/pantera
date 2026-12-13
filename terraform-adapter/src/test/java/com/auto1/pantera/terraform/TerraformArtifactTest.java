@@ -43,4 +43,26 @@ final class TerraformArtifactTest {
             new IsEqual<>("terraform-provider-demo_1.0.0_linux_amd64.zip")
         );
     }
+
+    @Test
+    void providerShasumsNames() {
+        MatcherAssert.assertThat(
+            "the sums",
+            TerraformArtifact.providerShasums("Demo", "1.0.0-RC1"),
+            new IsEqual<>("terraform-provider-demo_1.0.0-RC1_SHA256SUMS")
+        );
+        MatcherAssert.assertThat(
+            "their signature",
+            TerraformArtifact.providerSignature("Demo", "1.0.0-RC1"),
+            new IsEqual<>("terraform-provider-demo_1.0.0-RC1_SHA256SUMS.sig")
+        );
+    }
+
+    @Test
+    void providerDirectoryInLowerCase() {
+        MatcherAssert.assertThat(
+            TerraformArtifact.providerDirectory("Example", "Demo", "1.0.0-RC1"),
+            new IsEqual<>("providers/example/demo/1.0.0-RC1")
+        );
+    }
 }

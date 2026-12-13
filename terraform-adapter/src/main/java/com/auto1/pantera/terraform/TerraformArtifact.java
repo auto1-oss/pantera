@@ -14,7 +14,8 @@ import java.util.Locale;
 
 /**
  * Names of Terraform artifacts, one spelling for every use: cooldown blocks
- * and unblocks, storage keys and the links of the answers. Registry
+ * and unblocks, storage keys, the rows of the search index and the links of
+ * the answers. Registry
  * namespaces, types, names and providers are case-insensitive, so they are
  * kept in lower case: {@code HashiCorp/AWS} and {@code hashicorp/aws} are one
  * provider, with one cooldown block.
@@ -68,6 +69,51 @@ final class TerraformArtifact {
     ) {
         return String.format(
             "terraform-provider-%s_%s_%s_%s.zip", TerraformArtifact.lower(type), version, os, arch
+        );
+    }
+
+    /**
+     * File name of the {@code SHA256SUMS} of a provider version, as this
+     * repository serves it.
+     *
+     * @param type Type
+     * @param version Version
+     * @return {@code terraform-provider-<type>_<version>_SHA256SUMS}, the type
+     *  in lower case
+     */
+    static String providerShasums(final String type, final String version) {
+        return String.format(
+            "terraform-provider-%s_%s_SHA256SUMS", TerraformArtifact.lower(type), version
+        );
+    }
+
+    /**
+     * File name of the signature of the {@code SHA256SUMS} of a provider
+     * version, as this repository serves it.
+     *
+     * @param type Type
+     * @param version Version
+     * @return {@code terraform-provider-<type>_<version>_SHA256SUMS.sig}, the
+     *  type in lower case
+     */
+    static String providerSignature(final String type, final String version) {
+        return TerraformArtifact.providerShasums(type, version) + ".sig";
+    }
+
+    /**
+     * Directory of a provider version under the repository: the prefix of
+     * the storage keys of its files and the path prefix of its row in the
+     * search index, shared by the packages of every platform.
+     *
+     * @param ns Namespace
+     * @param type Type
+     * @param version Version
+     * @return {@code providers/<ns>/<type>/<version>}, namespace and type in
+     *  lower case
+     */
+    static String providerDirectory(final String ns, final String type, final String version) {
+        return String.join(
+            "/", "providers", TerraformArtifact.lower(ns), TerraformArtifact.lower(type), version
         );
     }
 

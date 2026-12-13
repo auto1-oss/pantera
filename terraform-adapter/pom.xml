@@ -86,5 +86,27 @@ SOFTWARE.
         <filtering>false</filtering>
       </testResource>
     </testResources>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <executions>
+          <!-- The shasum pins contract alone, for pantera-main's database
+               pins test. -->
+          <execution>
+            <id>pins-contract</id>
+            <goals>
+              <goal>test-jar</goal>
+            </goals>
+            <configuration>
+              <classifier>pins-contract</classifier>
+              <includes>
+                <include>com/auto1/pantera/terraform/ShasumPinsContract*.class</include>
+              </includes>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
   </build>
 </project>
