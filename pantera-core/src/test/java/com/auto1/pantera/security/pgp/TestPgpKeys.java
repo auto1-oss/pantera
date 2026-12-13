@@ -176,6 +176,24 @@ public final class TestPgpKeys {
     }
 
     /**
+     * A bare primary key: no user id, no self-signature, no subkey. It signs
+     * with the primary key, but its owner never said it may.
+     *
+     * @return New key
+     */
+    public static TestPgpKeys withoutSelfSignature() {
+        try {
+            final PGPKeyPair primary = TestPgpKeys.pair(new Date());
+            return new TestPgpKeys(
+                new PGPPublicKeyRing(java.util.List.of(primary.getPublicKey())),
+                primary, primary.getPrivateKey()
+            );
+        } catch (final PGPException err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    /**
      * A key created at a time whose primary key signs and expires.
      *
      * @param user User id
@@ -515,6 +533,19 @@ public final class TestPgpKeys {
      */
     public String keyIdHex() {
         return String.format(Locale.ROOT, "%016X", this.keyId());
+    }
+
+    /**
+     * Fingerprint of the primary key, 40 upper-case hex digits.
+     *
+     * @return Fingerprint
+     */
+    public String fingerprint() {
+        final StringBuilder hex = new StringBuilder(40);
+        for (final byte part : this.published.getPublicKey().getFingerprint()) {
+            hex.append(String.format(Locale.ROOT, "%02X", part));
+        }
+        return hex.toString();
     }
 
     /**

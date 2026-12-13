@@ -20,6 +20,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentHashMap;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPPublicKey;
@@ -40,8 +41,11 @@ public final class InMemoryKeyringStore implements KeyringStore {
     /** Map from long key ID to the parsed public key. */
     private final Map<Long, PGPPublicKey> byId = new ConcurrentHashMap<>();
 
-    /** Map from long key ID to the primary key of its key ring. */
-    private final Map<Long, PGPPublicKey> primaries = new ConcurrentHashMap<>();
+    /**
+     * Map from long key ID to how long the key is valid, decided when it
+     * was added; a key without a verified self-signature or binding has none.
+     */
+    private final Map<Long, Long> valid = new ConcurrentHashMap<>();
 
     @Override
     public Optional<PGPPublicKey> findByKeyId(final long keyId) {
@@ -49,8 +53,15 @@ public final class InMemoryKeyringStore implements KeyringStore {
     }
 
     @Override
-    public Optional<PGPPublicKey> primaryOf(final long keyId) {
-        return Optional.ofNullable(this.primaries.get(keyId));
+    public OptionalLong validSeconds(final long keyId) {
+        final Long seconds = this.valid.get(keyId);
+        final OptionalLong res;
+        if (seconds == null) {
+            res = OptionalLong.empty();
+        } else {
+            res = OptionalLong.of(seconds);
+        }
+        return res;
     }
 
     /**
@@ -78,7 +89,15 @@ public final class InMemoryKeyringStore implements KeyringStore {
                 while (keyIter.hasNext()) {
                     final PGPPublicKey key = keyIter.next();
                     this.byId.put(key.getKeyID(), key);
-                    this.primaries.put(key.getKeyID(), ring.getPublicKey());
+                    // Decided now, on this call's own objects: a check never
+                    // verifies a self-signature of a shared key.
+                    final OptionalLong seconds =
+                        SelfSignatures.validity(ring.getPublicKey(), key);
+                    if (seconds.isPresent()) {
+                        this.valid.put(key.getKeyID(), seconds.getAsLong());
+                    } else {
+                        this.valid.remove(key.getKeyID());
+                    }
                 }
             }
         }
@@ -89,7 +108,7 @@ public final class InMemoryKeyringStore implements KeyringStore {
      */
     public void clear() {
         this.byId.clear();
-        this.primaries.clear();
+        this.valid.clear();
     }
 
     /**

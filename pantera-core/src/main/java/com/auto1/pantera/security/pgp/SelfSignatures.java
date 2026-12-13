@@ -12,6 +12,7 @@ package com.auto1.pantera.security.pgp;
 
 import java.util.Iterator;
 import java.util.Optional;
+import java.util.OptionalLong;
 import org.bouncycastle.bcpg.SignatureSubpacketTags;
 import org.bouncycastle.bcpg.sig.KeyFlags;
 import org.bouncycastle.openpgp.PGPException;
@@ -29,6 +30,13 @@ import org.bouncycastle.openpgp.operator.bc.BcPGPContentVerifierBuilderProvider;
  * private key can extend its expiry, give it a key flag or bind a subkey.
  * Bouncy Castle's {@code getValidSeconds()} and key-flag lookups read
  * signatures without verifying them and are not used.
+ *
+ * <p>Verifying a signature changes the state of its {@link PGPSignature}
+ * object, so two threads must never verify the same one. Use these methods
+ * when a key is parsed or indexed, on objects of that one call; never on a
+ * key that is cached and shared. What they decide is carried with the
+ * indexed key ({@link ArmoredKey.Signer}, {@link KeyringStore#validSeconds(long)}),
+ * so checking a data signature needs no self-signature.</p>
  *
  * @since 2.2.21
  */
@@ -89,6 +97,35 @@ final class SelfSignatures {
             }
         }
         return Optional.ofNullable(newest);
+    }
+
+    /**
+     * How long a key is valid after its creation, as its primary key
+     * verifiably said: the expiry of the primary key's newest verified
+     * self-signature for the primary key, of the subkey's newest verified
+     * binding for a subkey. Neither key flags nor revocations are looked at.
+     *
+     * @param primary Primary key
+     * @param key The primary key or one of its subkeys
+     * @return Seconds, zero for ever; empty when the primary key has no
+     *  verified self-signature or the subkey no verified binding: such a key
+     *  verifies nothing
+     */
+    static OptionalLong validity(final PGPPublicKey primary, final PGPPublicKey key) {
+        OptionalLong res = OptionalLong.empty();
+        final Optional<PGPSignature> self = SelfSignatures.newest(primary);
+        if (self.isPresent()) {
+            final Optional<PGPSignature> sig;
+            if (key.getKeyID() == primary.getKeyID()) {
+                sig = self;
+            } else {
+                sig = SelfSignatures.binding(primary, key);
+            }
+            if (sig.isPresent()) {
+                res = OptionalLong.of(SelfSignatures.validSeconds(sig.get()));
+            }
+        }
+        return res;
     }
 
     /**

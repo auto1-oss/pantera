@@ -87,14 +87,10 @@ final class PgpVerifierTest {
 
     @Test
     @DisplayName("VERIFIED: trusted key, untampered payload, fresh signature")
-    void verified() {
+    void verified() throws Exception {
         final InMemoryKeyringStore store = new InMemoryKeyringStore();
-        store.findByKeyId(publicKey.getKeyID()); // no-op
-        final PgpVerifier verifier = new PgpVerifier(
-            id -> id == publicKey.getKeyID()
-                ? java.util.Optional.of(publicKey)
-                : java.util.Optional.empty()
-        );
+        store.addAsciiArmored(armoredPublicKey(publicKey));
+        final PgpVerifier verifier = new PgpVerifier(store);
 
         final PgpVerifier.Result result = verifier.verify(PAYLOAD, validSignature);
 
@@ -103,12 +99,10 @@ final class PgpVerifierTest {
 
     @Test
     @DisplayName("TAMPERED: trusted key but signature was made over different payload")
-    void tampered() {
-        final PgpVerifier verifier = new PgpVerifier(
-            id -> id == publicKey.getKeyID()
-                ? java.util.Optional.of(publicKey)
-                : java.util.Optional.empty()
-        );
+    void tampered() throws Exception {
+        final InMemoryKeyringStore store = new InMemoryKeyringStore();
+        store.addAsciiArmored(armoredPublicKey(publicKey));
+        final PgpVerifier verifier = new PgpVerifier(store);
 
         // Signature was made for "different" bytes; verifying against the
         // payload bytes must fail.
@@ -282,6 +276,79 @@ final class PgpVerifierTest {
             verifier.verify(PAYLOAD, key.sign(PAYLOAD, created.plus(java.time.Duration.ofDays(30)))),
             new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
         );
+    }
+
+    @Test
+    @DisplayName("A key that never certified itself verifies nothing")
+    void keyWithoutSelfSignatureVerifiesNothing() throws Exception {
+        final TestPgpKeys bare = TestPgpKeys.withoutSelfSignature();
+        final InMemoryKeyringStore store = new InMemoryKeyringStore();
+        store.addAsciiArmored(bare.armored());
+        MatcherAssert.assertThat(
+            new PgpVerifier(store).verify(PAYLOAD, bare.sign(PAYLOAD)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
+    @Test
+    @DisplayName("Concurrent checks through one shared keyring give stable results")
+    void concurrentVerificationIsStable() throws Exception {
+        final java.time.Instant created = java.time.Instant.parse("2020-01-01T00:00:00Z");
+        final InMemoryKeyringStore store = new InMemoryKeyringStore();
+        final TestPgpKeys sub = TestPgpKeys.withExpiringSubkey(
+            "sub-expiring@example.com", created, java.time.Duration.ofDays(1)
+        );
+        final TestPgpKeys primary = TestPgpKeys.withExpiringPrimary(
+            "primary-expiring@example.com", created, java.time.Duration.ofDays(1)
+        );
+        store.addAsciiArmored(sub.armored());
+        store.addAsciiArmored(primary.armored());
+        final PgpVerifier verifier = new PgpVerifier(store);
+        final java.util.Map<byte[], PgpVerifier.Result> expected = java.util.Map.of(
+            sub.sign(PAYLOAD, created.plusSeconds(3600)), PgpVerifier.Result.VERIFIED,
+            sub.sign(PAYLOAD, created.plus(java.time.Duration.ofDays(2))),
+            PgpVerifier.Result.UNTRUSTED_KEY,
+            primary.sign(PAYLOAD, created.plusSeconds(3600)), PgpVerifier.Result.VERIFIED,
+            primary.sign(PAYLOAD, created.plus(java.time.Duration.ofDays(2))),
+            PgpVerifier.Result.UNTRUSTED_KEY
+        );
+        final java.util.Map<byte[], java.util.Set<PgpVerifier.Result>> seen =
+            new java.util.concurrent.ConcurrentHashMap<>();
+        final java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.ExecutorService pool =
+            java.util.concurrent.Executors.newFixedThreadPool(16);
+        try {
+            final java.util.List<java.util.concurrent.Future<?>> runs = new java.util.ArrayList<>();
+            for (int thread = 0; thread < 16; thread += 1) {
+                runs.add(
+                    pool.submit(
+                        () -> {
+                            start.await();
+                            for (int round = 0; round < 250; round += 1) {
+                                for (final byte[] sig : expected.keySet()) {
+                                    seen.computeIfAbsent(
+                                        sig, any -> java.util.concurrent.ConcurrentHashMap.newKeySet()
+                                    ).add(verifier.verify(PAYLOAD, sig));
+                                }
+                            }
+                            return null;
+                        }
+                    )
+                );
+            }
+            start.countDown();
+            for (final java.util.concurrent.Future<?> run : runs) {
+                run.get(120L, java.util.concurrent.TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        for (final java.util.Map.Entry<byte[], PgpVerifier.Result> want : expected.entrySet()) {
+            MatcherAssert.assertThat(
+                "reason: every check of one signature gives " + want.getValue(),
+                seen.get(want.getKey()), new IsEqual<>(java.util.Set.of(want.getValue()))
+            );
+        }
     }
 
     // ===== fixture helpers =====

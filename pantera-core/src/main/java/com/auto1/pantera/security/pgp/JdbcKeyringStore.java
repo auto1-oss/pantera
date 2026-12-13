@@ -21,6 +21,7 @@ import java.time.Duration;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import javax.sql.DataSource;
 import org.bouncycastle.openpgp.PGPPublicKey;
 
@@ -73,8 +74,10 @@ public final class JdbcKeyringStore implements KeyringStore {
     }
 
     @Override
-    public Optional<PGPPublicKey> primaryOf(final long keyId) {
-        return this.cache.get(keyId, this::loadFromDb).map(ArmoredKey.Signer::primary);
+    public OptionalLong validSeconds(final long keyId) {
+        return this.cache.get(keyId, this::loadFromDb)
+            .map(found -> OptionalLong.of(found.validSeconds()))
+            .orElseGet(OptionalLong::empty);
     }
 
     /**
@@ -100,8 +103,8 @@ public final class JdbcKeyringStore implements KeyringStore {
      * conservative behaviour for signature verification.
      *
      * @param keyId Long key id
-     * @return Parsed public key, with the primary key of its key ring, when
-     *  present and parseable
+     * @return Parsed public key, with how long it is valid, when present,
+     *  parseable, and bound by a verified self-signature or binding
      */
     private Optional<ArmoredKey.Signer> loadFromDb(final long keyId) {
         final String hex = String.format(
@@ -120,9 +123,9 @@ public final class JdbcKeyringStore implements KeyringStore {
                 }
                 final InMemoryKeyringStore tmp = new InMemoryKeyringStore();
                 tmp.addAsciiArmored(armored.getBytes());
-                return tmp.findByKeyId(keyId).flatMap(
-                    key -> tmp.primaryOf(keyId).map(primary -> new ArmoredKey.Signer(key, primary))
-                );
+                final OptionalLong valid = tmp.validSeconds(keyId);
+                return tmp.findByKeyId(keyId).filter(key -> valid.isPresent())
+                    .map(key -> new ArmoredKey.Signer(key, valid.getAsLong()));
             }
         } catch (final SQLException | java.io.IOException
                 | org.bouncycastle.openpgp.PGPException ex) {

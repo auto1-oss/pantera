@@ -11,6 +11,7 @@
 package com.auto1.pantera.security.pgp;
 
 import java.util.Optional;
+import java.util.OptionalLong;
 import org.bouncycastle.openpgp.PGPPublicKey;
 
 /**
@@ -44,17 +45,21 @@ public interface KeyringStore {
     Optional<PGPPublicKey> findByKeyId(long keyId);
 
     /**
-     * The primary key that holds a stored key: the key itself when it is a
-     * primary key, the primary key that bound it when it is a subkey.
-     * {@link PgpVerifier} checks a subkey's binding against it; a subkey
-     * whose primary key is not known verifies nothing.
+     * How long a stored key is valid after its creation, as its primary key
+     * verifiably said when the key was indexed: the expiry of the primary
+     * key's newest verified self-signature for a primary key, of the newest
+     * verified binding for a subkey. {@link PgpVerifier} reads it on every
+     * check and never verifies a self-signature itself: verifying changes the
+     * state of a signature object, and stored keys are shared by every check.
      *
-     * <p>The default knows primary keys only.</p>
+     * <p>The default knows nothing, so a store that does not decide it
+     * verifies nothing (fails closed).</p>
      *
      * @param keyId Long key ID of a stored key or subkey
-     * @return Its primary key, or empty when unknown
+     * @return Seconds, zero for ever; empty when the key may not verify (no
+     *  verified self-signature or binding) or is not stored
      */
-    default Optional<PGPPublicKey> primaryOf(final long keyId) {
-        return this.findByKeyId(keyId).filter(PGPPublicKey::isMasterKey);
+    default OptionalLong validSeconds(final long keyId) {
+        return OptionalLong.empty();
     }
 }

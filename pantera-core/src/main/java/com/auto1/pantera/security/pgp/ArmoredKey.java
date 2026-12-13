@@ -83,12 +83,17 @@ public final class ArmoredKey {
     }
 
     /**
-     * A key that may verify a signature, with the primary key that holds it.
+     * A key that may verify a data signature, with how long it is valid, as
+     * decided once when the key was indexed ({@link #keys(String)}). Checking
+     * a data signature reads these values only: it never verifies a
+     * self-signature of a shared key again ({@link SelfSignatures}).
      *
      * @param key The key or subkey
-     * @param primary Its primary key; the key itself for a primary key
+     * @param validSeconds How long it is valid after its creation, as its
+     *  primary key's newest verified self-signature or binding says; zero
+     *  for ever
      */
-    public record Signer(PGPPublicKey key, PGPPublicKey primary) {
+    public record Signer(PGPPublicKey key, long validSeconds) {
     }
 
     /**
@@ -109,26 +114,7 @@ public final class ArmoredKey {
                     + " bytes is expected, got " + data.length
             );
         }
-        final List<PGPPublicKeyRing> rings;
-        try {
-            rings = ArmoredKey.rings(data);
-        } catch (final IOException | PGPException | RuntimeException err) {
-            throw new IllegalArgumentException("Not an OpenPGP public key", err);
-        }
-        if (rings.size() != 1) {
-            throw new IllegalArgumentException(
-                "Expected one OpenPGP public key, found " + rings.size()
-            );
-        }
-        if (rings.get(0).getPublicKey().getFingerprint().length != ArmoredKey.FINGERPRINT) {
-            throw new IllegalArgumentException("Only OpenPGP v4 public keys are supported");
-        }
-        final ArmoredKey key;
-        try {
-            key = new ArmoredKey(ArmoredKey.kept(rings.get(0)));
-        } catch (final PGPException | RuntimeException err) {
-            throw new IllegalArgumentException("The OpenPGP public key cannot be read", err);
-        }
+        final ArmoredKey key = ArmoredKey.read(data);
         if (!key.fits()) {
             throw new IllegalArgumentException(
                 "The OpenPGP public key takes more than " + ArmoredKey.MAX_BYTES
@@ -143,14 +129,16 @@ public final class ArmoredKey {
      * key id, with their primary keys.
      *
      * <p>A primary key that revoked itself (a {@code KEY_REVOCATION}
-     * signature that verifies) gives none, not even its subkeys. Otherwise:
-     * the primary key, unless its newest verified self-signature states key
-     * flags without {@code SIGN_DATA}; and each subkey whose newest binding
-     * by the primary key verifies and, when it states key flags, includes
-     * {@code SIGN_DATA}, and that the primary key did not revoke. Only
-     * signatures that verify count ({@link SelfSignatures}). Whether a key had
-     * expired is a question of the signature's time, which
-     * {@link PgpVerifier} answers.</p>
+     * signature that verifies), or that has no verified self-signature, gives
+     * none, not even its subkeys. Otherwise: the primary key, unless its
+     * newest verified self-signature states key flags without
+     * {@code SIGN_DATA}; and each subkey whose newest binding by the primary
+     * key verifies and, when it states key flags, includes {@code SIGN_DATA},
+     * and that the primary key did not revoke. Only signatures that verify
+     * count ({@link SelfSignatures}). Each key carries the expiry that same
+     * self-signature or binding states; whether a key had expired is a
+     * question of the data signature's time, which {@link PgpVerifier}
+     * answers.</p>
      *
      * @param armored ASCII-armored public keys as stored
      * @return Keys and subkeys fit to verify, by their 64-bit id
@@ -256,43 +244,55 @@ public final class ArmoredKey {
      * one does not. This copy holds only what its primary key signed
      * ({@link #parse(byte[])}).
      *
-     * @param stored ASCII-armored stored copy
-     * @return The joined key; empty when the stored copy is not one key with
-     *  the same primary key, or already has everything this copy has
+     * @param stored ASCII-armored stored copy of this key, read back without
+     *  the size limit of given input
+     * @return The joined key; empty when the stored copy already has
+     *  everything this copy has
+     * @throws IllegalStateException When the stored copy cannot be read as
+     *  this key: it is not refreshed
      * @throws IllegalArgumentException When the copies cannot be joined
      */
     public Optional<ArmoredKey> refreshes(final String stored) {
-        return ArmoredKey.copy(stored, this.ring).flatMap(
-            before -> {
-                // Encoded before the join: Bouncy Castle's join adds to the
-                // user id certifications of its first argument.
-                final byte[] was = ArmoredKey.encoded(before);
-                final PGPPublicKeyRing joined = ArmoredKey.join(before, this.ring);
-                final Optional<ArmoredKey> res;
-                if (Arrays.equals(ArmoredKey.encoded(joined), was)) {
-                    res = Optional.empty();
-                } else {
-                    res = Optional.of(new ArmoredKey(joined));
-                }
-                return res;
-            }
-        );
+        final PGPPublicKeyRing before = this.stored(stored);
+        // Encoded before the join: Bouncy Castle's join adds to the user id
+        // certifications of its first argument.
+        final byte[] was = ArmoredKey.encoded(before);
+        final PGPPublicKeyRing joined = ArmoredKey.join(before, this.ring);
+        final Optional<ArmoredKey> res;
+        if (Arrays.equals(ArmoredKey.encoded(joined), was)) {
+            res = Optional.empty();
+        } else {
+            res = Optional.of(new ArmoredKey(joined));
+        }
+        return res;
     }
 
     /**
-     * This key as it is to be stored in the place of a stored copy: joined
-     * with it when it is the same key, so nothing the stored copy carries,
-     * a revocation above all, is lost; this key as it is otherwise.
+     * This key as it is to be stored in the place of a stored row: joined
+     * with the stored copy when the row holds this key (same fingerprint), so
+     * nothing the stored copy carries, a revocation above all, is lost; this
+     * key as it is when the row holds another key under the same id.
      *
+     * @param fingerprint Fingerprint of the stored row
      * @param stored ASCII-armored stored copy
      * @return The key to store
-     * @throws IllegalArgumentException When the copies cannot be joined, or
-     *  the joined key takes more than {@value #MAX_BYTES} bytes
+     * @throws IllegalArgumentException When the row holds this key but its
+     *  copy cannot be read, the copies cannot be joined, or the joined key
+     *  takes more than {@value #MAX_BYTES} bytes: the row is not replaced
      */
-    public ArmoredKey over(final String stored) {
-        final ArmoredKey res = ArmoredKey.copy(stored, this.ring)
-            .map(before -> new ArmoredKey(ArmoredKey.join(before, this.ring)))
-            .orElse(this);
+    public ArmoredKey over(final String fingerprint, final String stored) {
+        final ArmoredKey res;
+        if (this.fingerprint().equalsIgnoreCase(fingerprint)) {
+            final PGPPublicKeyRing before;
+            try {
+                before = this.stored(stored);
+            } catch (final IllegalStateException err) {
+                throw new IllegalArgumentException(err.getMessage(), err);
+            }
+            res = new ArmoredKey(ArmoredKey.join(before, this.ring));
+        } else {
+            res = this;
+        }
         if (!res.fits()) {
             throw new IllegalArgumentException(
                 "The OpenPGP public key joined with its stored copy takes more than "
@@ -312,18 +312,27 @@ public final class ArmoredKey {
     private static Map<Long, Signer> index(final PGPPublicKeyRing ring) {
         final Map<Long, Signer> keys = new HashMap<>();
         final PGPPublicKey primary = ring.getPublicKey();
-        if (!SelfSignatures.revoked(primary)) {
-            if (SelfSignatures.newest(primary).map(SelfSignatures::signs).orElse(true)) {
-                keys.put(primary.getKeyID(), new Signer(primary, primary));
+        final Optional<PGPSignature> self = SelfSignatures.newest(primary);
+        if (self.isPresent() && !SelfSignatures.revoked(primary)) {
+            if (SelfSignatures.signs(self.get())) {
+                keys.put(
+                    primary.getKeyID(),
+                    new Signer(primary, SelfSignatures.validSeconds(self.get()))
+                );
             }
             final Iterator<PGPPublicKey> iter = ring.getPublicKeys();
             while (iter.hasNext()) {
                 final PGPPublicKey key = iter.next();
                 if (key.getKeyID() != primary.getKeyID()
-                    && !SelfSignatures.revoked(primary, key)
-                    && SelfSignatures.binding(primary, key).map(SelfSignatures::signs)
-                        .orElse(false)) {
-                    keys.put(key.getKeyID(), new Signer(key, primary));
+                    && !SelfSignatures.revoked(primary, key)) {
+                    SelfSignatures.binding(primary, key)
+                        .filter(SelfSignatures::signs)
+                        .ifPresent(
+                            binding -> keys.put(
+                                key.getKeyID(),
+                                new Signer(key, SelfSignatures.validSeconds(binding))
+                            )
+                        );
                 }
             }
         }
@@ -429,27 +438,61 @@ public final class ArmoredKey {
     }
 
     /**
-     * A stored copy of a key, as kept.
+     * Read one public key, keeping only what its primary key verifiably
+     * signed, whatever its size.
+     *
+     * @param data One OpenPGP public key, ASCII-armored or binary
+     * @return The key
+     * @throws IllegalArgumentException When data is not exactly one v4 public key
+     */
+    private static ArmoredKey read(final byte[] data) {
+        final List<PGPPublicKeyRing> rings;
+        try {
+            rings = ArmoredKey.rings(data);
+        } catch (final IOException | PGPException | RuntimeException err) {
+            throw new IllegalArgumentException("Not an OpenPGP public key", err);
+        }
+        if (rings.size() != 1) {
+            throw new IllegalArgumentException(
+                "Expected one OpenPGP public key, found " + rings.size()
+            );
+        }
+        if (rings.get(0).getPublicKey().getFingerprint().length != ArmoredKey.FINGERPRINT) {
+            throw new IllegalArgumentException("Only OpenPGP v4 public keys are supported");
+        }
+        try {
+            return new ArmoredKey(ArmoredKey.kept(rings.get(0)));
+        } catch (final PGPException | RuntimeException err) {
+            throw new IllegalArgumentException("The OpenPGP public key cannot be read", err);
+        }
+    }
+
+    /**
+     * The stored copy of this key, read back without the size limit of given
+     * input: a copy stored before the limit, or grown by a join, is still
+     * this key and keeps what it carries.
      *
      * @param stored ASCII-armored stored copy
-     * @param ring The key
-     * @return The stored copy, when it is one key with the same primary key
+     * @return The stored copy, as kept
+     * @throws IllegalStateException When it is not one key with this primary key
      */
-    private static Optional<PGPPublicKeyRing> copy(
-        final String stored, final PGPPublicKeyRing ring
-    ) {
-        Optional<PGPPublicKeyRing> res;
+    private PGPPublicKeyRing stored(final String stored) {
+        final ArmoredKey before;
         try {
-            res = Optional.of(ArmoredKey.parse(stored.getBytes(StandardCharsets.UTF_8)).ring)
-                .filter(
-                    before -> Arrays.equals(
-                        before.getPublicKey().getFingerprint(), ring.getPublicKey().getFingerprint()
-                    )
-                );
+            before = ArmoredKey.read(stored.getBytes(StandardCharsets.UTF_8));
         } catch (final IllegalArgumentException err) {
-            res = Optional.empty();
+            throw new IllegalStateException(
+                "The stored copy of key " + this.keyIdHex() + " cannot be read", err
+            );
         }
-        return res;
+        if (!Arrays.equals(
+            before.ring.getPublicKey().getFingerprint(), this.ring.getPublicKey().getFingerprint()
+        )) {
+            throw new IllegalStateException(
+                "The stored copy of key " + this.keyIdHex() + " is another key"
+            );
+        }
+        return before.ring;
     }
 
     /**

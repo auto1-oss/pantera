@@ -21,6 +21,14 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -1157,6 +1165,97 @@ public abstract class ScopedKeyringContract {
         );
     }
 
+    @Test
+    public void concurrentVerificationIsStable() throws Exception {
+        final ScopedKeyring keyring = this.keyring();
+        keyring.offer(ScopedKeyringContract.SCOPE, expiring.armored(), ScopedKeyringContract.ASKED);
+        keyring.add(ScopedKeyringContract.SCOPE, ephemeral.armored(), "expires", "admin");
+        ScopedKeyringContract.stable(new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE)));
+    }
+
+    @Test
+    public void primaryWithoutSelfSignatureNeverPins() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys bare = TestPgpKeys.withoutSelfSignature();
+        MatcherAssert.assertThat(
+            "a primary key that never certified itself verifies nothing, so it is not pinned",
+            keyring.offer(ScopedKeyringContract.SCOPE, bare.armored(), ScopedKeyringContract.ASKED),
+            new IsEqual<>(ScopedKeyring.Trust.PENDING)
+        );
+        MatcherAssert.assertThat(
+            "and its signature is not verified",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE)).verify(
+                ScopedKeyringContract.DATA, bare.sign(ScopedKeyringContract.DATA)
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
+    @Test
+    public void oversizedRevokedStoredCopyKeepsRevocation() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys big = first.withUserIds("big", 300).revoked();
+        MatcherAssert.assertThat(
+            "the stored copy takes more than 64 KiB",
+            big.armored().length > 64 * 1024, new IsEqual<>(true)
+        );
+        this.store(
+            keyring,
+            new ScopedKeyring.ScopedKey(
+                ScopedKeyringContract.SCOPE, first.keyIdHex(), first.fingerprint(),
+                new String(big.armored(), StandardCharsets.US_ASCII), "trusted", null, "admin",
+                Instant.now(), null
+            )
+        );
+        final String stored = keyring.all().get(0).armored();
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () -> keyring.add(ScopedKeyringContract.SCOPE, first.armored(), "again", "admin"),
+            "an admin cannot replace a stored copy the key cannot be joined with"
+        );
+        keyring.offer(ScopedKeyringContract.SCOPE, first.armored(), ScopedKeyringContract.ASKED);
+        MatcherAssert.assertThat(
+            "the stored copy is kept, revocation included",
+            keyring.all().get(0).armored(), new IsEqual<>(stored)
+        );
+        MatcherAssert.assertThat(
+            "so the key verifies nothing",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE)).verify(
+                ScopedKeyringContract.DATA, first.sign(ScopedKeyringContract.DATA)
+            ),
+            new IsNot<>(new IsEqual<>(PgpVerifier.Result.VERIFIED))
+        );
+    }
+
+    @Test
+    public void unreadableStoredCopyIsNotReplaced() {
+        final ScopedKeyring keyring = this.keyring();
+        final String garbage = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nnot a key\n";
+        this.store(
+            keyring,
+            new ScopedKeyring.ScopedKey(
+                ScopedKeyringContract.SCOPE, first.keyIdHex(), first.fingerprint(), garbage,
+                "trusted", null, "admin", Instant.now(), null
+            )
+        );
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () -> keyring.add(ScopedKeyringContract.SCOPE, first.armored(), "again", "admin"),
+            "an admin cannot replace a stored copy of the key that cannot be read"
+        );
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            keyring.offer(ScopedKeyringContract.SCOPE, first.armored(), ScopedKeyringContract.ASKED);
+            MatcherAssert.assertThat(
+                "an offer does not refresh it, and says so",
+                logs.actions(), new IsIterableContaining<>(new IsEqual<>("pgp_key_refresh"))
+            );
+        }
+        MatcherAssert.assertThat(
+            "the stored copy is left as it is",
+            keyring.all().get(0).armored(), new IsEqual<>(garbage)
+        );
+    }
+
     /**
      * Key ids of keys.
      *
@@ -1165,6 +1264,71 @@ public abstract class ScopedKeyringContract {
      */
     private static List<String> ids(final List<ScopedKeyring.ScopedKey> keys) {
         return keys.stream().map(ScopedKeyring.ScopedKey::keyIdHex).collect(Collectors.toList());
+    }
+
+    /**
+     * Verify the same signatures from 16 threads at once through one shared
+     * view of the trusted keys: every check of a signature gives the same
+     * result.
+     *
+     * @param verifier Verifier over a shared view that trusts
+     *  {@link #expiring} and {@link #ephemeral}
+     * @throws Exception On a failure of the threads
+     */
+    static void stable(final PgpVerifier verifier) throws Exception {
+        final Instant valid = ScopedKeyringContract.CREATED.plusSeconds(3600);
+        final Instant late = ScopedKeyringContract.CREATED.plus(Duration.ofDays(2));
+        final Map<String, byte[]> sigs = Map.of(
+            "a subkey signature made while the subkey was valid",
+            expiring.sign(ScopedKeyringContract.DATA, valid),
+            "a subkey signature made after the subkey expired",
+            expiring.sign(ScopedKeyringContract.DATA, late),
+            "a primary key signature made while the key was valid",
+            ephemeral.sign(ScopedKeyringContract.DATA, valid),
+            "a primary key signature made after the key expired",
+            ephemeral.sign(ScopedKeyringContract.DATA, late)
+        );
+        final Map<String, PgpVerifier.Result> expected = Map.of(
+            "a subkey signature made while the subkey was valid", PgpVerifier.Result.VERIFIED,
+            "a subkey signature made after the subkey expired", PgpVerifier.Result.UNTRUSTED_KEY,
+            "a primary key signature made while the key was valid", PgpVerifier.Result.VERIFIED,
+            "a primary key signature made after the key expired", PgpVerifier.Result.UNTRUSTED_KEY
+        );
+        final Map<String, Set<PgpVerifier.Result>> seen = new ConcurrentHashMap<>();
+        final CountDownLatch start = new CountDownLatch(1);
+        final ExecutorService pool = Executors.newFixedThreadPool(16);
+        try {
+            final List<Future<?>> runs = new ArrayList<>();
+            for (int thread = 0; thread < 16; thread += 1) {
+                runs.add(
+                    pool.submit(
+                        () -> {
+                            start.await();
+                            for (int round = 0; round < 250; round += 1) {
+                                for (final Map.Entry<String, byte[]> sig : sigs.entrySet()) {
+                                    seen.computeIfAbsent(
+                                        sig.getKey(), any -> ConcurrentHashMap.newKeySet()
+                                    ).add(verifier.verify(ScopedKeyringContract.DATA, sig.getValue()));
+                                }
+                            }
+                            return null;
+                        }
+                    )
+                );
+            }
+            start.countDown();
+            for (final Future<?> run : runs) {
+                run.get(120L, TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        for (final Map.Entry<String, PgpVerifier.Result> want : expected.entrySet()) {
+            MatcherAssert.assertThat(
+                want.getKey() + " always gives one result",
+                seen.get(want.getKey()), new IsEqual<>(Set.of(want.getValue()))
+            );
+        }
     }
 
     /**

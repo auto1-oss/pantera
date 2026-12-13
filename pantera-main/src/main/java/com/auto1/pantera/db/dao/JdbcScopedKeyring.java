@@ -372,7 +372,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                 if (stored == null) {
                     key = offered;
                 } else {
-                    key = offered.over(stored.armored());
+                    key = offered.over(stored.fingerprint(), stored.armored());
                 }
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.ADD)) {
                     stmt.setString(1, name);

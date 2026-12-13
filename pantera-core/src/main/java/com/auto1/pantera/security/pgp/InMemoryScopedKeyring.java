@@ -158,7 +158,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
             asked = null;
         } else {
             asked = before.requestedFor();
-            key = key.over(before.armored());
+            key = key.over(before.fingerprint(), before.armored());
         }
         scoped.put(
             key.keyIdHex(),

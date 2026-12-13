@@ -17,6 +17,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -115,13 +116,21 @@ public final class ScopeSnapshot {
     }
 
     /**
-     * The primary key that holds a trusted key or subkey.
+     * How long a trusted key or subkey is valid, as decided when the scope
+     * was read.
      *
      * @param keyId Id of the key or subkey
-     * @return Its primary key, when the scope trusts the key
+     * @return Seconds, zero for ever; empty when the scope does not trust it
      */
-    public Optional<PGPPublicKey> primaryOf(final long keyId) {
-        return Optional.ofNullable(this.trusted.get(keyId)).map(ArmoredKey.Signer::primary);
+    public OptionalLong validSeconds(final long keyId) {
+        final ArmoredKey.Signer signer = this.trusted.get(keyId);
+        final OptionalLong res;
+        if (signer == null) {
+            res = OptionalLong.empty();
+        } else {
+            res = OptionalLong.of(signer.validSeconds());
+        }
+        return res;
     }
 
     /**
@@ -129,7 +138,7 @@ public final class ScopeSnapshot {
      * scope as it is on every lookup.
      *
      * @param snapshot What the scope holds now
-     * @return Trusted keys, with the primary key of each
+     * @return Trusted keys, with how long each is valid
      */
     public static KeyringStore store(final Supplier<ScopeSnapshot> snapshot) {
         return new KeyringStore() {
@@ -139,8 +148,8 @@ public final class ScopeSnapshot {
             }
 
             @Override
-            public Optional<PGPPublicKey> primaryOf(final long keyId) {
-                return snapshot.get().primaryOf(keyId);
+            public OptionalLong validSeconds(final long keyId) {
+                return snapshot.get().validSeconds(keyId);
             }
         };
     }
@@ -149,7 +158,9 @@ public final class ScopeSnapshot {
      * The stored copy of a key with what an offered copy adds to it
      * ({@link ArmoredKey#refreshes(String)}), when that fits in the store. A
      * joined key over {@value ArmoredKey#MAX_BYTES} bytes is not stored; it
-     * is logged ({@code pgp_key_too_large}) and the stored copy is kept.
+     * is logged ({@code pgp_key_too_large}) and the stored copy is kept. A
+     * stored copy that cannot be read as the key is kept as it is, logged
+     * ({@code pgp_key_refresh}, failure).
      *
      * @param scope Scope, in lower case
      * @param offered The offered copy
@@ -159,7 +170,24 @@ public final class ScopeSnapshot {
     public static Optional<ArmoredKey> refresh(
         final String scope, final ArmoredKey offered, final String stored
     ) {
-        final Optional<ArmoredKey> joined = offered.refreshes(stored);
+        Optional<ArmoredKey> joined;
+        try {
+            joined = offered.refreshes(stored);
+        } catch (final IllegalStateException err) {
+            EcsLogger.warn("com.auto1.pantera.security.pgp")
+                .message(
+                    "The stored copy of a PGP key cannot be read and is not refreshed by the"
+                        + " copy offered; it is kept as it is: scope " + scope
+                        + ", key " + offered.keyIdHex()
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_refresh")
+                .eventOutcome("failure")
+                .error(err)
+                .field("log.source", "application")
+                .log();
+            joined = Optional.empty();
+        }
         final Optional<ArmoredKey> res;
         if (joined.isPresent() && !joined.get().fits()) {
             EcsLogger.warn("com.auto1.pantera.security.pgp")
