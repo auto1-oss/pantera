@@ -185,6 +185,9 @@ final class StripTopDirectory {
                 } catch (final IOException | RuntimeException err) {
                     repack.close();
                     throw new CompletionException(err);
+                } catch (final Error err) {
+                    repack.close();
+                    throw err;
                 }
                 return Flowable.using(
                     () -> repack,
@@ -293,6 +296,16 @@ final class StripTopDirectory {
         private TarArchiveInputStream input;
 
         /**
+         * The bound of the reader's headers.
+         */
+        private TarHeaderGuard guard;
+
+        /**
+         * Whether the reader has an entry.
+         */
+        private boolean started;
+
+        /**
          * The gzip stream of the re-packed archive.
          */
         private GZIPOutputStream gzip;
@@ -364,8 +377,9 @@ final class StripTopDirectory {
                         unpacked = raw;
                     }
                     this.plain = new Counted(unpacked, StripTopDirectory.this.max);
+                    this.guard = new TarHeaderGuard(this.plain);
                     this.input = new TarArchiveInputStream(
-                        new TarHeaderGuard(this.plain), StandardCharsets.UTF_8.name()
+                        this.guard, StandardCharsets.UTF_8.name()
                     );
                     this.gzip = new GZIPOutputStream(this.sink, StripTopDirectory.CHUNK);
                     this.output = new TarArchiveOutputStream(
@@ -437,6 +451,10 @@ final class StripTopDirectory {
                 }
             } catch (final IOException | RuntimeException err) {
                 throw this.failure(err);
+            } catch (final Error err) {
+                // Still give the upstream body back before the Error goes on.
+                this.close();
+                throw err;
             }
         }
 
@@ -478,7 +496,18 @@ final class StripTopDirectory {
                     this.output.write(this.buffer, 0, read);
                 }
             } else {
+                if (this.started) {
+                    // What the reader holds of the entry is read through it,
+                    // so the next headers start where the reader says.
+                    int read;
+                    do {
+                        read = this.input.read(this.buffer);
+                    } while (read >= 0);
+                }
+                this.guard.arm();
                 final TarArchiveEntry entry = this.input.getNextEntry();
+                this.guard.disarm();
+                this.started = true;
                 if (entry == null) {
                     this.end();
                 } else {
@@ -521,6 +550,10 @@ final class StripTopDirectory {
          */
         private void write(final TarArchiveEntry entry, final Kind kind, final String name)
             throws IOException {
+            if (kind == Kind.DIR || kind == Kind.FILE) {
+                // Links check their own path in ArchiveLinks.
+                this.links.entry(name);
+            }
             final String path;
             final String link;
             final byte flag;

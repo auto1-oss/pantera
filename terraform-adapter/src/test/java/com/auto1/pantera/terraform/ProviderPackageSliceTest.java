@@ -832,15 +832,16 @@ final class ProviderPackageSliceTest {
         final Fixture fix = new Fixture(gated);
         gated.holdChecks(true);
         final Answer res = fix.ask(ZIP);
-        final GatedStorage.Held<?> sidecar = gated.next(
-            "the commit of the sum beside the package asks whether the package is stored"
+        // The sum beside the package waits for the package: the commit asks
+        // once, when it comes to the package.
+        final GatedStorage.Held<?> check = gated.next(
+            "the commit of the package asks whether the package is stored"
         );
         // Another writer stored its copy first: one whose slot was freed by
         // its claim or its timeout, or another node.
         gated.save(key, new Content.From("a package stored first".getBytes(StandardCharsets.US_ASCII)))
             .join();
-        sidecar.pass();
-        gated.next("then the commit of the package").pass();
+        check.pass();
         gated.holdChecks(false);
         MatcherAssert.assertThat(
             "the client has its own verified copy", res.text(),

@@ -22,6 +22,12 @@ import java.util.Map;
  * is written: no link may lead out of the archive once unpacked.
  *
  * <ul>
+ *   <li>No entry is written through a symbolic link read before it: the
+ *   path of its directory must not pass through one. And no symbolic link
+ *   takes the place of a directory that has entries already. A link
+ *   written through another link lands elsewhere on disk than its path
+ *   says ({@code d -> .}, then {@code d/e} is {@code e}), so the checks
+ *   below could not judge it.</li>
  *   <li>A symbolic link's target must not be empty, absolute (from the root
  *   or a drive), have a backslash or a segment of dots and spaces only
  *   other than {@code .} and {@code ..}, and must stay in the archive when
@@ -37,8 +43,9 @@ import java.util.Map;
  * <p>Paths are compared folded, as a file system that ignores case or
  * normalisation compares them: Unicode NFC, case folded, trailing dots and
  * spaces dropped. So {@code D} and {@code d} are one path, and folding can
- * only refuse more. At most {@value #MAX_NODES} paths and
- * {@value #MAX_TEXT} characters of link names and targets are kept.</p>
+ * only refuse more. The directories of every entry are kept, as a tree: at
+ * most {@value #MAX_NODES} paths, and {@value #MAX_TEXT} characters of link
+ * names and targets.</p>
  *
  * @since 2.2.21
  */
@@ -47,7 +54,7 @@ final class ArchiveLinks {
     /**
      * Most paths kept.
      */
-    static final int MAX_NODES = 100_000;
+    static final int MAX_NODES = 200_000;
 
     /**
      * Most characters of link names and targets.
@@ -82,6 +89,7 @@ final class ArchiveLinks {
      * @throws StripTopDirectory.Refused When it may lead out of the archive
      */
     void symlink(final String name, final String target) throws StripTopDirectory.Refused {
+        this.entry(name);
         if (target.isEmpty() || target.indexOf('\\') >= 0 || ArchiveLinks.absolute(target)) {
             throw ArchiveLinks.refused("the link %s points at %s", name, target);
         }
@@ -108,6 +116,12 @@ final class ArchiveLinks {
                 name, node.hard
             );
         }
+        if (node.below != null) {
+            throw ArchiveLinks.refused(
+                "the link %s takes the place of a directory that has entries, such as %s",
+                name, node.below
+            );
+        }
         node.link = name;
         final List<String> walk = new ArrayList<>(path.subList(0, path.size() - 1));
         walk.addAll(ArchiveLinks.segments(target));
@@ -124,6 +138,7 @@ final class ArchiveLinks {
      *  symbolic link
      */
     void hardlink(final String name, final String target) throws StripTopDirectory.Refused {
+        this.entry(name);
         if (ArchiveLinks.ambiguous(target)) {
             throw ArchiveLinks.refused(
                 "the hard link %s has an ambiguous segment in its target: %s", name, target
@@ -140,6 +155,30 @@ final class ArchiveLinks {
             }
             if (node.hard == null) {
                 node.hard = name;
+            }
+        }
+    }
+
+    /**
+     * Check an entry of any kind: the path of its directory must not pass
+     * through a symbolic link. Its directories are kept, so that no link
+     * takes their place later.
+     *
+     * @param name Its path, without the top directory
+     * @throws StripTopDirectory.Refused When it is written through a link
+     */
+    void entry(final String name) throws StripTopDirectory.Refused {
+        final List<String> path = ArchiveLinks.segments(name);
+        Node node = this.root;
+        for (int idx = 0; idx < path.size() - 1; idx += 1) {
+            node = this.child(node, path.get(idx));
+            if (node.link != null) {
+                throw ArchiveLinks.refused(
+                    "the entry %s is written through the link %s", name, node.link
+                );
+            }
+            if (node.below == null) {
+                node.below = name;
             }
         }
     }
@@ -239,7 +278,7 @@ final class ArchiveLinks {
                         node.climbed = name;
                     }
                 } else if (node != null) {
-                    node = node.children.get(ArchiveLinks.fold(seg));
+                    node = node.child(ArchiveLinks.fold(seg));
                 }
                 linked = linked || node != null && node.link != null;
             }
@@ -256,14 +295,14 @@ final class ArchiveLinks {
      */
     private Node child(final Node node, final String seg) throws StripTopDirectory.Refused {
         final String key = ArchiveLinks.fold(seg);
-        Node res = node.children.get(key);
+        Node res = node.child(key);
         if (res == null) {
             this.nodes += 1;
             if (this.nodes > ArchiveLinks.MAX_NODES) {
-                throw new StripTopDirectory.Refused("its links are too many or too deep");
+                throw new StripTopDirectory.Refused("its directories and links are too many");
             }
             res = new Node();
-            node.children.put(key, res);
+            node.put(key, res);
         }
         return res;
     }
@@ -335,9 +374,9 @@ final class ArchiveLinks {
     private static final class Node {
 
         /**
-         * Children by folded segment.
+         * Children by folded segment; made with the first child.
          */
-        private final Map<String, Node> children = new HashMap<>(4);
+        private Map<String, Node> children;
 
         /**
          * The symbolic link at this path, if any.
@@ -354,5 +393,39 @@ final class ArchiveLinks {
          * The first hard link that points through or at this path, if any.
          */
         private String hard;
+
+        /**
+         * The first entry under this path, if any.
+         */
+        private String below;
+
+        /**
+         * A child.
+         *
+         * @param key Folded segment
+         * @return Child, or null
+         */
+        Node child(final String key) {
+            final Node res;
+            if (this.children == null) {
+                res = null;
+            } else {
+                res = this.children.get(key);
+            }
+            return res;
+        }
+
+        /**
+         * Add a child.
+         *
+         * @param key Folded segment
+         * @param node Child
+         */
+        void put(final String key, final Node node) {
+            if (this.children == null) {
+                this.children = new HashMap<>(4);
+            }
+            this.children.put(key, node);
+        }
     }
 }

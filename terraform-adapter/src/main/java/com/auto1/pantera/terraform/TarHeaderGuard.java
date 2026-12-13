@@ -19,27 +19,56 @@ import org.apache.commons.compress.archivers.tar.TarConstants;
 import org.apache.commons.compress.archivers.tar.TarUtils;
 
 /**
- * The uncompressed tar stream as the tar reader gets it, with every header
- * checked before the reader sees it: the reader holds the data of an
- * extended header (PAX records, a GNU long name or long link) in memory
- * whole, so such a header of more than {@value #CAP} bytes is refused, and
- * so are headers whose framing this guard cannot follow (an old GNU sparse
- * file, a PAX {@code size} record).
+ * The uncompressed tar stream as the tar reader gets it, bounded where the
+ * reader holds what it reads in memory: the headers of an entry, its PAX
+ * records and GNU long names.
  *
- * <p>The guard follows the tar framing itself: a 512-byte header, then the
- * size its header gives, rounded up to 512 bytes, of data. It reads the type
- * flag and the size (octal or base-256) of every header, and nothing else
- * of the stream; the data of an extended header is kept only to find a
- * {@code size} record in it, and is at most {@value #CAP} bytes.</p>
+ * <p>While the reader looks for the next entry ({@link #arm()} to
+ * {@link #disarm()}, one {@code getNextEntry} call), every byte it pulls is
+ * counted, and more than {@value #MOST} bytes refuse the archive: the
+ * headers of one entry, however chained, never hold more. In that time the
+ * guard also reads the headers themselves, from the first block boundary
+ * after the data the reader has consumed (the caller reads the data of an
+ * entry to its end before it asks for the next one, through the reader, so
+ * the reader's own idea of the data's length decides). It refuses:</p>
+ *
+ * <ul>
+ *   <li>a PAX header of more than 1 MiB, and a second global one (the reader
+ *   keeps global records for the rest of the archive);</li>
+ *   <li>PAX records that are not well formed (a blank line, a length that
+ *   does not end its record with a line feed), that set an entry's
+ *   {@code size} or describe a sparse file ({@code GNU.sparse.*},
+ *   {@code SCHILY.*} sparse records), or a {@code path} or
+ *   {@code linkpath} of more than {@value #MAX_NAME} bytes;</li>
+ *   <li>a GNU long name or long link name of more than {@value #MAX_NAME}
+ *   bytes;</li>
+ *   <li>an old GNU sparse header.</li>
+ * </ul>
  *
  * @since 2.2.21
  */
+@SuppressWarnings("PMD.TooManyMethods")
 final class TarHeaderGuard extends FilterInputStream {
 
     /**
-     * Most bytes of an extended header.
+     * Most bytes of the headers of one entry, as the reader pulls them.
      */
-    static final int CAP = 1024 * 1024;
+    static final int MOST = 1024 * 1024 + 512;
+
+    /**
+     * Most bytes of a name or link name.
+     */
+    static final int MAX_NAME = 4096;
+
+    /**
+     * Most bytes of a PAX header.
+     */
+    private static final int MAX_PAX = 1024 * 1024;
+
+    /**
+     * Most bytes of a GNU long name entry: a name and its terminators.
+     */
+    private static final int MAX_LONG = TarHeaderGuard.MAX_NAME + 512;
 
     /**
      * Size of a tar block.
@@ -47,29 +76,34 @@ final class TarHeaderGuard extends FilterInputStream {
     private static final int BLOCK = 512;
 
     /**
-     * Offset of the size field in a header.
-     */
-    private static final int SIZE_AT = 124;
-
-    /**
-     * Length of the size field.
-     */
-    private static final int SIZE_LEN = 12;
-
-    /**
-     * Offset of the type flag in a header.
-     */
-    private static final int FLAG_AT = 156;
-
-    /**
      * The header being read.
      */
-    private final byte[] header;
+    private final byte[] header = new byte[TarHeaderGuard.BLOCK];
 
     /**
-     * Most bytes of an extended header.
+     * Bytes the reader pulled so far.
      */
-    private final long cap;
+    private long total;
+
+    /**
+     * Whether the reader looks for the next entry.
+     */
+    private boolean armed;
+
+    /**
+     * Bytes it pulled since.
+     */
+    private long pulled;
+
+    /**
+     * Whether headers are read: until the entry's own header.
+     */
+    private boolean headers;
+
+    /**
+     * Offset of the next header.
+     */
+    private long next;
 
     /**
      * Bytes of the current header read so far.
@@ -77,19 +111,24 @@ final class TarHeaderGuard extends FilterInputStream {
     private int filled;
 
     /**
-     * Bytes of data, padding included, before the next header.
+     * Type of the extended header whose data is being kept.
      */
-    private long data;
+    private byte kind;
 
     /**
-     * Bytes of the data that are the records of a PAX header, still to come.
+     * Offset where its data ends.
      */
-    private long records;
+    private long end;
 
     /**
-     * The records of the PAX header being read.
+     * Its data, kept to be checked once whole.
      */
-    private ByteArrayOutputStream pax;
+    private ByteArrayOutputStream data;
+
+    /**
+     * Whether a global PAX header was read.
+     */
+    private boolean global;
 
     /**
      * Ctor.
@@ -97,19 +136,30 @@ final class TarHeaderGuard extends FilterInputStream {
      * @param origin The uncompressed tar stream
      */
     TarHeaderGuard(final InputStream origin) {
-        this(origin, TarHeaderGuard.CAP);
+        super(origin);
     }
 
     /**
-     * Ctor.
-     *
-     * @param origin The uncompressed tar stream
-     * @param cap Most bytes of an extended header
+     * The reader is about to look for the next entry: its headers start at
+     * the first block boundary from here.
      */
-    TarHeaderGuard(final InputStream origin, final long cap) {
-        super(origin);
-        this.header = new byte[TarHeaderGuard.BLOCK];
-        this.cap = cap;
+    void arm() {
+        this.armed = true;
+        this.pulled = 0L;
+        this.headers = true;
+        this.next = (this.total + TarHeaderGuard.BLOCK - 1) / TarHeaderGuard.BLOCK
+            * TarHeaderGuard.BLOCK;
+        this.filled = 0;
+        this.data = null;
+    }
+
+    /**
+     * The reader found the next entry, or the end.
+     */
+    void disarm() {
+        this.armed = false;
+        this.headers = false;
+        this.data = null;
     }
 
     @Override
@@ -127,27 +177,23 @@ final class TarHeaderGuard extends FilterInputStream {
 
     @Override
     public int read(final byte[] buf, final int off, final int len) throws IOException {
-        int res = 0;
-        if (len > 0) {
-            if (this.data > 0L) {
-                res = super.read(buf, off, (int) Math.min(len, this.data));
-                if (res > 0) {
-                    this.data -= res;
-                    this.kept(buf, off, res);
-                }
-            } else {
-                res = super.read(
-                    buf, off, Math.min(len, TarHeaderGuard.BLOCK - this.filled)
-                );
-                if (res > 0) {
-                    System.arraycopy(buf, off, this.header, this.filled, res);
-                    this.filled += res;
-                    if (this.filled == TarHeaderGuard.BLOCK) {
-                        this.filled = 0;
-                        this.parsed();
-                    }
+        final int res = super.read(buf, off, len);
+        if (res > 0) {
+            if (this.armed) {
+                this.pulled += res;
+                if (this.pulled > TarHeaderGuard.MOST) {
+                    throw new StripTopDirectory.Refused(
+                        String.format(
+                            "the tar headers of one entry hold more than %d bytes",
+                            TarHeaderGuard.MOST
+                        )
+                    );
                 }
             }
+            if (this.headers) {
+                this.seen(buf, off, res);
+            }
+            this.total += res;
         }
         return res;
     }
@@ -178,7 +224,7 @@ final class TarHeaderGuard extends FilterInputStream {
 
     @Override
     public void mark(final int limit) {
-        // Not supported: the framing is read once.
+        // Not supported: what was read is not read again.
     }
 
     @Override
@@ -187,110 +233,207 @@ final class TarHeaderGuard extends FilterInputStream {
     }
 
     /**
-     * A whole header was read: check it and set the data that follows.
+     * Bytes that went by while headers are read.
      *
-     * @throws IOException When the header is refused
+     * @param buf Buffer
+     * @param off Offset of the bytes
+     * @param len Number of bytes
+     * @throws IOException When a header is refused
      */
-    private void parsed() throws IOException {
-        final byte flag = this.header[TarHeaderGuard.FLAG_AT];
-        final long size;
-        try {
-            size = TarUtils.parseOctalOrBinary(
-                this.header, TarHeaderGuard.SIZE_AT, TarHeaderGuard.SIZE_LEN
+    private void seen(final byte[] buf, final int off, final int len) throws IOException {
+        int pos = 0;
+        while (pos < len && this.headers) {
+            final long at = this.total + pos;
+            if (this.data != null && at < this.end) {
+                final int take = (int) Math.min(len - pos, this.end - at);
+                this.data.write(buf, off + pos, take);
+                pos += take;
+                if (at + take == this.end) {
+                    this.whole();
+                }
+            } else if (at < this.next) {
+                pos += (int) Math.min(len - pos, this.next - at);
+            } else {
+                final int take = Math.min(len - pos, TarHeaderGuard.BLOCK - this.filled);
+                System.arraycopy(buf, off + pos, this.header, this.filled, take);
+                this.filled += take;
+                pos += take;
+                if (this.filled == TarHeaderGuard.BLOCK) {
+                    this.filled = 0;
+                    this.parsed(this.next + TarHeaderGuard.BLOCK);
+                }
+            }
+        }
+    }
+
+    /**
+     * A whole header was read.
+     *
+     * @param after Offset after it
+     * @throws IOException When it is refused
+     */
+    private void parsed(final long after) throws IOException {
+        final byte flag = this.header[156];
+        final boolean pax = flag == TarConstants.LF_PAX_EXTENDED_HEADER_LC
+            || flag == TarConstants.LF_PAX_EXTENDED_HEADER_UC
+            || flag == TarConstants.LF_PAX_GLOBAL_EXTENDED_HEADER;
+        final boolean longname = flag == TarConstants.LF_GNUTYPE_LONGNAME
+            || flag == TarConstants.LF_GNUTYPE_LONGLINK;
+        if (flag == TarConstants.LF_GNUTYPE_SPARSE) {
+            throw new StripTopDirectory.Refused("an entry is a sparse file");
+        }
+        if (pax || longname) {
+            final long size = TarHeaderGuard.size(this.header);
+            final long most;
+            if (pax) {
+                most = TarHeaderGuard.MAX_PAX;
+            } else {
+                most = TarHeaderGuard.MAX_LONG;
+            }
+            if (size > most) {
+                throw new StripTopDirectory.Refused(
+                    String.format(
+                        "a tar header of type '%c' holds %d bytes, more than %d",
+                        (char) flag, size, most
+                    )
+                );
+            }
+            if (flag == TarConstants.LF_PAX_GLOBAL_EXTENDED_HEADER) {
+                if (this.global) {
+                    throw new StripTopDirectory.Refused("it has a second global PAX header");
+                }
+                this.global = true;
+            }
+            this.kind = flag;
+            this.end = after + size;
+            this.next = after + (size + TarHeaderGuard.BLOCK - 1) / TarHeaderGuard.BLOCK
+                * TarHeaderGuard.BLOCK;
+            this.data = new ByteArrayOutputStream((int) size);
+            if (size == 0L) {
+                this.whole();
+            }
+        } else {
+            // The entry's own header, or the end of the archive.
+            this.headers = false;
+        }
+    }
+
+    /**
+     * The data of an extended header is whole: check it.
+     *
+     * @throws IOException When it is refused
+     */
+    private void whole() throws IOException {
+        final byte[] bytes = this.data.toByteArray();
+        this.data = null;
+        if (this.kind == TarConstants.LF_GNUTYPE_LONGNAME
+            || this.kind == TarConstants.LF_GNUTYPE_LONGLINK) {
+            int len = bytes.length;
+            while (len > 0 && bytes[len - 1] == 0) {
+                len -= 1;
+            }
+            if (len > TarHeaderGuard.MAX_NAME) {
+                throw new StripTopDirectory.Refused(
+                    String.format(
+                        "a GNU long name holds %d bytes, more than %d", len, TarHeaderGuard.MAX_NAME
+                    )
+                );
+            }
+        } else {
+            TarHeaderGuard.records(bytes);
+        }
+    }
+
+    /**
+     * Check PAX records strictly: each one {@code <length> <key>=<value>\n},
+     * the length in bytes, covering the data exactly.
+     *
+     * @param bytes The records
+     * @throws IOException When they are refused
+     */
+    private static void records(final byte[] bytes) throws IOException {
+        int pos = 0;
+        while (pos < bytes.length) {
+            int at = pos;
+            long len = 0L;
+            while (at < bytes.length && bytes[at] >= '0' && bytes[at] <= '9'
+                && len <= bytes.length) {
+                len = len * 10 + bytes[at] - '0';
+                at += 1;
+            }
+            if (at == pos || at >= bytes.length || bytes[at] != ' '
+                || len > bytes.length - pos || len < at - pos + 4L
+                || bytes[pos + (int) len - 1] != '\n') {
+                throw new StripTopDirectory.Refused("a PAX record is malformed");
+            }
+            final int stop = pos + (int) len - 1;
+            int equals = -1;
+            for (int idx = at + 1; idx < stop && equals < 0; idx += 1) {
+                if (bytes[idx] == '=') {
+                    equals = idx;
+                }
+            }
+            if (equals <= at + 1) {
+                throw new StripTopDirectory.Refused("a PAX record is malformed");
+            }
+            TarHeaderGuard.record(
+                new String(bytes, at + 1, equals - at - 1, StandardCharsets.UTF_8),
+                new String(bytes, equals + 1, stop - equals - 1, StandardCharsets.UTF_8),
+                stop - equals - 1
             );
+            pos += (int) len;
+        }
+    }
+
+    /**
+     * Check one PAX record.
+     *
+     * @param key Key
+     * @param value Value
+     * @param bytes Bytes of the value
+     * @throws IOException When it is refused
+     */
+    private static void record(final String key, final String value, final int bytes)
+        throws IOException {
+        if ("size".equals(key)) {
+            throw new StripTopDirectory.Refused("a PAX header sets the size of an entry");
+        }
+        if (key.startsWith("GNU.sparse.") || key.startsWith("SCHILY.sparse")
+            || "SCHILY.filetype".equals(key) && value.contains("sparse")) {
+            throw new StripTopDirectory.Refused(
+                "a PAX header describes a sparse file (" + key + ")"
+            );
+        }
+        if (("path".equals(key) || "linkpath".equals(key)) && bytes > TarHeaderGuard.MAX_NAME) {
+            throw new StripTopDirectory.Refused(
+                String.format(
+                    "a PAX %s holds %d bytes, more than %d", key, bytes, TarHeaderGuard.MAX_NAME
+                )
+            );
+        }
+    }
+
+    /**
+     * Size field of a header, as the reader reads it.
+     *
+     * @param header Header
+     * @return Size
+     * @throws IOException When it is not a size
+     */
+    private static long size(final byte[] header) throws IOException {
+        final long res;
+        try {
+            res = TarUtils.parseOctalOrBinary(header, 124, 12);
         } catch (final IllegalArgumentException err) {
             throw new StripTopDirectory.Refused(
                 "the archive cannot be read: a tar header has no valid size", err
             );
         }
-        if (size < 0L) {
+        if (res < 0L) {
             throw new StripTopDirectory.Refused(
                 "the archive cannot be read: a tar header has a negative size"
             );
         }
-        if (flag == TarConstants.LF_GNUTYPE_SPARSE) {
-            throw new StripTopDirectory.Refused("an entry is a sparse file");
-        }
-        final boolean pax = flag == TarConstants.LF_PAX_EXTENDED_HEADER_LC
-            || flag == TarConstants.LF_PAX_EXTENDED_HEADER_UC
-            || flag == TarConstants.LF_PAX_GLOBAL_EXTENDED_HEADER;
-        final boolean extended = pax || flag == TarConstants.LF_GNUTYPE_LONGNAME
-            || flag == TarConstants.LF_GNUTYPE_LONGLINK;
-        if (extended && size > this.cap) {
-            throw new StripTopDirectory.Refused(
-                String.format(
-                    "a tar header of type '%c' holds %d bytes, more than %d",
-                    (char) flag, size, this.cap
-                )
-            );
-        }
-        this.data = (size + TarHeaderGuard.BLOCK - 1) / TarHeaderGuard.BLOCK
-            * TarHeaderGuard.BLOCK;
-        if (pax && size > 0L) {
-            this.records = size;
-            this.pax = new ByteArrayOutputStream((int) size);
-        } else {
-            this.records = 0L;
-            this.pax = null;
-        }
-    }
-
-    /**
-     * Keep the bytes of PAX records that went by; once they are whole, look
-     * for a {@code size} record.
-     *
-     * @param buf Buffer
-     * @param off Offset
-     * @param len Bytes read
-     * @throws IOException When a record sets the size of an entry
-     */
-    private void kept(final byte[] buf, final int off, final int len) throws IOException {
-        if (this.pax != null && this.records > 0L) {
-            final int take = (int) Math.min(len, this.records);
-            this.pax.write(buf, off, take);
-            this.records -= take;
-            if (this.records == 0L) {
-                final byte[] text = this.pax.toByteArray();
-                this.pax = null;
-                TarHeaderGuard.sized(text);
-            }
-        }
-    }
-
-    /**
-     * Refuse PAX records that set the size of an entry: the tar reader would
-     * read another amount of data than the header's size field says, and
-     * the framing of this guard would no longer be the reader's. An archive
-     * this repository serves is far below the 8 GiB a size field holds.
-     * Records are read as the tar reader reads them; where they are
-     * malformed the reader fails on them too.
-     *
-     * @param text The records, {@code <length> <key>=<value>\n} each, the
-     *  length in bytes
-     * @throws IOException When a record sets the size
-     */
-    private static void sized(final byte[] text) throws IOException {
-        final byte[] key = "size=".getBytes(StandardCharsets.US_ASCII);
-        int pos = 0;
-        while (pos < text.length && text[pos] != '\n') {
-            int len = 0;
-            int at = pos;
-            while (at < text.length && text[at] >= '0' && text[at] <= '9' && len < text.length) {
-                len = len * 10 + text[at] - '0';
-                at += 1;
-            }
-            if (at >= text.length || text[at] != ' ' || len <= at - pos) {
-                break;
-            }
-            final int from = at + 1;
-            boolean match = from + key.length <= text.length;
-            for (int idx = 0; match && idx < key.length; idx += 1) {
-                match = text[from + idx] == key[idx];
-            }
-            if (match) {
-                throw new StripTopDirectory.Refused("a PAX header sets the size of an entry");
-            }
-            pos += len;
-        }
+        return res;
     }
 }

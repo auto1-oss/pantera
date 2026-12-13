@@ -185,7 +185,107 @@ final class StripTopDirectoryTest {
                 .symlink(TOP + "here", ".")
                 .symlink(TOP + "here/up", "..")
                 .bytes(),
-            "through another link"
+            "is written through the link"
+        );
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "d=.;d/e=.;y=e/..|is written through the link",
+        "d=.;y=e/..;d/e=.|is written through the link",
+        "d/e=.;d=.;y=e/..|takes the place of a directory",
+        "d/e=.;y=e/..;d=.|takes the place of a directory",
+        "y=e/..;d=.;d/e=.|is written through the link",
+        "y=e/..;d/e=.;d=.|takes the place of a directory",
+        "d=sub;d/e=.;x=sub/e/../..|is written through the link",
+        "d=.;D/E=.;y=e/..|is written through the link"
+    })
+    void linkWrittenThroughALinkRefused(final String links, final String why) {
+        // A link written through another link lands somewhere else on disk:
+        // with d -> . the link d/e is e, and y -> e/.. leaves the archive.
+        final Tgz tgz = new Tgz().dir(TOP);
+        for (final String link : links.split(";")) {
+            final String[] parts = link.split("=", 2);
+            tgz.symlink(TOP + parts[0], parts[1]);
+        }
+        StripTopDirectoryTest.refused(tgz.bytes(), why);
+    }
+
+    @Test
+    void entryUnderASymlinkRefused() {
+        StripTopDirectoryTest.refused(
+            new Tgz().dir(TOP).dir(TOP + "sub/").symlink(TOP + "d", "sub")
+                .file(TOP + "d/x", "x").bytes(),
+            "is written through the link"
+        );
+        StripTopDirectoryTest.refused(
+            new Tgz().dir(TOP).dir(TOP + "sub/").symlink(TOP + "d", "sub")
+                .dir(TOP + "D/x/").bytes(),
+            "is written through the link"
+        );
+        StripTopDirectoryTest.refused(
+            new Tgz().dir(TOP).dir(TOP + "sub/").file(TOP + "d/x", "x")
+                .symlink(TOP + "d", "sub").bytes(),
+            "takes the place of a directory"
+        );
+        StripTopDirectoryTest.refused(
+            new Tgz().dir(TOP).file(TOP + "main.tf", "x").symlink(TOP + "d", ".")
+                .hardlink(TOP + "d/copy.tf", TOP + "main.tf").bytes(),
+            "is written through the link"
+        );
+    }
+
+    @Test
+    void emptyDirectoryReplacedByALinkKept() throws Exception {
+        MatcherAssert.assertThat(
+            Tgz.read(
+                StripTopDirectoryTest.collect(
+                    new StripTopDirectory(
+                        StripTopDirectoryTest.chunked(
+                            new Tgz().dir(TOP).dir(TOP + "d/").symlink(TOP + "d", ".").bytes()
+                        )
+                    )
+                )
+            ).names(),
+            new IsEqual<>(List.of("dir d/", "link d -> ."))
+        );
+    }
+
+    @Test
+    void errorStillCancelsTheUpstream() {
+        final byte[] tgz = new Tgz().dir(TOP).file(TOP + "main.tf", "x").bytes();
+        final java.util.concurrent.atomic.AtomicBoolean cancelled =
+            new java.util.concurrent.atomic.AtomicBoolean();
+        final org.reactivestreams.Publisher<ByteBuffer> upstream = subscriber -> subscriber.onSubscribe(
+            new org.reactivestreams.Subscription() {
+                private int asked;
+
+                @Override
+                public void request(final long count) {
+                    this.asked += 1;
+                    if (this.asked == 1) {
+                        subscriber.onNext(ByteBuffer.wrap(tgz, 0, 20));
+                    } else {
+                        throw new AssertionError("an Error, not an exception");
+                    }
+                }
+
+                @Override
+                public void cancel() {
+                    cancelled.set(true);
+                }
+            }
+        );
+        final Exception err = Assertions.assertThrows(
+            Exception.class,
+            () -> new StripTopDirectory(upstream).start().get(30, TimeUnit.SECONDS)
+        );
+        MatcherAssert.assertThat(
+            "the Error is passed on", err.getCause() instanceof AssertionError,
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "and the upstream body is cancelled first", cancelled.get(), new IsEqual<>(true)
         );
     }
 
@@ -337,32 +437,6 @@ final class StripTopDirectoryTest {
                 new IsEqual<>(List.of("file " + deep, "link a/link.tf -> " + target))
             );
         }
-    }
-
-    @Test
-    @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void longNamesRepackedInLinearTime() throws Exception {
-        // A quadratic tar writer takes hours on names this long; a linear
-        // one milliseconds. The timeout only turns a hang into a failure.
-        final String deep = "abcdefgh/".repeat(50_000) + "main.tf";
-        final String target = "abcdefgh/".repeat(50_000) + "main.tf";
-        final Tgz.Read read = Tgz.read(
-            StripTopDirectoryTest.collect(
-                new StripTopDirectory(
-                    StripTopDirectoryTest.chunked(
-                        new Tgz().dir(TOP)
-                            .records("path", TOP + deep).file(TOP + "short.tf", "x")
-                            .records("linkpath", target).symlink(TOP + "link.tf", "main.tf")
-                            .bytes()
-                    )
-                )
-            )
-        );
-        MatcherAssert.assertThat(
-            "both long paths are kept whole",
-            read.names(),
-            new IsEqual<>(List.of("file " + deep, "link link.tf -> " + target))
-        );
     }
 
     @Test
