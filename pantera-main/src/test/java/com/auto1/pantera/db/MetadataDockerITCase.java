@@ -34,7 +34,8 @@ public final class MetadataDockerITCase {
         () -> new TestDeployment.PanteraContainer().withConfig("pantera-db.yaml")
             .withRepoConfig("docker/registry.yml", "registry")
             .withRepoConfig("docker/docker-proxy-port.yml", "my-docker-proxy")
-            .withEnv("PANTERA_BOOTSTRAP_ADMIN_PASSWORD", MetadataMavenITCase.ADMIN_PASSWORD)
+            .withUser("security/users/alice-db.yaml", "alice")
+            .withRole("security/roles/all-repositories.yaml", "all-repositories")
             .withExposedPorts(8081),
         () -> new TestDeployment.ClientContainer("alpine:3.11")
             .withPrivilegedMode(true)
@@ -51,7 +52,7 @@ public final class MetadataDockerITCase {
         final String alpine = "pantera:8080/registry/alpine:3.11";
         final String debian = "pantera:8080/registry/debian:stable-slim";
         new TestDeployment.DockerTest(this.deployment, "pantera:8080")
-            .login("admin", MetadataMavenITCase.ADMIN_PASSWORD)
+            .loginAsAlice()
             .pull("alpine:3.11")
             .tag("alpine:3.11", alpine)
             .push(alpine)
@@ -79,7 +80,7 @@ public final class MetadataDockerITCase {
             image.layer()
         ).remote();
         new TestDeployment.DockerTest(this.deployment, "pantera:8081")
-            .login("admin", MetadataMavenITCase.ADMIN_PASSWORD)
+            .loginAsAlice()
             .pull(img)
             .assertExec();
         MetadataMavenITCase.awaitDbRecords(

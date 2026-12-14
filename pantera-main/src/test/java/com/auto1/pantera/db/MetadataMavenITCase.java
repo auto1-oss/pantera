@@ -15,7 +15,6 @@ import com.auto1.pantera.asto.test.TestResource;
 import com.auto1.pantera.test.ContainerResultMatcher;
 import com.auto1.pantera.test.TestDeployment;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -38,14 +37,6 @@ import org.postgresql.ds.PGSimpleDataSource;
 public final class MetadataMavenITCase {
 
     /**
-     * Password of the bootstrap {@code admin} of a server with a database.
-     * Users come from the database there, and a user of
-     * {@code security/users} with a {@code plain} password cannot sign in:
-     * the import stores a bcrypt hash of its bcrypt hash.
-     */
-    static final String ADMIN_PASSWORD = "it-admin-pass-1";
-
-    /**
      * Test deployments.
      */
     @RegisterExtension
@@ -53,14 +44,15 @@ public final class MetadataMavenITCase {
         () -> new TestDeployment.PanteraContainer().withConfig("pantera-db.yaml")
             .withRepoConfig("maven/maven.yml", "my-maven")
             .withRepoConfig("maven/maven-proxy.yml", "my-maven-proxy")
-            .withEnv("PANTERA_BOOTSTRAP_ADMIN_PASSWORD", MetadataMavenITCase.ADMIN_PASSWORD),
+            .withUser("security/users/alice-db.yaml", "alice")
+            .withRole("security/roles/all-repositories.yaml", "all-repositories"),
         () -> new TestDeployment.ClientContainer("pantera/maven-tests:1.0")
             .withWorkingDirectory("/w")
     ).withPostgres();
 
     @Test
     void deploysArtifactIntoMaven(final @TempDir Path temp) throws Exception {
-        this.putSettingsOfAdmin("maven/maven-settings.xml");
+        this.containers.putClasspathResourceToClient("maven/maven-settings.xml", "/w/settings.xml");
         this.containers.putBinaryToClient(
             new TestResource("helloworld-src/pom.xml").asBytes(), "/w/pom.xml"
         );
@@ -84,7 +76,9 @@ public final class MetadataMavenITCase {
 
     @Test
     void downloadFromProxy(final @TempDir Path temp) throws IOException {
-        this.putSettingsOfAdmin("maven/maven-settings-proxy-metadata.xml");
+        this.containers.putClasspathResourceToClient(
+            "maven/maven-settings-proxy-metadata.xml", "/w/settings.xml"
+        );
         this.containers.putBinaryToClient(
             new TestResource("maven/pom-with-deps/pom.xml").asBytes(), "/w/pom.xml"
         );
@@ -96,25 +90,6 @@ public final class MetadataMavenITCase {
         );
         awaitDbRecords(
             this.containers, temp, rs -> new UncheckedSupplier<>(() -> rs.getInt(1) > 300).get()
-        );
-    }
-
-    /**
-     * Put Maven settings to the client, with the servers signed in as the
-     * bootstrap admin.
-     *
-     * @param resource Settings resource, whose servers sign in as alice
-     */
-    private void putSettingsOfAdmin(final String resource) {
-        this.containers.putBinaryToClient(
-            new String(new TestResource(resource).asBytes(), StandardCharsets.UTF_8)
-                .replace("<username>alice</username>", "<username>admin</username>")
-                .replace(
-                    "<password>123</password>",
-                    String.format("<password>%s</password>", MetadataMavenITCase.ADMIN_PASSWORD)
-                )
-                .getBytes(StandardCharsets.UTF_8),
-            "/w/settings.xml"
         );
     }
 
