@@ -31,7 +31,10 @@ import java.util.Objects;
  * key id also finds the key by the id of a subkey, since publishers sign with
  * subkeys, but only of a subkey its primary key bound for signing and did not
  * revoke. A primary key that revoked itself gives no key at all
- * ({@link ArmoredKey#keys(String)}).</p>
+ * ({@link ArmoredKey#keys(String)}). Rows stored before 2.2.21, added by
+ * hand on 2.2.20, may hold several keys or sit under the id of a subkey;
+ * each trusts only its own key, and a row under a subkey's id only that
+ * subkey ({@link ArmoredKey#keys(String, String)}).</p>
  *
  * <p>Implementations may read the database: call them from a worker thread,
  * never from an event loop. A store that cannot be read throws

@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -779,6 +780,42 @@ public abstract class ScopedKeyringContract {
                 ScopedKeyringContract.DATA, victim.sign(ScopedKeyringContract.DATA)
             ),
             new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        final ScopedKeyring.Dropped last =
+            keyring.drop(ScopedKeyringContract.SCOPE, victim.keyIdHex(), true, "admin");
+        MatcherAssert.assertThat(
+            "the trusted key, now the last, is kept by a drop that keeps trust",
+            last.lastTrusted(), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "which removes nothing", last.removed(), new IsEqual<>(List.of())
+        );
+    }
+
+    /**
+     * 2.2.20 looked a key up by its id written as 16 upper-case hex digits, so
+     * a row added by hand under another spelling of the id trusted nothing.
+     * It still trusts nothing.
+     */
+    @Test
+    public void rowNotKeyedByUpperCaseHexTrustsNothing() {
+        final ScopedKeyring keyring = this.keyring();
+        this.store(
+            keyring,
+            ScopedKeyringContract.handAdded(
+                first.keyIdHex().toLowerCase(Locale.ROOT), first.fingerprint(), first.armored()
+            )
+        );
+        MatcherAssert.assertThat(
+            "the key does not verify",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.MAVEN))
+                .verify(ScopedKeyringContract.DATA, first.sign(ScopedKeyringContract.DATA)),
+            new IsNot<>(new IsEqual<>(PgpVerifier.Result.VERIFIED))
+        );
+        MatcherAssert.assertThat(
+            "and the scope does not know it",
+            keyring.trust(ScopedKeyringContract.MAVEN, first.keyId()),
+            new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
         );
     }
 

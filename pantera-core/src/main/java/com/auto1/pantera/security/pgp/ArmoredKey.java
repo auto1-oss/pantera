@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 import org.bouncycastle.bcpg.ArmoredOutputStream;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPPublicKey;
@@ -69,6 +70,11 @@ public final class ArmoredKey {
      * Length of a v4 fingerprint in bytes; the table keeps 40 hex digits.
      */
     private static final int FINGERPRINT = 20;
+
+    /**
+     * A key id as a stored row is keyed by: 16 upper-case hex digits.
+     */
+    private static final Pattern KEY_ID = Pattern.compile("[0-9A-F]{16}");
 
     /**
      * The key.
@@ -172,12 +178,19 @@ public final class ArmoredKey {
      * key of the same block. A row 2.2.21 stores holds one key under the id
      * of its primary key, and gives that key with its subkeys.</p>
      *
+     * <p>A row whose id is not 16 upper-case hex digits
+     * ({@link #keyedById(String)}) gives no key: 2.2.20 looked a key up only
+     * by that spelling of the id, so such a row trusted nothing.</p>
+     *
      * @param armored ASCII-armored public keys as stored
-     * @param keyIdHex Id of the row, 16 hex digits
+     * @param keyIdHex Id of the row, 16 upper-case hex digits
      * @return Keys and subkeys fit to verify, by their 64-bit id
-     * @throws IllegalArgumentException When armored or the id cannot be read
+     * @throws IllegalArgumentException When armored cannot be read
      */
     public static Map<Long, Signer> keys(final String armored, final String keyIdHex) {
+        if (!ArmoredKey.keyedById(keyIdHex)) {
+            return Map.of();
+        }
         final Map<Long, Signer> keys = new HashMap<>();
         try {
             final long id = Long.parseUnsignedLong(keyIdHex, 16);
@@ -202,6 +215,18 @@ public final class ArmoredKey {
             throw new IllegalArgumentException("Stored OpenPGP key cannot be read", err);
         }
         return keys;
+    }
+
+    /**
+     * Whether a stored row is keyed by a key id as 2.2.21 writes one and
+     * 2.2.20 looked one up: 16 upper-case hex digits. A row added by hand
+     * under another spelling (lower case, fewer digits, padded) is not.
+     *
+     * @param keyIdHex Id of the row as stored
+     * @return Whether it is spelled as a key id
+     */
+    public static boolean keyedById(final String keyIdHex) {
+        return keyIdHex != null && ArmoredKey.KEY_ID.matcher(keyIdHex).matches();
     }
 
     /**

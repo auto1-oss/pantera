@@ -421,12 +421,27 @@ public final class ScopeSnapshot {
     /**
      * Keys and subkeys a stored key stands for
      * ({@link ArmoredKey#keys(String, String)}). A stored key that cannot be
-     * read stands for no key: it is logged and verifies nothing.
+     * read, or whose row is not keyed by 16 upper-case hex digits
+     * ({@link ArmoredKey#keyedById(String)}), stands for no key: it is logged
+     * and verifies nothing.
      *
      * @param row Stored key
      * @return Keys and subkeys by id
      */
     private static Map<Long, ArmoredKey.Signer> parsed(final ScopedKeyring.ScopedKey row) {
+        if (!ArmoredKey.keyedById(row.keyIdHex())) {
+            EcsLogger.warn("com.auto1.pantera.security.pgp")
+                .message(
+                    "Stored PGP key row is not keyed by 16 upper-case hex digits and trusts no"
+                        + " key: scope " + row.scope() + ", key '" + row.keyIdHex() + "'"
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_read")
+                .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+            return Map.of();
+        }
         Map<Long, ArmoredKey.Signer> res;
         try {
             res = ArmoredKey.keys(row.armored(), row.keyIdHex());
