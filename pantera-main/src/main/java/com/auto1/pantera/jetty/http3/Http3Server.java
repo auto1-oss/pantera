@@ -11,46 +11,67 @@
 package com.auto1.pantera.jetty.http3;
 
 import com.auto1.pantera.PanteraException;
-import com.auto1.pantera.http.Headers;
-import com.auto1.pantera.http.ResponseBuilder;
-import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.Slice;
-import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.misc.ConfigDefaults;
-import com.auto1.pantera.http.rq.RequestLine;
-import com.auto1.pantera.asto.Content;
+import com.auto1.pantera.http.trace.SpanContext;
+import com.auto1.pantera.settings.policy.RequestLimitsSettingsLoader;
+import com.auto1.pantera.vertx.VertxSliceServer;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.function.BiFunction;
 import java.util.function.Function;
-import java.util.stream.Collectors;
+import java.util.function.LongSupplier;
+import org.eclipse.jetty.http.HttpException;
+import org.eclipse.jetty.http.HttpFields;
+import org.eclipse.jetty.http.HttpHeader;
+import org.eclipse.jetty.http.HttpStatus;
+import org.eclipse.jetty.http.HttpVersion;
 import org.eclipse.jetty.http.MetaData;
 import org.eclipse.jetty.http3.api.Session;
 import org.eclipse.jetty.http3.api.Stream;
 import org.eclipse.jetty.http3.frames.HeadersFrame;
-import org.eclipse.jetty.http3.server.HTTP3ServerConnectionFactory;
 import org.eclipse.jetty.http3.server.HTTP3ServerQuicConfiguration;
 import org.eclipse.jetty.http3.server.RawHTTP3ServerConnectionFactory;
+import org.eclipse.jetty.http3.server.internal.HTTP3SessionServer;
 import org.eclipse.jetty.quic.quiche.server.QuicheServerConnector;
 import org.eclipse.jetty.quic.quiche.server.QuicheServerQuicConfiguration;
 import org.eclipse.jetty.server.ProxyConnectionFactory;
 import org.eclipse.jetty.server.Server;
+import org.eclipse.jetty.util.Promise;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 
 /**
- * Http3 server.
+ * HTTP/3 listener of a repository port: Jetty's HTTP/3 server over QUIC (quiche), which
+ * hands every request to the same slice chain as the HTTP/1.1 and HTTP/2 listener.
+ *
+ * <p>Each request stream is served by an {@link Http3Exchange}. Request bodies are read
+ * from the stream as the slice consumes them, under the same request-size limit as on
+ * HTTP/1.1; responses are streamed with backpressure. See {@link Http3Exchange} for the
+ * rules.</p>
+ *
  * @since 0.31
- * @checkstyle ClassDataAbstractionCouplingCheck (500 lines)
- * @checkstyle MagicNumberCheck (500 lines)
  */
 public final class Http3Server {
 
     /**
-     * Protocol version.
+     * Idle timeout of a stream and of a QUIC connection, as on the HTTP/1.1 and HTTP/2
+     * listener.
      */
-    private static final String HTTP_3 = "HTTP/3";
+    static final long IDLE_TIMEOUT = 60_000L;
+
+    /**
+     * Jetty's QUIC entry point. Initialising it loads the native quiche library.
+     */
+    static final String QUICHE = "org.eclipse.jetty.quic.quiche.Quiche";
+
+    /**
+     * Request timeout when none is given, as on the HTTP/1.1 and HTTP/2 listener.
+     */
+    private static final Duration DEFAULT_TIMEOUT = Duration.ofMinutes(2);
 
     /**
      * Whether the HTTP/3 connector should accept a PROXY-protocol-v2 prelude
@@ -77,10 +98,20 @@ public final class Http3Server {
     );
 
     /**
-     * Builds the slice that serves a request from the address of the QUIC peer
-     * (null when the peer is unknown).
+     * Declared body size below which a request is timed. The HTTP/1.1 and HTTP/2
+     * listener buffers such a body and applies the request timeout; a larger one is
+     * streamed and not timed. Read from the same variable, with the same default,
+     * as {@link VertxSliceServer}.
      */
-    private final Function<String, Slice> slices;
+    private static final long BUFFERED = ConfigDefaults.getLong(
+        "PANTERA_BODY_BUFFER_THRESHOLD", VertxSliceServer.DEFAULT_BODY_BUFFER_THRESHOLD
+    );
+
+    /**
+     * Builds the slice that serves a request from the address of the QUIC peer (null
+     * when the peer is unknown) and the trace of the request.
+     */
+    private final BiFunction<String, SpanContext, Slice> entry;
 
     /**
      * Http3 server.
@@ -96,6 +127,17 @@ public final class Http3Server {
      * SSL factory.
      */
     private final SslContextFactory.Server ssl;
+
+    /**
+     * Request-size limit in bytes, read for every request.
+     */
+    private final LongSupplier limit;
+
+    /**
+     * Request timeout of a request without a body or with a small declared one; zero
+     * for none.
+     */
+    private final Duration timeout;
 
     /**
      * Ctor.
@@ -119,10 +161,62 @@ public final class Http3Server {
     public Http3Server(
         final Function<String, Slice> slices, final int port, final SslContextFactory.Server ssl
     ) {
-        this.slices = slices;
+        this(
+            (peer, span) -> slices.apply(peer), port, ssl,
+            RequestLimitsSettingsLoader.maxRequestBodyBytes(), Http3Server.DEFAULT_TIMEOUT
+        );
+    }
+
+    /**
+     * Ctor.
+     *
+     * @param entry Builds the slice for the address of the QUIC peer of a request (null
+     *  when it is unknown) and the trace of the request
+     * @param port Port to start server on
+     * @param ssl SSL factory
+     * @param limit Request-size limit in bytes, read for every request
+     * @param timeout Request timeout of a request without a body or with a small
+     *  declared one; zero for none
+     */
+    public Http3Server(
+        final BiFunction<String, SpanContext, Slice> entry, final int port,
+        final SslContextFactory.Server ssl, final LongSupplier limit, final Duration timeout
+    ) {
+        if (timeout.isNegative()) {
+            throw new IllegalArgumentException("The request timeout must be zero or positive");
+        }
+        this.entry = entry;
         this.port = port;
         this.ssl = ssl;
+        this.limit = limit;
+        this.timeout = timeout;
         this.server = new Server();
+    }
+
+    /**
+     * Load the QUIC library, or refuse to start.
+     *
+     * <p>Jetty resolves its quiche binding when the class is initialised. When the
+     * native library cannot be loaded, a listener started anyway fails on every packet
+     * and only Jetty's {@code WARN} tells why; refusing to start makes the repository
+     * start fail with this cause instead.</p>
+     * @param name Class whose initialisation loads the library
+     * @throws PanteraException When it cannot be loaded
+     */
+    static void requireQuic(final String name) {
+        try {
+            Class.forName(name);
+        } catch (final ClassNotFoundException | LinkageError err) {
+            throw new PanteraException(
+                String.join(
+                    " ",
+                    "HTTP/3 cannot start: the QUIC library (quiche) cannot be loaded.",
+                    "It is built for glibc and does not load on a musl image such as Alpine;",
+                    "run HTTP/3 on a glibc-based image"
+                ),
+                err
+            );
+        }
     }
 
     /**
@@ -130,24 +224,27 @@ public final class Http3Server {
      * @throws com.auto1.pantera.PanteraException On Error
      */
     public void start() {
+        Http3Server.requireQuic(Http3Server.QUICHE);
         try {
-            // Create PEM directory for QUIC native library (required by Quiche)
+            // Directory for the PEM files quiche reads the certificate from.
             final Path pemDir = Files.createTempDirectory("http3-pem");
             pemDir.toFile().deleteOnExit();
-            
-            // Configure QUIC with Quiche native library
-            final QuicheServerQuicConfiguration serverQuicConfig = 
-                HTTP3ServerQuicConfiguration.configure(
-                    new QuicheServerQuicConfiguration(pemDir)
-                );
-            // Configure max number of requests per QUIC connection
-            serverQuicConfig.setBidirectionalMaxStreams(1024 * 1024);
-            
-            // Create HTTP/3 connection factory with low-level API
+            final QuicheServerQuicConfiguration quic = HTTP3ServerQuicConfiguration.configure(
+                new QuicheServerQuicConfiguration(pemDir)
+            );
+            // Concurrent requests per QUIC connection.
+            quic.setBidirectionalMaxStreams(1024 * 1024);
             final RawHTTP3ServerConnectionFactory http3 =
                 new RawHTTP3ServerConnectionFactory(this.listener());
-            http3.getHTTP3Configuration().setStreamIdleTimeout(15_000);
-
+            http3.getHTTP3Configuration().setStreamIdleTimeout(Http3Server.IDLE_TIMEOUT);
+            // No QPACK dynamic table for request heads. Jetty 12.1.15 can lose the
+            // client's unidirectional streams (control, QPACK encoder) when they
+            // arrive while the connection starts. A request head that refers to the
+            // client's dynamic table then waits forever for an insert that is never
+            // read, and every later request of the connection waits behind it. With
+            // a capacity of 0 every head is encoded on its own (RFC 9204 section 3.2.3).
+            http3.getHTTP3Configuration().setMaxDecoderTableCapacity(0);
+            http3.getHTTP3Configuration().setMaxBlockedStreams(0);
             // Build the connector's factory chain. When PROXY_PROTOCOL_ENABLED
             // is true, prepend Jetty's ProxyConnectionFactory so the upstream
             // LB's PROXY-protocol-v2 prelude is parsed before the HTTP/3 frames
@@ -157,13 +254,9 @@ public final class Http3Server {
             final QuicheServerConnector connector; // NOPMD CloseResource - lifecycle owned by Jetty Server (this.server.addConnector(connector) below; closed on server stop)
             if (Http3Server.PROXY_PROTOCOL_ENABLED) {
                 connector = new QuicheServerConnector(
-                    this.server,
-                    this.ssl,
-                    serverQuicConfig,
-                    new ProxyConnectionFactory(),
-                    http3
+                    this.server, this.ssl, quic, new ProxyConnectionFactory(), http3
                 );
-                EcsLogger.info("com.auto1.pantera.jetty.http3")
+                EcsLogger.info(Http3Exchange.LOGGER)
                     .message("HTTP/3 proxy-protocol prelude parsing enabled")
                     .eventCategory("configuration")
                     .eventAction("http3_proxy_protocol_enabled")
@@ -171,15 +264,10 @@ public final class Http3Server {
                     .field("log.source", "application")
                     .log();
             } else {
-                connector = new QuicheServerConnector(
-                    this.server,
-                    this.ssl,
-                    serverQuicConfig,
-                    http3
-                );
+                connector = new QuicheServerConnector(this.server, this.ssl, quic, http3);
             }
             connector.setPort(this.port);
-
+            connector.setIdleTimeout(Http3Server.IDLE_TIMEOUT);
             this.server.addConnector(connector);
             this.server.start();
         // @checkstyle IllegalCatchCheck (5 lines)
@@ -201,15 +289,12 @@ public final class Http3Server {
      * @param stream HTTP/3 server stream
      * @return Peer host address, or null when it is not known
      */
-    static String peer(final Stream.Server stream) {
+    static String peer(final Stream stream) {
         final Session session = stream.getSession();
         final SocketAddress addr = session == null ? null : session.getRemoteSocketAddress();
         String res = null;
-        if (addr instanceof InetSocketAddress) {
-            final InetSocketAddress inet = (InetSocketAddress) addr;
-            if (inet.getAddress() != null) {
-                res = inet.getAddress().getHostAddress();
-            }
+        if (addr instanceof InetSocketAddress inet && inet.getAddress() != null) {
+            res = inet.getAddress().getHostAddress();
         }
         return res;
     }
@@ -223,82 +308,53 @@ public final class Http3Server {
     }
 
     /**
-     * Implementation of {@link Session.Server.Listener} which hands each request stream
-     * to a {@link StreamListener}.
+     * Hands each request stream to an {@link Http3Exchange}, and answers 400 to a request
+     * whose head cannot be read.
      * @since 0.31
      */
-    private final class SliceListener implements Session.Server.Listener {
+    private final class SliceListener implements HTTP3SessionServer.Listener {
 
         @Override
         public Stream.Server.Listener onRequest(
             final Session.Server session, final HeadersFrame frame
         ) {
-            return new StreamListener();
+            return new Http3Exchange(
+                Http3Server.this.entry, Http3Server.this.limit,
+                new Http3Exchange.Timer(
+                    Http3Server.this.timeout, Http3Server.BUFFERED,
+                    Http3Server.this.server.getScheduler()
+                )
+            );
         }
-    }
-
-    /**
-     * Implementation of {@link Stream.Server.Listener} which passes the request to the
-     * slice, built for the QUIC peer, and sends the response to {@link Stream.Server}
-     * via {@link  Http3Connection}.
-     * @since 0.31
-     * @checkstyle AnonInnerLengthCheck (500 lines)
-     */
-    private final class StreamListener implements Stream.Server.Listener {
 
         @Override
-        public void onRequest(final Stream.Server stream, final HeadersFrame frame) {
-            final MetaData.Request request = (MetaData.Request) frame.getMetaData();
-            if (frame.isLast()) {
-                // Request with no body
-                Http3Server.this.slices.apply(Http3Server.peer(stream)).response(
-                    RequestLine.from(
-                        request.getMethod() + " " +
-                        request.getHttpURI().getPath() + " " +
-                        Http3Server.HTTP_3
+        public void onStreamFailure(final Stream stream, final Throwable failure) {
+            int status = HttpStatus.BAD_REQUEST_400;
+            if (failure instanceof HttpException http) {
+                status = http.getCode();
+            }
+            EcsLogger.info(Http3Exchange.LOGGER)
+                .message("HTTP/3 request head cannot be read; answering " + status)
+                .eventCategory("web")
+                .eventAction("http_request")
+                .eventOutcome("failure")
+                .field("event.reason", "bad_request")
+                .field("http.response.status_code", status)
+                .field("network.protocol.version", "3")
+                .field("error.message", String.valueOf(failure.getMessage()))
+                .traceContext(null, Http3Server.peer(stream))
+                .field("log.source", "application")
+                .log();
+            if (stream instanceof Stream.Server server) {
+                final HttpFields fields = HttpFields.build()
+                    .put(HttpHeader.CONTENT_LENGTH, "0");
+                server.respond(
+                    new HeadersFrame(
+                        new MetaData.Response(status, null, HttpVersion.HTTP_3, fields), true
                     ),
-                    new Headers(
-                        request.getHttpFields().stream()
-                            .map(field -> new Header(field.getName(), field.getValue()))
-                            .collect(Collectors.toList())
-                    ),
-                    Content.EMPTY
-                ).whenComplete(
-                    (response, err) -> {
-                        if (err == null) {
-                            new Http3Connection(stream).send(response);
-                        } else {
-                            EcsLogger.error("com.auto1.pantera.jetty.http3")
-                                .message("HTTP/3 request failed")
-                                .eventCategory("web")
-                                .eventAction("http3_request")
-                                .eventOutcome("failure")
-                                .field("log.source", "application")
-                                .error(err)
-                                .log();
-                            new Http3Connection(stream).send(
-                                ResponseBuilder.internalError().build()
-                            );
-                        }
-                    }
-                );
-            } else {
-                // Request bodies are not read over HTTP/3 yet: answer at once instead of
-                // leaving the stream to the idle timeout. No demand, so no data events.
-                EcsLogger.warn("com.auto1.pantera.jetty.http3")
-                    .message("HTTP/3 request with a body is not supported")
-                    .eventCategory("web")
-                    .eventAction("http3_request")
-                    .eventOutcome("failure")
-                    .field("event.reason", "http3_body_not_supported")
-                    .field("http.request.method", request.getMethod())
-                    .field("log.source", "application")
-                    .log();
-                new Http3Connection(stream).send(
-                    ResponseBuilder.from(RsStatus.NOT_IMPLEMENTED).build()
+                    Promise.Invocable.noop()
                 );
             }
         }
     }
-
 }

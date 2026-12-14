@@ -25,7 +25,7 @@ import com.auto1.pantera.http.misc.ConfigDefaults;
 import com.auto1.pantera.http.misc.RepoNameMeterFilter;
 import com.auto1.pantera.http.misc.StorageExecutors;
 import com.auto1.pantera.http.slice.EcsLoggingSlice;
-import com.auto1.pantera.http.slice.LoggingSlice;
+import com.auto1.pantera.http.trace.SpanContext;
 import com.auto1.pantera.jetty.http3.Http3Server;
 import com.auto1.pantera.jetty.http3.SslFactoryFromYaml;
 import com.auto1.pantera.scheduling.QuartzService;
@@ -34,6 +34,7 @@ import com.auto1.pantera.settings.ConfigFile;
 import com.auto1.pantera.settings.MetricsContext;
 import com.auto1.pantera.settings.Settings;
 import com.auto1.pantera.settings.SettingsFromPath;
+import com.auto1.pantera.settings.policy.RequestLimitsSettingsLoader;
 import com.auto1.pantera.settings.repo.DbRepositories;
 import com.auto1.pantera.settings.repo.MapRepositories;
 import com.auto1.pantera.settings.repo.RepoConfig;
@@ -1612,17 +1613,18 @@ public final class VertxMain {
                         if (repo.startOnHttp3()) {
                             this.http3.computeIfAbsent(
                                 prt, key -> {
-                                    // EcsLoggingSlice is the client-facing entry
-                                    // wrapper: it drops client-sent internal headers
-                                    // (X-Pantera-Internal, pantera_login, X-Pantera-Ctx-*)
-                                    // and re-stamps the server-derived request context,
-                                    // exactly as the HTTP/1.1/2 listeners do via
-                                    // VertxSliceServer. Without it the dedicated HTTP/3
-                                    // listener would honour those forged headers.
-                                    // The peer is the QUIC connection's address.
+                                    // The same entry chain as the HTTP/1.1/2 listener
+                                    // (see http3Entry), the same request-size limit
+                                    // and request timeout. The peer is the QUIC
+                                    // connection's address.
                                     final Http3Server server = new Http3Server(
-                                        peer -> VertxMain.http3Entry(slice, peer), prt,
-                                        new SslFactoryFromYaml(repo.repoYaml()).build()
+                                        (peer, span) -> VertxMain.http3Entry(
+                                            settings.metrics(), slice, peer, span
+                                        ),
+                                        prt,
+                                        new SslFactoryFromYaml(repo.repoYaml()).build(),
+                                        RequestLimitsSettingsLoader.maxRequestBodyBytes(),
+                                        settings.httpServerRequestTimeout()
                                     );
                                     server.start();
                                     return server;
@@ -1711,12 +1713,16 @@ public final class VertxMain {
                 if (cfg.startOnHttp3()) {
                     this.http3.computeIfAbsent(
                         prt, key -> {
-                            // See startRepos: EcsLoggingSlice is the client-entry
-                            // wrapper that strips client-sent internal headers and
-                            // re-stamps request context, matching the HTTP/1.1/2 path.
+                            // See startRepos: the same entry chain, request-size
+                            // limit and request timeout as the HTTP/1.1/2 path.
                             final Http3Server server = new Http3Server(
-                                peer -> VertxMain.http3Entry(slice, peer), prt,
-                                new SslFactoryFromYaml(cfg.repoYaml()).build()
+                                (peer, span) -> VertxMain.http3Entry(
+                                    settings.metrics(), slice, peer, span
+                                ),
+                                prt,
+                                new SslFactoryFromYaml(cfg.repoYaml()).build(),
+                                RequestLimitsSettingsLoader.maxRequestBodyBytes(),
+                                settings.httpServerRequestTimeout()
                             );
                             server.start();
                             return server;
@@ -1844,15 +1850,23 @@ public final class VertxMain {
     }
 
     /**
-     * Entry slice of an HTTP/3 listener: the client-facing wrapper with the QUIC
-     * peer. Forwarded headers are never read: nothing in front of a QUIC
+     * Entry slice of an HTTP/3 listener: the chain the HTTP/1.1/2 listener puts in
+     * front of a repository ({@link BaseSlice}: metrics, the 500 for a slice that
+     * throws, the path-traversal guard), inside the client-facing access-log wrapper
+     * with the QUIC peer. The wrapper drops client-sent internal headers
+     * (X-Pantera-Internal, pantera_login, X-Pantera-Ctx-*) and re-stamps the request
+     * context. Forwarded headers are never read: nothing in front of a QUIC
      * listener rewrites them, so on HTTP/3 they are client-written.
+     * @param mctx Metrics context
      * @param slice Repository slice
      * @param peer Address of the QUIC peer, null when unknown
+     * @param span Trace context the HTTP/3 listener derived for the request
      * @return Entry slice
      */
-    static Slice http3Entry(final Slice slice, final String peer) {
-        return new EcsLoggingSlice(new LoggingSlice(slice), peer, null, true);
+    static Slice http3Entry(
+        final MetricsContext mctx, final Slice slice, final String peer, final SpanContext span
+    ) {
+        return new EcsLoggingSlice(new BaseSlice(mctx, slice), peer, span, true);
     }
 
     /**

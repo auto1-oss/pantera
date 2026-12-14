@@ -10,346 +10,434 @@
  */
 package com.auto1.pantera.jetty.http3;
 
-import com.auto1.pantera.asto.Content;
-import com.auto1.pantera.asto.Splitting;
-import com.auto1.pantera.http.Headers;
-import com.auto1.pantera.http.ResponseBuilder;
-import com.auto1.pantera.http.Response;
-import com.auto1.pantera.http.Slice;
-import com.auto1.pantera.http.rq.RequestLine;
-import com.auto1.pantera.nuget.RandomFreePort;
-import io.reactivex.Flowable;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import org.eclipse.jetty.http.HttpFields;
-import org.eclipse.jetty.http.HttpURI;
-import org.eclipse.jetty.http.HttpVersion;
+import org.eclipse.jetty.http.HttpHeader;
 import org.eclipse.jetty.http.MetaData;
-import org.eclipse.jetty.http3.api.Session;
-import org.eclipse.jetty.http3.api.Stream;
-import org.eclipse.jetty.http3.client.HTTP3Client;
-import org.eclipse.jetty.http3.frames.DataFrame;
-import org.eclipse.jetty.http3.frames.HeadersFrame;
-import org.eclipse.jetty.io.Transport;
-import org.eclipse.jetty.quic.client.ClientQuicConfiguration;
-import org.eclipse.jetty.util.Promise;
-import org.eclipse.jetty.util.ssl.SslContextFactory;
+import org.eclipse.jetty.http3.frames.SettingsFrame;
 import org.hamcrest.MatcherAssert;
+import org.hamcrest.Matchers;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import java.net.InetSocketAddress;
-import java.nio.ByteBuffer;
-import java.util.Random;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-
 /**
- * Test for {@link Http3Server}.
- * Disabled: Requires native QUIC (quiche) libraries not available on all platforms.
+ * {@link Http3Server} over real QUIC: Jetty's HTTP/3 client against the server, with a
+ * slice that echoes what it received.
+ *
+ * <p>This test was disabled with "no quiche binding implementation found". The binding
+ * was there; what failed was the client: it used {@code Transport.TCP_IP} (HTTP/3 over a
+ * TCP connection, refused by the UDP listener) and had no QUIC transport on the test
+ * classpath. The same message is what the Alpine image printed: its libquiche needs
+ * glibc and libstdc++.</p>
+ *
+ * @since 0.31
  */
-@Disabled("Requires native QUIC libraries - ExceptionInInitializerError: no quiche binding implementation found")
-class Http3ServerTest {
+@SuppressWarnings("PMD.TooManyMethods")
+final class Http3ServerTest {
 
     /**
-     * Test header name with request method.
+     * Flow-control window of a request stream: what a client may send before the server
+     * reads (Jetty's default for the server).
      */
-    private static final String RQ_METHOD = "rq_method";
+    private static final long WINDOW = 16L * 1024L * 1024L;
 
     /**
-     * Some test small data chunk.
+     * Multi-MB body size.
      */
-    private static final byte[] SMALL_DATA = "abc123".getBytes();
+    private static final int LARGE = 5 * 1024 * 1024 + 17;
 
     /**
-     * Test data size.
+     * Test slice.
      */
-    private static final int SIZE = 1024 * 1024;
+    private EchoSlice slice;
 
+    /**
+     * Server.
+     */
     private Http3Server server;
 
-    private HTTP3Client client;
-
-    private int port;
-
-    private Session.Client session;
+    /**
+     * Client.
+     */
+    private Http3TestClient client;
 
     @BeforeEach
     void init() throws Exception {
-        this.port = new RandomFreePort().value();
-        final SslContextFactory.Server sslserver = new SslContextFactory.Server();
-        sslserver.setKeyStoreType("jks");
-        sslserver.setKeyStorePath("src/test/resources/ssl/keystore.jks");
-        sslserver.setKeyStorePassword("secret");
-        this.server = new Http3Server(new TestSlice(), this.port, sslserver);
+        final int port = Http3TestClient.freePort();
+        this.slice = new EchoSlice();
+        this.server = new Http3Server(this.slice, port, Http3TestClient.serverTls());
         this.server.start();
-        
-        // Create client with ClientQuicConfiguration
-        final ClientQuicConfiguration clientQuicConfig = new ClientQuicConfiguration();
-        this.client = new HTTP3Client(clientQuicConfig);
-        this.client.getHTTP3Configuration().setStreamIdleTimeout(15_000);
-        
-        final SslContextFactory.Client ssl = new SslContextFactory.Client();
-        ssl.setTrustAll(true);
-        this.client.start();
-        
-        // Connect with Transport and Promise
-        final CompletableFuture<Session.Client> sessionFuture = new CompletableFuture<>();
-        this.client.connect(
-            Transport.TCP_IP,
-            ssl,
-            new InetSocketAddress("localhost", this.port),
-            new Session.Client.Listener() { },
-            new Promise.Invocable.NonBlocking<>() {
-                @Override
-                public void succeeded(Session.Client result) {
-                    sessionFuture.complete(result);
-                }
-                @Override
-                public void failed(Throwable error) {
-                    sessionFuture.completeExceptionally(error);
-                }
-            }
-        );
-        this.session = sessionFuture.get();
+        this.client = Http3TestClient.connect(port);
     }
 
     @AfterEach
     void stop() throws Exception {
-        this.client.stop();
+        this.slice.release();
+        this.client.close();
         this.server.stop();
     }
 
+    @Test
+    void passesPathWithRawQueryString() throws Exception {
+        MatcherAssert.assertThat(
+            this.client.send("GET", "/echo/a%20b?x=1&y=%2F&z").header("X-Echo-Target"),
+            new IsEqual<>("/echo/a%20b?x=1&y=%2F&z")
+        );
+    }
+
+    @Test
+    void hostComesFromAuthority() throws Exception {
+        final Http3TestClient.Reply reply = this.client.send("GET", "/echo");
+        MatcherAssert.assertThat(
+            "Host is the :authority",
+            reply.header("X-Echo-Host"),
+            Matchers.startsWith("127.0.0.1:")
+        );
+        MatcherAssert.assertThat(
+            "no pseudo-header reaches the slice",
+            reply.header("X-Echo-Pseudo"),
+            new IsEqual<>("0")
+        );
+    }
+
+    @Test
+    void refusesAuthorityThatDiffersFromHost() throws Exception {
+        MatcherAssert.assertThat(
+            this.client.send(
+                this.client.request(
+                    "GET", "/echo", HttpFields.build().put("Host", "other.example")
+                ),
+                null
+            ).status(),
+            new IsEqual<>(400)
+        );
+    }
+
+    @Test
+    void headAnswerHasNoBody() throws Exception {
+        final Http3TestClient.Reply reply = this.client.send(
+            this.client.request("HEAD", "/large?size=4096", HttpFields.EMPTY), null
+        );
+        MatcherAssert.assertThat("status", reply.status(), new IsEqual<>(200));
+        MatcherAssert.assertThat(
+            "Content-Length of the GET", reply.header("Content-Length"), new IsEqual<>("4096")
+        );
+        MatcherAssert.assertThat("no body", reply.body().length, new IsEqual<>(0));
+    }
+
+    @Test
+    void sliceSeesHead() throws Exception {
+        MatcherAssert.assertThat(
+            this.client.send(this.client.request("HEAD", "/echo", HttpFields.EMPTY), null)
+                .header("X-Echo-Method"),
+            new IsEqual<>("HEAD")
+        );
+    }
+
     @ParameterizedTest
-    @ValueSource(strings = {"GET", "HEAD", "DELETE"})
-    void sendsRequestsAndReceivesResponseWithNoData(final String method) throws ExecutionException,
-        InterruptedException, TimeoutException {
-        final CountDownLatch count = new CountDownLatch(1);
-        this.session.newRequest(
-            new HeadersFrame(
-                new MetaData.Request(
-                    method, HttpURI.from(String.format("http://localhost:%d/no_data", this.port)),
-                    HttpVersion.HTTP_3, HttpFields.EMPTY
-                ), true
+    @ValueSource(ints = {0, 1024, Http3ServerTest.LARGE})
+    void putBodyArrivesByteForByte(final int size) throws Exception {
+        final byte[] body = EchoSlice.generate(size);
+        final Http3TestClient.Reply reply = this.client.send(
+            this.client.request(
+                "PUT", "/upload", HttpFields.build().put("Content-Length", String.valueOf(size))
             ),
-            new Stream.Client.Listener() {
-                @Override
-                public void onResponse(final Stream.Client stream, final HeadersFrame frame) {
-                    final MetaData meta = frame.getMetaData();
-                    final MetaData.Response response = (MetaData.Response) meta;
-                    MatcherAssert.assertThat(
-                        response.getHttpFields().get(Http3ServerTest.RQ_METHOD),
-                        new IsEqual<>(method)
-                    );
-                    count.countDown();
-                }
-            },
-            new Promise.Invocable.NonBlocking<>() {
-                @Override
-                public void succeeded(Stream stream) { /* Stream created */ }
-                @Override
-                public void failed(Throwable error) { count.countDown(); }
-            }
+            body
         );
-        MatcherAssert.assertThat("Response was not received", count.await(5, TimeUnit.SECONDS));
+        MatcherAssert.assertThat("status", reply.status(), new IsEqual<>(200));
+        MatcherAssert.assertThat(
+            "the slice got the bytes", EchoSlice.sha256(reply.body()),
+            new IsEqual<>(EchoSlice.sha256(body))
+        );
+        MatcherAssert.assertThat(
+            "Content-Length of the answer", reply.header("Content-Length"),
+            new IsEqual<>(String.valueOf(size))
+        );
     }
 
     @Test
-    void getWithSmallResponseData() throws ExecutionException,
-        InterruptedException, TimeoutException {
-        final MetaData.Request request = new MetaData.Request(
-            "GET", HttpURI.from(String.format("http://localhost:%d/small_data", this.port)),
-            HttpVersion.HTTP_3, HttpFields.from()
+    void postBodyWithoutContentLengthArrives() throws Exception {
+        final byte[] body = "{\"q\":\"pantera\"}".getBytes(StandardCharsets.UTF_8);
+        final Http3TestClient.Reply reply = this.client.send(
+            this.client.request("POST", "/search", HttpFields.EMPTY), body
         );
-        final StreamTestListener listener = new StreamTestListener(Http3ServerTest.SMALL_DATA.length);
-        this.session.newRequest(
-            new HeadersFrame(request, true),
-            listener,
-            new Promise.Invocable.NonBlocking<>() {
-                @Override
-                public void succeeded(Stream stream) { /* Stream created */ }
-                @Override
-                public void failed(Throwable error) { /* Error */ }
-            }
-        );
-        MatcherAssert.assertThat("Response was not received", listener.awaitResponse(5));
-        final boolean dataReceived = listener.awaitData(5);
-        MatcherAssert.assertThat(
-            "Error: response completion timeout. Currently received bytes: %s".formatted(listener.received()),
-            dataReceived
-        );
-        listener.assertDataMatch(Http3ServerTest.SMALL_DATA);
+        MatcherAssert.assertThat("method", reply.header("X-Echo-Method"), new IsEqual<>("POST"));
+        MatcherAssert.assertThat("body", reply.body(), new IsEqual<>(body));
     }
 
     @Test
-    void getWithChunkedResponseData() throws ExecutionException,
-        InterruptedException, TimeoutException {
-        final MetaData.Request request = new MetaData.Request(
-            "GET", HttpURI.from(String.format("http://localhost:%d/random_chunks", this.port)),
-            HttpVersion.HTTP_3, HttpFields.from()
+    void ignoresTrailers() throws Exception {
+        final byte[] body = "with trailer".getBytes(StandardCharsets.UTF_8);
+        final Http3TestClient.Exchange exchange = this.client.open(
+            this.client.request("PUT", "/upload", HttpFields.EMPTY), false
         );
-        final StreamTestListener listener = new StreamTestListener(Http3ServerTest.SIZE);
-        this.session.newRequest(
-            new HeadersFrame(request, true),
-            listener,
-            new Promise.Invocable.NonBlocking<>() {
-                @Override
-                public void succeeded(Stream stream) { /* Stream created */ }
-                @Override
-                public void failed(Throwable error) { /* Error */ }
-            }
-        );
-        MatcherAssert.assertThat("Response was not received", listener.awaitResponse(5));
-        final boolean dataReceived = listener.awaitData(60);
+        exchange.resume();
+        exchange.uploadWithTrailer(body, HttpFields.build().put("X-Checksum", "abc"));
         MatcherAssert.assertThat(
-            "Error: response completion timeout. Currently received bytes: %s".formatted(listener.received()),
-            dataReceived
+            exchange.reply().get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS).body(),
+            new IsEqual<>(body)
         );
-        MatcherAssert.assertThat(listener.received(), new IsEqual<>(Http3ServerTest.SIZE));
     }
 
     @Test
-    void putWithRequestDataResponse() throws ExecutionException, InterruptedException,
-        TimeoutException {
-        final int size = 964;
-        final MetaData.Request request = new MetaData.Request(
-            "PUT", HttpURI.from(String.format("http://localhost:%d/return_back", this.port)),
-            HttpVersion.HTTP_3,
-            HttpFields.build()
+    void answersContinueWhenExpected() throws Exception {
+        final Http3TestClient.Reply reply = this.client.send(
+            this.client.request(
+                "PUT", "/upload", HttpFields.build().put("Expect", "100-continue")
+            ),
+            new byte[] {1, 2, 3}
         );
-        final StreamTestListener listener = new StreamTestListener(size * 2);
-        final byte[] data = new byte[size];
-        new Random().nextBytes(data);
-        final CompletableFuture<Stream> streamFuture = new CompletableFuture<>();
-        this.session.newRequest(
-            new HeadersFrame(request, false),
-            listener,
-            new Promise.Invocable.NonBlocking<Stream>() {
-                public void succeeded(Stream result) { streamFuture.complete(result); }
-                public void failed(Throwable error) { /* Error */ }
-            }
-        );
-        final Stream.Client stream = (Stream.Client) streamFuture.get(5, TimeUnit.SECONDS);
-        stream.data(
-            new DataFrame(ByteBuffer.wrap(data), false),
-            new Promise.Invocable.NonBlocking<>() {
-                @Override
-                public void succeeded(Stream result) { /* Continue */ }
-                @Override
-                public void failed(Throwable error) { /* Error */ }
-            }
-        );
-        stream.data(
-            new DataFrame(ByteBuffer.wrap(data), true),
-            new Promise.Invocable.NonBlocking<>() {
-                @Override
-                public void succeeded(Stream result) { /* Done */ }
-                @Override
-                public void failed(Throwable error) { /* Error */ }
-            }
-        );
-        MatcherAssert.assertThat("Response was not received", listener.awaitResponse(10));
-        final boolean dataReceived = listener.awaitData(10);
+        MatcherAssert.assertThat("interim", reply.interim(), Matchers.contains(100));
+        MatcherAssert.assertThat("final", reply.status(), new IsEqual<>(200));
+    }
+
+    @Test
+    void passesNotFoundOfTheSlice() throws Exception {
         MatcherAssert.assertThat(
-            "Error: response completion timeout. Currently received bytes: %s".formatted(listener.received()),
-            dataReceived
+            this.client.send("GET", "/missing").status(), new IsEqual<>(404)
         );
-        final ByteBuffer copy = ByteBuffer.allocate(size * 2);
-        copy.put(data);
-        copy.put(data);
-        listener.assertDataMatch(copy.array());
+    }
+
+    @Test
+    void slicesThatThrowAnswer500() throws Exception {
+        MatcherAssert.assertThat(this.client.send("GET", "/throw").status(), new IsEqual<>(500));
+    }
+
+    @Test
+    void failedFutureAnswers500() throws Exception {
+        MatcherAssert.assertThat(this.client.send("GET", "/fail").status(), new IsEqual<>(500));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/no-content", "/not-modified"})
+    void bodylessStatusesSendNoBody(final String path) throws Exception {
+        MatcherAssert.assertThat(this.client.send("GET", path).body().length, new IsEqual<>(0));
+    }
+
+    @Test
+    void repeatedResponseHeaderIsSentOnceWithItsLastValue() throws Exception {
+        final Http3TestClient.Reply reply = this.client.send("GET", "/twice");
+        MatcherAssert.assertThat(
+            "Content-Length", reply.fields().getValuesList(HttpHeader.CONTENT_LENGTH),
+            Matchers.contains("5")
+        );
+        MatcherAssert.assertThat(
+            "other header", reply.fields().getValuesList("X-Echo-Twice"),
+            Matchers.contains("second")
+        );
+    }
+
+    @Test
+    void advertisesNoQpackDynamicTable() throws Exception {
+        // Jetty 12.1.15 can lose the client's unidirectional streams (control, QPACK)
+        // when they arrive while the connection starts. A request head that refers
+        // to the client's dynamic table then waits forever, and so does every later
+        // request of the connection. Without a dynamic table every head stands alone.
+        final Map<Long, Long> settings = this.client.settings();
+        MatcherAssert.assertThat(
+            "table capacity", settings.getOrDefault(SettingsFrame.MAX_TABLE_CAPACITY, 0L),
+            new IsEqual<>(0L)
+        );
+        MatcherAssert.assertThat(
+            "blocked streams", settings.getOrDefault(SettingsFrame.MAX_BLOCKED_STREAMS, 0L),
+            new IsEqual<>(0L)
+        );
+    }
+
+    @Test
+    void answersHealthCheck() throws Exception {
+        final Http3TestClient.Reply reply = this.client.send("GET", "/.health");
+        MatcherAssert.assertThat("status", reply.status(), new IsEqual<>(200));
+        MatcherAssert.assertThat(
+            "body", new String(reply.body(), StandardCharsets.UTF_8),
+            new IsEqual<>("{\"status\":\"ok\"}")
+        );
+    }
+
+    @Test
+    void refusesUnknownMethodWith405() throws Exception {
+        final Http3TestClient.Reply reply = this.client.send(
+            this.client.request("BREW", "/echo", HttpFields.EMPTY), null
+        );
+        MatcherAssert.assertThat("status", reply.status(), new IsEqual<>(405));
+        MatcherAssert.assertThat("Allow", reply.header("Allow"), Matchers.containsString("PUT"));
+    }
+
+    @Test
+    void refusesUnreadableTargetWith400() throws Exception {
+        MatcherAssert.assertThat(
+            this.client.send("GET", "/bad<path>").status(), new IsEqual<>(400)
+        );
+    }
+
+    @Test
+    void refusesTwoHostHeadersWith400() throws Exception {
+        MatcherAssert.assertThat(
+            this.client.send(
+                this.client.request(
+                    "GET", "/echo",
+                    HttpFields.build().add("Host", "a.example").add("Host", "b.example")
+                ),
+                null
+            ).status(),
+            new IsEqual<>(400)
+        );
+    }
+
+    @Test
+    void refusesBodyThatDoesNotMatchContentLength() throws Exception {
+        MatcherAssert.assertThat(
+            this.client.send(
+                this.client.request("PUT", "/upload", HttpFields.build().put("Content-Length", "10")),
+                new byte[] {1, 2, 3}
+            ).status(),
+            new IsEqual<>(400)
+        );
+    }
+
+    @Test
+    void refusesDeclaredBodyOverTheLimitBeforeReadingIt() throws Exception {
+        final long declared = 11L * 1024L * 1024L * 1024L;
+        final Http3TestClient.Exchange exchange = this.client.open(
+            this.client.request(
+                "PUT", "/upload",
+                HttpFields.build().put("Content-Length", String.valueOf(declared))
+            ),
+            false
+        );
+        exchange.resume();
+        MatcherAssert.assertThat(
+            exchange.reply().get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS).status(),
+            new IsEqual<>(413)
+        );
+    }
+
+    @Test
+    void servesConcurrentStreamsOfOneConnection() throws Exception {
+        final List<Http3TestClient.Exchange> exchanges = new ArrayList<>(16);
+        final List<byte[]> bodies = new ArrayList<>(16);
+        for (int idx = 0; idx < 16; idx += 1) {
+            final byte[] body = EchoSlice.generate(256 * 1024 + idx);
+            bodies.add(body);
+            exchanges.add(
+                this.client.start(this.client.request("PUT", "/s/" + idx, HttpFields.EMPTY), body)
+            );
+        }
+        final List<String> got = new ArrayList<>(16);
+        final List<String> expected = new ArrayList<>(16);
+        for (int idx = 0; idx < 16; idx += 1) {
+            final Http3TestClient.Reply reply = exchanges.get(idx).reply()
+                .get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS);
+            got.add(reply.header("X-Echo-Target") + " " + EchoSlice.sha256(reply.body()));
+            expected.add("/s/" + idx + " " + EchoSlice.sha256(bodies.get(idx)));
+        }
+        MatcherAssert.assertThat(got, new IsEqual<>(expected));
+    }
+
+    @Test
+    void streamsLargeResponse() throws Exception {
+        final int size = 32 * 1024 * 1024 + 5;
+        final Http3TestClient.Reply reply = this.client.send("GET", "/large?size=" + size);
+        MatcherAssert.assertThat(
+            "Content-Length", reply.header("Content-Length"), new IsEqual<>(String.valueOf(size))
+        );
+        MatcherAssert.assertThat(
+            "bytes", EchoSlice.sha256(reply.body()),
+            new IsEqual<>(EchoSlice.sha256(EchoSlice.generate(size)))
+        );
+    }
+
+    @Test
+    void slowReaderHoldsTheResponseBodyBack() throws Exception {
+        final int size = 64 * 1024 * 1024;
+        final Http3TestClient.Exchange exchange = this.client.open(
+            this.client.request("GET", "/large?size=" + size, HttpFields.EMPTY), true
+        );
+        exchange.head().get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS);
+        final long held = Http3ServerTest.settle(this.slice::produced);
+        exchange.resume();
+        final Http3TestClient.Reply reply = exchange.reply()
+            .get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS);
+        MatcherAssert.assertThat(
+            "the body is produced only as the client reads it", held,
+            Matchers.lessThan((long) size / 2)
+        );
+        MatcherAssert.assertThat("whole body", reply.body().length, new IsEqual<>(size));
+    }
+
+    @Test
+    void sliceThatDoesNotReadHoldsTheUploadBack() throws Exception {
+        final int size = 20 * 1024 * 1024;
+        final byte[] body = EchoSlice.generate(size);
+        final Http3TestClient.Exchange exchange = this.client.open(
+            this.client.request(
+                "PUT", "/hold", HttpFields.build().put("Content-Length", String.valueOf(size))
+            ),
+            false
+        );
+        exchange.resume();
+        exchange.upload(ByteBuffer.wrap(body), 0L);
+        final long held = Http3ServerTest.settle(exchange::sent);
+        this.slice.release();
+        final Http3TestClient.Reply reply = exchange.reply()
+            .get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS);
+        MatcherAssert.assertThat(
+            "the client cannot send more than the stream window while nothing is read", held,
+            Matchers.lessThanOrEqualTo(Http3ServerTest.WINDOW)
+        );
+        MatcherAssert.assertThat(
+            "the whole body arrives once read", reply.header("X-Echo-Sha256"),
+            new IsEqual<>(EchoSlice.sha256(body))
+        );
+    }
+
+    @Test
+    void clientResetStopsTheSliceRead() throws Exception {
+        final Http3TestClient.Exchange exchange = this.client.open(
+            this.client.request(
+                "PUT", "/consume", HttpFields.build().put("Content-Length", "8388608")
+            ),
+            false
+        );
+        exchange.upload(ByteBuffer.wrap(EchoSlice.generate(8 * 1024 * 1024)), 1024L * 1024L);
+        Http3ServerTest.settle(exchange::sent);
+        exchange.reset();
+        MatcherAssert.assertThat(
+            this.slice.outcome().get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS),
+            Matchers.notNullValue()
+        );
     }
 
     /**
-     * Slice for tests.
+     * Wait until a counter stops moving for a second, and return its value.
+     * @param counter Counter
+     * @return Value it settled at
+     * @throws InterruptedException When interrupted
      */
-    static final class TestSlice implements Slice {
-
-        @Override
-        public CompletableFuture<Response> response(RequestLine line, Headers headers, Content body) {
-            if (line.toString().contains("no_data")) {
-                return ResponseBuilder.ok()
-                    .header( Http3ServerTest.RQ_METHOD, line.method().value())
-                    .completedFuture();
+    static long settle(final LongSupplier counter) throws InterruptedException {
+        long last = -1L;
+        int still = 0;
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(Http3TestClient.TIMEOUT);
+        while (still < 10 && System.nanoTime() < deadline) {
+            Thread.sleep(100L);
+            final long now = counter.getAsLong();
+            if (now == last) {
+                still += 1;
+            } else {
+                still = 0;
+                last = now;
             }
-            if (line.toString().contains("small_data")) {
-                return ResponseBuilder.ok()
-                    .body(Http3ServerTest.SMALL_DATA)
-                    .completedFuture();
-            }
-            if (line.toString().contains("random_chunks")) {
-                final Random random = new Random();
-                final byte[] data = new byte[Http3ServerTest.SIZE];
-                random.nextBytes(data);
-                return ResponseBuilder.ok().body(
-                    new Content.From(
-                        Flowable.fromArray(ByteBuffer.wrap(data))
-                            .flatMap(
-                                buffer -> new Splitting(
-                                    buffer, (random.nextInt(9) + 1) * 1024
-                                ).publisher()
-                            )
-                            .delay(random.nextInt(5_000), TimeUnit.MILLISECONDS)
-                    )
-                ).completedFuture();
-            }
-            if (line.toString().contains("return_back")) {
-                return ResponseBuilder.ok().body(body).completedFuture();
-            }
-            return ResponseBuilder.notFound().completedFuture();
         }
-    }
-
-    /**
-     * Client-side listener for testing http3 server responses.
-     */
-    private static final class StreamTestListener implements Stream.Client.Listener {
-
-        final CountDownLatch responseLatch;
-
-        final CountDownLatch dataAvailableLatch;
-
-        final ByteBuffer buffer;
-
-        StreamTestListener(final int length) {
-            this.responseLatch = new CountDownLatch(1);
-            this.dataAvailableLatch = new CountDownLatch(1);
-            this.buffer = ByteBuffer.allocate(length);
-        }
-
-        public boolean awaitResponse(final int seconds) throws InterruptedException {
-            return this.responseLatch.await(seconds, TimeUnit.SECONDS);
-        }
-
-        public boolean awaitData(final int seconds) throws InterruptedException {
-            return this.dataAvailableLatch.await(seconds, TimeUnit.SECONDS);
-        }
-
-        public int received() {
-            return this.buffer.position();
-        }
-
-        public void assertDataMatch(final byte[] copy) {
-            Assertions.assertArrayEquals(copy, this.buffer.array());
-        }
-
-        @Override
-        public void onResponse(final Stream.Client stream, final HeadersFrame frame) {
-            responseLatch.countDown();
-            stream.demand();
-        }
-
-        @Override
-        public void onDataAvailable(final Stream.Client stream) {
-            stream.demand();
-            this.dataAvailableLatch.countDown();
-        }
+        return last;
     }
 }

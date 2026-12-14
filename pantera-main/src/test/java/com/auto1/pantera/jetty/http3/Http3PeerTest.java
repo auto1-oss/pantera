@@ -20,8 +20,11 @@ import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import org.eclipse.jetty.http.HttpException;
 import org.eclipse.jetty.http.HttpFields;
 import org.eclipse.jetty.http.HttpURI;
 import org.eclipse.jetty.http.HttpVersion;
@@ -29,26 +32,27 @@ import org.eclipse.jetty.http.MetaData;
 import org.eclipse.jetty.http3.api.Session;
 import org.eclipse.jetty.http3.api.Stream;
 import org.eclipse.jetty.http3.frames.HeadersFrame;
+import org.eclipse.jetty.http3.server.internal.HTTP3SessionServer;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.hamcrest.core.IsNull;
 import org.junit.jupiter.api.Test;
 
 /**
- * The HTTP/3 bridge hands the address of the QUIC peer to the slice factory.
- * Uses fake sessions, so it needs no native QUIC library.
+ * The HTTP/3 bridge hands the address of the QUIC peer to the slice factory, and reads
+ * a request body only when the slice asks for it. Uses fake sessions; the real
+ * round trips over QUIC are in {@link Http3ServerTest}.
  */
 final class Http3PeerTest {
 
     @Test
     void passesQuicPeerToSliceFactory() throws Exception {
         final AtomicReference<String> seen = new AtomicReference<>("unset");
-        final Http3Server server = new Http3Server(
+        final Http3Server server = Http3PeerTest.server(
             peer -> {
                 seen.set(peer);
                 return new OkSlice();
-            },
-            0, null
+            }
         );
         final Stream.Server stream = Http3PeerTest.stream(
             new InetSocketAddress(InetAddress.getByName("198.51.100.7"), 4433)
@@ -79,29 +83,65 @@ final class Http3PeerTest {
     }
 
     @Test
-    void requestWithBodyIsAnswered501WithoutDemand() throws Exception {
+    void bodyIsNotReadUntilTheSliceAsks() throws Exception {
         final Recorder rec = new Recorder();
-        final Http3Server server = new Http3Server(peer -> new OkSlice(), 0, null);
+        final Http3Server server = Http3PeerTest.server(peer -> new OkSlice());
         final Stream.Server stream = Http3PeerTest.stream(null, rec);
         server.listener().onRequest((Session.Server) stream.getSession(), Http3PeerTest.get())
             .onRequest(stream, Http3PeerTest.put());
-        MatcherAssert.assertThat(rec.status.get(), new IsEqual<>(501));
-        MatcherAssert.assertThat(rec.demanded.get(), new IsEqual<>(false));
+        MatcherAssert.assertThat("answered", rec.status.get(), new IsEqual<>(200));
+        MatcherAssert.assertThat("not read", rec.demanded.get(), new IsEqual<>(false));
+    }
+
+    @Test
+    void bodyIsDemandedWhenTheSliceReads() throws Exception {
+        final Recorder rec = new Recorder();
+        final Http3Server server = Http3PeerTest.server(
+            peer -> (line, headers, body) -> body.asBytesFuture()
+                .thenApply(bytes -> ResponseBuilder.ok().build())
+        );
+        final Stream.Server stream = Http3PeerTest.stream(null, rec);
+        server.listener().onRequest((Session.Server) stream.getSession(), Http3PeerTest.get())
+            .onRequest(stream, Http3PeerTest.put());
+        MatcherAssert.assertThat(rec.demanded.get(), new IsEqual<>(true));
     }
 
     @Test
     void failedSliceIsAnswered500() throws Exception {
         final Recorder rec = new Recorder();
-        final Http3Server server = new Http3Server(
+        final Http3Server server = Http3PeerTest.server(
             peer -> (line, headers, body) -> CompletableFuture.failedFuture(
                 new IllegalStateException("boom")
-            ),
-            0, null
+            )
         );
         final Stream.Server stream = Http3PeerTest.stream(null, rec);
         server.listener().onRequest((Session.Server) stream.getSession(), Http3PeerTest.get())
             .onRequest(stream, Http3PeerTest.get());
         MatcherAssert.assertThat(rec.status.get(), new IsEqual<>(500));
+    }
+
+    @Test
+    void unreadableHeadIsAnswered400() {
+        final Recorder rec = new Recorder();
+        final Stream.Server stream = Http3PeerTest.stream(null, rec);
+        ((HTTP3SessionServer.Listener) Http3PeerTest.server(peer -> new OkSlice()).listener())
+            .onStreamFailure(
+                stream,
+                new HttpException.RuntimeException(400, "Duplicate pseudo header :path")
+            );
+        MatcherAssert.assertThat(rec.status.get(), new IsEqual<>(400));
+    }
+
+    /**
+     * Server that is never started: its listener is driven with fake streams, with no
+     * request timeout to schedule.
+     * @param slices Slice factory
+     * @return Server
+     */
+    private static Http3Server server(final Function<String, Slice> slices) {
+        return new Http3Server(
+            (peer, span) -> slices.apply(peer), 0, null, () -> Long.MAX_VALUE, Duration.ZERO
+        );
     }
 
     private static HeadersFrame put() {

@@ -10,6 +10,7 @@
  */
 package com.auto1.pantera;
 
+import com.amihaiemil.eoyaml.Yaml;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
@@ -19,6 +20,7 @@ import com.auto1.pantera.http.headers.ClientBaseUrlSettings;
 import com.auto1.pantera.http.headers.ClientBaseUrlSettingsRegistry;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.slice.EcsLoggingSlice;
+import com.auto1.pantera.settings.MetricsContext;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
@@ -82,6 +84,7 @@ final class VertxMainHttp3EntryTest {
     private static String clientIp(final String peer, final Headers headers) {
         final AtomicReference<String> seen = new AtomicReference<>();
         VertxMain.http3Entry(
+            new MetricsContext(Yaml.createYamlMappingBuilder().build()),
             new Slice() {
                 @Override
                 public CompletableFuture<Response> response(
@@ -94,7 +97,8 @@ final class VertxMainHttp3EntryTest {
                     return ResponseBuilder.ok().completedFuture();
                 }
             },
-            peer
+            peer,
+            null
         ).response(RequestLine.from("GET /x HTTP/3"), headers, Content.EMPTY).join();
         return seen.get();
     }
