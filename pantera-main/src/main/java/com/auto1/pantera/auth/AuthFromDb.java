@@ -111,6 +111,9 @@ public final class AuthFromDb implements Authentication {
 
     @Override
     public Optional<AuthUser> user(final String name, final String pass) {
+        if (name == null || pass == null) {
+            return Optional.empty();
+        }
         try (Connection conn = this.source.getConnection();
              PreparedStatement ps = conn.prepareStatement(AuthFromDb.SQL)) {
             ps.setString(1, name);

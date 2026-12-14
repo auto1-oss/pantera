@@ -178,6 +178,13 @@ public final class PasswordCheck {
         // Whatever earlier work left on this pooled thread is not about
         // this login.
         AuthRefusal.take();
+        if (username == null || password == null) {
+            // A login without a user name or a password is malformed, not a
+            // wrong password: no provider is asked and nothing is counted.
+            // An empty one is asked: a token may come as the password of an
+            // empty user name.
+            return new Outcome(Optional.empty(), Optional.empty());
+        }
         final Optional<AuthUser> user;
         try {
             user = this.auth.user(username, password);

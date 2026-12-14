@@ -24,6 +24,7 @@ Every value is an admin setting: **System Settings → Failed logins**, or `GET`
 | The directory account is locked or its password expired at the identity provider | nothing | -- |
 | The identity provider cannot be reached or limits the rate (answered `503`, not `401`) | nothing | -- |
 | A sign-in refused during a delay, a pause or a lock | nothing | -- |
+| A sign-in request without a user name or a password (`400` on `POST /api/v1/auth/token`; Basic credentials without a `:` answered `401`) | nothing | -- |
 
 - One count per user name and address serves the delay and the lock; the unconfirmed second factors have a count of their own. The name is counted in lower case and without surrounding spaces: `Alice@example.com` and `alice@example.com` are one account at a directory, and one count here.
 - Failed logins are counted **per user name and client address** (since 2.2.21), so a user who mistypes at one address is delayed and locked there and keeps signing in from the others. A user who fails from several addresses is locked at every address; see [The Lock Per Address](#the-lock-per-address).

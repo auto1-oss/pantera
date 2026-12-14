@@ -88,6 +88,16 @@ Authenticate with username and password. Returns an RS256-signed access token an
 
 > **Breaking change from v2.0:** The response previously returned only `{"token": "..."}`. Clients that stored the token for long-lived use must now use API tokens (`POST /api/v1/auth/token/generate`) or refresh the access token via `POST /api/v1/auth/refresh`.
 
+**Response (400):** the request has no body, or `name` or `pass` is missing, empty or not a string (a body that sends `password` instead of `pass`, say). It is not a failed login: no provider is asked and nothing is counted towards a delay or lock (2.2.21).
+
+```json
+{
+  "error": "BAD_REQUEST",
+  "message": "Fields 'name' and 'pass' are required",
+  "status": 400
+}
+```
+
 **Response (401):**
 
 ```json
