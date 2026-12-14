@@ -329,9 +329,10 @@ public final class YamlToDbMigrator {
                         }
                         builder.add("roles", rolesArr);
                     }
+                    // As in the file provider, only "false" disables a user.
                     dao.addOrUpdateImported(
                         builder.build(), name, stored,
-                        enabled == null || Boolean.parseBoolean(enabled)
+                        enabled == null || !"false".equalsIgnoreCase(enabled.strip())
                     );
                     LOG.debug("Migrated user: {}", name);
                 } catch (final Exception ex) {

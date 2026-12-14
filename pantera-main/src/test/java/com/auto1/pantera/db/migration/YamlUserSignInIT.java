@@ -172,6 +172,15 @@ final class YamlUserSignInIT {
     }
 
     @Test
+    void onlyFalseDisablesAUserAsInTheFileProvider() throws Exception {
+        this.user("erin", "type: plain", "pass: Erin-Secret-1", "enabled: yes");
+        this.importUsers();
+        MatcherAssert.assertThat(
+            this.signsIn("erin", "Erin-Secret-1"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
     void importAgainNeverEnablesAUserTheDatabaseDisabled() throws Exception {
         this.user("alice", "type: plain", "pass: Alice-Secret-1");
         this.importUsers();
