@@ -13,6 +13,7 @@ package com.auto1.pantera.security.pgp;
 import java.util.Iterator;
 import java.util.Optional;
 import java.util.OptionalLong;
+import org.bouncycastle.bcpg.PublicKeyAlgorithmTags;
 import org.bouncycastle.bcpg.SignatureSubpacketTags;
 import org.bouncycastle.bcpg.sig.KeyFlags;
 import org.bouncycastle.openpgp.PGPException;
@@ -173,6 +174,26 @@ final class SelfSignatures {
         final PGPSignatureSubpacketVector hashed = sig.getHashedSubPackets();
         return hashed == null || !hashed.hasSubpacket(SignatureSubpacketTags.KEY_FLAGS)
             || (hashed.getKeyFlags() & KeyFlags.SIGN_DATA) != 0;
+    }
+
+    /**
+     * Whether a key's algorithm can make signatures at all. A binding with no
+     * key flags lets its subkey sign ({@link #signs}), but an old encryption
+     * subkey (ElGamal, ECDH, X25519, RSA encrypt-only) is often bound so: it
+     * is no signing key and needs no back-signature.
+     *
+     * @param key Public key
+     * @return Whether the algorithm signs: RSA, DSA, ECDSA or EdDSA
+     */
+    static boolean canSign(final PGPPublicKey key) {
+        final int alg = key.getAlgorithm();
+        return alg == PublicKeyAlgorithmTags.RSA_GENERAL
+            || alg == PublicKeyAlgorithmTags.RSA_SIGN
+            || alg == PublicKeyAlgorithmTags.DSA
+            || alg == PublicKeyAlgorithmTags.ECDSA
+            || alg == PublicKeyAlgorithmTags.EDDSA_LEGACY
+            || alg == PublicKeyAlgorithmTags.Ed25519
+            || alg == PublicKeyAlgorithmTags.Ed448;
     }
 
     /**

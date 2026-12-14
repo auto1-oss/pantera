@@ -27,7 +27,9 @@ import org.bouncycastle.bcpg.HashAlgorithmTags;
 import org.bouncycastle.bcpg.PublicKeyAlgorithmTags;
 import org.bouncycastle.bcpg.sig.KeyFlags;
 import org.bouncycastle.crypto.generators.RSAKeyPairGenerator;
+import org.bouncycastle.crypto.generators.X25519KeyPairGenerator;
 import org.bouncycastle.crypto.params.RSAKeyGenerationParameters;
+import org.bouncycastle.crypto.params.X25519KeyGenerationParameters;
 import org.bouncycastle.openpgp.PGPEncryptedData;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPKeyPair;
@@ -892,6 +894,39 @@ public final class TestPgpKeys {
                 );
             }
             return new TestPgpKeys(published, primary, signer);
+        } catch (final PGPException err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    /**
+     * This key as published again with a new subkey bound with no key flags
+     * and no back-signature, as keys from before key flags were bound: an
+     * X25519 (ECDH) subkey, which cannot sign, or an RSA one, which can.
+     *
+     * @param encryptionOnly Whether the subkey's algorithm cannot sign
+     * @return The key as published again; it still signs with its own key
+     */
+    public TestPgpKeys withFlaglessSubkey(final boolean encryptionOnly) {
+        try {
+            final PGPKeyPair sub;
+            if (encryptionOnly) {
+                final X25519KeyPairGenerator x25519 = new X25519KeyPairGenerator();
+                x25519.init(new X25519KeyGenerationParameters(new SecureRandom()));
+                sub = new BcPGPKeyPair(
+                    PublicKeyAlgorithmTags.ECDH, x25519.generateKeyPair(), new Date()
+                );
+            } else {
+                sub = TestPgpKeys.pair(new Date());
+            }
+            final PGPKeyRingGenerator gen = TestPgpKeys.generator(this.master, "binder", null);
+            gen.addSubKey(sub, null, null);
+            return new TestPgpKeys(
+                PGPPublicKeyRing.insertPublicKey(
+                    this.published, gen.generatePublicKeyRing().getPublicKey(sub.getKeyID())
+                ),
+                this.master, this.signer
+            );
         } catch (final PGPException err) {
             throw new IllegalStateException(err);
         }

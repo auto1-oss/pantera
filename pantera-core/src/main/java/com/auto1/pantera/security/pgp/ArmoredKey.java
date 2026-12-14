@@ -517,7 +517,8 @@ public final class ArmoredKey {
                 if (key.getKeyID() != primary.getKeyID()
                     && !SelfSignatures.revoked(primary, key)) {
                     final Optional<PGPSignature> binding = SelfSignatures.binding(primary, key)
-                        .filter(SelfSignatures::signs);
+                        .filter(SelfSignatures::signs)
+                        .filter(ignored -> SelfSignatures.canSign(key));
                     if (binding.isPresent()) {
                         if (SelfSignatures.crossCertified(binding.get(), primary, key)) {
                             keys.put(

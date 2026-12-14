@@ -43,6 +43,8 @@ import org.bouncycastle.openpgp.PGPPublicKeyRing;
 import org.bouncycastle.openpgp.PGPUtil;
 import org.bouncycastle.openpgp.bc.BcPGPPublicKeyRingCollection;
 import org.hamcrest.MatcherAssert;
+import org.hamcrest.core.StringContains;
+import org.hamcrest.Matchers;
 import org.hamcrest.core.IsIterableContaining;
 import org.hamcrest.core.IsEqual;
 import org.hamcrest.core.IsNot;
@@ -904,6 +906,95 @@ public abstract class ScopedKeyringContract {
      * left out with one {@code WARN} per load of its scope, naming the scope,
      * the key and the subkey.
      */
+    /**
+     * An old key may bind an encryption subkey with no key flags. A subkey
+     * whose algorithm cannot sign needs no back-signature and is not
+     * reported.
+     */
+    @Test
+    public void encryptionSubkeyWithoutKeyFlagsIsNotReported() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys key = TestPgpKeys.generate("old@example.com").withFlaglessSubkey(true);
+        this.store(keyring, ScopedKeyringContract.trustedRow(key));
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            MatcherAssert.assertThat(
+                "the primary key stays trusted",
+                keyring.trust(ScopedKeyringContract.SCOPE, key.keyId()),
+                new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+            );
+            MatcherAssert.assertThat(
+                "no back-signature is asked of a subkey that cannot sign",
+                logs.reasons(), Matchers.not(Matchers.hasItem("subkey_not_cross_certified"))
+            );
+        }
+    }
+
+    /**
+     * A subkey bound with no key flags may sign when its algorithm can: it
+     * needs its back-signature like any signing subkey.
+     */
+    @Test
+    public void signingCapableSubkeyWithoutKeyFlagsNeedsItsBackSignature() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys key = TestPgpKeys.generate("rsa@example.com").withFlaglessSubkey(false);
+        this.store(keyring, ScopedKeyringContract.trustedRow(key));
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            keyring.trust(ScopedKeyringContract.SCOPE, key.keyId());
+            MatcherAssert.assertThat(
+                "the RSA subkey without its back-signature is reported",
+                logs.reasons(), Matchers.hasItem("subkey_not_cross_certified")
+            );
+        }
+    }
+
+    /**
+     * A scope is read again after each change and, on a cluster node, every
+     * cache period: the same key is reported once per process, with the
+     * remedy, not on every read.
+     */
+    @Test
+    public void subkeyWithoutBackSignatureIsLoggedOncePerProcess() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys victim = TestPgpKeys.withSigningSubkey("victim@example.com");
+        final TestPgpKeys crafted = TestPgpKeys.generate("crafted@example.com")
+            .withSubkeyOf(victim);
+        this.store(keyring, ScopedKeyringContract.trustedRow(crafted));
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            keyring.trust(ScopedKeyringContract.SCOPE, crafted.keyId());
+            this.store(
+                keyring,
+                ScopedKeyringContract.trustedRow(TestPgpKeys.generate("other@example.com"))
+            );
+            MatcherAssert.assertThat(
+                "the scope is read again",
+                keyring.trust(ScopedKeyringContract.SCOPE, victim.signingKeyId()),
+                new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
+            );
+            final List<Capture.Record> warned = logs.records().stream()
+                .filter(rec -> "subkey_not_cross_certified".equals(rec.reason()))
+                .collect(Collectors.toList());
+            MatcherAssert.assertThat("one record in this process", warned.size(), new IsEqual<>(1));
+            MatcherAssert.assertThat(
+                "the remedy: the subkey's owner cross-certifies it",
+                warned.get(0).message(), new StringContains("cross-certify")
+            );
+        }
+    }
+
+    /**
+     * A trusted row of a key in the test scope.
+     *
+     * @param key Key
+     * @return Row
+     */
+    private static ScopedKeyring.ScopedKey trustedRow(final TestPgpKeys key) {
+        return new ScopedKeyring.ScopedKey(
+            ScopedKeyringContract.SCOPE, key.keyIdHex(), key.fingerprint(),
+            new String(key.armored(), StandardCharsets.US_ASCII), "trusted",
+            ScopedKeyringContract.ASKED, "first-use", Instant.now(), null
+        );
+    }
+
     @Test
     public void subkeyWithoutBackSignatureIsLoggedOncePerLoad() {
         final ScopedKeyring keyring = this.keyring();

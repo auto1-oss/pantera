@@ -67,7 +67,10 @@ public final class InMemoryKeyringStore implements KeyringStore {
     /**
      * Add an ASCII-armored public key block to the store. The block may
      * contain a single key or a key ring (a master + sub-keys); every key
-     * is indexed by its long key ID.
+     * is indexed by its long key ID. No key flags, revocations or subkey
+     * back-signatures are checked: this store is not used for verification
+     * on 2.2.x (see {@link JdbcKeyringStore}); verification goes through
+     * {@link ArmoredKey#keys}.
      *
      * @param asciiArmored ASCII-armored {@code -----BEGIN PGP PUBLIC KEY
      *                     BLOCK-----} bytes

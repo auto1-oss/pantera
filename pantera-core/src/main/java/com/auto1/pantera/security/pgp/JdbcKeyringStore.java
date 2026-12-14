@@ -30,6 +30,14 @@ import org.bouncycastle.openpgp.PGPPublicKey;
  * public keys from the {@code pgp_keyring} table (V131): the trusted keys of
  * scope {@code maven} (V155), never a pending key or a key of another scope.
  *
+ * <p><b>Not used for verification on 2.2.x.</b> {@code VertxMain} installs
+ * it, but nothing reads {@link KeyringStoreRegistry#active()}: packages are
+ * verified through {@link ScopedKeyrings} and {@link ArmoredKey#keys}, which
+ * check key flags, revocations and subkey back-signatures. The keys this
+ * store hands out ({@link InMemoryKeyringStore#addAsciiArmored}, validity by
+ * {@code SelfSignatures.validity}) get none of those checks: before any
+ * verification uses this store, route it through {@link ArmoredKey#keys}.
+ *
  * <p>Lookups are L1-cached in a small Caffeine cache (TTL 5 min, 256
  * entries) so repeated verifications of the same artifact don't hit
  * the DB. The cache stores both hits and misses to avoid hammering the

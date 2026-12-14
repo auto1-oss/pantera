@@ -52,21 +52,24 @@ A key is **unusable** when its primary key is revoked, or when neither the prima
 
 ## Signing subkeys need their back-signature
 
-Since 2.2.21 a subkey that may sign verifies a package only when its binding carries the subkey's **back-signature**: a signature the subkey makes over the primary key (an embedded primary key binding signature, RFC 4880 §5.2.1). The binding alone is made by the primary key, so anyone can bind another publisher's public signing subkey to a key of their own; only the back-signature shows the subkey belongs there. A subkey for encryption only needs none. GnuPG has written back-signatures since version 1.4 (2004) and refuses a signing subkey without one; the keys of HashiCorp, OpenTofu and the Apache Commons KEYS checked for this release all carry them.
+Since 2.2.21 a subkey that may sign verifies a package only when its binding carries the subkey's **back-signature**: a signature the subkey makes over the primary key (an embedded primary key binding signature, RFC 4880 §5.2.1). The binding alone is made by the primary key, so anyone can bind another publisher's public signing subkey to a key of their own; only the back-signature shows the subkey belongs there. A subkey for encryption only needs none, and neither does a subkey bound with no key flags whose algorithm cannot sign (ElGamal, ECDH, X25519), as old keys bind their encryption subkeys. GnuPG writes back-signatures for the signing subkeys it creates and refuses a signing subkey without one; the keys of HashiCorp, OpenTofu and the Apache Commons KEYS checked for this release all carry them.
 
 What you see when a stored key has a signing subkey without its back-signature:
 
 - The key stays in the scope with its state. Its primary key, and every subkey with a back-signature, still verify. The subkey without one verifies nothing: a package signed with it is refused as signed by an unknown key.
-- The log has one `WARN` each time the keys of the scope are read: `event.action: pgp_key_read`, `event.outcome: failure`, `event.reason: subkey_not_cross_certified`, with the scope, the key id and the ids of the subkeys left out.
+- The log has one `WARN` per node and process for that key and those subkeys, when the scope is first read: `event.action: pgp_key_read`, `event.outcome: failure`, `event.reason: subkey_not_cross_certified`, with the scope, the key id and the ids of the subkeys left out.
 - A new key whose only signing key is such a subkey is unusable (see above): it is not pinned, and **Add key** or approval is refused with `409 pgp_key_unusable`.
 
-What to do: export the key again from a current GnuPG, which writes the back-signatures, and add it again with **Add key** in the same scope. The new copy is joined with the stored one, and the subkey verifies again.
+What to do: exporting the key again does not help, because `gpg --export` never creates a back-signature; only the subkey's own private key can make one. The owner of the private subkey adds it, then exports the key, and you add the export again with **Add key** in the same scope. The new copy is joined with the stored one, and the subkey verifies again.
 
 ```bash
+gpg --edit-key <key id>
+gpg> cross-certify
+gpg> save
 gpg --export --armor --export-options export-minimal <key id>
 ```
 
-When the key is the publisher's, ask the publisher for a current export. A subkey whose binding gpg reports as not cross-certified (`gpg --check-signatures <key id>`) was never the publisher's to bind: drop the key or keep it without that subkey.
+When the key is the publisher's, ask the publisher to cross-certify the subkey and publish the key again. A subkey whose binding gpg reports as not cross-certified (`gpg --check-signatures <key id>`) was never the publisher's to bind: drop the key or keep it without that subkey.
 
 ## Packages without a signature
 
