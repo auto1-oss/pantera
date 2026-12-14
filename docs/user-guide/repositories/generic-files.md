@@ -107,6 +107,8 @@ Every file the upstream answers with 2xx is cached, with or without a `Last-Modi
 
 A path ending with `/` is a listing, and a file proxy listing shows what the cache holds: it never asks the upstream, so a directory that was not fetched yet is not listed. A browser gets the HTML directory index, any other client the plain-text list described under [Directory Browsing](#directory-browsing). A listing of the upstream that an earlier version stored as a file (for example `consul` for `/consul/`) blocked the files below it; it is removed when a file below it is stored.
 
+A file proxy without `storage` caches nothing, so it has no cache to list: a listing is passed to the upstream and its answer is returned as is, stored nowhere, as before 2.2.21.
+
 ### Metadata Files Refreshed in the Background
 
 A file that changes upstream under the same path, such as the `index.json` of a release directory, would otherwise stay as it was the first time it was cached. A path that matches one of the repository's **metadata patterns** is therefore refreshed in the background once its cached copy is older than the **refresh period** (stale-while-revalidate):

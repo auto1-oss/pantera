@@ -1095,7 +1095,13 @@ public class RepositorySlices {
                 // asks the upstream: FileProxySlice lists the storage in plain
                 // text and answers a browser 404, so BrowsableSlice renders its
                 // HTML index of the same storage, behind the same credentials.
-                slice = browsableTrimPathSlice(this.proxyEvict(cfg, fileProxySlice), cfg);
+                // Without storage (valid: nothing is cached) there is no cache
+                // to list and the upstream answers listings, as in 2.2.20.
+                if (cfg.storageOpt().isPresent()) {
+                    slice = browsableTrimPathSlice(this.proxyEvict(cfg, fileProxySlice), cfg);
+                } else {
+                    slice = trimPathSlice(this.proxyEvict(cfg, fileProxySlice));
+                }
                 break;
             case "terraform-proxy":
                 clientLease = jettyClientSlices(cfg); // NOPMD CloseResource - lifecycle owned by clientLease (closed in finally/exception handlers)

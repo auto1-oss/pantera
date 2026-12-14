@@ -330,7 +330,10 @@ public final class FileProxySlice implements Slice {
     public CompletableFuture<Response> response(
         RequestLine line, Headers rqheaders, Content pub
     ) {
-        if (FileProxySlice.listing(line.uri().getPath())) {
+        // A listing shows the cache. Without storage there is no cache to
+        // show: the listing is the upstream's, passed through and stored
+        // nowhere, as in 2.2.20.
+        if (this.storage.isPresent() && FileProxySlice.listing(line.uri().getPath())) {
             return this.listing(line, rqheaders, pub);
         }
         final AtomicReference<Headers> rshdr = new AtomicReference<>();
@@ -370,10 +373,7 @@ public final class FileProxySlice implements Slice {
     private CompletableFuture<Response> listing(
         final RequestLine line, final Headers headers, final Content body
     ) {
-        if (this.storage.isEmpty()) {
-            return CompletableFuture.completedFuture(ResponseBuilder.notFound().build());
-        }
-        return new PlainDirectorySlice(this.storage.get()).response(line, headers, body);
+        return new PlainDirectorySlice(this.storage.orElseThrow()).response(line, headers, body);
     }
 
     /**
