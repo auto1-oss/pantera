@@ -1495,7 +1495,7 @@ public class RepositorySlices {
                     auditMemberNames, auditMemberSlices
                 );
                 // npm-group: audit anonymous, user management blocked, all other operations require auth
-                slice = trimmed(cfg, 
+                slice = trimmed(cfg,
                     new com.auto1.pantera.http.rt.SliceRoute(
                         // Audit - anonymous, uses GroupAuditSlice to aggregate from all members
                         new com.auto1.pantera.http.rt.RtRulePath(
@@ -1645,7 +1645,7 @@ public class RepositorySlices {
                     this::getOrCreateMemberRegistry,
                     getOrCreateBulkhead(cfg.name()).drainExecutor()
                 );
-                slice = trimmed(cfg, 
+                slice = trimmed(cfg,
                     new CombinedAuthzSliceWrap(
                         new ComposerGroupSlice(
                             composerDelegate,
@@ -1686,7 +1686,7 @@ public class RepositorySlices {
                     this::getOrCreateMemberRegistry,
                     getOrCreateBulkhead(cfg.name()).drainExecutor()
                 );
-                slice = trimmed(cfg, 
+                slice = trimmed(cfg,
                     new CombinedAuthzSliceWrap(
                         new com.auto1.pantera.group.MavenGroupSlice(
                             mavenDelegate,
@@ -1721,7 +1721,7 @@ public class RepositorySlices {
                 // private versions + upstream versions); every other request
                 // goes through the generic declared-order walk.
                 final List<String> goFlatMembers = flattenMembers(cfg.name());
-                slice = trimmed(cfg, 
+                slice = trimmed(cfg,
                     new CombinedAuthzSliceWrap(
                         new com.auto1.pantera.group.GoGroupSlice(
                             new GroupResolver(
@@ -1760,7 +1760,7 @@ public class RepositorySlices {
                     this::getOrCreateMemberRegistry,
                     getOrCreateBulkhead(cfg.name()).drainExecutor()
                 );
-                slice = trimmed(cfg, 
+                slice = trimmed(cfg,
                     new CombinedAuthzSliceWrap(
                         RepositorySlices.genericGroup(cfg.type(), genericResolver),
                         authentication(),
@@ -1777,7 +1777,7 @@ public class RepositorySlices {
                 clientSlices = clientLease.client();
                 // Inside the /simple strip: a DELETE of /simple/<project>/
                 // and of /<project>/ both evict the cached index.
-                slice = trimmed(cfg, 
+                slice = trimmed(cfg,
                     new PathPrefixStripSlice(
                         this.proxyEvict(cfg, new CombinedAuthzSliceWrap(
                             // pip search (XML-RPC POST) cannot be proxied:
@@ -1841,7 +1841,7 @@ public class RepositorySlices {
                 break;
             case "deb":
                 // Native DELETE (Packages/Release upkeep) + search-index cascade.
-                slice = trimmed(cfg, 
+                slice = trimmed(cfg,
                     this.nativeDelete(
                         cfg,
                         new DebianSlice(
@@ -1902,7 +1902,7 @@ public class RepositorySlices {
             case "hexpm":
                 // The release revert API (mix hex.publish --revert) stays
                 // native; every other path is the generic delete.
-                slice = trimmed(cfg, 
+                slice = trimmed(cfg,
                     this.hostedDelete(
                         cfg,
                         new HexSlice(cfg.storage(), securityPolicy(), authentication(),
@@ -1916,7 +1916,7 @@ public class RepositorySlices {
             case "pypi":
                 // Native DELETE (simple-index upkeep) + search-index cascade,
                 // inside the /simple strip: the cascade sees the storage key.
-                slice = trimmed(cfg, 
+                slice = trimmed(cfg,
                     new PathPrefixStripSlice(
                         this.nativeDelete(
                             cfg,

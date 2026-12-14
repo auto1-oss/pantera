@@ -901,12 +901,6 @@ public abstract class ScopedKeyringContract {
     }
 
     /**
-     * A stored key, pinned or added before back-signatures were required,
-     * keeps its primary key; its signing subkey without a back-signature is
-     * left out with one {@code WARN} per load of its scope, naming the scope,
-     * the key and the subkey.
-     */
-    /**
      * An old key may bind an encryption subkey with no key flags. A subkey
      * whose algorithm cannot sign needs no back-signature and is not
      * reported.
@@ -995,6 +989,12 @@ public abstract class ScopedKeyringContract {
         );
     }
 
+    /**
+     * A stored key, pinned or added before back-signatures were required,
+     * keeps its primary key; its signing subkey without a back-signature is
+     * left out with a {@code WARN} on the load of its scope, naming the
+     * scope, the key and the subkey.
+     */
     @Test
     public void subkeyWithoutBackSignatureIsLoggedOncePerLoad() {
         final ScopedKeyring keyring = this.keyring();

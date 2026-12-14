@@ -1484,11 +1484,6 @@ public final class VertxMain {
     }
 
     /**
-     * Entry point.
-     * @param args CLI args
-     * @throws Exception If fails
-     */
-    /**
      * The entry of a repository on its dedicated port, for HTTP/1.1, HTTP/2
      * and HTTP/3 alike.
      *
@@ -1524,6 +1519,11 @@ public final class VertxMain {
         }
     }
 
+    /**
+     * Entry point.
+     * @param args CLI args
+     * @throws Exception If fails
+     */
     public static void main(final String... args) throws Exception {
         // Log4j stops logging in a shutdown hook of its own, which runs
         // beside the one below: every record of the shutdown after the
