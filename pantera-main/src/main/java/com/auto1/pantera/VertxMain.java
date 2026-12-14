@@ -1425,26 +1425,10 @@ public final class VertxMain {
                     .log();
             }
         }
-        // 7. Shutdown storage executor pools
-        try {
-            com.auto1.pantera.http.misc.StorageExecutors.shutdown();
-            EcsLogger.info("com.auto1.pantera")
-                .message("Storage executor pools shut down")
-                .eventCategory("web")
-                .eventAction("executor_shutdown")
-                .eventOutcome("success")
-                .field("log.source", "application")
-                .log();
-        } catch (final Exception e) {
-            EcsLogger.error("com.auto1.pantera")
-                .message("Failed to shutdown storage executor pools")
-                .eventCategory("web")
-                .eventAction("executor_shutdown")
-                .eventOutcome("failure")
-                .error(e)
-                .field("log.source", "application")
-                .log();
-        }
+        // 7. The storage executor pools belong to the process, not to this
+        //    server: main()'s shutdown hook drains them after stop(). A
+        //    server stopped and another started in one JVM (tests, embedding)
+        //    keeps working.
         // 7b. Cancel cooldown cleanup fallback timers (must run before
         //     Vert.x close so the timer ids can still be cancelled).
         if (this.cooldownCleanupFallback != null) {
@@ -1504,6 +1488,31 @@ public final class VertxMain {
      * @param args CLI args
      * @throws Exception If fails
      */
+    /**
+     * Drains the storage executor pools of the process, at its exit.
+     */
+    private static void shutdownStoragePools() {
+        try {
+            com.auto1.pantera.http.misc.StorageExecutors.shutdown();
+            EcsLogger.info("com.auto1.pantera")
+                .message("Storage executor pools shut down")
+                .eventCategory("web")
+                .eventAction("executor_shutdown")
+                .eventOutcome("success")
+                .field("log.source", "application")
+                .log();
+        } catch (final Exception e) {
+            EcsLogger.error("com.auto1.pantera")
+                .message("Failed to shutdown storage executor pools")
+                .eventCategory("web")
+                .eventAction("executor_shutdown")
+                .eventOutcome("failure")
+                .error(e)
+                .field("log.source", "application")
+                .log();
+        }
+    }
+
     public static void main(final String... args) throws Exception {
         // Log4j stops logging in a shutdown hook of its own, which runs
         // beside the one below: every record of the shutdown after the
@@ -1566,6 +1575,7 @@ public final class VertxMain {
             try {
                 app.stop();
             } finally {
+                VertxMain.shutdownStoragePools();
                 EcsLogger.info("com.auto1.pantera")
                     .message(
                         "Pantera stopped in "
