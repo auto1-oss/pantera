@@ -1489,6 +1489,17 @@ public final class VertxMain {
      * @throws Exception If fails
      */
     /**
+     * The entry of a repository on its dedicated port, for HTTP/1.1, HTTP/2
+     * and HTTP/3 alike.
+     *
+     * @param repo Slice of the repository
+     * @return Slice the port's listener serves
+     */
+    static Slice dedicatedPort(final Slice repo) {
+        return new InternalHeaderScrubSlice(repo);
+    }
+
+    /**
      * Drains the storage executor pools of the process, at its exit.
      */
     private static void shutdownStoragePools() {
@@ -1625,7 +1636,7 @@ public final class VertxMain {
                         // Dedicated ports bypass MainSlice's ApiRoutingSlice/SliceByPath
                         // pipeline entirely, so the internal client-base marker scrub
                         // has to be applied here instead (see InternalHeaderScrubSlice).
-                        final Slice slice = new InternalHeaderScrubSlice(
+                        final Slice slice = VertxMain.dedicatedPort(
                             slices.slice(new Key.From(name), prt)
                         );
                         if (repo.startOnHttp3()) {
@@ -1729,7 +1740,7 @@ public final class VertxMain {
                 // Dedicated ports bypass MainSlice's ApiRoutingSlice/SliceByPath
                 // pipeline entirely, so the internal client-base marker scrub has
                 // to be applied here instead (see InternalHeaderScrubSlice).
-                final Slice slice = new InternalHeaderScrubSlice(
+                final Slice slice = VertxMain.dedicatedPort(
                     slices.slice(new Key.From(name), prt)
                 );
                 if (cfg.startOnHttp3()) {

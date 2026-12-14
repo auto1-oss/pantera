@@ -52,6 +52,7 @@ import com.auto1.pantera.helm.http.HelmSlice;
 import com.auto1.pantera.hex.http.HexSlice;
 import com.auto1.pantera.hex.http.RegistrySigner;
 import com.auto1.pantera.http.ContentLengthRestriction;
+import com.auto1.pantera.http.DedicatedPortBaseSlice;
 import com.auto1.pantera.http.DockerRoutingSlice;
 import com.auto1.pantera.http.GoSlice;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -1100,7 +1101,7 @@ public class RepositorySlices {
                 if (cfg.storageOpt().isPresent()) {
                     slice = browsableTrimPathSlice(this.proxyEvict(cfg, fileProxySlice), cfg);
                 } else {
-                    slice = trimPathSlice(this.proxyEvict(cfg, fileProxySlice));
+                    slice = trimmed(cfg, this.proxyEvict(cfg, fileProxySlice));
                 }
                 break;
             case "terraform-proxy":
@@ -1115,7 +1116,7 @@ public class RepositorySlices {
                 // answers a browser 404, so BrowsableSlice renders its HTML index
                 // of the same storage, behind the same credentials (as file-proxy).
                 // Only /releases is browsable: the registry routes keep their 404s.
-                slice = trimPathSlice(this.releasesBrowsable(
+                slice = trimmed(cfg, this.releasesBrowsable(
                     this.proxyEvict(
                         cfg,
                         new CombinedAuthzSliceWrap(
@@ -1248,7 +1249,7 @@ public class RepositorySlices {
                 // them — php-proxy was effectively unauthenticated.
                 // The alias is stripped OUTSIDE the eviction, so a DELETE
                 // through /direct-dists/<x> evicts what a GET of it caches.
-                slice = trimPathSlice(new PathPrefixStripSlice(
+                slice = trimmed(cfg, new PathPrefixStripSlice(
                     this.proxyEvict(
                         cfg,
                         new CombinedAuthzSliceWrap(
@@ -1324,7 +1325,7 @@ public class RepositorySlices {
                 );
                 // Browsing disabled for proxy repos - files are fetched on-demand from upstream
                 // Directory structure is not meaningful for proxies
-                slice = trimPathSlice(this.proxyEvict(cfg, mavenProxySlice));
+                slice = trimmed(cfg, this.proxyEvict(cfg, mavenProxySlice));
                 break;
             case "go":
                 slice = browsableTrimPathSlice(
@@ -1344,7 +1345,7 @@ public class RepositorySlices {
             case "go-proxy":
                 clientLease = jettyClientSlices(cfg);
                 clientSlices = clientLease.client();
-                slice = trimPathSlice(this.proxyEvict(
+                slice = trimmed(cfg, this.proxyEvict(
                     cfg,
                     new CombinedAuthzSliceWrap(
                         new TimeoutSlice(
@@ -1382,7 +1383,7 @@ public class RepositorySlices {
                 // A DELETE of a package path evicts its cached copy; the
                 // registry's own /-/ namespace and unpublish (-rev) paths
                 // keep their answers (declined / 405).
-                slice = trimPathSlice(this.proxyEvict(
+                slice = trimmed(cfg, this.proxyEvict(
                     cfg,
                     new com.auto1.pantera.http.rt.SliceRoute(
                     // Audit - anonymous, SecurityAuditProxySlice already strips headers
@@ -1494,7 +1495,7 @@ public class RepositorySlices {
                     auditMemberNames, auditMemberSlices
                 );
                 // npm-group: audit anonymous, user management blocked, all other operations require auth
-                slice = trimPathSlice(
+                slice = trimmed(cfg, 
                     new com.auto1.pantera.http.rt.SliceRoute(
                         // Audit - anonymous, uses GroupAuditSlice to aggregate from all members
                         new com.auto1.pantera.http.rt.RtRulePath(
@@ -1644,7 +1645,7 @@ public class RepositorySlices {
                     this::getOrCreateMemberRegistry,
                     getOrCreateBulkhead(cfg.name()).drainExecutor()
                 );
-                slice = trimPathSlice(
+                slice = trimmed(cfg, 
                     new CombinedAuthzSliceWrap(
                         new ComposerGroupSlice(
                             composerDelegate,
@@ -1685,7 +1686,7 @@ public class RepositorySlices {
                     this::getOrCreateMemberRegistry,
                     getOrCreateBulkhead(cfg.name()).drainExecutor()
                 );
-                slice = trimPathSlice(
+                slice = trimmed(cfg, 
                     new CombinedAuthzSliceWrap(
                         new com.auto1.pantera.group.MavenGroupSlice(
                             mavenDelegate,
@@ -1720,7 +1721,7 @@ public class RepositorySlices {
                 // private versions + upstream versions); every other request
                 // goes through the generic declared-order walk.
                 final List<String> goFlatMembers = flattenMembers(cfg.name());
-                slice = trimPathSlice(
+                slice = trimmed(cfg, 
                     new CombinedAuthzSliceWrap(
                         new com.auto1.pantera.group.GoGroupSlice(
                             new GroupResolver(
@@ -1759,7 +1760,7 @@ public class RepositorySlices {
                     this::getOrCreateMemberRegistry,
                     getOrCreateBulkhead(cfg.name()).drainExecutor()
                 );
-                slice = trimPathSlice(
+                slice = trimmed(cfg, 
                     new CombinedAuthzSliceWrap(
                         RepositorySlices.genericGroup(cfg.type(), genericResolver),
                         authentication(),
@@ -1776,7 +1777,7 @@ public class RepositorySlices {
                 clientSlices = clientLease.client();
                 // Inside the /simple strip: a DELETE of /simple/<project>/
                 // and of /<project>/ both evict the cached index.
-                slice = trimPathSlice(
+                slice = trimmed(cfg, 
                     new PathPrefixStripSlice(
                         this.proxyEvict(cfg, new CombinedAuthzSliceWrap(
                             // pip search (XML-RPC POST) cannot be proxied:
@@ -1840,7 +1841,7 @@ public class RepositorySlices {
                 break;
             case "deb":
                 // Native DELETE (Packages/Release upkeep) + search-index cascade.
-                slice = trimPathSlice(
+                slice = trimmed(cfg, 
                     this.nativeDelete(
                         cfg,
                         new DebianSlice(
@@ -1901,7 +1902,7 @@ public class RepositorySlices {
             case "hexpm":
                 // The release revert API (mix hex.publish --revert) stays
                 // native; every other path is the generic delete.
-                slice = trimPathSlice(
+                slice = trimmed(cfg, 
                     this.hostedDelete(
                         cfg,
                         new HexSlice(cfg.storage(), securityPolicy(), authentication(),
@@ -1915,7 +1916,7 @@ public class RepositorySlices {
             case "pypi":
                 // Native DELETE (simple-index upkeep) + search-index cascade,
                 // inside the /simple strip: the cascade sees the storage key.
-                slice = trimPathSlice(
+                slice = trimmed(cfg, 
                     new PathPrefixStripSlice(
                         this.nativeDelete(
                             cfg,
@@ -2484,6 +2485,26 @@ public class RepositorySlices {
         );
     }
 
+    /**
+     * Trim the first path segment (the repository name). On a dedicated port
+     * the client-facing base is stamped from that segment first, as
+     * {@code SliceByPath} does on the main port, so links keep it.
+     *
+     * @param cfg Repository config
+     * @param original Slice to wrap
+     * @return Trimming slice
+     */
+    private static Slice trimmed(final RepoConfig cfg, final Slice original) {
+        final Slice trim = trimPathSlice(original);
+        final Slice res;
+        if (cfg.port().isPresent()) {
+            res = new DedicatedPortBaseSlice(trim, cfg);
+        } else {
+            res = trim;
+        }
+        return res;
+    }
+
     private static Slice trimPathSlice(final Slice original) {
         return new TrimPathSlice(original, RepositorySlices.PATTERN);
     }
@@ -2584,7 +2605,7 @@ public class RepositorySlices {
      * @return Slice chain: TrimPathSlice(BrowsableSlice(origin))
      */
     private Slice browsableTrimPathSlice(final Slice origin, final RepoConfig cfg) {
-        return trimPathSlice(this.browsable(origin, cfg));
+        return trimmed(cfg, this.browsable(origin, cfg));
     }
 
     /**
