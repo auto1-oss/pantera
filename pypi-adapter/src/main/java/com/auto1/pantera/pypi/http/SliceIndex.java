@@ -276,9 +276,10 @@ final class SliceIndex implements Slice {
                                 this.storage.list(key).thenCompose(
                                     subKeys -> {
                                         if (subKeys.isEmpty()) {
-                                            // It's a file, not a directory
+                                            // A file in the package folder: its
+                                            // URL is relative to that folder.
                                             return this.jsonEntry(
-                                                key, key.string(), null
+                                                key, new KeyLastPart(key).get(), null
                                             ).thenApply(
                                                 entry -> {
                                                     final List<SimpleJsonRenderer.FileEntry> result = new ArrayList<>(1);
@@ -291,18 +292,25 @@ final class SliceIndex implements Slice {
                                             return Flowable.fromIterable(subKeys)
                                                 .concatMapSingle(
                                                     subKey -> {
-                                                        final String versionPath = new KeyLastPart(
-                                                            new Key.From(subKey.parent().get())
-                                                        ).get();
+                                                        final String url;
+                                                        final String version;
+                                                        if (subKey.string().equals(key.string())) {
+                                                            // A storage that lists a file as
+                                                            // itself: a file of the package
+                                                            // folder, linked by its name.
+                                                            url = new KeyLastPart(subKey).get();
+                                                            version = null;
+                                                        } else {
+                                                            version = new KeyLastPart(
+                                                                new Key.From(subKey.parent().get())
+                                                            ).get();
+                                                            url = String.format(
+                                                                "%s/%s", version,
+                                                                new KeyLastPart(subKey).get()
+                                                            );
+                                                        }
                                                         return RxFuture.single(
-                                                            this.jsonEntry(
-                                                                subKey,
-                                                                String.format(
-                                                                    "%s/%s", versionPath,
-                                                                    new KeyLastPart(subKey).get()
-                                                                ),
-                                                                versionPath
-                                                            )
+                                                            this.jsonEntry(subKey, url, version)
                                                         );
                                                     }
                                                 )
