@@ -13,5 +13,3 @@ meta:
     storage:
       type: fs
       path: /var/pantera/security
-  artifacts_database:
-    sqlite_data_file_path: /var/pantera/artifacts.db

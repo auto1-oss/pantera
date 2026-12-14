@@ -41,6 +41,7 @@
 ### ✅ Testing
 
 - **The integration tests start Pantera again.** Pantera has refused to start without its RS256 token key pair since 2.1.0, and the integration-test configs had none, so every `TestDeployment` test and every test that starts Pantera in the test JVM (the Docker tests) failed at start. The tests now generate a throwaway key pair per run (`TestJwtKeys`); `TestDeployment` copies it into the container at `/etc/pantera/keys/` and sets `JWT_PRIVATE_KEY_PATH` and `JWT_PUBLIC_KEY_PATH`, as `docker-compose` does for the real image. No key is stored in the repository. ([@aydasraf](https://github.com/aydasraf))
+- **The file and slice integration tests sign in as a real client does.** Since 2.2.0 a repository answers a request without credentials `401` unless its anonymous access is on, and since 2.2.9 a config without a `policy` denies everything; `FileSliceITCase`, `FileProxySliceITCase`, `SliceITCase` and `FileITCase` sent no credentials and the shared `pantera.yaml` had no policy. They now send Basic credentials (the file proxy signs in to its remote), `pantera.yaml` has a local policy and the test user may use the file repositories. The configs of `RolesITCase`, `MavenProxyAuthIT`, `Npm9AuthITCase` and `VertxMainITCase` no longer configure the SQLite artifacts database, which Pantera no longer has: with it, Pantera looked for PostgreSQL on `localhost` and did not start. ([@aydasraf](https://github.com/aydasraf))
 
 ## Version 2.2.20
 

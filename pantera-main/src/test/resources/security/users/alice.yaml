@@ -10,6 +10,18 @@ permissions:
       - "*"
     my-gem-port:
       - "*"
+    bin:
+      - "*"
+    bin-port:
+      - "*"
+    my-bin:
+      - "*"
+    my-bin-proxy:
+      - "*"
+    my-bin-proxy-cache:
+      - "*"
+    my-bin-proxy-port:
+      - "*"
   docker_repository_permissions:
     "*":
       "*":

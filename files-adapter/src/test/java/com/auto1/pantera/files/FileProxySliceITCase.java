@@ -14,7 +14,15 @@ import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.blocking.BlockingStorage;
+import com.auto1.pantera.asto.cache.Cache;
+import com.auto1.pantera.asto.cache.StreamThroughCache;
 import com.auto1.pantera.asto.memory.InMemoryStorage;
+import com.auto1.pantera.cooldown.impl.NoopCooldownService;
+import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.auth.Authentication;
+import com.auto1.pantera.http.client.UriClientSlice;
+import com.auto1.pantera.http.client.auth.AuthClientSlice;
+import com.auto1.pantera.http.client.auth.BasicAuthenticator;
 import com.auto1.pantera.http.client.jetty.JettyClientSlices;
 import com.auto1.pantera.http.hm.RsHasBody;
 import com.auto1.pantera.http.hm.SliceHasResponse;
@@ -32,6 +40,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
@@ -48,6 +57,16 @@ final class FileProxySliceITCase {
      * The host to send requests to.
      */
     private static final String HOST = "localhost";
+
+    /**
+     * User the proxy signs in to the remote as.
+     */
+    private static final String USER = "alice";
+
+    /**
+     * Password of the user.
+     */
+    private static final String PASSWORD = "secret";
 
     /**
      * Vertx instance.
@@ -83,7 +102,7 @@ final class FileProxySliceITCase {
             new FilesSlice(
                 this.storage,
                 Policy.FREE,
-                (username, password) -> Optional.empty(),
+                new Authentication.Single(FileProxySliceITCase.USER, FileProxySliceITCase.PASSWORD),
                 FilesSlice.ANY_REPO,
                 Optional.empty()
             )
@@ -106,12 +125,11 @@ final class FileProxySliceITCase {
             .save(new Key.From("foo/bar"), data.getBytes(StandardCharsets.UTF_8));
         MatcherAssert.assertThat(
             new FileProxySlice(
-                this.clients,
-                new URIBuilder().setScheme("http")
-                    .setHost(FileProxySliceITCase.HOST)
-                    .setPort(this.port)
-                    .setPath("/foo")
-                    .build()
+                this.remote(),
+                Cache.NOP,
+                Optional.empty(),
+                FilesSlice.ANY_REPO,
+                NoopCooldownService.INSTANCE
             ),
             new SliceHasResponse(
                 new RsHasBody(data.getBytes(StandardCharsets.UTF_8)),
@@ -128,15 +146,7 @@ final class FileProxySliceITCase {
         final Queue<ArtifactEvent> events = new ConcurrentLinkedDeque<>();
         MatcherAssert.assertThat(
             "Does not return content from proxy",
-            new FileProxySlice(
-                this.clients,
-                new URIBuilder().setScheme("http")
-                    .setHost(FileProxySliceITCase.HOST)
-                    .setPort(this.port)
-                    .setPath("/foo")
-                    .build(),
-                cache, events, "my-files-proxy"
-            ),
+            this.proxy(cache, events, "my-files-proxy"),
             new SliceHasResponse(
                 new RsHasBody(data),
                 new RequestLine(RqMethod.GET, "/any")
@@ -167,20 +177,65 @@ final class FileProxySliceITCase {
         cache.save(new Key.From(key), new Content.From(data)).join();
         final Queue<ArtifactEvent> events = new ConcurrentLinkedDeque<>();
         MatcherAssert.assertThat(
-            new FileProxySlice(
-                this.clients,
-                new URIBuilder().setScheme("http")
-                    .setHost(FileProxySliceITCase.HOST)
-                    .setPort(this.port)
-                    .setPath("/foo")
-                    .build(),
-                cache, events, "my-repo"
-            ),
+            this.proxy(cache, events, "my-repo"),
             new SliceHasResponse(
                 new RsHasBody(data),
                 new RequestLine(RqMethod.GET, String.format("/%s", key))
             )
         );
         MatcherAssert.assertThat("Events queue is empty", events.isEmpty());
+    }
+
+    /**
+     * File proxy that caches in the given storage and reports its events,
+     * as a {@code file-proxy} repository with remote credentials is built.
+     *
+     * @param cache Cache storage
+     * @param events Artifact events
+     * @param rname Repository name
+     * @return Proxy slice
+     * @throws URISyntaxException If the remote URI is wrong
+     */
+    private FileProxySlice proxy(
+        final Storage cache, final Queue<ArtifactEvent> events, final String rname
+    ) throws URISyntaxException {
+        return new FileProxySlice(
+            this.remote(),
+            new StreamThroughCache(cache),
+            Optional.of(events),
+            rname,
+            NoopCooldownService.INSTANCE,
+            this.uri().toString(),
+            Optional.of(cache)
+        );
+    }
+
+    /**
+     * The remote file repository. It serves no one without credentials,
+     * as a repository without anonymous access does: the proxy signs in
+     * with the remote's user name and password, as a real one does.
+     *
+     * @return Client slice of the remote
+     * @throws URISyntaxException If the remote URI is wrong
+     */
+    private Slice remote() throws URISyntaxException {
+        return new AuthClientSlice(
+            new UriClientSlice(this.clients, this.uri()),
+            new BasicAuthenticator(FileProxySliceITCase.USER, FileProxySliceITCase.PASSWORD)
+        );
+    }
+
+    /**
+     * URI of the remote file repository.
+     *
+     * @return URI
+     * @throws URISyntaxException If the URI is wrong
+     */
+    private URI uri() throws URISyntaxException {
+        return new URIBuilder().setScheme("http")
+            .setHost(FileProxySliceITCase.HOST)
+            .setPort(this.port)
+            .setPath("/foo")
+            .build();
     }
 }
