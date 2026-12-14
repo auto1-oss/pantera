@@ -19,6 +19,14 @@ mvn clean verify -Pitcase -T 1C
 `build.sh` runs on Linux and macOS. Build again after a change to the server code, or the
 `TestDeployment` tests run the old server.
 
+The images are built for the machine's architecture, except `pantera/conan-tests`, which is
+always `linux/amd64`: it takes `zlib/1.2.13` prebuilt from conancenter, which has that package
+for x86-64 only, and `ConanITCase` checks for its package id. On an arm64 machine Docker runs
+it emulated (Rosetta on Docker Desktop and OrbStack, QEMU binfmt on Linux).
+
+CI does not build these images or run the `itcase` profile: it runs the unit tests, PMD and
+the license check (`.github/workflows/ci.yml`). Run the integration tests locally.
+
 ### Signing keys
 
 Pantera does not start without its RS256 token key pair. The tests generate a throwaway pair
@@ -29,18 +37,18 @@ per run (`TestJwtKeys`): `TestDeployment` copies it into the container at
 ### MinIO for the S3 tests
 
 The `*S3ITCase` tests run a MinIO server inside the client image. `prepMinio.sh` unpacks it
-from `minio-bin-20231120.txz`, a tarball holding `bin/minio` and `bin/mc` (linux-amd64,
-MinIO `RELEASE.2023-11-20T22-40-07Z`, mc `RELEASE.2023-11-20T16-30-59Z`).
+from `minio-bin-20231120.txz`, a tarball holding `bin/minio` and `bin/mc`.
 
-The tarball is not in this repository. `build.sh` restores it from the upstream Artipie history
-(`git fetch upstream`, remote `https://github.com/artipie/artipie.git`) into
-`pantera-main/src/test/resources/minio-bin-20231120.txz` and checks its SHA-256
-(`3190fccd92a41bcc6ab212313a8fcf74b2efb4308dab5d93b6146990b8b31003`). Set `MINIO_FIXTURE` to
-use another tarball with the same layout.
+MinIO no longer publishes its community binaries or images (`dl.min.io` answers `410 Gone`,
+and the official images cannot be pulled). `build.sh` therefore builds them with
+`Dockerfile.minio` from their official source, the Go module proxy, at the releases the tests
+were written against: minio `RELEASE.2023-11-20T22-40-07Z` (commit `f56a182b719c`) and mc
+`RELEASE.2023-11-20T16-30-59Z` (commit `937b34616f01`). Each module must match its pinned
+hash, the one the Go checksum database records, and the Go image is pinned by digest. The
+binaries are built for the machine's architecture, amd64 or arm64.
 
-Without the tarball the images build without MinIO and only the `*S3ITCase` tests fail. On an
-arm64 machine the amd64 binaries need amd64 emulation in the container runtime (OrbStack and
-Docker Desktop with Rosetta have it).
+The tarball is written to `pantera-main/src/test/resources/minio-bin-20231120.txz` (ignored by
+git) and reused by later runs. Set `MINIO_FIXTURE` to use another tarball with the same layout.
 
 ## Updating images
 

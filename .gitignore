@@ -62,9 +62,10 @@ docs/superpowers/
 
 # build.sh runtime staging (created when building the itcase client images)
 test_images/_context/
-# MinIO binaries for the S3 itcase tests, restored by test_images/build.sh
+# MinIO binaries for the S3 itcase tests, built by test_images/build.sh
 pantera-main/src/test/resources/minio-bin-20231120.txz
 pantera-main/src/test/resources/minio-bin-20231120.txz.part
+test_images/_minio/
 
 # Revert scripts written by scripts/audit-repo-base-urls.sh
 pantera-url-audit-backups/

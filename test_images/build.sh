@@ -3,39 +3,22 @@ baseDir="$(dirname $0)"
 cd "$baseDir"
 
 # The S3 integration tests run a MinIO server inside the client images
-# (prepMinio.sh). Its binaries come as a tarball with bin/minio and bin/mc:
-# MINIO_FIXTURE names it. The tarball is not in this repository: by default
-# it is restored from the upstream Artipie history (the `upstream` remote,
-# https://github.com/artipie/artipie) and checked against its SHA-256.
-# Without it the images still build, without MinIO, and only the *S3ITCase
-# tests fail. See README.md.
+# (prepMinio.sh). Its binaries come as a tarball with bin/minio and bin/mc.
+# MinIO no longer publishes community binaries or images, so
+# Dockerfile.minio builds them from their official source (the Go module
+# proxy), pinned and hash-checked, for this machine's architecture.
+# MINIO_FIXTURE names another tarball with the same layout instead.
 MINIO_FIXTURE="${MINIO_FIXTURE:-../pantera-main/src/test/resources/minio-bin-20231120.txz}"
-MINIO_UPSTREAM="127171085:artipie-main/src/test/resources/minio-bin-20231120.txz"
-MINIO_SHA256="3190fccd92a41bcc6ab212313a8fcf74b2efb4308dab5d93b6146990b8b31003"
-sha256() {
-  if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
-}
-if [ ! -s "$MINIO_FIXTURE" ] && git cat-file -e "$MINIO_UPSTREAM" 2>/dev/null; then
-  git cat-file -p "$MINIO_UPSTREAM" > "$MINIO_FIXTURE.part"
-  if [ "$(sha256 "$MINIO_FIXTURE.part")" = "$MINIO_SHA256" ]; then
-    mv "$MINIO_FIXTURE.part" "$MINIO_FIXTURE"
-    echo "Restored the MinIO fixture from the upstream history: $MINIO_FIXTURE"
-  else
-    rm -f "$MINIO_FIXTURE.part"
-    echo "The upstream MinIO fixture does not match its SHA-256, not used" >&2
-  fi
-fi
 if [ ! -s "$MINIO_FIXTURE" ]; then
-  echo "WARNING: no MinIO fixture at $MINIO_FIXTURE: the images build without MinIO" >&2
-  echo "and the *S3ITCase tests fail. Run 'git fetch upstream' or set MINIO_FIXTURE." >&2
+  mkdir -p ./_minio
+  docker build --progress=plain -t "pantera/minio-bin:20231120" -f ./Dockerfile.minio ./_minio
+  rm -rf ./_minio
+  docker run --rm "pantera/minio-bin:20231120" cat /minio-bin-20231120.txz > "$MINIO_FIXTURE.part"
+  mv "$MINIO_FIXTURE.part" "$MINIO_FIXTURE"
 fi
-# Copies the MinIO tarball, or an empty one prepMinio.sh skips, into a context.
+# Copies the MinIO tarball and its setup script into a build context.
 minio() {
-  if [ -s "$MINIO_FIXTURE" ]; then
-    cp -fv "$MINIO_FIXTURE" "$1/minio-bin-20231120.txz"
-  else
-    : > "$1/minio-bin-20231120.txz"
-  fi
+  cp -fv "$MINIO_FIXTURE" "$1/minio-bin-20231120.txz"
   cp -fv ./prepMinio.sh "$1/"
 }
 
@@ -102,7 +85,10 @@ cp -rfv ../pantera-main/src/test/resources/conan ./_context/
 cp -rfv ../conan-adapter/src/test/resources/ ./_context/adapter
 minio ./_context
 CONAN_VER="1.0"
-docker build --progress=plain --build-arg CONAN_VER="$CONAN_VER" -t "pantera/conan-tests:$CONAN_VER" _context -f ./Dockerfile.conan
+# Always linux/amd64: the image takes zlib/1.2.13 prebuilt from conancenter,
+# which has it for x86-64 only, and ConanITCase checks for that package id.
+# On an arm64 host Docker runs it emulated (Rosetta, QEMU binfmt).
+docker build --progress=plain --platform linux/amd64 --build-arg CONAN_VER="$CONAN_VER" -t "pantera/conan-tests:$CONAN_VER" _context -f ./Dockerfile.conan
 
 rm -rf ./_context
 
