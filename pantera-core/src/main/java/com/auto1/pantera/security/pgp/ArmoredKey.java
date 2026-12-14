@@ -575,29 +575,41 @@ public final class ArmoredKey {
     /**
      * The stored copy of this key, read back without the size limit of given
      * input: a copy stored before the limit, or grown by a join, is still
-     * this key and keeps what it carries.
+     * this key and keeps what it carries. A row a 2.3.0 pre-release stored
+     * may hold other keys beside this one; only this key is taken from it.
      *
      * @param stored ASCII-armored stored copy
      * @return The stored copy, as kept
-     * @throws IllegalStateException When it is not one key with this primary key
+     * @throws IllegalStateException When it cannot be read, or does not hold
+     *  this primary key exactly once
      */
     private PGPPublicKeyRing stored(final String stored) {
-        final ArmoredKey before;
+        final byte[] own = this.ring.getPublicKey().getFingerprint();
+        final List<PGPPublicKeyRing> mine = new ArrayList<>(1);
         try {
-            before = ArmoredKey.read(stored.getBytes(StandardCharsets.UTF_8));
-        } catch (final IllegalArgumentException err) {
+            for (final PGPPublicKeyRing candidate
+                : ArmoredKey.rings(stored.getBytes(StandardCharsets.UTF_8))) {
+                if (Arrays.equals(candidate.getPublicKey().getFingerprint(), own)) {
+                    mine.add(candidate);
+                }
+            }
+        } catch (final IOException | PGPException | RuntimeException err) {
             throw new IllegalStateException(
                 "The stored copy of key " + this.keyIdHex() + " cannot be read", err
             );
         }
-        if (!Arrays.equals(
-            before.ring.getPublicKey().getFingerprint(), this.ring.getPublicKey().getFingerprint()
-        )) {
+        if (mine.size() != 1) {
             throw new IllegalStateException(
                 "The stored copy of key " + this.keyIdHex() + " is another key"
             );
         }
-        return before.ring;
+        try {
+            return ArmoredKey.kept(mine.get(0));
+        } catch (final PGPException | RuntimeException err) {
+            throw new IllegalStateException(
+                "The stored copy of key " + this.keyIdHex() + " cannot be read", err
+            );
+        }
     }
 
     /**

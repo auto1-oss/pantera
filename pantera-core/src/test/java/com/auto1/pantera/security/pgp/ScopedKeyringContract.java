@@ -739,6 +739,40 @@ public abstract class ScopedKeyringContract {
         );
     }
 
+    /**
+     * An admin adds a key again over the row a 2.3.0 pre-release stored for
+     * it, holding a block of several keys: the row keeps that key alone,
+     * joined with what the block held of it.
+     */
+    @Test
+    public void addOverARowOfABlockKeepsItsOwnKey() {
+        final ScopedKeyring keyring = this.keyring();
+        this.store(
+            keyring,
+            ScopedKeyringContract.legacy(
+                first.keyIdHex(), first.fingerprint(), TestPgpKeys.block(first, second)
+            )
+        );
+        keyring.add(ScopedKeyring.MAVEN, first.armored(), "again", "admin");
+        final ScopedKeyring.ScopedKey row = keyring.all().get(0);
+        MatcherAssert.assertThat(
+            "the row holds one key now",
+            ArmoredKey.parse(row.armored().getBytes(StandardCharsets.US_ASCII)).fingerprint(),
+            new IsEqual<>(first.fingerprint())
+        );
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyring.MAVEN));
+        MatcherAssert.assertThat(
+            "the key verifies",
+            verifier.verify(ScopedKeyringContract.DATA, first.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "the other key of the block does not",
+            verifier.verify(ScopedKeyringContract.DATA, second.sign(ScopedKeyringContract.DATA)),
+            new IsNot<>(new IsEqual<>(PgpVerifier.Result.VERIFIED))
+        );
+    }
+
     @Test
     public void changeShowsAtOnce() {
         final ScopedKeyring keyring = this.keyring();
