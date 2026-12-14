@@ -25,6 +25,7 @@ import com.auto1.pantera.settings.StorageByAlias;
 import com.auto1.pantera.settings.policy.RequestLimitsSettingsLoader;
 import com.auto1.pantera.settings.repo.RepoConfig;
 import java.io.StringReader;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -48,8 +49,8 @@ import org.junit.jupiter.api.io.TempDir;
 /**
  * A hosted npm repository behind the HTTP/3 listener, wired as {@code VertxMain} wires a
  * repository port: the package metadata it serves over HTTP/3 links its tarballs with
- * {@code https} and the request's {@code :authority}, never with forwarded headers the
- * client wrote.
+ * {@code https}, the request's {@code :authority} and the repository segment the port
+ * trims, never with forwarded headers the client wrote; the link serves the tarball.
  *
  * @since 2.2.21
  */
@@ -60,6 +61,11 @@ final class Http3NpmRoundTripTest {
      * Repository name.
      */
     private static final String REPO = "my-npm";
+
+    /**
+     * Bytes of the stored tarball.
+     */
+    private static final byte[] TARBALL = "tool-1.0.0 tarball".getBytes(StandardCharsets.UTF_8);
 
     /**
      * Storage root.
@@ -103,6 +109,9 @@ final class Http3NpmRoundTripTest {
         final Path meta = this.tmp.resolve(Http3NpmRoundTripTest.REPO).resolve("tool")
             .resolve("meta.json");
         Files.createDirectories(meta.getParent());
+        final Path tgz = meta.getParent().resolve("-").resolve("tool-1.0.0.tgz");
+        Files.createDirectories(tgz.getParent());
+        Files.write(tgz, Http3NpmRoundTripTest.TARBALL);
         Files.writeString(
             meta,
             String.join(
@@ -112,6 +121,7 @@ final class Http3NpmRoundTripTest {
                 "\"dist\":{\"tarball\":\"/tool/-/tool-1.0.0.tgz\"}}}}"
             )
         );
+        this.port = Http3TestClient.freePort();
         final RepositorySlices slices = new RepositorySlices(
             new com.auto1.pantera.test.TestSettings(),
             new Http3MavenRoundTripTest.SingleRepo(
@@ -120,6 +130,8 @@ final class Http3NpmRoundTripTest {
                         "repo",
                         Yaml.createYamlMappingBuilder()
                             .add("type", "npm")
+                            .add("port", String.valueOf(this.port))
+                            .add("http3", "true")
                             .add(
                                 "storage",
                                 Yaml.createYamlMappingBuilder()
@@ -137,7 +149,6 @@ final class Http3NpmRoundTripTest {
             ),
             tokens
         );
-        this.port = Http3TestClient.freePort();
         final InternalHeaderScrubSlice repo = new InternalHeaderScrubSlice(
             slices.slice(new Key.From(Http3NpmRoundTripTest.REPO), this.port)
         );
@@ -159,7 +170,7 @@ final class Http3NpmRoundTripTest {
     }
 
     @Test
-    void tarballLinkIsHttpsOnTheAuthorityDespiteForwardedHeaders() throws Exception {
+    void tarballLinkIsHttpsOnTheAuthorityAndServesTheTarball() throws Exception {
         final Http3TestClient.Reply reply = this.client.send(
             this.client.request(
                 "GET", "/" + Http3NpmRoundTripTest.REPO + "/tool",
@@ -171,15 +182,31 @@ final class Http3NpmRoundTripTest {
             ),
             null
         );
+        final String link = Json.createReader(
+            new StringReader(new String(reply.body(), StandardCharsets.UTF_8))
+        ).readObject().getJsonObject("versions").getJsonObject("1.0.0")
+            .getJsonObject("dist").getString("tarball");
         MatcherAssert.assertThat(
-            reply.status() + " " + Json.createReader(
-                new StringReader(new String(reply.body(), StandardCharsets.UTF_8))
-            ).readObject().getJsonObject("versions").getJsonObject("1.0.0")
-                .getJsonObject("dist").getString("tarball"),
+            "the link is https on the authority, under the repository the port trims",
+            reply.status() + " " + link,
             new IsEqual<>(
-                // npm roots a dedicated port's links at the origin, as on HTTP/1.1.
-                String.format("200 https://127.0.0.1:%d/tool/-/tool-1.0.0.tgz", this.port)
+                String.format(
+                    "200 https://127.0.0.1:%d/%s/tool/-/tool-1.0.0.tgz",
+                    this.port, Http3NpmRoundTripTest.REPO
+                )
             )
+        );
+        final Http3TestClient.Reply tarball = this.client.send(
+            this.client.request(
+                "GET", URI.create(link).getRawPath(),
+                HttpFields.build().put("Authorization", "Bearer " + this.jwt)
+            ),
+            null
+        );
+        MatcherAssert.assertThat(
+            "the link serves the stored tarball over HTTP/3",
+            tarball.status() + " " + new String(tarball.body(), StandardCharsets.UTF_8),
+            new IsEqual<>("200 tool-1.0.0 tarball")
         );
     }
 }
