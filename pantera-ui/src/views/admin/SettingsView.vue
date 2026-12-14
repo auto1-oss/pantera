@@ -1832,12 +1832,14 @@ const SectionHeader = (props: { id: SectionId; dirty: boolean }) => {
                 class="text-xs text-blue-400 bg-blue-500/10 border border-blue-500/20 rounded p-2"
               >
                 <i class="pi pi-info-circle mr-1" />
-                ENFORCED for every repository without an explicit <code>url:</code>:
-                the client-supplied <code>Host</code> and <code>X-Forwarded-*</code>
-                headers below are no longer consulted at all for those
-                repositories — only the repository's own <code>url:</code> (if
-                set) still wins. The repository-relative path is still derived
-                from the request.
+                ENFORCED for every repository on the main port without an
+                explicit <code>url:</code>: the client-supplied <code>Host</code>
+                and <code>X-Forwarded-*</code> headers are not consulted for
+                those repositories — only the repository's own <code>url:</code>
+                (if set) still wins. The repository-relative path is still
+                derived from the request. A repository on its own port is not
+                covered: it links to the origin it is served on, so the scheme,
+                trust and allowlist settings below still apply to it.
               </div>
               <span v-else class="text-xs text-gray-400">
                 Empty (default) leaves derivation to <code>Host</code> /
@@ -1887,8 +1889,8 @@ const SectionHeader = (props: { id: SectionId; dirty: boolean }) => {
                   Honour <code>X-Forwarded-Proto</code>/<code>-Host</code>/<code>-Prefix</code>.
                   Enable ONLY when a fronting reverse proxy overwrites these on
                   every inbound request — they are otherwise client-suppliable.
-                  Default: off. Ignored entirely while the canonical base URL
-                  above is set.
+                  Default: off. While the canonical base URL above is set,
+                  applies only to a repository on its own port.
                 </div>
               </div>
             </div>

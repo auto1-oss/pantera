@@ -521,8 +521,11 @@ at the old host indefinitely.
 3. Decide what the base should be derived from instead:
 
    - **One hostname:** set `client_base_url` (Settings -> Client-Facing Base
-     URL). It is enforced for every repository without its own `url:`, and
-     `Host`/`X-Forwarded-*` are then not consulted at all.
+     URL). It is enforced for every repository on the main port without its
+     own `url:`, and `Host`/`X-Forwarded-*` are then not consulted at all for
+     them. A repository on its own `port` still links to the origin it is
+     served on, under the allowlist, trust and scheme settings: keep
+     `client_base_host_allowlist` listing each such port's `host:port`.
    - **Several hostnames:** leave `client_base_url` empty, set
      `trust_forwarded_headers` to `true`, and list every hostname you serve in
      `client_base_host_allowlist`. Host-only derivation forces scheme `http`,

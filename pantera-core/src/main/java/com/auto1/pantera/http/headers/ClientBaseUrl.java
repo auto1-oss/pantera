@@ -47,13 +47,19 @@ import java.util.Optional;
  * exactly as an absent one rather than emitted verbatim. An empty/unset
  * allowlist is permissive (today's behaviour, honouring any {@code Host}).</p>
  *
- * <p><b>The canonical base URL setting supersedes both of the above.</b>
- * When the DB-backed {@code client_base_url} admin setting (env fallback
- * {@code PANTERA_CLIENT_BASE_URL}) is non-empty, it supplies the origin (and
- * optional path prefix) for every repository with no explicit {@code url:}
- * -- {@code Host} and {@code X-Forwarded-*} are not consulted at all for
- * those repositories, which makes Host-spoofing structurally impossible
- * rather than merely filtered by the allowlist. The repository-relative
+ * <p><b>On the main port, the canonical base URL setting supersedes both
+ * of the above.</b> When the DB-backed {@code client_base_url} admin setting
+ * (env fallback {@code PANTERA_CLIENT_BASE_URL}) is non-empty, {@link
+ * #absolute(String)} and {@link #derive(String, String)} take the origin
+ * (and optional path prefix) from it for every repository with no explicit
+ * {@code url:} -- {@code Host} and {@code X-Forwarded-*} are not consulted
+ * for them, so a spoofed {@code Host} cannot steer their links. A
+ * repository on its own port is not covered: the canonical base names the
+ * main port, which does not serve it, so its links come from {@link
+ * #served(String)}, the origin the request was served on, under the host
+ * allowlist, the forwarded-header trust and the scheme setting. An empty
+ * allowlist leaves those links to any {@code Host} a client sends, whatever
+ * the canonical base says. The repository-relative
  * path portion is still derived from the request in {@link #derive(String,
  * String)}, since a deployment may use a global path prefix and/or the
  * {@code /api/<type>/<name>} route style. Unset (the default) falls through
@@ -65,8 +71,8 @@ import java.util.Optional;
  * nothing in front of a QUIC listener rewrites forwarded headers. Its scheme
  * is therefore {@code https}, and {@code X-Forwarded-*} are never read for
  * it, whatever {@code trust_forwarded_headers} says. A forced {@code
- * client_base_scheme} and the canonical base URL still win, as they do on
- * HTTP/1.1 and HTTP/2.</p>
+ * client_base_scheme} and, on the main port, the canonical base URL still
+ * win, as they do on HTTP/1.1 and HTTP/2.</p>
  *
  * <p>All three settings are read dynamically on every construction via {@link
  * ClientBaseUrlSettingsRegistry#active()} — a change made through the admin
@@ -363,7 +369,9 @@ public final class ClientBaseUrl {
      * {@code Host} always participates (see {@link #origin()}); the {@code
      * X-Forwarded-*} triplet only participates when this instance trusts
      * forwarded headers, since {@link #origin()} and
-     * {@link #forwardedPrefix()} only read them in that case.</p>
+     * {@link #forwardedPrefix()} only read them in that case. A body built
+     * from {@link #served(String)} (a repository on its own port) varies on
+     * {@link #servedVaryHeaderValue()} instead, canonical base or not.</p>
      *
      * <p>Deliberately independent of the headers this instance was built
      * with: whether a header participates in the derivation is a property

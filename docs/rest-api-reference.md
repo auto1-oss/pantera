@@ -3301,9 +3301,9 @@ Retrieve the current client-facing base URL derivation settings — governs how 
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `client_base_url` | string (absolute URL) | Canonical origin (+ optional path prefix), e.g. `https://reg.example.com/artifactory`. Empty string is unset (the default). When non-empty it is ENFORCED for every repository without an explicit `url:` — `trust_forwarded_headers` and `client_base_host_allowlist` below stop being consulted for those repositories. Takes precedence over both fields below; a repository's own `url:` still wins over this setting. |
-| `trust_forwarded_headers` | string (`"true"`/`"false"`) | Whether `X-Forwarded-Proto`/`-Host`/`-Prefix` are honoured. Default `"false"`. Ignored while `client_base_url` is set. |
-| `client_base_host_allowlist` | string (comma-separated) | `Host` header values permitted for base-URL derivation. Empty string is PERMISSIVE — any `Host` is honoured (the default). Ignored while `client_base_url` is set. |
+| `client_base_url` | string (absolute URL) | Canonical origin (+ optional path prefix), e.g. `https://reg.example.com/artifactory`. Empty string is unset (the default). When non-empty it is ENFORCED for every repository on the main port without an explicit `url:` — `trust_forwarded_headers` and `client_base_host_allowlist` below stop being consulted for those repositories. A repository on its own `port` links to the origin it is served on, so both fields below, and `client_base_scheme`, still apply to it. Takes precedence over both fields below; a repository's own `url:` still wins over this setting. |
+| `trust_forwarded_headers` | string (`"true"`/`"false"`) | Whether `X-Forwarded-Proto`/`-Host`/`-Prefix` are honoured. Default `"false"`. While `client_base_url` is set it is ignored on the main port, but still applies to a repository on its own `port`. |
+| `client_base_host_allowlist` | string (comma-separated) | `Host` header values permitted for base-URL derivation. Empty string is PERMISSIVE — any `Host` is honoured (the default). While `client_base_url` is set it is ignored on the main port, but still applies to a repository on its own `port`: list each such port's client-facing `host:port`. |
 
 **curl example:**
 
