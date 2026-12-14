@@ -241,8 +241,7 @@ Two-tier last-known-good fallback for group repositories. `l2.ttlSeconds = 0` is
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PANTERA_HTTP3_PROXY_PROTOCOL` | `false` | When `true`, the HTTP/3 listener prepends Jetty's `ProxyConnectionFactory` so the real client IP is recovered from the PROXY-protocol prelude. Required when the listener sits behind an NLB or other L4 proxy. See [Deployment behind an NLB](deployment-nlb.md). |
-| `PANTERA_HTTP3_MAX_STREAM_BUFFER_BYTES` | `16777216` (16 MiB) | Per-stream body buffer cap. Requests exceeding this are rejected. Guards against memory exhaustion on large unbounded uploads over HTTP/3. |
+| `PANTERA_HTTP3_PROXY_PROTOCOL` | `false` | When `true`, the HTTP/3 listener expects a PROXY-protocol prelude on every connection (Jetty's `ProxyConnectionFactory`) and takes the client address from it. Leave it off unless something in front of the listener really sends one: UDP load balancers, including an AWS NLB, do not, and every connection would fail. Behind an NLB enable client IP preservation on the UDP target group instead. See [Deployment behind an NLB](deployment-nlb.md). |
 
 ---
 

@@ -28,7 +28,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * The HTTP/3 entry slice follows the same client address rule as HTTP/1.1/2.
+ * The HTTP/3 entry slice records the QUIC connection's address only; forwarded headers are never read.
  */
 final class VertxMainHttp3EntryTest {
 
@@ -38,13 +38,13 @@ final class VertxMainHttp3EntryTest {
     }
 
     @Test
-    void trustedHeadersTakeRightMostForwardedFor() {
+    void trustedForwardedForIsIgnored() {
         VertxMainHttp3EntryTest.trust(true);
         MatcherAssert.assertThat(
             VertxMainHttp3EntryTest.clientIp(
                 "10.0.0.2", new Headers().add("X-Forwarded-For", "203.0.113.9, 198.51.100.7")
             ),
-            new IsEqual<>("198.51.100.7")
+            new IsEqual<>("10.0.0.2")
         );
     }
 
@@ -60,13 +60,13 @@ final class VertxMainHttp3EntryTest {
     }
 
     @Test
-    void trustedRealIpWhenNoForwardedFor() {
+    void trustedRealIpIsIgnored() {
         VertxMainHttp3EntryTest.trust(true);
         MatcherAssert.assertThat(
             VertxMainHttp3EntryTest.clientIp(
                 "10.0.0.2", new Headers().add("X-Real-IP", "192.0.2.4")
             ),
-            new IsEqual<>("192.0.2.4")
+            new IsEqual<>("10.0.0.2")
         );
     }
 

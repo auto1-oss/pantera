@@ -1845,14 +1845,14 @@ public final class VertxMain {
 
     /**
      * Entry slice of an HTTP/3 listener: the client-facing wrapper with the QUIC
-     * peer, and forwarding headers decided by {@code trust_forwarded_headers}
-     * like on HTTP/1.1/2.
+     * peer. Forwarded headers are never read: nothing in front of a QUIC
+     * listener rewrites them, so on HTTP/3 they are client-written.
      * @param slice Repository slice
      * @param peer Address of the QUIC peer, null when unknown
      * @return Entry slice
      */
     static Slice http3Entry(final Slice slice, final String peer) {
-        return new EcsLoggingSlice(new LoggingSlice(slice), peer, null, false);
+        return new EcsLoggingSlice(new LoggingSlice(slice), peer, null, true);
     }
 
     /**

@@ -81,7 +81,8 @@ import java.util.function.Supplier;
  *   {@code …_SHA256SUMS.sig} and {@code …_SHA256SUMS.<KEYID>.sig}: the
  *   {@code SHA256SUMS} is checked against the signature asked for (the
  *   {@code .sig} for the {@code SHA256SUMS} itself) with HashiCorp's key,
- *   which an admin pre-seeds ({@link ReleaseSums}); both are stored once
+ *   which is the trusted keys of the {@code hashicorp} namespace scope, pinned on
+ *   first use by a {@code hashicorp/*} provider download or pre-seeded ({@link ReleaseSums}); both are stored once
  *   checked, then served.</li>
  *   <li><b>Any other file of a release</b> is served only when the checked
  *   {@code SHA256SUMS} lists its very name; otherwise it is 404
@@ -124,7 +125,8 @@ public final class ReleasesSlice implements Slice {
     private static final String NOT_FOUND = "not_found";
 
     /**
-     * Reason: cooldown blocks the release, or could not tell.
+     * Reason: cooldown blocks the release (a check that cannot be made is
+     * {@code cooldown_unavailable}).
      */
     private static final String COOLDOWN = "cooldown_active";
 

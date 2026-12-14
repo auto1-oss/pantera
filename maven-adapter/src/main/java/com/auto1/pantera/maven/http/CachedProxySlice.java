@@ -457,8 +457,9 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
      *
      * <p>If every version is blocked, returns 403 with a short explanation.
      * On any filter error (parse failure, unexpected upstream format) the
-     * unfiltered bytes are served instead — availability over strictness,
-     * matching the npm adapter's fail-open behaviour.</p>
+     * unfiltered bytes are served instead (and logged) rather than turning
+     * a metadata request into a 5xx; only a version list with every version
+     * blocked is refused.</p>
      *
      * @param line Request line
      * @param key Cache key
