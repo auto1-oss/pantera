@@ -392,6 +392,76 @@ final class JdbcScopedKeyringIT extends ScopedKeyringContract {
     }
 
     /**
+     * The keyring of 2.3.0 before scopes stored a Maven key once per key and
+     * subkey, each row holding the whole key: after the scope migration every
+     * row is a trusted maven key, and Maven finds the key by its signing
+     * subkey.
+     * @throws Exception On a failure
+     */
+    @Test
+    void upgradeKeepsMavenKeysStoredPerSubkey() throws Exception {
+        final String name = "pgp_upgrade_" + UUID.randomUUID().toString().replace("-", "");
+        try (Connection conn = JdbcScopedKeyringIT.source.getConnection();
+            Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE DATABASE " + name);
+        }
+        final HikariConfig cfg = new HikariConfig();
+        cfg.setJdbcUrl(JdbcScopedKeyringIT.PG.getJdbcUrl().replace("/artifacts", "/" + name));
+        cfg.setUsername(JdbcScopedKeyringIT.PG.getUsername());
+        cfg.setPassword(JdbcScopedKeyringIT.PG.getPassword());
+        cfg.setMaximumPoolSize(2);
+        final TestPgpKeys signer = TestPgpKeys.withSigningSubkey("subkey@example.com");
+        try (HikariDataSource old = new HikariDataSource(cfg)) {
+            Flyway.configure().dataSource(old).locations("classpath:db/migration")
+                .target("153").load().migrate();
+            final String armored = new String(signer.armored(), StandardCharsets.US_ASCII);
+            try (Connection conn = old.getConnection();
+                PreparedStatement stmt = conn.prepareStatement(
+                    String.join(
+                        " ",
+                        "INSERT INTO pgp_keyring (key_id_hex, fingerprint, public_key_armored,",
+                        "uploaded_by, description) VALUES (?, ?, ?, 'admin', 'release key')"
+                    )
+                )) {
+                stmt.setString(1, signer.keyIdHex());
+                stmt.setString(2, signer.fingerprint());
+                stmt.setString(3, armored);
+                stmt.executeUpdate();
+                stmt.setString(1, String.format(Locale.ROOT, "%016X", signer.signingKeyId()));
+                stmt.setString(2, "0123456789ABCDEF0123456789ABCDEF01234567");
+                stmt.setString(3, armored);
+                stmt.executeUpdate();
+            }
+            DbManager.migrate(old);
+            MatcherAssert.assertThat(
+                "both rows are trusted maven keys",
+                JdbcScopedKeyringIT.count(
+                    old,
+                    "SELECT COUNT(*) FROM pgp_keyring WHERE scope = 'maven' AND state = 'trusted'",
+                    null
+                ),
+                new IsEqual<>(2L)
+            );
+            final KeyringStore maven = new JdbcScopedKeyring(old).trusted(ScopedKeyring.MAVEN);
+            MatcherAssert.assertThat(
+                "Maven finds the signing subkey",
+                maven.findByKeyId(signer.signingKeyId()).isPresent(),
+                new IsEqual<>(true)
+            );
+            MatcherAssert.assertThat(
+                "and may verify with it",
+                maven.validSeconds(signer.signingKeyId()).isPresent(),
+                new IsEqual<>(true)
+            );
+        } finally {
+            try (Connection conn = JdbcScopedKeyringIT.source.getConnection();
+                Statement stmt = conn.createStatement()) {
+                stmt.execute("DROP DATABASE IF EXISTS " + name);
+            }
+        }
+    }
+
+    /**
      * Count rows in the test database.
      *
      * @param sql Query that counts, with at most one parameter
