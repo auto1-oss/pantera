@@ -143,6 +143,13 @@ public final class ApiRoutingSlice implements Slice {
             // use repo_type interpretation. If not, treat first segment as
             // the repo_name.
             final String firstSegment = segments[0];
+            // /<repo>/api/... where <repo> is a repository and what follows
+            // /api/ names none: the repository's own API (gem's
+            // /api/v1/gems, /api/v1/dependencies), not a global prefix.
+            if (prefix != null && this.repoExists.test(prefix.substring(1))
+                && !this.repoExists.test(firstSegment)) {
+                return this.origin.response(line, scrubbed, body);
+            }
             if (REPO_TYPE_MAPPING.containsKey(firstSegment)
                 && segments.length >= 2
                 && this.repoExists.test(segments[1])) {

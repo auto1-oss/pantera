@@ -242,4 +242,34 @@ class ApiRoutingSliceTest {
             Matchers.equalTo(expected)
         );
     }
+
+    /**
+     * A repository whose own API lives under {@code /api} (gem:
+     * {@code /api/v1/gems}, {@code /api/v1/dependencies}) is reached by its
+     * name in front of it; that name is not a global prefix.
+     */
+    @ParameterizedTest
+    @CsvSource({
+        "/my-gem/api/v1/gems,/my-gem/api/v1/gems",
+        "/my-gem/api/v1/dependencies,/my-gem/api/v1/dependencies",
+        // A global prefix in front of /api/<repo> is still rewritten
+        "/test_prefix/api/npm/some-package,/test_prefix/npm/some-package",
+        "/test_prefix/api/my-gem/api/v1/gems,/test_prefix/my-gem/api/v1/gems"
+    })
+    void leavesTheApiOfARepositoryNamedInFront(final String input, final String expected) {
+        final Set<String> known = Set.of("npm", "my-gem");
+        final AtomicReference<String> captured = new AtomicReference<>();
+        new ApiRoutingSlice(
+            (line, headers, body) -> {
+                captured.set(line.uri().getPath());
+                return ResponseBuilder.ok().completedFuture();
+            },
+            known::contains
+        ).response(
+            new RequestLine(RqMethod.POST, input),
+            Headers.EMPTY,
+            Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(captured.get(), Matchers.equalTo(expected));
+    }
 }
