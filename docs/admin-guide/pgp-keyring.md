@@ -12,7 +12,7 @@ A key is trusted for one **scope**, never globally:
 
 | Scope | Verifies |
 |-------|----------|
-| `maven` | The `.asc`/`.sig` signatures of Maven and Gradle repositories with `verifyPgp: true`, hosted uploads and proxy fetches alike. Only an admin adds a key here: nothing is pinned on first use, so a scope without a trusted key refuses every signed artifact (see [Maven repositories](../user-guide/repositories/maven.md)). |
+| `maven` | The `.asc`/`.sig` signatures of Maven and Gradle repositories with `verifyPgp: true`, hosted uploads and proxy fetches alike. Only an admin adds a key here: nothing is pinned on first use, so a scope without a trusted key verifies no artifact: hosted uploads stay quarantined, and proxied artifacts are not kept in the cache (see [Maven repositories](../user-guide/repositories/maven.md)). |
 | `terraform:<registry host>/<namespace>` | Packages of one namespace of one Terraform registry, e.g. `terraform:registry.example.com/example`. |
 
 Scope names are lower case; any spelling you type is stored in lower case. A blank scope is refused. Keys of one scope never verify packages of another, so a key trusted for one publisher cannot vouch for a different publisher on the same registry.
@@ -98,4 +98,4 @@ The key must be one OpenPGP v4 public key (a primary key with its subkeys), at m
 
 ## How changes spread
 
-A change applies at once on the node that served it and is announced to the other nodes over Valkey. Every add, approval, drop and mark is logged and audited (`PGP_KEY_ADD`, `PGP_KEY_APPROVE`, `PGP_KEY_DROP`, `PGP_SCOPE_MARK`), and so is a key a fetch pinned on first use or left pending for an admin (`PGP_KEY_PINNED`, `PGP_KEY_PENDING`, with the actor `system`).
+A change applies at once on the node that served it and is announced to the other nodes over Valkey; without Valkey, or when a node misses the announcement, the other nodes read it within 30 seconds. Every add, approval, drop and mark is logged and audited (`PGP_KEY_ADD`, `PGP_KEY_APPROVE`, `PGP_KEY_DROP`, `PGP_SCOPE_MARK`), and so is a key a fetch pinned on first use or left pending for an admin (`PGP_KEY_PINNED`, `PGP_KEY_PENDING`, with the actor `system`).

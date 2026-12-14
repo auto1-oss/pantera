@@ -208,7 +208,8 @@ per scope: the `maven` scope holds the keys Maven verification trusts. The model
   key id.
 - `ScopedKeyring` — the keyring of the process: the `pgp_keyring` table
   (V131, scopes since V155), read per scope and cached for 30 seconds; a change
-  through the admin API clears the cache of every node at once. Its
+  through the admin API clears the cache of the node that served it at once, and
+  of every other node at once with Valkey, else within 30 seconds. Its
   `trusted(scope)` view finds a trusted key by the id of the key or of any of
   its subkeys, and verifies nothing with a revoked key or one that may not sign.
 - `InMemoryKeyringStore` — used by tests.
@@ -221,4 +222,6 @@ Add a key to the `maven` scope with `POST /api/v1/admin/pgp-keys` (body
 inserted into `pgp_keyring` by hand.
 
 A key added or dropped through the admin API counts for the next verification
-on every node.
+on the node that served the call. Other nodes follow at once when Valkey is
+configured (cache-invalidation namespace `pgp-keyring`), otherwise within 30
+seconds.
