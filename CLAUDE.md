@@ -181,7 +181,7 @@ Dependabot: weekly grouped updates (maven, npm in `pantera-ui/`, github-actions)
 
 ## Testing doctrine
 
-- Unit tests (`*Test.java`, surefire) should not require Docker/network/DB — use `InMemoryStorage`. (Some legacy `*Test.java` use TestContainers; do not add new ones.) Service-dependent tests are `*IT.java`/`*ITCase.java` under `-Pitcase` (failsafe), backed by the 10 client images in `test_images/`. No workflow runs the integration suite automatically — run it on demand: `cd test_images && ./build.sh` then `mvn clean verify -Pitcase -T 1C` (build.sh is Linux-only — GNU sed).
+- Unit tests (`*Test.java`, surefire) should not require Docker/network/DB — use `InMemoryStorage`. (Some legacy `*Test.java` use TestContainers; do not add new ones.) Service-dependent tests are `*IT.java`/`*ITCase.java` under `-Pitcase` (failsafe), backed by the 10 client images in `test_images/`. No workflow runs the integration suite automatically — run it on demand: `cd test_images && ./build.sh` then `mvn clean verify -Pitcase -T 1C` (build.sh runs on Linux and macOS; the conda, deb, rpm and conan client images are always `linux/amd64`, emulated on arm64 — see `test_images/README.md`).
 - **Never assert absolute wall-clock latency.** Bounds measured on an idle laptop are scheduler noise on shared CI runners — this class of assertion produced seven distinct red builds before being eradicated. Prove semantics instead:
   - *Ordering*: latches — e.g. "foreground `load()` returns while the refresh loader is still parked" proves background refresh; a `@Timeout` converts a blocking regression into a deterministic failure.
   - *Behavior*: invocation counts — "`calls == 1`" proves no upstream call; recording fakes prove propagation.
