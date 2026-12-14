@@ -21,7 +21,6 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import org.eclipse.jetty.http.HttpFields;
 import org.eclipse.jetty.http.HttpURI;
 import org.eclipse.jetty.http.HttpVersion;
@@ -60,16 +59,10 @@ public final class Http3TestClient implements AutoCloseable {
 
     /**
      * Seconds a QUIC handshake with a server on this machine may take. It takes
-     * milliseconds; a runner that drops local UDP fails here, not after {@link #TIMEOUT}.
+     * milliseconds; on a runner that drops local UDP each test fails here, not after
+     * {@link #TIMEOUT}. A failed handshake fails only its own connect.
      */
     private static final long HANDSHAKE = 10L;
-
-    /**
-     * Why a handshake failed before, or null: once local UDP proved unreachable, every
-     * later connect fails at once, so a blocked runner fails in seconds, not once per
-     * test.
-     */
-    private static final AtomicReference<Throwable> UNREACHABLE = new AtomicReference<>();
 
     /**
      * Keystore of the test server.
@@ -154,13 +147,20 @@ public final class Http3TestClient implements AutoCloseable {
      * @throws Exception When the QUIC handshake fails
      */
     public static Http3TestClient connect(final int port, final long window) throws Exception {
-        final Throwable unreachable = Http3TestClient.UNREACHABLE.get();
-        if (unreachable != null) {
-            throw new IllegalStateException(
-                "An earlier QUIC handshake with 127.0.0.1 failed; local UDP is unreachable",
-                unreachable
-            );
-        }
+        return Http3TestClient.connect(port, window, Http3TestClient.HANDSHAKE);
+    }
+
+    /**
+     * Connect to an HTTP/3 server on {@code 127.0.0.1}.
+     * @param port Server UDP port
+     * @param window Bytes the server may send on a response stream before the client
+     *  reads them; 0 keeps Jetty's default (8 MiB)
+     * @param handshake Seconds the QUIC handshake may take
+     * @return Connected client
+     * @throws Exception When the QUIC handshake fails
+     */
+    static Http3TestClient connect(final int port, final long window, final long handshake)
+        throws Exception {
         final Path pem = Files.createTempDirectory("h3-client-pem");
         pem.toFile().deleteOnExit();
         final QuicheClientQuicConfiguration quic = HTTP3ClientQuicConfiguration.configure(
@@ -171,27 +171,27 @@ public final class Http3TestClient implements AutoCloseable {
         }
         final HTTP3Client client = new HTTP3Client(quic);
         client.getHTTP3Configuration().setStreamIdleTimeout(TimeUnit.SECONDS.toMillis(120L));
-        client.start();
-        final CompletableFuture<Session.Client> connected = new CompletableFuture<>();
         final CompletableFuture<Map<Long, Long>> settings = new CompletableFuture<>();
-        client.connect(
-            new QuicheTransport(quic),
-            new SslContextFactory.Client(true),
-            new InetSocketAddress("127.0.0.1", port),
-            new Session.Client.Listener() {
-                @Override
-                public void onSettings(final Session session, final SettingsFrame frame) {
-                    settings.complete(frame.getSettings());
-                }
-            },
-            Promise.Invocable.toPromise(connected)
-        );
         final Session.Client session;
         try {
-            session = connected.get(Http3TestClient.HANDSHAKE, TimeUnit.SECONDS);
-        } catch (final java.util.concurrent.TimeoutException ex) {
-            Http3TestClient.UNREACHABLE.compareAndSet(null, ex);
-            client.stop();
+            client.start();
+            final CompletableFuture<Session.Client> connected = new CompletableFuture<>();
+            client.connect(
+                new QuicheTransport(quic),
+                new SslContextFactory.Client(true),
+                new InetSocketAddress("127.0.0.1", port),
+                new Session.Client.Listener() {
+                    @Override
+                    public void onSettings(final Session session, final SettingsFrame frame) {
+                        settings.complete(frame.getSettings());
+                    }
+                },
+                Promise.Invocable.toPromise(connected)
+            );
+            session = connected.get(handshake, TimeUnit.SECONDS);
+        } catch (final Throwable ex) {
+            // Whatever failed, the client this connect started does not outlive it.
+            Http3TestClient.stop(client);
             throw ex;
         }
         return new Http3TestClient(client, session, port, settings);
@@ -298,10 +298,19 @@ public final class Http3TestClient implements AutoCloseable {
      */
     @Override
     public void close() throws InterruptedException {
+        Http3TestClient.stop(this.client);
+    }
+
+    /**
+     * Stop a client, waiting for it at most 5 seconds (see {@link #close()}).
+     * @param client Client
+     * @throws InterruptedException When interrupted while waiting
+     */
+    private static void stop(final HTTP3Client client) throws InterruptedException {
         final Thread stop = new Thread(
             () -> {
                 try {
-                    this.client.stop();
+                    client.stop();
                 } catch (final Exception ignored) {
                     // The test is over; the client goes away with the JVM.
                 }
