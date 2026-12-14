@@ -115,7 +115,7 @@ Rules:
 
 ### Package manager notes
 
-- **npm.** `npm audit` (`POST /-/npm/v1/security/advisories/bulk`, `/-/npm/v1/security/audits` and `/-/npm/v1/security/audits/quick`) works where `anonymous_read` is on, including through a flagged npm group. `npm whoami` and `GET /-/npm/v1/user` answer `401` for an anonymous caller.
+- **npm.** `npm audit` (`POST /-/npm/v1/security/advisories/bulk`, `/-/npm/v1/security/audits` and `/-/npm/v1/security/audits/quick`) works where `anonymous_read` is on, including through a flagged npm group. On an npm proxy or group an audit otherwise needs the credentials of a user who may read the repository, as a read does: credentials that do not authenticate get `401`, a user without the read permission `403`. `npm whoami` and `GET /-/npm/v1/user` answer `401` for an anonymous caller.
 - **Docker.** The `/v2/` ping always asks for credentials, so classic docker clients need `docker login` even on a repository with `anonymous_read: true`; anonymous pulls for them would need a token endpoint, which Pantera does not provide. Manifests, blobs and tags of a flagged repository are served without credentials to clients that do not depend on the ping.
 
 ---

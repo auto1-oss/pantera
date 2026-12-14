@@ -228,6 +228,8 @@ Results list each package once, at its highest stable version (its highest prere
 
 `npm audit` and `npm ping` work against Pantera repositories. Local repositories have no vulnerability advisory database of their own, so `npm audit` against a local repository always reports a clean, honest zero-vulnerability result (not a lie — there genuinely is nothing to report locally). Proxy and group repositories forward the audit query upstream so real advisories from the upstream registry are reported.
 
+An audit of a proxy or group repository needs the same access as an install from it: log in with `npm login` (or configure a token) as a user who may read the repository, unless the repository allows anonymous reads. With credentials that are not accepted the audit fails with `401`; with a user who may not read the repository, with `403`.
+
 ### Package Signing & `npm audit signatures`
 
 Local repositories sign every published version with the registry's own key (ECDSA P-256, generated automatically on first publish and reused thereafter), the same way the public npm registry signs packages. The public key is served at `GET /-/npm/v1/keys`, so `npm audit signatures` can verify a locally-published package's `dist.signatures` entry against it:

@@ -52,9 +52,11 @@ import org.junit.jupiter.api.io.TempDir;
  * checked: a path its route does not match, a path its filters exclude, the reserved
  * keys of an npm repository, the {@code npm audit} requests of an npm repository, proxy
  * and group, and the tag list of a docker proxy, which cooldown reads first. A request
- * with an {@code Authorization} header reaches all of them unchecked, so the body it
- * declares must not size any buffer. Each request declares 1 GiB and sends no DATA; the
- * HTTP/3 listener reads its head on the test thread, whose allocations are measured.
+ * with an {@code Authorization} header reaches them unchecked; the audit of a proxy and
+ * of a group checks credentials, and is reached unchecked without credentials where
+ * {@code anonymous_read} is on. So the body a request declares must not size any
+ * buffer. Each request declares 1 GiB and sends no DATA; the HTTP/3 listener reads its
+ * head on the test thread, whose allocations are measured.
  * The listener's request-size limit is pinned above the declared body, and each request
  * must reach the read of its body before anything is answered: a request answered first
  * (a 413, a 401) reads nothing, so its measure would prove nothing.
@@ -82,6 +84,11 @@ final class UncheckedBodyMemoryTest {
      * Credentials no one checked yet.
      */
     private static final String UNCHECKED = "Basic Ym9ndXM6Ym9ndXM=";
+
+    /**
+     * No credentials: no {@code Authorization} header.
+     */
+    private static final String NONE = "";
 
     /**
      * Path of an {@code npm audit} request below a repository.
@@ -156,7 +163,7 @@ final class UncheckedBodyMemoryTest {
             "no buffer is sized by the declared body",
             UncheckedBodyMemoryTest.allocated(
                 this.server("my-npm-proxy", ""), "POST",
-                "/my-npm-proxy" + UncheckedBodyMemoryTest.AUDIT
+                "/my-npm-proxy" + UncheckedBodyMemoryTest.AUDIT, UncheckedBodyMemoryTest.NONE
             ),
             Matchers.lessThan(UncheckedBodyMemoryTest.BOUND)
         );
@@ -168,7 +175,7 @@ final class UncheckedBodyMemoryTest {
             "no buffer is sized by the declared body",
             UncheckedBodyMemoryTest.allocated(
                 this.server("my-npm-group", ""), "POST",
-                "/my-npm-group" + UncheckedBodyMemoryTest.AUDIT
+                "/my-npm-group" + UncheckedBodyMemoryTest.AUDIT, UncheckedBodyMemoryTest.NONE
             ),
             Matchers.lessThan(UncheckedBodyMemoryTest.BOUND)
         );
@@ -186,9 +193,8 @@ final class UncheckedBodyMemoryTest {
     }
 
     /**
-     * Bytes the thread that reads a request head allocates for it. The same head is read
-     * once before, so that what is measured is the request, not class loading. The
-     * request must have reached the read of its body, with nothing answered before it.
+     * Bytes the thread that reads a request head with credentials no one checked yet
+     * allocates for it.
      * @param server Server
      * @param method Request method
      * @param path Request path
@@ -196,6 +202,25 @@ final class UncheckedBodyMemoryTest {
      */
     private static long allocated(
         final Http3Server server, final String method, final String path
+    ) {
+        return UncheckedBodyMemoryTest.allocated(
+            server, method, path, UncheckedBodyMemoryTest.UNCHECKED
+        );
+    }
+
+    /**
+     * Bytes the thread that reads a request head allocates for it. The same head is read
+     * once before, so that what is measured is the request, not class loading. The
+     * request must have reached the read of its body, with nothing answered before it.
+     * @param server Server
+     * @param method Request method
+     * @param path Request path
+     * @param credentials Value of the {@code Authorization} header, {@link #NONE} for none
+     * @return Allocated bytes
+     */
+    private static long allocated(
+        final Http3Server server, final String method, final String path,
+        final String credentials
     ) {
         final com.sun.management.ThreadMXBean threads =
             (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
@@ -205,10 +230,11 @@ final class UncheckedBodyMemoryTest {
             "the JVM measures what a thread allocates"
         );
         final long thread = Thread.currentThread().threadId();
-        Http3Streams.head(server, UncheckedBodyMemoryTest.request(method, path));
+        Http3Streams.head(server, UncheckedBodyMemoryTest.request(method, path, credentials));
         final long before = threads.getThreadAllocatedBytes(thread);
-        final List<String> calls =
-            Http3Streams.head(server, UncheckedBodyMemoryTest.request(method, path));
+        final List<String> calls = Http3Streams.head(
+            server, UncheckedBodyMemoryTest.request(method, path, credentials)
+        );
         final long allocated = threads.getThreadAllocatedBytes(thread) - before;
         MatcherAssert.assertThat(
             String.format(
@@ -232,28 +258,34 @@ final class UncheckedBodyMemoryTest {
     }
 
     /**
-     * A request that declares {@link #DECLARED} bytes, with credentials no one checked
-     * yet.
+     * A request that declares {@link #DECLARED} bytes.
      * @param method Method
      * @param path Path
+     * @param credentials Value of the {@code Authorization} header, {@link #NONE} for none
      * @return Request head
      */
-    private static MetaData.Request request(final String method, final String path) {
+    private static MetaData.Request request(
+        final String method, final String path, final String credentials
+    ) {
+        final HttpFields.Mutable fields = HttpFields.build()
+            .put(HttpHeader.CONTENT_LENGTH, Long.toString(UncheckedBodyMemoryTest.DECLARED))
+            .put(HttpHeader.CONTENT_TYPE, "application/json");
+        if (!credentials.isEmpty()) {
+            fields.put(HttpHeader.AUTHORIZATION, credentials);
+        }
         return new MetaData.Request(
             method,
             HttpURI.from("https://127.0.0.1:" + UncheckedBodyMemoryTest.PORT + path),
             HttpVersion.HTTP_3,
-            HttpFields.build()
-                .put(HttpHeader.CONTENT_LENGTH, Long.toString(UncheckedBodyMemoryTest.DECLARED))
-                .put(HttpHeader.CONTENT_TYPE, "application/json")
-                .put(HttpHeader.AUTHORIZATION, UncheckedBodyMemoryTest.UNCHECKED)
+            fields
         );
     }
 
     /**
      * The HTTP/3 listener of a repository on its own port, wired as {@code VertxMain}
      * wires it. The repositories known are an npm repository on the port, a member npm
-     * repository, and an npm proxy, a docker proxy and an npm group on the port.
+     * repository, and an npm proxy, a docker proxy and an npm group on the port; the
+     * npm proxy and group allow anonymous reads.
      * @param name Repository served
      * @param extra More settings of {@code my-npm}, as YAML lines
      * @return Server, not started
@@ -270,7 +302,10 @@ final class UncheckedBodyMemoryTest {
             "my-npm-proxy",
             this.repo(
                 "my-npm-proxy", "npm-proxy", true,
-                String.join("\n", "  remotes:", "    - url: http://127.0.0.1:9", "")
+                String.join(
+                    "\n", "  anonymous_read: true", "  remotes:",
+                    "    - url: http://127.0.0.1:9", ""
+                )
             )
         );
         repos.put(
@@ -284,7 +319,9 @@ final class UncheckedBodyMemoryTest {
             "my-npm-group",
             this.repo(
                 "my-npm-group", "npm-group", true,
-                String.join("\n", "  members:", "    - npm-member", "")
+                String.join(
+                    "\n", "  anonymous_read: true", "  members:", "    - npm-member", ""
+                )
             )
         );
         final Slice repo = VertxMain.dedicatedPort(

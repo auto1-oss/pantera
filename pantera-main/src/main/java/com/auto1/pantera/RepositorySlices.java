@@ -1379,21 +1379,17 @@ public class RepositorySlices {
                     ),
                     settings.httpClientSettings().proxyTimeout()
                 );
-                // npm-proxy routing: audit anonymous (via SecurityAuditProxySlice), login blocked, downloads require JWT
+                // npm-proxy routing: audits and downloads need read access,
+                // login is answered by Pantera, other user management is refused.
                 // A DELETE of a package path evicts its cached copy; the
                 // registry's own /-/ namespace and unpublish (-rev) paths
                 // keep their answers (declined / 405).
                 slice = trimmed(cfg, this.proxyEvict(
                     cfg,
                     new com.auto1.pantera.http.rt.SliceRoute(
-                    // Audit - anonymous, SecurityAuditProxySlice already strips headers
-                    new com.auto1.pantera.http.rt.RtRulePath(
-                        new com.auto1.pantera.http.rt.RtRule.All(
-                            com.auto1.pantera.http.rt.MethodRule.POST,
-                            new com.auto1.pantera.http.rt.RtRule.ByPath(".*/-/npm/v1/security/.*")
-                        ),
-                        npmProxySlice
-                    ),
+                    // Audit - forwarded to the remotes; SecurityAuditProxySlice
+                    // strips the client's headers.
+                    this.npmAuditRoute(cfg, npmProxySlice),
                     // npm login / whoami / profile get are answered by
                     // Pantera itself (they concern the Pantera identity, not
                     // the upstream); other user management is refused.
@@ -1494,17 +1490,12 @@ public class RepositorySlices {
                 final Slice npmGroupAuditSlice = new com.auto1.pantera.npm.http.audit.GroupAuditSlice(
                     auditMemberNames, auditMemberSlices
                 );
-                // npm-group: audit anonymous, user management blocked, all other operations require auth
+                // npm-group: audits and all other reads need read access,
+                // user management is refused.
                 slice = trimmed(cfg,
                     new com.auto1.pantera.http.rt.SliceRoute(
-                        // Audit - anonymous, uses GroupAuditSlice to aggregate from all members
-                        new com.auto1.pantera.http.rt.RtRulePath(
-                            new com.auto1.pantera.http.rt.RtRule.All(
-                                com.auto1.pantera.http.rt.MethodRule.POST,
-                                new com.auto1.pantera.http.rt.RtRule.ByPath(".*/-/npm/v1/security/.*")
-                            ),
-                            npmGroupAuditSlice
-                        ),
+                        // Audit - GroupAuditSlice aggregates the answers of all members
+                        this.npmAuditRoute(cfg, npmGroupAuditSlice),
                         // npm login / whoami / profile get are answered by
                         // Pantera itself (they concern the Pantera identity,
                         // not any member); other user management is refused.
@@ -2204,6 +2195,38 @@ public class RepositorySlices {
 
     private Policy<?> securityPolicy() {
         return this.settings.authz().policy();
+    }
+
+    /**
+     * The {@code npm audit} route of an npm-proxy or npm-group repository. An audit
+     * reads in meaning: it asks what the repository knows about the packages it
+     * lists. So it needs what a read of the repository needs, credentials of a user
+     * who may read it or the grant of its {@code anonymous_read}
+     * ({@link AnonymousAccessSlice} treats the audit {@code POST}s as reads), and
+     * credentials that do not authenticate get 401, as on every other route.
+     *
+     * @param cfg Repository config
+     * @param target Slice answering the audit: the proxy, or the group's audit slice
+     * @return Route matching every audit request
+     */
+    private com.auto1.pantera.http.rt.RtRulePath npmAuditRoute(
+        final RepoConfig cfg, final Slice target
+    ) {
+        return new com.auto1.pantera.http.rt.RtRulePath(
+            new com.auto1.pantera.http.rt.RtRule.All(
+                com.auto1.pantera.http.rt.MethodRule.POST,
+                new com.auto1.pantera.http.rt.RtRule.ByPath(".*/-/npm/v1/security/.*")
+            ),
+            new CombinedAuthzSliceWrap(
+                target,
+                authentication(),
+                tokens.auth(),
+                new OperationControl(
+                    securityPolicy(),
+                    new AdapterBasicPermission(cfg.name(), Action.Standard.READ)
+                )
+            )
+        );
     }
 
     /**
