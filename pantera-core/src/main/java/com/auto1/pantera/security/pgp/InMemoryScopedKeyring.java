@@ -203,9 +203,15 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
         final String name = ScopedKeyring.scope(scope);
         final Map<String, ScopedKey> scoped = this.keys.get(name);
         boolean res = false;
-        if (scoped != null && scoped.remove(ScopedKeyring.keyIdHex(keyIdHex)) != null) {
-            this.views.remove(name);
-            res = true;
+        if (scoped != null) {
+            final List<String> gone = ScopeSnapshot.dropped(
+                new ArrayList<>(scoped.values()), ScopedKeyring.keyIdHex(keyIdHex)
+            );
+            gone.forEach(scoped::remove);
+            if (!gone.isEmpty()) {
+                this.views.remove(name);
+                res = true;
+            }
         }
         return res;
     }

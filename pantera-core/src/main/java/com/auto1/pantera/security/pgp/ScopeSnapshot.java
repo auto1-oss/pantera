@@ -11,6 +11,7 @@
 package com.auto1.pantera.security.pgp;
 
 import com.auto1.pantera.http.log.EcsLogger;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -328,8 +329,60 @@ public final class ScopeSnapshot {
     }
 
     /**
-     * Keys and subkeys of a stored key. A stored key that cannot be read
-     * stands for no key: it is logged and verifies nothing.
+     * The rows that go when a key is dropped from a scope: its own row and
+     * every row that shares a key or subkey with it
+     * ({@link ArmoredKey#ids(String, String)}), so that nothing the scope
+     * holds afterwards trusts a key of the dropped row. For a key a 2.3.0
+     * pre-release stored once per key and per subkey, dropping the primary
+     * key's row drops its subkeys' rows, and dropping a subkey's row drops
+     * the primary key's row, which trusts that subkey too. A row 2.2.21
+     * stored shares no key with another row, and goes alone. When more than
+     * one row goes, it is logged ({@code pgp_key_drop}).
+     *
+     * @param rows Every stored key of the scope, trusted or pending
+     * @param keyIdHex Id of the dropped key, 16 hex digits
+     * @return Ids of the rows to remove, as stored; empty when the scope
+     *  does not hold the key
+     */
+    public static List<String> dropped(
+        final List<ScopedKeyring.ScopedKey> rows, final String keyIdHex
+    ) {
+        final Optional<ScopedKeyring.ScopedKey> target = rows.stream()
+            .filter(row -> row.keyIdHex().equalsIgnoreCase(keyIdHex))
+            .findFirst();
+        final List<String> res;
+        if (target.isPresent()) {
+            final Set<String> gone = ArmoredKey.ids(target.get().armored(), target.get().keyIdHex());
+            res = rows.stream()
+                .filter(
+                    row -> !Collections.disjoint(ArmoredKey.ids(row.armored(), row.keyIdHex()), gone)
+                )
+                .map(ScopedKeyring.ScopedKey::keyIdHex)
+                .sorted()
+                .collect(Collectors.toUnmodifiableList());
+            if (res.size() > 1) {
+                EcsLogger.info("com.auto1.pantera.security.pgp")
+                    .message(
+                        "Dropping a PGP key also drops the rows stored for its other keys and"
+                            + " subkeys: scope " + target.get().scope() + ", key "
+                            + target.get().keyIdHex() + ", rows " + String.join(", ", res)
+                    )
+                    .eventCategory("configuration")
+                    .eventAction("pgp_key_drop")
+                    .eventOutcome("success")
+                    .field("log.source", "application")
+                    .log();
+            }
+        } else {
+            res = List.of();
+        }
+        return res;
+    }
+
+    /**
+     * Keys and subkeys a stored key stands for
+     * ({@link ArmoredKey#keys(String, String)}). A stored key that cannot be
+     * read stands for no key: it is logged and verifies nothing.
      *
      * @param row Stored key
      * @return Keys and subkeys by id
@@ -337,7 +390,7 @@ public final class ScopeSnapshot {
     private static Map<Long, ArmoredKey.Signer> parsed(final ScopedKeyring.ScopedKey row) {
         Map<Long, ArmoredKey.Signer> res;
         try {
-            res = ArmoredKey.keys(row.armored());
+            res = ArmoredKey.keys(row.armored(), row.keyIdHex());
         } catch (final IllegalArgumentException err) {
             EcsLogger.warn("com.auto1.pantera.security.pgp")
                 .message(

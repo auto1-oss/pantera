@@ -4197,6 +4197,8 @@ curl -X POST "http://localhost:8086/api/v1/admin/pgp-keys/DEADBEEF12345678/appro
 
 Drop a key, trusted or pending. To replace a leaked key, add or approve its replacement first, then drop the leaked one.
 
+A drop also removes every other row of the scope that trusts one of the dropped key's keys. Only `maven` keys stored by a 2.3.0 pre-release, one row per key and per subkey, have such rows: dropping the primary key's row drops its subkeys' rows, and dropping a subkey's row drops its primary key's row (see [PGP Keyring](admin-guide/pgp-keyring.md#maven-keys-stored-by-a-230-pre-release)).
+
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_admin_permissions:admin`
 

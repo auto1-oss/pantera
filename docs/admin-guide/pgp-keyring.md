@@ -70,6 +70,12 @@ To replace a key that leaked or was revoked:
 
 Do it in this order. In a `terraform:` scope, dropping the **last trusted key** is refused by the API with `409 last_trusted_key`. The page then asks you to confirm: without a trusted key the scope is pinned on first use again, and the next key the registry advertises would be trusted automatically. Confirm only to re-pin on purpose; the page then repeats the call with `force=true`. Drop the keys of one scope one at a time. In `maven` nothing is pinned on first use, so the last key is dropped without the confirmation. Dropping the last key of `terraform:registry.terraform.io/hashicorp` also leaves releases that are not cached yet refused until a key is trusted again.
 
+## Maven keys stored by a 2.3.0 pre-release
+
+A 2.3.0 pre-release stored a Maven key once per key and once per subkey, each line holding the whole block that was uploaded, which could hold several keys. The upgrade keeps these lines as trusted keys of `maven`, so one key can show as several lines, one with a subkey's id. Each line trusts only its own key or subkey, never another key of the same block, and a subkey's line does not trust its primary key.
+
+**Drop** removes every line that trusts one of the dropped key's keys: dropping a primary key's line also drops the lines of its subkeys, and dropping a subkey's line also drops its primary key's line. Lines of another key are kept. To tidy such a key, drop it and add it again with **Add key**.
+
 ## Pre-seeding a publisher's key
 
 To make the first fetch of a namespace verify against a key you chose, add the key before first use:

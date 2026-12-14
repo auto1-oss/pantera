@@ -19,12 +19,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import org.bouncycastle.bcpg.ArmoredOutputStream;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPPublicKey;
@@ -155,6 +157,84 @@ public final class ArmoredKey {
             throw new IllegalArgumentException("Stored OpenPGP key cannot be read", err);
         }
         return keys;
+    }
+
+    /**
+     * The keys a stored row stands for that may verify a data signature,
+     * by key id: those of the key whose primary key has the row's id, with
+     * its subkeys, as {@link #keys(String)} gives them.
+     *
+     * <p>A 2.3.0 pre-release stored the whole uploaded block, which may hold
+     * several keys, in one row per key and per subkey of it. Such a row
+     * stands for its own key only: a row whose id is a subkey's gives that
+     * subkey alone, when it may verify, and never its primary key; and no row
+     * gives another key of the same block. A row 2.2.21 stores holds one key
+     * under the id of its primary key, and gives that key with its
+     * subkeys.</p>
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @param keyIdHex Id of the row, 16 hex digits
+     * @return Keys and subkeys fit to verify, by their 64-bit id
+     * @throws IllegalArgumentException When armored or the id cannot be read
+     */
+    public static Map<Long, Signer> keys(final String armored, final String keyIdHex) {
+        final Map<Long, Signer> keys = new HashMap<>();
+        try {
+            final long id = Long.parseUnsignedLong(keyIdHex, 16);
+            boolean own = false;
+            final List<PGPPublicKeyRing> rings =
+                ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8));
+            for (final PGPPublicKeyRing ring : rings) {
+                if (ring.getPublicKey().getKeyID() == id) {
+                    own = true;
+                    keys.putAll(ArmoredKey.index(ring));
+                }
+            }
+            if (!own) {
+                for (final PGPPublicKeyRing ring : rings) {
+                    final Signer signer = ArmoredKey.index(ring).get(id);
+                    if (signer != null) {
+                        keys.put(id, signer);
+                    }
+                }
+            }
+        } catch (final IOException | PGPException | RuntimeException err) {
+            throw new IllegalArgumentException("Stored OpenPGP key cannot be read", err);
+        }
+        return keys;
+    }
+
+    /**
+     * The ids of every key and subkey a stored row stands for, whether it
+     * may sign or not, as 16 upper-case hex digits: the row's own id, and,
+     * when a primary key in the row has that id, the ids of its subkeys. A
+     * row whose id is a subkey's, or that cannot be read, stands for its own
+     * id alone (see {@link #keys(String, String)}).
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @param keyIdHex Id of the row, 16 hex digits
+     * @return Ids the row stands for
+     */
+    public static Set<String> ids(final String armored, final String keyIdHex) {
+        final Set<String> ids = new HashSet<>();
+        ids.add(keyIdHex.toUpperCase(Locale.ROOT));
+        List<PGPPublicKeyRing> rings;
+        long id;
+        try {
+            id = Long.parseUnsignedLong(keyIdHex, 16);
+            rings = ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8));
+        } catch (final IOException | PGPException | RuntimeException err) {
+            id = 0L;
+            rings = List.of();
+        }
+        for (final PGPPublicKeyRing ring : rings) {
+            if (ring.getPublicKey().getKeyID() == id) {
+                for (final PGPPublicKey key : ArmoredKey.list(ring.getPublicKeys())) {
+                    ids.add(ArmoredKey.hex(key.getKeyID()));
+                }
+            }
+        }
+        return ids;
     }
 
     /**

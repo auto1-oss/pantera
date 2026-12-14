@@ -13,6 +13,7 @@ package com.auto1.pantera.db.dao;
 import com.auto1.pantera.db.DbManager;
 import com.auto1.pantera.db.PostgreSQLTestConfig;
 import com.auto1.pantera.security.pgp.KeyringStore;
+import com.auto1.pantera.security.pgp.PgpVerifier;
 import com.auto1.pantera.security.pgp.ScopedKeyring;
 import com.auto1.pantera.security.pgp.ScopedKeyringContract;
 import com.auto1.pantera.security.pgp.TestPgpKeys;
@@ -36,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import org.flywaydb.core.Flyway;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
+import org.hamcrest.core.IsNot;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -393,9 +395,12 @@ final class JdbcScopedKeyringIT extends ScopedKeyringContract {
 
     /**
      * The keyring of 2.3.0 before scopes stored a Maven key once per key and
-     * subkey, each row holding the whole key: after the scope migration every
-     * row is a trusted maven key, and Maven finds the key by its signing
-     * subkey.
+     * subkey, each row holding the whole uploaded block, and looked a key up
+     * by the row of its own id. After the scope migration every row is a
+     * trusted maven key that trusts what it trusted then, and no more: the
+     * signing subkey of a key still verifies by its own row, the primary key
+     * whose row an admin deleted does not, and the row of one key of an
+     * uploaded block does not trust the other key of the block.
      * @throws Exception On a failure
      */
     @Test
@@ -410,11 +415,15 @@ final class JdbcScopedKeyringIT extends ScopedKeyringContract {
         cfg.setUsername(JdbcScopedKeyringIT.PG.getUsername());
         cfg.setPassword(JdbcScopedKeyringIT.PG.getPassword());
         cfg.setMaximumPoolSize(2);
-        final TestPgpKeys signer = TestPgpKeys.withSigningSubkey("subkey@example.com");
+        final TestPgpKeys signer = TestPgpKeys.generate("subkey@example.com").withNewSubkey();
         try (HikariDataSource old = new HikariDataSource(cfg)) {
             Flyway.configure().dataSource(old).locations("classpath:db/migration")
                 .target("153").load().migrate();
             final String armored = new String(signer.armored(), StandardCharsets.US_ASCII);
+            final String block = new String(
+                TestPgpKeys.block(JdbcScopedKeyringIT.alpha, JdbcScopedKeyringIT.beta),
+                StandardCharsets.US_ASCII
+            );
             try (Connection conn = old.getConnection();
                 PreparedStatement stmt = conn.prepareStatement(
                     String.join(
@@ -427,14 +436,31 @@ final class JdbcScopedKeyringIT extends ScopedKeyringContract {
                 stmt.setString(2, signer.fingerprint());
                 stmt.setString(3, armored);
                 stmt.executeUpdate();
-                stmt.setString(1, String.format(Locale.ROOT, "%016X", signer.signingKeyId()));
+                stmt.setString(1, TestPgpKeys.hex(signer.signingKeyId()));
                 stmt.setString(2, "0123456789ABCDEF0123456789ABCDEF01234567");
                 stmt.setString(3, armored);
+                stmt.executeUpdate();
+                stmt.setString(1, JdbcScopedKeyringIT.alpha.keyIdHex());
+                stmt.setString(2, JdbcScopedKeyringIT.alpha.fingerprint());
+                stmt.setString(3, block);
+                stmt.executeUpdate();
+                stmt.setString(1, JdbcScopedKeyringIT.beta.keyIdHex());
+                stmt.setString(2, JdbcScopedKeyringIT.beta.fingerprint());
+                stmt.setString(3, block);
+                stmt.executeUpdate();
+            }
+            try (Connection conn = old.getConnection();
+                PreparedStatement stmt = conn.prepareStatement(
+                    "DELETE FROM pgp_keyring WHERE key_id_hex = ?"
+                )) {
+                stmt.setString(1, signer.keyIdHex());
+                stmt.executeUpdate();
+                stmt.setString(1, JdbcScopedKeyringIT.alpha.keyIdHex());
                 stmt.executeUpdate();
             }
             DbManager.migrate(old);
             MatcherAssert.assertThat(
-                "both rows are trusted maven keys",
+                "the rows left are trusted maven keys",
                 JdbcScopedKeyringIT.count(
                     old,
                     "SELECT COUNT(*) FROM pgp_keyring WHERE scope = 'maven' AND state = 'trusted'",
@@ -452,6 +478,28 @@ final class JdbcScopedKeyringIT extends ScopedKeyringContract {
                 "and may verify with it",
                 maven.validSeconds(signer.signingKeyId()).isPresent(),
                 new IsEqual<>(true)
+            );
+            final PgpVerifier verifier = new PgpVerifier(maven);
+            final byte[] data = "artifact".getBytes(StandardCharsets.UTF_8);
+            MatcherAssert.assertThat(
+                "a signature of the subkey verifies",
+                verifier.verify(data, signer.sign(data)),
+                new IsEqual<>(PgpVerifier.Result.VERIFIED)
+            );
+            MatcherAssert.assertThat(
+                "a signature of the primary key whose row was deleted does not",
+                verifier.verify(data, signer.signWithPrimary(data)),
+                new IsNot<>(new IsEqual<>(PgpVerifier.Result.VERIFIED))
+            );
+            MatcherAssert.assertThat(
+                "the key of the block that kept its row verifies",
+                verifier.verify(data, JdbcScopedKeyringIT.beta.sign(data)),
+                new IsEqual<>(PgpVerifier.Result.VERIFIED)
+            );
+            MatcherAssert.assertThat(
+                "the key of the block whose row was deleted does not",
+                verifier.verify(data, JdbcScopedKeyringIT.alpha.sign(data)),
+                new IsNot<>(new IsEqual<>(PgpVerifier.Result.VERIFIED))
             );
         } finally {
             try (Connection conn = JdbcScopedKeyringIT.source.getConnection();
