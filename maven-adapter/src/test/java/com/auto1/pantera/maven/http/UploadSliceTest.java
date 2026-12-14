@@ -958,7 +958,9 @@ class UploadSliceTest {
         final byte[] jar = "subkey-signed".getBytes(StandardCharsets.UTF_8);
         put(slice, "/com/example/sub/1.0/sub-1.0.jar", jar);
         final Response resp = put(slice, "/com/example/sub/1.0/sub-1.0.jar.asc", signer.sign(jar));
-        MatcherAssert.assertThat(resp.status(), Matchers.is(RsStatus.CREATED));
+        MatcherAssert.assertThat(
+            "the subkey's signature is accepted", resp.status(), Matchers.is(RsStatus.CREATED)
+        );
         MatcherAssert.assertThat(
             "the primary is published",
             this.asto.exists(new Key.From("com/example/sub/1.0/sub-1.0.jar")).join(),
@@ -982,7 +984,10 @@ class UploadSliceTest {
         final Response resp = put(
             slice, "/com/example/down/1.0/down-1.0.jar.asc", pgp.signDetached(jar)
         );
-        MatcherAssert.assertThat(resp.status(), Matchers.is(RsStatus.SERVICE_UNAVAILABLE));
+        MatcherAssert.assertThat(
+            "the signature gets 503 while the keyring cannot be read",
+            resp.status(), Matchers.is(RsStatus.SERVICE_UNAVAILABLE)
+        );
         MatcherAssert.assertThat(
             "nothing is published",
             this.asto.exists(primaryKey).join(),
@@ -999,7 +1004,10 @@ class UploadSliceTest {
             put(slice, "/com/example/down/1.0/down-1.0.jar.asc", pgp.signDetached(jar)).status(),
             Matchers.is(RsStatus.CREATED)
         );
-        MatcherAssert.assertThat(this.asto.exists(primaryKey).join(), Matchers.is(true));
+        MatcherAssert.assertThat(
+            "and the primary is published",
+            this.asto.exists(primaryKey).join(), Matchers.is(true)
+        );
     }
 
     @Test
@@ -1016,7 +1024,10 @@ class UploadSliceTest {
         ScopedKeyrings.install(UploadSliceTest.unreadableKeyring());
         put(slice, "/com/example/early/1.0/early-1.0.jar.asc", pgp.signDetached(jar));
         final Response resp = put(slice, "/com/example/early/1.0/early-1.0.jar", jar);
-        MatcherAssert.assertThat(resp.status(), Matchers.is(RsStatus.SERVICE_UNAVAILABLE));
+        MatcherAssert.assertThat(
+            "the primary gets 503 while the keyring cannot be read",
+            resp.status(), Matchers.is(RsStatus.SERVICE_UNAVAILABLE)
+        );
         MatcherAssert.assertThat(
             "nothing is published",
             this.asto.exists(new Key.From("com/example/early/1.0/early-1.0.jar")).join(),
