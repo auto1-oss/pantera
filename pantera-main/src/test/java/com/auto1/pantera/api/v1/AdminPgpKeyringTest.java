@@ -11,14 +11,17 @@
 package com.auto1.pantera.api.v1;
 
 import com.auto1.pantera.api.AuthTokenRest;
+import com.auto1.pantera.asto.misc.Cleanable;
 import com.auto1.pantera.audit.AuditEvent;
 import com.auto1.pantera.audit.AuditService;
 import com.auto1.pantera.audit.AuditServiceRegistry;
+import com.auto1.pantera.cache.CacheBroadcast;
 import com.auto1.pantera.security.pgp.InMemoryScopedKeyring;
 import com.auto1.pantera.security.pgp.ScopedKeyring;
 import com.auto1.pantera.security.pgp.TestPgpKeys;
 import com.auto1.pantera.security.policy.Policy;
 import com.auto1.pantera.test.InMemoryAuthSettings;
+import com.auto1.pantera.test.InMemoryCacheBroadcast;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpMethod;
@@ -44,6 +47,7 @@ import java.security.Permissions;
 import java.security.SecureRandom;
 import java.util.Date;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -262,6 +266,37 @@ final class AdminPgpKeyringTest {
         );
         MatcherAssert.assertThat(
             "with its description", stored.description(), new IsEqual<>("release key")
+        );
+    }
+
+    @Test
+    void addAnnouncesTheScopeToOtherNodes(final Vertx vertx) throws Exception {
+        final InMemoryCacheBroadcast.Bus bus = new InMemoryCacheBroadcast.Bus();
+        final InMemoryCacheBroadcast here = new InMemoryCacheBroadcast(bus);
+        final InMemoryCacheBroadcast peer = new InMemoryCacheBroadcast(bus);
+        final List<String> heard = new CopyOnWriteArrayList<>();
+        peer.register(
+            PgpKeyringSync.NAMESPACE,
+            new Cleanable<>() {
+                @Override
+                public void invalidate(final String key) {
+                    heard.add(key);
+                }
+
+                @Override
+                public void invalidateAll() {
+                    heard.add("*");
+                }
+            }
+        );
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, this.serve(vertx, Policy.FREE, Optional.of(here)), HttpMethod.POST,
+            AdminPgpKeyringTest.KEYS,
+            new JsonObject().put("public_key_armored", AdminPgpKeyringTest.text(first.armored()))
+        );
+        MatcherAssert.assertThat("POST answers 201", res.statusCode(), new IsEqual<>(201));
+        MatcherAssert.assertThat(
+            "another node hears the changed scope", heard, new IsEqual<>(List.of("maven"))
         );
     }
 
@@ -740,6 +775,22 @@ final class AdminPgpKeyringTest {
      * @throws Exception When the server does not start
      */
     private int serve(final Vertx vertx, final Policy<?> policy) throws Exception {
+        return this.serve(vertx, policy, Optional.empty());
+    }
+
+    /**
+     * Serve the admin routes behind a fake authenticated user {@code alice},
+     * announcing keyring changes on a broadcast.
+     *
+     * @param vertx Vert.x
+     * @param policy Policy of the user
+     * @param bus Broadcast to the other nodes, or empty
+     * @return Port
+     * @throws Exception When the server does not start
+     */
+    private int serve(
+        final Vertx vertx, final Policy<?> policy, final Optional<CacheBroadcast> bus
+    ) throws Exception {
         final Router router = Router.router(vertx);
         router.route().handler(BodyHandler.create());
         router.route().handler(
@@ -755,7 +806,7 @@ final class AdminPgpKeyringTest {
             }
         );
         new AdminAuthHandler(
-            new InMemoryAuthSettings().dao(), null, null, policy, this.keyring
+            new InMemoryAuthSettings().dao(), null, null, policy, this.keyring, bus
         ).register(router);
         final HttpServer server = vertx.createHttpServer().requestHandler(router)
             .listen(0).toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);

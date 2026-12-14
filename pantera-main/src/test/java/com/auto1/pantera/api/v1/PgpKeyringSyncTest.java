@@ -10,9 +10,11 @@
  */
 package com.auto1.pantera.api.v1;
 
+import com.auto1.pantera.asto.misc.Cleanable;
 import com.auto1.pantera.cache.CacheInvalidationPubSub;
 import com.auto1.pantera.cache.ValkeyConnection;
 import com.auto1.pantera.security.pgp.ScopedKeyring;
+import com.auto1.pantera.test.InMemoryCacheBroadcast;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.List;
@@ -50,6 +52,35 @@ final class PgpKeyringSyncTest {
             PgpKeyringSyncTest.counting(invalidated), PgpKeyringSyncTest.SCOPE
         );
         MatcherAssert.assertThat(invalidated.get(), new IsEqual<>(1));
+    }
+
+    @Test
+    void changeHereIsAnnouncedOnTheBroadcast() {
+        final InMemoryCacheBroadcast.Bus bus = new InMemoryCacheBroadcast.Bus();
+        final InMemoryCacheBroadcast here = new InMemoryCacheBroadcast(bus);
+        final InMemoryCacheBroadcast peer = new InMemoryCacheBroadcast(bus);
+        final List<String> heard = new CopyOnWriteArrayList<>();
+        peer.register(
+            PgpKeyringSync.NAMESPACE,
+            new Cleanable<>() {
+                @Override
+                public void invalidate(final String key) {
+                    heard.add(key);
+                }
+
+                @Override
+                public void invalidateAll() {
+                    heard.add("*");
+                }
+            }
+        );
+        new PgpKeyringSync(Optional.of(here)).changed(
+            PgpKeyringSyncTest.counting(new AtomicInteger()), PgpKeyringSyncTest.SCOPE
+        );
+        MatcherAssert.assertThat(
+            "another node hears the changed scope",
+            heard, new IsEqual<>(List.of(PgpKeyringSyncTest.SCOPE))
+        );
     }
 
     @Test

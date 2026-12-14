@@ -15,7 +15,6 @@ import com.auto1.pantera.api.perms.ApiAdminPermission;
 import com.auto1.pantera.api.v1.admin.AdminMutation;
 import com.auto1.pantera.auth.RevocationBlocklist;
 import com.auto1.pantera.cache.CacheBroadcast;
-import com.auto1.pantera.cache.CacheInvalidationPubSub;
 import com.auto1.pantera.db.dao.AuthSettingsDao;
 import com.auto1.pantera.db.dao.UserTokenDao;
 import com.auto1.pantera.http.context.HandlerExecutor;
@@ -138,7 +137,7 @@ public final class AdminAuthHandler {
     public AdminAuthHandler(final AuthSettingsDao settingsDao,
         final UserTokenDao tokenDao, final RevocationBlocklist blocklist,
         final Policy<?> policy, final ScopedKeyring keyring,
-        final Optional<CacheInvalidationPubSub> bus) {
+        final Optional<? extends CacheBroadcast> bus) {
         this.settingsDao = settingsDao;
         this.tokenDao = tokenDao;
         this.blocklist = blocklist;

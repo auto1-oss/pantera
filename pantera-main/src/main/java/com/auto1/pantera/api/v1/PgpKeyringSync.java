@@ -10,6 +10,7 @@
  */
 package com.auto1.pantera.api.v1;
 
+import com.auto1.pantera.cache.CacheBroadcast;
 import com.auto1.pantera.cache.CacheInvalidationPubSub;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.security.pgp.ScopedKeyring;
@@ -46,14 +47,14 @@ public final class PgpKeyringSync {
     /**
      * Cross-node bus, when Valkey is configured.
      */
-    private final Optional<CacheInvalidationPubSub> bus;
+    private final Optional<? extends CacheBroadcast> bus;
 
     /**
      * Ctor.
      *
      * @param bus Cross-node bus, when Valkey is configured
      */
-    public PgpKeyringSync(final Optional<CacheInvalidationPubSub> bus) {
+    public PgpKeyringSync(final Optional<? extends CacheBroadcast> bus) {
         this.bus = bus;
     }
 
