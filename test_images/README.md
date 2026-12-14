@@ -41,7 +41,7 @@ per run (`TestJwtKeys`): `TestDeployment` copies it into the container at
 ### MinIO for the S3 tests
 
 The `*S3ITCase` tests run a MinIO server inside the client image. `prepMinio.sh` unpacks it
-from `minio-bin-20231120.txz`, a tarball holding `bin/minio` and `bin/mc`.
+from `minio-bin-20231120.tgz`, a gzip tarball holding `bin/minio` and `bin/mc`.
 
 MinIO no longer publishes its community binaries or images (`dl.min.io` answers `410 Gone`,
 and the official images cannot be pulled). `build.sh` therefore builds them with
@@ -51,7 +51,7 @@ were written against: minio `RELEASE.2023-11-20T22-40-07Z` (commit `f56a182b719c
 hash, the one the Go checksum database records, and the Go image is pinned by digest. The
 binaries are built for the machine's architecture, amd64 or arm64.
 
-The tarball is written to `pantera-main/src/test/resources/minio-bin-20231120.txz` (ignored by
+The tarball is written to `pantera-main/src/test/resources/minio-bin-20231120.tgz` (ignored by
 git) and reused by later runs. Set `MINIO_FIXTURE` to use another tarball with the same layout.
 
 ## Updating images

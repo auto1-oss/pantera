@@ -9,7 +9,8 @@
 # Each module is checked against its pinned hash, which is the one the Go
 # checksum database (sum.golang.org) records; go install checks every
 # dependency against that database too. The binaries are built for the
-# host architecture, so the tests run on amd64 and arm64 alike.
+# host architecture, so the tests run on amd64 and arm64 alike. They are
+# packed with the gzip of the pinned image: nothing is installed.
 FROM golang:1.21.13-bookworm@sha256:c6a5b9308b3f3095e8fde83c8bf4d68bd101fce606c1a0a1394522542509dda9
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
 ARG MINIO=github.com/minio/minio@v0.0.0-20231120224007-f56a182b719c
@@ -23,11 +24,5 @@ RUN set -e; \
       if [ "$sum" != "$2" ]; then echo "$1: hash $sum, expected $2" >&2; exit 1; fi; \
     done
 RUN go install "$MINIO" && go install "$MC"
-# xz only packs the binaries built above into the tarball; it unpacks
-# nothing fetched. Pinned to the bookworm security release; when Debian
-# supersedes it, `apt-cache policy xz-utils` in this image names the next.
-ARG XZ_UTILS=5.4.1-1+deb12u2
-RUN apt-get update && apt-get install -y --no-install-recommends "xz-utils=$XZ_UTILS" \
- && rm -rf /var/lib/apt/lists/* \
- && mkdir -p /out/bin && cp /go/bin/minio /go/bin/mc /out/bin/ \
- && tar -C /out -cJf /minio-bin-20231120.txz bin
+RUN mkdir -p /out/bin && cp /go/bin/minio /go/bin/mc /out/bin/ \
+ && tar -C /out -czf /minio-bin-20231120.tgz bin

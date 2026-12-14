@@ -9,15 +9,15 @@ RUN printf 'deb http://archive.debian.org/debian bullseye main\ndeb http://archi
  && rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources \
  && printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99archive
 RUN apt update -y -o APT::Update::Error-Mode=any && apt dist-upgrade -y
-RUN apt install -y curl xz-utils netcat gnupg
+RUN apt install -y curl netcat gnupg
 
 COPY adapter /w/adapter
 
-COPY prepMinio.sh minio-bin-20231120.txz /w/
+COPY prepMinio.sh minio-bin-20231120.tgz /w/
 RUN /w/prepMinio.sh
 
 WORKDIR "/w"
 
-RUN rm -rf /w/minio-bin-20231120.txz
+RUN rm -rf /w/minio-bin-20231120.tgz
 RUN apt -y autoremove -y --purge && apt clean -y
 RUN du -hs /w/

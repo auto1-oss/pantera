@@ -8,17 +8,17 @@ cd "$baseDir"
 # Dockerfile.minio builds them from their official source (the Go module
 # proxy), pinned and hash-checked, for this machine's architecture.
 # MINIO_FIXTURE names another tarball with the same layout instead.
-MINIO_FIXTURE="${MINIO_FIXTURE:-../pantera-main/src/test/resources/minio-bin-20231120.txz}"
+MINIO_FIXTURE="${MINIO_FIXTURE:-../pantera-main/src/test/resources/minio-bin-20231120.tgz}"
 if [ ! -s "$MINIO_FIXTURE" ]; then
   mkdir -p ./_minio
   docker build --progress=plain -t "pantera/minio-bin:20231120" -f ./Dockerfile.minio ./_minio
   rm -rf ./_minio
-  docker run --rm "pantera/minio-bin:20231120" cat /minio-bin-20231120.txz > "$MINIO_FIXTURE.part"
+  docker run --rm "pantera/minio-bin:20231120" cat /minio-bin-20231120.tgz > "$MINIO_FIXTURE.part"
   mv "$MINIO_FIXTURE.part" "$MINIO_FIXTURE"
 fi
 # Copies the MinIO tarball and its setup script into a build context.
 minio() {
-  cp -fv "$MINIO_FIXTURE" "$1/minio-bin-20231120.txz"
+  cp -fv "$MINIO_FIXTURE" "$1/minio-bin-20231120.tgz"
   cp -fv ./prepMinio.sh "$1/"
 }
 
