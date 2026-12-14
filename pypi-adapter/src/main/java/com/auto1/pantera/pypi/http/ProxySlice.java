@@ -25,6 +25,7 @@ import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.api.CooldownResult;
+import com.auto1.pantera.cooldown.response.CooldownResponseFactory;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.response.CooldownVerdicts;
@@ -634,13 +635,10 @@ final class ProxySlice implements Slice {
             return CooldownResult.unchecked();
         }).thenCompose(evaluation -> {
             if (CooldownVerdicts.refusesDownload(evaluation, false)) {
-                AuditLogger.access(
-                    ctx, this.rtype, this.rname, info.artifact(), info.version(), 0L,
-                    user, AuditLogger.OUTCOME_FAILURE, AuditLogger.REASON_COOLDOWN_UNAVAILABLE
-                );
+                CooldownVerdicts.refused(request, rqheaders);
                 return CompletableFuture.completedFuture(
                     ResponseBuilder.notFound()
-                        .header("X-Pantera-Cooldown", CooldownVerdicts.UNAVAILABLE)
+                        .header(CooldownResponseFactory.HEADER, CooldownVerdicts.UNAVAILABLE)
                         .build()
                 );
             }

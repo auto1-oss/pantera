@@ -37,6 +37,7 @@ import com.auto1.pantera.http.hm.RsHasBody;
 import com.auto1.pantera.http.hm.RsHasHeaders;
 import com.auto1.pantera.http.hm.RsHasStatus;
 import com.auto1.pantera.http.hm.SliceHasResponse;
+import com.auto1.pantera.http.log.RequestReasons;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.http.slice.PathPrefixStripSlice;
@@ -669,13 +670,16 @@ class ProxySliceTest {
                 com.auto1.pantera.cooldown.api.CooldownResult.unchecked()
             );
         }
+        final String slot = RequestReasons.instance().open();
+        final Headers headers = new Headers().add(RequestReasons.SLOT_HEADER, slot);
+        headers.addAll(this.authorization);
         final Response response = this.newProxySliceWithCooldown(
             clients, new FixedCooldownService(result)
         ).response(
             new RequestLine(
                 RqMethod.GET, "/packages/aa/bb/sample_pkg-9.9.9-py3-none-any.whl.metadata"
             ),
-            this.authorization,
+            headers,
             Content.EMPTY
         ).toCompletableFuture().join();
         MatcherAssert.assertThat(
@@ -684,8 +688,14 @@ class ProxySliceTest {
             response.status(), Matchers.is(RsStatus.NOT_FOUND)
         );
         MatcherAssert.assertThat(
+            "the answer says cooldown could not check the version",
             response.headers().values("X-Pantera-Cooldown"),
             Matchers.contains("unavailable")
+        );
+        MatcherAssert.assertThat(
+            "the access record names why",
+            RequestReasons.instance().close(slot),
+            Matchers.is(Optional.of("cooldown_unavailable"))
         );
         Assertions.assertFalse(clients.invoked(), "the upstream is not asked");
     }
