@@ -392,6 +392,18 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
         public PanteraContainer(final DockerImageName name) {
             super(name);
             this.withEnv("JVM_ARGS", "-XX:+TieredCompilation -XX:TieredStopAtLevel=1");
+            // Pantera signs its tokens with an RS256 key pair and does not
+            // start without one. The container gets it as a real one does:
+            // PEM files whose paths the config reads from the environment.
+            final TestJwtKeys keys = TestJwtKeys.instance();
+            this.withEnv("JWT_PRIVATE_KEY_PATH", TestJwtKeys.PRIVATE_IN_CONTAINER)
+                .withEnv("JWT_PUBLIC_KEY_PATH", TestJwtKeys.PUBLIC_IN_CONTAINER)
+                .withCopyToContainer(
+                    Transferable.of(keys.privatePem(), 0644), TestJwtKeys.PRIVATE_IN_CONTAINER
+                )
+                .withCopyToContainer(
+                    Transferable.of(keys.publicPem(), 0644), TestJwtKeys.PUBLIC_IN_CONTAINER
+                );
         }
 
         /**
