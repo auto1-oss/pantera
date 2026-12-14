@@ -10,12 +10,14 @@
  */
 package com.auto1.pantera.jetty.http3;
 
+import com.auto1.pantera.asto.Concatenation;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.rq.RequestLine;
+import java.lang.management.ManagementFactory;
 import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -26,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.eclipse.jetty.http.HttpException;
 import org.eclipse.jetty.http.HttpFields;
+import org.eclipse.jetty.http.HttpHeader;
 import org.eclipse.jetty.http.HttpURI;
 import org.eclipse.jetty.http.HttpVersion;
 import org.eclipse.jetty.http.MetaData;
@@ -34,6 +37,7 @@ import org.eclipse.jetty.http3.api.Stream;
 import org.eclipse.jetty.http3.frames.HeadersFrame;
 import org.eclipse.jetty.http3.server.internal.HTTP3SessionServer;
 import org.hamcrest.MatcherAssert;
+import org.hamcrest.Matchers;
 import org.hamcrest.core.IsEqual;
 import org.hamcrest.core.IsNull;
 import org.junit.jupiter.api.Test;
@@ -133,6 +137,33 @@ final class Http3PeerTest {
     }
 
     /**
+     * A small body is read whole before the slice runs, but memory for it must come from
+     * the bytes that arrive, not from the size the client declares: the head is read
+     * before any authentication. The request declares just under the buffering threshold
+     * and sends no DATA; the allocations of the thread that reads its head are measured.
+     */
+    @Test
+    void declaredSmallBodyThatIsNotSentReservesNoMemory() {
+        final long threshold = 8L << 20;
+        final com.sun.management.ThreadMXBean threads =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        final long thread = Thread.currentThread().threadId();
+        Http3PeerTest.exchange(threshold).onRequest(
+            Http3PeerTest.stream(null), Http3PeerTest.put(1L)
+        );
+        final long before = threads.getThreadAllocatedBytes(thread);
+        Http3PeerTest.exchange(threshold).onRequest(
+            Http3PeerTest.stream(null), Http3PeerTest.put(threshold - 1L)
+        );
+        final long allocated = threads.getThreadAllocatedBytes(thread) - before;
+        // A buffer sized from the declared length takes at least 1 MiB (the cap of the
+        // size hint); reading the head takes a few KiB. The bound is 4x below the cap.
+        MatcherAssert.assertThat(
+            allocated, Matchers.lessThan(Concatenation.MAX_PREALLOCATION / 4L)
+        );
+    }
+
+    /**
      * Server that is never started: its listener is driven with fake streams, with no
      * request timeout to schedule.
      * @param slices Slice factory
@@ -149,6 +180,28 @@ final class Http3PeerTest {
             new MetaData.Request(
                 "PUT", HttpURI.from("https://localhost/x"), HttpVersion.HTTP_3,
                 HttpFields.EMPTY
+            ),
+            false
+        );
+    }
+
+    /**
+     * Exchange that buffers a body declared below the threshold, with no timeout.
+     * @param threshold Declared size from which a body is streamed
+     * @return Exchange
+     */
+    private static Http3Exchange exchange(final long threshold) {
+        return new Http3Exchange(
+            (peer, span) -> new OkSlice(), () -> Long.MAX_VALUE,
+            new Http3Exchange.Timer(Duration.ZERO, threshold, null)
+        );
+    }
+
+    private static HeadersFrame put(final long declared) {
+        return new HeadersFrame(
+            new MetaData.Request(
+                "PUT", HttpURI.from("https://localhost/x"), HttpVersion.HTTP_3,
+                HttpFields.build().put(HttpHeader.CONTENT_LENGTH, Long.toString(declared))
             ),
             false
         );

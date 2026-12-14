@@ -238,7 +238,10 @@ final class Http3Exchange implements Stream.Server.Listener {
         if (this.timer.buffers(declared)) {
             // As the HTTP/1.1 and HTTP/2 listener does: a small declared body is read
             // whole before the slice runs, and the request timeout starts once it is in.
-            new Content.From(declared, reader).asBytesFuture().whenComplete(
+            // The declared size is not passed on: it would size the buffer before any
+            // byte arrives and before authentication. The buffer grows with the bytes
+            // received, and the reader fails a body longer or shorter than declared.
+            new Content.From(reader).asBytesFuture().whenComplete(
                 (bytes, error) -> {
                     if (error == null) {
                         this.serve(
