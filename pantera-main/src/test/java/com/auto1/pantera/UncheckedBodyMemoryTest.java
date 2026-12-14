@@ -48,8 +48,8 @@ import org.junit.jupiter.api.io.TempDir;
 /**
  * A repository on its own port answers or reads some requests before any credential is
  * checked: a path its route does not match, a path its filters exclude, the reserved
- * keys of an npm repository, and the {@code npm audit} requests of an npm repository,
- * proxy and group. A request with an {@code Authorization} header reaches all of them
+ * keys of an npm repository, the {@code npm audit} requests of an npm repository, proxy
+ * and group, and the tag list of a docker proxy, which cooldown reads first. A request with an {@code Authorization} header reaches all of them
  * unchecked, so the body it declares must not size any buffer. Each request declares
  * 1 GiB and sends no DATA; the HTTP/3 listener reads its head on the test thread, whose
  * allocations are measured.
@@ -158,6 +158,16 @@ final class UncheckedBodyMemoryTest {
         );
     }
 
+    @Test
+    void dockerProxyTagListReservesNothingForTheDeclaredBody() throws Exception {
+        MatcherAssert.assertThat(
+            UncheckedBodyMemoryTest.allocated(
+                this.server("my-docker-proxy", ""), "GET", "/v2/library/alpine/tags/list"
+            ),
+            Matchers.lessThan(UncheckedBodyMemoryTest.BOUND)
+        );
+    }
+
     /**
      * Bytes the thread that reads a request head allocates for it. The same head is read
      * once before, so that what is measured is the request, not class loading.
@@ -200,7 +210,7 @@ final class UncheckedBodyMemoryTest {
     /**
      * The HTTP/3 listener of a repository on its own port, wired as {@code VertxMain}
      * wires it. The repositories known are an npm repository on the port, a member npm
-     * repository, an npm proxy and an npm group on the port.
+     * repository, and an npm proxy, a docker proxy and an npm group on the port.
      * @param name Repository served
      * @param extra More settings of {@code my-npm}, as YAML lines
      * @return Server, not started
@@ -217,6 +227,13 @@ final class UncheckedBodyMemoryTest {
             "my-npm-proxy",
             this.repo(
                 "my-npm-proxy", "npm-proxy", true,
+                String.join("\n", "  remotes:", "    - url: http://127.0.0.1:9", "")
+            )
+        );
+        repos.put(
+            "my-docker-proxy",
+            this.repo(
+                "my-docker-proxy", "docker-proxy", true,
                 String.join("\n", "  remotes:", "    - url: http://127.0.0.1:9", "")
             )
         );

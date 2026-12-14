@@ -219,8 +219,11 @@ public final class DockerProxyCooldownSlice implements Slice {
         // `docker pull --all-tags` and `skopeo list-tags`.
         if (line.method() == RqMethod.GET && this.tagsDetector.isMetadataRequest(path)) {
             // Consume request body to match the invariant elsewhere that
-            // nothing leaks a Vert.x stream.
-            return body.asBytesFuture().thenCompose(ignored ->
+            // nothing leaks a Vert.x stream. Drained, not buffered: this
+            // runs before the docker slice checks any credential, and
+            // buffering would size its buffer from the declared
+            // Content-Length.
+            return body.discard().thenCompose(ignored ->
                 this.tagsHandler.handle(line, headers, new Login(headers).getValue())
             );
         }
