@@ -382,9 +382,26 @@ public final class ClientBaseUrl {
      */
     public String varyHeaderValue() {
         final String result;
-        if (!this.canonicalOrigin.isEmpty()) {
+        if (this.canonicalOrigin.isEmpty()) {
+            result = this.servedVaryHeaderValue();
+        } else {
             result = "";
-        } else if (this.trustForwarded) {
+        }
+        return result;
+    }
+
+    /**
+     * {@code Vary} response header value for a response whose body embeds
+     * the base {@link #served(String)} derives, which never reads the
+     * canonical base URL: {@code Host}, and the {@code X-Forwarded-*}
+     * triplet when this instance trusts forwarded headers (never for a
+     * request received over HTTP/3).
+     *
+     * @return Vary header value, never empty
+     */
+    public String servedVaryHeaderValue() {
+        final String result;
+        if (this.trustForwarded) {
             result = "Host, X-Forwarded-Proto, X-Forwarded-Host, X-Forwarded-Prefix";
         } else {
             result = "Host";

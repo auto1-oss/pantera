@@ -116,6 +116,104 @@ final class DedicatedPortBaseSliceTest {
         );
     }
 
+    @Test
+    void aHostOutsideTheAllowlistIsNeverLinked() {
+        DedicatedPortBaseSliceTest.settings(false, List.of("pantera:8080"), "auto");
+        MatcherAssert.assertThat(
+            "a Host the allowlist does not list is treated as absent",
+            DedicatedPortBaseSliceTest.stamped(
+                Optional.empty(), Headers.from("Host", "evil.example.com:8081")
+            ),
+            new IsEqual<>(Optional.of("http://localhost/my-repo"))
+        );
+        DedicatedPortBaseSliceTest.settings(
+            false, List.of("pantera:8080", "pantera:8081"), "auto"
+        );
+        MatcherAssert.assertThat(
+            "a Host the allowlist lists is linked",
+            DedicatedPortBaseSliceTest.stamped(Optional.empty(), Headers.from("Host", "pantera:8081")),
+            new IsEqual<>(Optional.of("http://pantera:8081/my-repo"))
+        );
+    }
+
+    @Test
+    void aDerivedBaseVariesOnHost() {
+        DedicatedPortBaseSliceTest.settings(false, List.of(), "auto");
+        MatcherAssert.assertThat(
+            DedicatedPortBaseSliceTest.vary(
+                Optional.empty(), Headers.from("Host", "pantera:8081"), Headers.EMPTY
+            ),
+            new IsEqual<>(List.of("Host"))
+        );
+    }
+
+    @Test
+    void aDerivedBaseVariesOnTrustedForwardedHeaders() {
+        DedicatedPortBaseSliceTest.settings(true, List.of(), "auto");
+        MatcherAssert.assertThat(
+            DedicatedPortBaseSliceTest.vary(
+                Optional.empty(), Headers.from("Host", "pantera:8081"), Headers.EMPTY
+            ),
+            new IsEqual<>(
+                List.of("Host, X-Forwarded-Proto, X-Forwarded-Host, X-Forwarded-Prefix")
+            )
+        );
+    }
+
+    @Test
+    void aDerivedBaseOverHttp3VariesOnHostOnly() {
+        DedicatedPortBaseSliceTest.settings(true, List.of(), "auto");
+        MatcherAssert.assertThat(
+            DedicatedPortBaseSliceTest.vary(
+                Optional.empty(),
+                Headers.from("Host", "pantera:8443")
+                    .add(ClientBaseUrl.TRANSPORT, ClientBaseUrl.HTTP3),
+                Headers.EMPTY
+            ),
+            new IsEqual<>(List.of("Host"))
+        );
+    }
+
+    @Test
+    void aDerivedBaseKeepsTheVaryOfTheRepository() {
+        DedicatedPortBaseSliceTest.settings(false, List.of(), "auto");
+        MatcherAssert.assertThat(
+            "a field the repository varies on is kept, Host is added once",
+            DedicatedPortBaseSliceTest.vary(
+                Optional.empty(), Headers.from("Host", "pantera:8081"),
+                Headers.from("Vary", "Accept-Encoding, host")
+            ),
+            new IsEqual<>(List.of("Accept-Encoding, host"))
+        );
+        MatcherAssert.assertThat(
+            "Host is appended to the fields of the repository",
+            DedicatedPortBaseSliceTest.vary(
+                Optional.empty(), Headers.from("Host", "pantera:8081"),
+                Headers.from("Vary", "Accept-Encoding")
+            ),
+            new IsEqual<>(List.of("Accept-Encoding, Host"))
+        );
+        MatcherAssert.assertThat(
+            "Vary: * stays as it is",
+            DedicatedPortBaseSliceTest.vary(
+                Optional.empty(), Headers.from("Host", "pantera:8081"), Headers.from("Vary", "*")
+            ),
+            new IsEqual<>(List.of("*"))
+        );
+    }
+
+    @Test
+    void aConfiguredUrlAddsNoVary() {
+        DedicatedPortBaseSliceTest.settings(false, List.of(), "auto");
+        MatcherAssert.assertThat(
+            DedicatedPortBaseSliceTest.vary(
+                Optional.of("https://npm.example.com/registry"),
+                Headers.from("Host", "pantera:8081"), Headers.EMPTY
+            ),
+            new IsEqual<>(List.of())
+        );
+    }
+
     /**
      * Install the client base settings, with the canonical base URL set.
      *
@@ -152,5 +250,25 @@ final class DedicatedPortBaseSliceTest {
             configured
         ).response(new RequestLine(RqMethod.GET, "/my-repo/pkg"), headers, Content.EMPTY).join();
         return seen.get();
+    }
+
+    /**
+     * The {@code Vary} values of the answer to {@code GET /my-repo/pkg}.
+     *
+     * @param configured Configured url, if any
+     * @param headers Request headers
+     * @param answered Headers the repository answers with
+     * @return Vary header values
+     */
+    private static List<String> vary(
+        final Optional<String> configured, final Headers headers, final Headers answered
+    ) {
+        return new DedicatedPortBaseSlice(
+            (line, hdrs, body) -> CompletableFuture.completedFuture(
+                ResponseBuilder.ok().headers(answered).build()
+            ),
+            configured
+        ).response(new RequestLine(RqMethod.GET, "/my-repo/pkg"), headers, Content.EMPTY)
+            .join().headers().values("Vary");
     }
 }

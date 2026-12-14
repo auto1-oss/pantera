@@ -143,6 +143,11 @@ final class DedicatedPortLinksTest {
             Headers.from(this.bearer())
         );
         MatcherAssert.assertThat(
+            "the packument varies on the Host its links embed",
+            rsp.headers().values("Vary"),
+            Matchers.hasItem(new StringContains("Host"))
+        );
+        MatcherAssert.assertThat(
             "the packument links its tarball under the port the repository is served on",
             DedicatedPortLinksTest.body(rsp),
             Matchers.allOf(

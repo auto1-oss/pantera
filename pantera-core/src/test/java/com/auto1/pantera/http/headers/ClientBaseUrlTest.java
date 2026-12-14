@@ -254,6 +254,31 @@ final class ClientBaseUrlTest {
     }
 
     @Test
+    void servedVaryIgnoresTheCanonicalBase() {
+        ClientBaseUrlSettingsRegistry.install(
+            () -> new ClientBaseUrlSettings(true, List.of(), "https://registry.example.com")
+        );
+        MatcherAssert.assertThat(
+            "the canonical base varies on nothing",
+            new ClientBaseUrl(Headers.from("Host", "pantera:8081")).varyHeaderValue(),
+            new IsEqual<>("")
+        );
+        MatcherAssert.assertThat(
+            "the served origin varies on Host and the trusted forwarded headers",
+            new ClientBaseUrl(Headers.from("Host", "pantera:8081")).servedVaryHeaderValue(),
+            new IsEqual<>("Host, X-Forwarded-Proto, X-Forwarded-Host, X-Forwarded-Prefix")
+        );
+        MatcherAssert.assertThat(
+            "over HTTP/3 the served origin varies on Host only",
+            new ClientBaseUrl(
+                Headers.from("Host", "pantera:8443")
+                    .add(ClientBaseUrl.TRANSPORT, ClientBaseUrl.HTTP3)
+            ).servedVaryHeaderValue(),
+            new IsEqual<>("Host")
+        );
+    }
+
+    @Test
     void servedOriginIgnoresTheCanonicalBase() {
         ClientBaseUrlSettingsRegistry.install(
             () -> new ClientBaseUrlSettings(false, List.of(), "https://registry.example.com")
