@@ -24,6 +24,11 @@ This page covers the process for upgrading Pantera to a new version, including p
   ```
 
   The new password must meet the password policy. With a database the file of a user is read only by the import and this check: once the password is set, remove the file from `security/users` to leave the user out of the warning.
+- **A user file with `enabled: false` was imported as an enabled user.** 2.2.21 imports it disabled, and an import never enables a user the database has disabled, but on a database an earlier version imported the users keep their state. List those files and disable the users in the UI or with `POST /api/v1/users/<name>/disable`:
+
+  ```bash
+  grep -il 'enabled: *false' /var/pantera/security/users/*.y*ml
+  ```
 - **Migration `V158` reads the whole cooldown history once.** It renames the cooldown records of `file-proxy` repositories from the version `latest` to the file name. The live blocks are few, but the history table (`artifact_cooldowns_history`) has no index on the repository type, so the first node to start 2.2.21 scans it once, and holds the migration lock while it does. On a large history, plan the first start for a quiet time; the other nodes wait for the lock and then skip the migration.
 - **During a rolling upgrade, 2.2.20 nodes still block `file-proxy` files under `latest`.** Such a block, written after `V158` ran, keeps the version `latest` in the admin cooldown list. An unblock of a `file-proxy` file, by its file name or by `latest`, releases both the block of the file and the `latest` one, so it holds on every node.
 

@@ -39,6 +39,7 @@ import javax.json.JsonArrayBuilder;
 import javax.json.JsonObject;
 import javax.json.JsonObjectBuilder;
 import javax.sql.DataSource;
+import org.mindrot.jbcrypt.BCrypt;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -292,18 +293,19 @@ public final class YamlToDbMigrator {
                     builder.add("name", name);
                     final String pass = yaml.string("pass");
                     final String credType = yaml.string("type");
-                    // A sha256 file holds the digest of the password: it is
-                    // stored as a bcrypt hash of the digest. Any other
-                    // password is the password itself, which UserDao
-                    // hashes once (2.2.0 to 2.2.20 hashed a plain one here
-                    // too, and no password matched the stored hash).
-                    String digest = null;
-                    if (pass != null) {
-                        if ("sha256".equals(credType)) {
-                            digest = pass;
-                        } else {
-                            builder.add("pass", pass);
-                        }
+                    // The stored form of the password, which UserDao writes
+                    // as it is: a sha256 file holds the digest of the
+                    // password, stored as a bcrypt hash of the digest; any
+                    // other file holds the password, stored as its bcrypt
+                    // hash. (2.2.0 to 2.2.20 had UserDao hash a plain one
+                    // again, and no password matched the stored hash.)
+                    final String stored;
+                    if (pass == null) {
+                        stored = null;
+                    } else if ("sha256".equals(credType)) {
+                        stored = Sha256Bcrypt.of(pass);
+                    } else {
+                        stored = BCrypt.hashpw(pass, BCrypt.gensalt());
                     }
                     // Preserve the original auth type from YAML.
                     // "plain" and "sha256" are password formats → map to "local".
@@ -318,10 +320,6 @@ public final class YamlToDbMigrator {
                         builder.add("email", yaml.string("email"));
                     }
                     final String enabled = yaml.string("enabled");
-                    builder.add(
-                        "enabled",
-                        enabled == null || Boolean.parseBoolean(enabled)
-                    );
                     // Migrate role assignments
                     final YamlSequence rolesSeq = yaml.yamlSequence("roles");
                     if (rolesSeq != null) {
@@ -331,11 +329,10 @@ public final class YamlToDbMigrator {
                         }
                         builder.add("roles", rolesArr);
                     }
-                    if (digest == null) {
-                        dao.addOrUpdate(builder.build(), name);
-                    } else {
-                        dao.addOrUpdateHashed(builder.build(), name, Sha256Bcrypt.of(digest));
-                    }
+                    dao.addOrUpdateImported(
+                        builder.build(), name, stored,
+                        enabled == null || Boolean.parseBoolean(enabled)
+                    );
                     LOG.debug("Migrated user: {}", name);
                 } catch (final Exception ex) {
                     LOG.error("Failed to migrate user file: {}", file, ex);

@@ -186,26 +186,29 @@ public final class UserDao implements CrudUsers {
      */
     @Override
     public void addOrUpdate(final JsonObject info, final String uname) {
-        this.write(info, uname, UserDao.bcrypt(info));
+        this.write(info, uname, UserDao.bcrypt(info), null);
     }
 
     /**
-     * Add or update a user whose password arrives hashed already: the import
-     * of a {@code security/users} file that holds the digest of the password,
-     * not the password. The stored form is written as it is, in the same
-     * transaction as the other fields; the password fields of {@code info}
-     * are ignored. It is not part of {@link CrudUsers}, so the REST API
-     * cannot store a hash a client sends.
+     * Add or update the user of a {@code security/users} file: the import.
+     * The import knows whether the file holds the password or its digest,
+     * so it gives the stored form of the password, which is written as it
+     * is; the password fields of {@code info} are ignored. A file can
+     * disable a user, never enable one that is disabled. One transaction.
+     * It is not part of {@link CrudUsers}, so the REST API cannot store a
+     * hash a client sends.
      *
      * @param info Other user fields
      * @param uname Username
-     * @param stored Stored form of the password
+     * @param stored Stored form of the password, or {@code null} to keep it
+     * @param enabled Whether the file lets the user sign in
      */
-    public void addOrUpdateHashed(final JsonObject info, final String uname, final String stored) {
+    public void addOrUpdateImported(final JsonObject info, final String uname,
+        final String stored, final boolean enabled) {
         final JsonObjectBuilder rest = Json.createObjectBuilder(info);
         rest.remove("pass");
         rest.remove("password");
-        this.write(rest.build(), uname, stored);
+        this.write(rest.build(), uname, stored, enabled);
     }
 
     /**
@@ -214,12 +217,15 @@ public final class UserDao implements CrudUsers {
      * @param info User fields
      * @param uname Username
      * @param stored Stored form of the password, or {@code null} to keep it
+     * @param enabled {@code false} to disable the user, else {@code null}
+     *  or {@code true} to leave a stored user as it is
      */
-    private void write(final JsonObject info, final String uname, final String stored) {
+    private void write(final JsonObject info, final String uname, final String stored,
+        final Boolean enabled) {
         try (Connection conn = this.source.getConnection()) {
             conn.setAutoCommit(false);
             try {
-                UserDao.upsert(conn, info, uname, stored);
+                UserDao.upsert(conn, info, uname, stored, enabled);
                 conn.commit();
             } catch (final Exception ex) {
                 conn.rollback();
@@ -258,7 +264,7 @@ public final class UserDao implements CrudUsers {
         try (Connection conn = this.source.getConnection()) {
             conn.setAutoCommit(false);
             try {
-                UserDao.upsert(conn, rest.build(), uname, null);
+                UserDao.upsert(conn, rest.build(), uname, null, null);
                 try (PreparedStatement ps = conn.prepareStatement(
                     "UPDATE users SET password_hash = ?, must_change_password = FALSE, "
                         + "updated_at = NOW() WHERE username = ?"
@@ -318,18 +324,23 @@ public final class UserDao implements CrudUsers {
      * @param info User fields; a password in them is not read
      * @param uname Username
      * @param pass Stored form of the password, or {@code null} to keep it
+     * @param enabled {@code false} to disable the user, else {@code null}
+     *  or {@code true}: a new user is enabled, a stored one keeps its state
      * @throws Exception On a database error
+     * @checkstyle ParameterNumberCheck (5 lines)
      */
     private static void upsert(final Connection conn, final JsonObject info, final String uname,
-        final String pass) throws Exception {
+        final String pass, final Boolean enabled) throws Exception {
         final String sql = String.join(" ",
-            "INSERT INTO users (username, password_hash, email, auth_provider, sso_subject)",
-            "VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO users (username, password_hash, email, auth_provider, sso_subject,",
+            "enabled)",
+            "VALUES (?, ?, ?, ?, ?, COALESCE(?, TRUE))",
             "ON CONFLICT (username) DO UPDATE SET",
             "password_hash = COALESCE(?, users.password_hash),",
             "email = COALESCE(?, users.email),",
             "auth_provider = COALESCE(?, users.auth_provider),",
             "sso_subject = COALESCE(?, users.sso_subject),",
+            "enabled = users.enabled AND COALESCE(?, TRUE),",
             "updated_at = NOW()"
         );
         final String email = info.containsKey("email")
@@ -350,14 +361,16 @@ public final class UserDao implements CrudUsers {
             ps.setString(3, email);
             ps.setString(4, provider);
             ps.setString(5, ssoSubject);
-            ps.setString(6, pass);
-            ps.setString(7, email);
+            ps.setObject(6, enabled, java.sql.Types.BOOLEAN);
+            ps.setString(7, pass);
+            ps.setString(8, email);
             // An update without an explicit type (e.g. a roles-only
             // edit from the UI) keeps the stored provider: turning an
             // SSO user into "local" made the 2.2.9 SSO identity
             // binding reject that user's next login.
-            ps.setString(8, info.containsKey("type") ? provider : null);
-            ps.setString(9, ssoSubject);
+            ps.setString(9, info.containsKey("type") ? provider : null);
+            ps.setString(10, ssoSubject);
+            ps.setObject(11, enabled, java.sql.Types.BOOLEAN);
             ps.executeUpdate();
         }
         // Update role assignments if roles are provided

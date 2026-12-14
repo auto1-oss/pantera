@@ -163,6 +163,29 @@ final class YamlUserSignInIT {
     }
 
     @Test
+    void userTheFileDisablesDoesNotSignIn() throws Exception {
+        this.user("dave", "type: plain", "pass: Dave-Secret-1", "enabled: false");
+        this.importUsers();
+        MatcherAssert.assertThat(
+            this.signsIn("dave", "Dave-Secret-1"), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void importAgainNeverEnablesAUserTheDatabaseDisabled() throws Exception {
+        this.user("alice", "type: plain", "pass: Alice-Secret-1");
+        this.importUsers();
+        new UserDao(YamlUserSignInIT.source).disable("alice");
+        // The import runs again on a database an earlier version imported
+        // at a lower import version.
+        new SettingsDao(YamlUserSignInIT.source).delete("migration_completed");
+        this.importUsers();
+        MatcherAssert.assertThat(
+            this.signsIn("alice", "Alice-Secret-1"), new IsEqual<>(false)
+        );
+    }
+
+    @Test
     void sha256UserOfAnEarlierImportSignsInWithThePassword() throws Exception {
         final String digest = DigestUtils.sha256Hex("Bob-Secret-1");
         this.user("bob", "type: sha256", "pass: " + digest);
