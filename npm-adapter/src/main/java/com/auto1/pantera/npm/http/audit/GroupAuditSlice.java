@@ -116,8 +116,11 @@ public final class GroupAuditSlice implements Slice {
             .field("log.source", "application")
             .log();
 
-        // Read the body once (it will be reused for all members)
-        return body.asBytesFuture().thenCompose(bodyBytes -> {
+        // Read the body once (it will be reused for all members). The buffer
+        // grows with the bytes received: the declared Content-Length is not
+        // passed on, because the audit is answered before any credential is
+        // checked.
+        return new Content.From(body).asBytesFuture().thenCompose(bodyBytes -> {
             // Query all members in parallel so vulnerabilities from proxy members are included
             final List<CompletableFuture<JsonObject>> auditResults = new java.util.ArrayList<>();
             for (final NamedMember member : this.members) {
