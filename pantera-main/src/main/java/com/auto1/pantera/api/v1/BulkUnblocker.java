@@ -149,14 +149,16 @@ final class BulkUnblocker {
             );
         }
         final String artifact = new UnblockArtifactName(type, item.artifact()).value();
-        if (!done.add(String.join("\n", name, artifact, item.version()))) {
+        final String version = new UnblockVersion(type, artifact, item.version()).value();
+        if (!done.add(String.join("\n", name, artifact, version))) {
             return CompletableFuture.completedFuture(null).thenApply(ignored -> {
                 throw new Duplicate();
             });
         }
         details.put("repository.type", type);
         details.put("package.name", artifact);
-        return this.release.apply(name, type, artifact, item.version())
+        details.put("package.version", version);
+        return this.release.apply(name, type, artifact, version)
             .whenComplete((ignored, err) -> {
                 if (err != null) {
                     details.put("error", BulkUnblocker.reason(err));

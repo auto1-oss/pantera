@@ -2560,7 +2560,9 @@ active block is a no-op that still returns `204`.
 `artifact` is the name the block is listed under in `GET /api/v1/cooldown/blocked`
 (`package_name`). For a `maven`/`gradle` repository that is the dotted
 `groupId.artifactId`; the `groupId:artifactId` form used below is accepted and
-normalised to it. See the per-format naming table in the
+normalised to it. For a `file-proxy` it is the request path, and `version` the
+file name (2.2.21); the version `latest` a `file-proxy` block had before is
+accepted and reaches the block of the file. See the per-format naming table in the
 [cooldown admin guide](admin-guide/cooldown.md).
 
 **Authentication:** JWT Bearer token required.

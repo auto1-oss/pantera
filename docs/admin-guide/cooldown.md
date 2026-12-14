@@ -318,7 +318,7 @@ How the blocked entries are named, per format where it is not obvious:
 | go-proxy | module path | canonical Go version with the leading `v` (`v1.2.3`) -- the same entry covers `@v/list`, `@latest` and the `.info`/`.mod`/`.zip` downloads |
 | docker-proxy | image name without the repository prefix; on a Docker Hub upstream a single-segment name is its official image (`nginx` and `library/nginx` are both `library/nginx`) | tag, or manifest digest (`sha256:…`) |
 | terraform-proxy | provider `<ns>/<type>`, module `<ns>/<name>/<provider>`, release `<product>`; all lower case | version as in the registry (`5.31.0`) -- one entry covers every platform zip of a provider version |
-| file-proxy | request path | `latest` |
+| file-proxy | request path (`/tools/cli-1.0.tar.gz`) | file name, the last segment of the path (`cli-1.0.tar.gz`); before 2.2.21 the placeholder `latest`, which an unblock still accepts for a file-proxy |
 
 Unblocking a docker **tag** also releases the digests the tag points to at that
 moment -- its manifest digest and, for a multi-arch image, the per-platform

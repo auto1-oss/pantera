@@ -529,6 +529,26 @@ public final class FileProxySlice implements Slice {
     }
 
     /**
+     * The version a file of a file-proxy is known by to cooldown: its file
+     * name, the last segment of the path. Its block is stored, listed,
+     * refused and audited as the path with this version. Before 2.2.21 it
+     * was the placeholder {@code latest}.
+     *
+     * @param path Path of the file as requested, with its leading slash
+     * @return File name, or the path when it has none
+     */
+    public static String cooldownVersion(final String path) {
+        final String name = path.substring(path.lastIndexOf('/') + 1);
+        final String res;
+        if (name.isEmpty()) {
+            res = path;
+        } else {
+            res = name;
+        }
+        return res;
+    }
+
+    /**
      * Evaluate cooldown (if applicable) then fetch from upstream.
      * Only called when cache miss - requires network access.
      *
@@ -551,7 +571,7 @@ public final class FileProxySlice implements Slice {
             this.rtype,
             this.rname,
             artifact,
-            "latest",
+            FileProxySlice.cooldownVersion(artifact),
             user,
             java.time.Instant.now()
         );

@@ -997,8 +997,8 @@ public final class CooldownHandler {
             return;
         }
         final String requested = body.getString("artifact", "").trim();
-        final String version = body.getString("version", "").trim();
-        if (requested.isEmpty() || version.isEmpty()) {
+        final String asked = body.getString("version", "").trim();
+        if (requested.isEmpty() || asked.isEmpty()) {
             ApiResponse.sendError(ctx, 400, "BAD_REQUEST", "artifact and version are required");
             return;
         }
@@ -1016,6 +1016,8 @@ public final class CooldownHandler {
         // The documented maven/gradle "groupId:artifactId" form must reach
         // the dotted key the block is stored under.
         final String artifact = new UnblockArtifactName(repoType, requested).value();
+        // A file-proxy block named "latest" before 2.2.21 is named by its file.
+        final String version = new UnblockVersion(repoType, artifact, asked).value();
         final String actor = ctx.user().principal().getString(AuthTokenRest.SUB);
         final String unblockIp = CooldownHandler.clientIp(ctx);
         // DB write completes first, then synchronous cache invalidation, then response

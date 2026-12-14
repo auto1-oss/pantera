@@ -33,10 +33,19 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.message.MapMessage;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.BeforeEach;
@@ -118,6 +127,59 @@ final class FileProxySliceCooldownTest {
             new IsEqual<>(List.of("unavailable"))
         );
         MatcherAssert.assertThat("the file is never fetched", upstream.gets(), new IsEqual<>(0L));
+    }
+
+    /**
+     * A refusal names what the client asked for: the path, with the file
+     * name as the version, in its text and in its audit record, never the
+     * placeholder {@code latest}.
+     */
+    @Test
+    void refusalNamesTheFileItRefuses() {
+        final Upstream upstream = new Upstream(Instant.now().minus(Duration.ofDays(30)));
+        final Response resp;
+        final List<Map<String, Object>> audit;
+        try (Audit records = Audit.of("artifact.audit")) {
+            resp = new FileProxySlice(
+                upstream, Cache.NOP, Optional.empty(), "files_proxy", "file-proxy",
+                new UncheckedCooldown(), "http://upstream.invalid/",
+                Optional.of(new InMemoryStorage())
+            ).response(new RequestLine(RqMethod.GET, PATH), Headers.EMPTY, Content.EMPTY).join();
+            audit = records.events();
+        }
+        final String body = new String(resp.body().asBytesFuture().join(), StandardCharsets.UTF_8);
+        MatcherAssert.assertThat("refused with 403", resp.status().code(), new IsEqual<>(403));
+        MatcherAssert.assertThat(
+            "the text names the path and the file",
+            body.startsWith(PATH + " cli-1.0.tar.gz cannot be checked"), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "and never the placeholder", body.contains("latest"), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat("one audit record", audit.size(), new IsEqual<>(1));
+        MatcherAssert.assertThat(
+            "the audit record names the path and the file",
+            List.of(audit.get(0).get("package.name"), audit.get(0).get("package.version")),
+            new IsEqual<>(List.of(PATH, "cli-1.0.tar.gz"))
+        );
+    }
+
+    /**
+     * Cooldown is asked about the file by the path and the file name, the
+     * names its block is stored and listed under.
+     */
+    @Test
+    void cooldownIsAskedAboutTheFile() {
+        final WindowCooldown cooldown = new WindowCooldown();
+        new FileProxySlice(
+            new Upstream(Instant.now().minus(Duration.ofHours(1))), Cache.NOP, Optional.empty(),
+            "files_proxy", "file-proxy", cooldown, "http://upstream.invalid/",
+            Optional.of(new InMemoryStorage())
+        ).response(new RequestLine(RqMethod.GET, PATH), Headers.EMPTY, Content.EMPTY)
+            .join().body().asBytesFuture().join();
+        MatcherAssert.assertThat(
+            cooldown.asked(), new IsEqual<>(List.of(List.of(PATH, "cli-1.0.tar.gz")))
+        );
     }
 
     @Test
@@ -223,10 +285,26 @@ final class FileProxySliceCooldownTest {
      * Cooldown blocking anything the inspector dates within the last 72 h.
      */
     private static final class WindowCooldown implements CooldownService {
+
+        /**
+         * Artifact and version of each request evaluated.
+         */
+        private final List<List<String>> requests = new CopyOnWriteArrayList<>();
+
+        /**
+         * Artifact and version of each request evaluated so far.
+         *
+         * @return Requests
+         */
+        List<List<String>> asked() {
+            return List.copyOf(this.requests);
+        }
+
         @Override
         public CompletableFuture<CooldownResult> evaluate(
             final CooldownRequest request, final CooldownInspector inspector
         ) {
+            this.requests.add(List.of(request.artifact(), request.version()));
             return inspector.releaseDate(request.artifact(), request.version()).thenApply(
                 date -> {
                     final Instant until = date.map(d -> d.plus(Duration.ofHours(72)))
@@ -265,6 +343,70 @@ final class FileProxySliceCooldownTest {
             final String repoType, final String repoName
         ) {
             return CompletableFuture.completedFuture(List.of());
+        }
+    }
+
+    /**
+     * Appender keeping the fields of the records of a logger.
+     */
+    private static final class Audit extends AbstractAppender implements AutoCloseable {
+
+        /**
+         * Records.
+         */
+        private final List<Map<String, Object>> seen = new CopyOnWriteArrayList<>();
+
+        /**
+         * Logger.
+         */
+        private final Logger logger;
+
+        /**
+         * Ctor.
+         *
+         * @param logger Logger
+         */
+        private Audit(final Logger logger) {
+            super("FileProxySliceCooldownTest", null, null, true, Property.EMPTY_ARRAY);
+            this.logger = logger;
+        }
+
+        /**
+         * Capture the records of a logger.
+         *
+         * @param name Logger name
+         * @return Capture
+         */
+        static Audit of(final String name) {
+            final Audit capture = new Audit((Logger) LogManager.getLogger(name));
+            capture.start();
+            capture.logger.addAppender(capture);
+            capture.logger.setLevel(Level.DEBUG);
+            return capture;
+        }
+
+        /**
+         * Records so far.
+         *
+         * @return Fields of each record
+         */
+        List<Map<String, Object>> events() {
+            return List.copyOf(this.seen);
+        }
+
+        @Override
+        public void append(final LogEvent event) {
+            if (event.getMessage() instanceof MapMessage<?, ?> map) {
+                final Map<String, Object> data = new HashMap<>();
+                map.getData().forEach((key, value) -> data.put(String.valueOf(key), value));
+                this.seen.add(data);
+            }
+        }
+
+        @Override
+        public void close() {
+            this.logger.removeAppender(this);
+            this.stop();
         }
     }
 }
