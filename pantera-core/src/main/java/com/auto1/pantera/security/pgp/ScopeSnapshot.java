@@ -328,8 +328,9 @@ public final class ScopeSnapshot {
     }
 
     /**
-     * Keys and subkeys of a stored key. A stored key that cannot be read
-     * stands for no key: it is logged and verifies nothing.
+     * Keys and subkeys a stored key stands for
+     * ({@link ArmoredKey#keys(String, String)}). A stored key that cannot be
+     * read stands for no key: it is logged and verifies nothing.
      *
      * @param row Stored key
      * @return Keys and subkeys by id
@@ -337,7 +338,7 @@ public final class ScopeSnapshot {
     private static Map<Long, ArmoredKey.Signer> parsed(final ScopedKeyring.ScopedKey row) {
         Map<Long, ArmoredKey.Signer> res;
         try {
-            res = ArmoredKey.keys(row.armored());
+            res = ArmoredKey.keys(row.armored(), row.keyIdHex());
         } catch (final IllegalArgumentException err) {
             EcsLogger.warn("com.auto1.pantera.security.pgp")
                 .message(

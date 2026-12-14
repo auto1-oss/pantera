@@ -518,6 +518,35 @@ public final class TestPgpKeys {
     }
 
     /**
+     * Several public keys in one ASCII-armored block, the way
+     * {@code gpg --export --armor} writes more than one key.
+     *
+     * @param keys Keys
+     * @return Armored block holding every key
+     */
+    public static byte[] block(final TestPgpKeys... keys) {
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ArmoredOutputStream armor = new ArmoredOutputStream(bytes)) {
+            for (final TestPgpKeys key : keys) {
+                key.published.encode(armor);
+            }
+        } catch (final IOException err) {
+            throw new UncheckedIOException(err);
+        }
+        return bytes.toByteArray();
+    }
+
+    /**
+     * Id of a key or subkey as 16 upper-case hex digits.
+     *
+     * @param keyId Key id
+     * @return Hex key id
+     */
+    public static String hex(final long keyId) {
+        return String.format(Locale.ROOT, "%016X", keyId);
+    }
+
+    /**
      * Key id of the primary key.
      *
      * @return Long key id

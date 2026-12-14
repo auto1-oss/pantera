@@ -77,6 +77,16 @@ public abstract class ScopedKeyringContract {
             .getBytes(StandardCharsets.UTF_8);
 
     /**
+     * The scope that V155 moved the rows of 2.2.20's Maven keyring into.
+     */
+    private static final String MAVEN = "maven";
+
+    /**
+     * Fingerprint of a stored row that names no key of the tests.
+     */
+    private static final String OTHER = "0123456789ABCDEF0123456789ABCDEF01234567";
+
+    /**
      * A key whose primary key signs.
      */
     private static TestPgpKeys first;
@@ -538,6 +548,86 @@ public abstract class ScopedKeyringContract {
             keyring.all().stream().map(ScopedKeyring.ScopedKey::fingerprint)
                 .collect(Collectors.toList()),
             new IsEqual<>(List.of(stored))
+        );
+    }
+
+    /**
+     * On 2.2.20 a Maven key was added by hand: a row keyed by the id that
+     * signs, holding the whole block, which could hold several keys. Such a
+     * row trusts only its own key, with its subkeys: never another key of the
+     * same block.
+     */
+    @Test
+    public void rowOfABlockTrustsOnlyItsOwnKey() {
+        final ScopedKeyring keyring = this.keyring();
+        this.store(
+            keyring,
+            ScopedKeyringContract.handAdded(
+                second.keyIdHex(), second.fingerprint(), TestPgpKeys.block(first, second)
+            )
+        );
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.MAVEN));
+        MatcherAssert.assertThat(
+            "the row's own key verifies",
+            verifier.verify(ScopedKeyringContract.DATA, second.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "the other key of the block does not",
+            verifier.verify(ScopedKeyringContract.DATA, first.sign(ScopedKeyringContract.DATA)),
+            new IsNot<>(new IsEqual<>(PgpVerifier.Result.VERIFIED))
+        );
+        MatcherAssert.assertThat(
+            "and the scope does not know it",
+            keyring.trust(ScopedKeyringContract.MAVEN, first.keyId()),
+            new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
+        );
+    }
+
+    /**
+     * A row added by hand on 2.2.20 under the id of a subkey trusts that
+     * subkey only, not its primary key, as 2.2.20 did: it looked a key up by
+     * the id that signed.
+     */
+    @Test
+    public void subkeyRowTrustsOnlyTheSubkey() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys both = TestPgpKeys.generate("both@example.com").withNewSubkey();
+        this.store(
+            keyring,
+            ScopedKeyringContract.handAdded(
+                TestPgpKeys.hex(both.signingKeyId()), ScopedKeyringContract.OTHER, both.armored()
+            )
+        );
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.MAVEN));
+        MatcherAssert.assertThat(
+            "the subkey verifies",
+            verifier.verify(ScopedKeyringContract.DATA, both.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "its primary key does not",
+            verifier.verify(
+                ScopedKeyringContract.DATA, both.signWithPrimary(ScopedKeyringContract.DATA)
+            ),
+            new IsNot<>(new IsEqual<>(PgpVerifier.Result.VERIFIED))
+        );
+    }
+
+    /**
+     * A key 2.2.21 stores, one key under the id of its primary key, still
+     * verifies through its signing subkey.
+     */
+    @Test
+    public void keyAddedNowVerifiesThroughItsSubkey() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys both = TestPgpKeys.generate("both@example.com").withNewSubkey();
+        keyring.add(ScopedKeyringContract.MAVEN, both.armored(), null, "admin");
+        MatcherAssert.assertThat(
+            "the subkey verifies",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.MAVEN))
+                .verify(ScopedKeyringContract.DATA, both.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
         );
     }
 
@@ -1253,6 +1343,24 @@ public abstract class ScopedKeyringContract {
         MatcherAssert.assertThat(
             "the stored copy is left as it is",
             keyring.all().get(0).armored(), new IsEqual<>(garbage)
+        );
+    }
+
+    /**
+     * A trusted {@code maven} row as one added by hand on 2.2.20 is after
+     * the upgrade to 2.2.21.
+     *
+     * @param id Id of the key or subkey the row is keyed by
+     * @param fingerprint Fingerprint stored with it
+     * @param armored The whole block stored in the row
+     * @return Stored key
+     */
+    private static ScopedKeyring.ScopedKey handAdded(
+        final String id, final String fingerprint, final byte[] armored
+    ) {
+        return new ScopedKeyring.ScopedKey(
+            ScopedKeyringContract.MAVEN, id, fingerprint, new String(armored, StandardCharsets.US_ASCII),
+            "trusted", null, "admin", Instant.now(), null
         );
     }
 

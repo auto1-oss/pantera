@@ -158,6 +158,51 @@ public final class ArmoredKey {
     }
 
     /**
+     * The keys a stored row stands for that may verify a data signature,
+     * by key id: those of the key whose primary key has the row's id, with
+     * its subkeys, as {@link #keys(String)} gives them.
+     *
+     * <p>Rows stored before 2.2.21 were added by hand on 2.2.20, which looked
+     * a key up by the id that signed: such a row may hold a whole block of
+     * several keys, under the id of any key or subkey of it. It stands for
+     * its own key only: a row whose id is a subkey's gives that subkey alone,
+     * when it may verify, and never its primary key; and no row gives another
+     * key of the same block. A row 2.2.21 stores holds one key under the id
+     * of its primary key, and gives that key with its subkeys.</p>
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @param keyIdHex Id of the row, 16 hex digits
+     * @return Keys and subkeys fit to verify, by their 64-bit id
+     * @throws IllegalArgumentException When armored or the id cannot be read
+     */
+    public static Map<Long, Signer> keys(final String armored, final String keyIdHex) {
+        final Map<Long, Signer> keys = new HashMap<>();
+        try {
+            final long id = Long.parseUnsignedLong(keyIdHex, 16);
+            boolean own = false;
+            final List<PGPPublicKeyRing> rings =
+                ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8));
+            for (final PGPPublicKeyRing ring : rings) {
+                if (ring.getPublicKey().getKeyID() == id) {
+                    own = true;
+                    keys.putAll(ArmoredKey.index(ring));
+                }
+            }
+            if (!own) {
+                for (final PGPPublicKeyRing ring : rings) {
+                    final Signer signer = ArmoredKey.index(ring).get(id);
+                    if (signer != null) {
+                        keys.put(id, signer);
+                    }
+                }
+            }
+        } catch (final IOException | PGPException | RuntimeException err) {
+            throw new IllegalArgumentException("Stored OpenPGP key cannot be read", err);
+        }
+        return keys;
+    }
+
+    /**
      * Whether stored armored keys hold a key that may verify a data
      * signature: {@link #keys(String)} is not empty.
      *
