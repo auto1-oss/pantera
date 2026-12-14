@@ -54,8 +54,12 @@ final class NpmITCase {
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("npm/npm.yml", "my-npm")
             .withRepoConfig("npm/npm-port.yml", "my-npm-port")
+            .withRepoConfig("npm/npm-port-nourl.yml", "my-npm-nourl")
             .withUser("security/users/alice.yaml", "alice")
-            .withExposedPorts(8081),
+            // The main port's canonical base: my-npm-nourl, on its own port
+            // and without url:, must still link to the port it is served on.
+            .withEnv("PANTERA_CLIENT_BASE_URL", "http://pantera:8080")
+            .withExposedPorts(8081, 8082),
         () -> new TestDeployment.ClientContainer("node:14-alpine")
             .withWorkingDirectory("/w")
     );
@@ -72,6 +76,7 @@ final class NpmITCase {
                 "\n",
                 String.format("//pantera:8080/:_auth=%s", auth),
                 String.format("//pantera:8081/:_auth=%s", auth),
+                String.format("//pantera:8082/:_auth=%s", auth),
                 ""
             ).getBytes(StandardCharsets.UTF_8),
             "/root/.npmrc"
@@ -81,7 +86,8 @@ final class NpmITCase {
     @ParameterizedTest
     @CsvSource({
         "8080,my-npm",
-        "8081,my-npm-port"
+        "8081,my-npm-port",
+        "8082,my-npm-nourl"
     })
     void npmInstall(final String port, final String repo) throws Exception {
         this.containers.putBinaryToPantera(
@@ -118,7 +124,8 @@ final class NpmITCase {
     @ParameterizedTest
     @CsvSource({
         "8080,my-npm,http://pantera:8080/my-npm",
-        "8081,my-npm-port,http://pantera:8081/my-npm"
+        "8081,my-npm-port,http://pantera:8081/my-npm",
+        "8082,my-npm-nourl,http://pantera:8082/my-npm-nourl"
     })
     void npmPublish(final String port, final String repo, final String url) throws Exception {
         final String tgz = String.format("%s/-/%s-1.0.1.tgz", NpmITCase.PROJ, NpmITCase.PROJ);
