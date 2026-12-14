@@ -10,7 +10,6 @@
  */
 package com.auto1.pantera.api.v1;
 
-import com.auto1.pantera.api.AuthTokenRest;
 import com.auto1.pantera.api.AuthzHandler;
 import com.auto1.pantera.api.perms.ApiAdminPermission;
 import com.auto1.pantera.api.v1.admin.AdminMutation;
