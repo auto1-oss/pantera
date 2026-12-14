@@ -38,6 +38,7 @@ import org.testcontainers.containers.BindMode;
 import org.testcontainers.containers.Container.ExecResult;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
+import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.containers.output.OutputFrame;
 import org.testcontainers.containers.output.Slf4jLogConsumer;
 import org.testcontainers.images.builder.ImageFromDockerfile;
@@ -85,6 +86,16 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
     private ClientContainer client;
 
     /**
+     * Whether a PostgreSQL database runs beside Pantera.
+     */
+    private boolean database;
+
+    /**
+     * PostgreSQL database, reachable as {@code postgres:5432} on the network.
+     */
+    private PostgreSQLContainer<?> postgres;
+
+    /**
      * Pantera loggers.
      */
     private final ConcurrentMap<String, Consumer<OutputFrame>> aloggers;
@@ -117,9 +128,41 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
         this.aloggers = new ConcurrentHashMap<>();
     }
 
+    /**
+     * Run a PostgreSQL database beside Pantera, as {@code postgres:5432} on
+     * the network (database {@code artifacts}, user and password
+     * {@code pantera}), started before Pantera.
+     *
+     * @return This deployment
+     */
+    public TestDeployment withPostgres() {
+        this.database = true;
+        return this;
+    }
+
+    /**
+     * Host and port of the PostgreSQL database, as the test JVM reaches it.
+     *
+     * @return Host and port
+     */
+    public String postgresAddress() {
+        return String.format(
+            "%s:%d", this.postgres.getHost(), this.postgres.getMappedPort(5432)
+        );
+    }
+
     @Override
     public void beforeEach(final ExtensionContext context) throws Exception {
         this.net = Network.newNetwork();
+        if (this.database) {
+            this.postgres = new PostgreSQLContainer<>("postgres:15")
+                .withDatabaseName("artifacts")
+                .withUsername("pantera")
+                .withPassword("pantera")
+                .withNetwork(this.net)
+                .withNetworkAliases("postgres");
+            this.postgres.start();
+        }
         this.pantera = this.asup.entrySet().stream()
             .map(entry -> new MapEntry<>(entry.getKey(), entry.getValue().get()))
             .map(
@@ -158,6 +201,9 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
         if (this.client != null) {
             this.client.stop();
             this.client.close();
+        }
+        if (this.postgres != null) {
+            this.postgres.stop();
         }
         if (this.net != null) {
             this.net.close();

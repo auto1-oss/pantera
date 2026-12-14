@@ -207,13 +207,30 @@ public class TestVertxMainBuilder {
      * @throws IOException If the create operation failed
      */
     public TestVertxMainBuilder withDockerProxyRepo(String name, Path data, URI... remotes) throws IOException {
-        RemoteConfig[] configs = Arrays.stream(remotes)
-            .map(uri -> new RemoteConfig(uri, 0, null, null))
-            .toArray(RemoteConfig[]::new);
+        return this.withDockerProxyRepo(
+            name, data,
+            Arrays.stream(remotes)
+                .map(uri -> new RemoteConfig(uri, 0, null, null))
+                .toArray(RemoteConfig[]::new)
+        );
+    }
+
+    /**
+     * Creates a docker-proxy repository config file with storage in the
+     * server's work directory.
+     *
+     * @param name    Repository name
+     * @param data    Repository data path
+     * @param remotes Remotes registry configs, with their credentials
+     * @return TestVertxMainBuilder
+     * @throws IOException If the create operation failed
+     */
+    public TestVertxMainBuilder withDockerProxyRepo(String name, Path data, RemoteConfig... remotes)
+        throws IOException {
         saveRepoConfig(name,
                 Yaml.createYamlMappingBuilder()
                         .add("type", "docker-proxy")
-                        .add("remotes", remotesYaml(configs))
+                        .add("remotes", remotesYaml(remotes))
                         .add("storage", fileStorageCfg(data))
                         .build()
         );

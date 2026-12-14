@@ -1,26 +1,10 @@
 type: plain
 pass: 123
 permissions:
+  # alice is the user every integration test signs in with: she may read
+  # and write every repository.
   adapter_basic_permissions:
-    my-maven:
-      - "*"
-    my-npm:
-      - "*"
-    my-gem:
-      - "*"
-    my-gem-port:
-      - "*"
-    bin:
-      - "*"
-    bin-port:
-      - "*"
-    my-bin:
-      - "*"
-    my-bin-proxy:
-      - "*"
-    my-bin-proxy-cache:
-      - "*"
-    my-bin-proxy-port:
+    "*":
       - "*"
   docker_repository_permissions:
     "*":

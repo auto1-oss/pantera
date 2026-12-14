@@ -15,6 +15,7 @@ import com.auto1.pantera.asto.test.TestResource;
 import com.auto1.pantera.test.ContainerResultMatcher;
 import com.auto1.pantera.test.TestDeployment;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -37,20 +38,29 @@ import org.postgresql.ds.PGSimpleDataSource;
 public final class MetadataMavenITCase {
 
     /**
+     * Password of the bootstrap {@code admin} of a server with a database.
+     * Users come from the database there, and a user of
+     * {@code security/users} with a {@code plain} password cannot sign in:
+     * the import stores a bcrypt hash of its bcrypt hash.
+     */
+    static final String ADMIN_PASSWORD = "it-admin-pass-1";
+
+    /**
      * Test deployments.
      */
     @RegisterExtension
     final TestDeployment containers = new TestDeployment(
         () -> new TestDeployment.PanteraContainer().withConfig("pantera-db.yaml")
             .withRepoConfig("maven/maven.yml", "my-maven")
-            .withRepoConfig("maven/maven-proxy.yml", "my-maven-proxy"),
+            .withRepoConfig("maven/maven-proxy.yml", "my-maven-proxy")
+            .withEnv("PANTERA_BOOTSTRAP_ADMIN_PASSWORD", MetadataMavenITCase.ADMIN_PASSWORD),
         () -> new TestDeployment.ClientContainer("pantera/maven-tests:1.0")
             .withWorkingDirectory("/w")
-    );
+    ).withPostgres();
 
     @Test
     void deploysArtifactIntoMaven(final @TempDir Path temp) throws Exception {
-        this.containers.putClasspathResourceToClient("maven/maven-settings.xml", "/w/settings.xml");
+        this.putSettingsOfAdmin("maven/maven-settings.xml");
         this.containers.putBinaryToClient(
             new TestResource("helloworld-src/pom.xml").asBytes(), "/w/pom.xml"
         );
@@ -74,9 +84,7 @@ public final class MetadataMavenITCase {
 
     @Test
     void downloadFromProxy(final @TempDir Path temp) throws IOException {
-        this.containers.putClasspathResourceToClient(
-            "maven/maven-settings-proxy-metadata.xml", "/w/settings.xml"
-        );
+        this.putSettingsOfAdmin("maven/maven-settings-proxy-metadata.xml");
         this.containers.putBinaryToClient(
             new TestResource("maven/pom-with-deps/pom.xml").asBytes(), "/w/pom.xml"
         );
@@ -91,26 +99,49 @@ public final class MetadataMavenITCase {
         );
     }
 
+    /**
+     * Put Maven settings to the client, with the servers signed in as the
+     * bootstrap admin.
+     *
+     * @param resource Settings resource, whose servers sign in as alice
+     */
+    private void putSettingsOfAdmin(final String resource) {
+        this.containers.putBinaryToClient(
+            new String(new TestResource(resource).asBytes(), StandardCharsets.UTF_8)
+                .replace("<username>alice</username>", "<username>admin</username>")
+                .replace(
+                    "<password>123</password>",
+                    String.format("<password>%s</password>", MetadataMavenITCase.ADMIN_PASSWORD)
+                )
+                .getBytes(StandardCharsets.UTF_8),
+            "/w/settings.xml"
+        );
+    }
+
     static void awaitDbRecords(
         final TestDeployment containers, final Path temp, final Predicate<ResultSet> condition
     ) {
-        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(
+        // A proxy records its artifact after it read the release date from
+        // the origin and the events job ran: about 12 s for a Docker Hub
+        // image, so 10 s was too short.
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).until(
             () -> {
-                // For integration tests, we'll use a simple PostgreSQL connection
-                // In a real scenario, you'd need to configure the test container
-                // to match the production database configuration
+                // The database the deployment runs beside Pantera.
+                final String[] address = containers.postgresAddress().split(":");
                 final PGSimpleDataSource source = new PGSimpleDataSource();
-                source.setServerName(System.getProperty("test.postgres.host", "localhost"));
-                source.setPortNumber(Integer.parseInt(System.getProperty("test.postgres.port", "5432")));
-                source.setDatabaseName(System.getProperty("test.postgres.database", "artifacts"));
-                source.setUser(System.getProperty("test.postgres.user", "pantera"));
-                source.setPassword(System.getProperty("test.postgres.password", "pantera"));
+                source.setServerName(address[0]);
+                source.setPortNumber(Integer.parseInt(address[1]));
+                source.setDatabaseName("artifacts");
+                source.setUser("pantera");
+                source.setPassword("pantera");
                 try (
                     Connection conn = source.getConnection();
                     Statement stat = conn.createStatement()
                 ) {
                     stat.execute("SELECT COUNT(*) FROM artifacts");
-                    return condition.test(stat.getResultSet());
+                    final ResultSet count = stat.getResultSet();
+                    // The count is on the first row.
+                    return count.next() && condition.test(count);
                 } catch (final Exception ex) {
                     // If database is not available, return false to retry
                     return false;

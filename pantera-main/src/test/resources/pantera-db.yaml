@@ -11,8 +11,13 @@ meta:
       storage:
         type: fs
         path: /var/pantera/security
+  policy:
+    type: local
+    storage:
+      type: fs
+      path: /var/pantera/security
   artifacts_database:
-    postgres_host: localhost
+    postgres_host: postgres
     postgres_port: 5432
     postgres_database: artifacts
     postgres_user: pantera

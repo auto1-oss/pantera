@@ -23,6 +23,24 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <settings>
+  <!-- Maven signs in to a repository with the server of the same id. -->
+  <servers>
+    <server>
+      <id>my-maven</id>
+      <username>alice</username>
+      <password>123</password>
+    </server>
+    <server>
+      <id>my-maven-port</id>
+      <username>alice</username>
+      <password>123</password>
+    </server>
+    <server>
+      <id>pantera-proxy</id>
+      <username>alice</username>
+      <password>123</password>
+    </server>
+  </servers>
   <mirrors>
     <mirror>
       <id>allow-http</id>

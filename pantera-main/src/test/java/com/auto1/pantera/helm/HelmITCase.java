@@ -46,6 +46,7 @@ final class HelmITCase {
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("helm/my-helm.yml", "my-helm")
             .withRepoConfig("helm/my-helm-port.yml", "my-helm-port")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(8081),
         () -> new TestDeployment.ClientContainer("pantera/helm-tests:1.0")
             .withWorkingDirectory("/w")
@@ -65,19 +66,23 @@ final class HelmITCase {
         this.containers.assertExec(
             "Failed to upload helm archive",
             new ContainerResultMatcher(new IsEqual<>(0)),
-            "curl", "-X", "PUT", String.format("%s/%s", url, "tomcat"),
+            "curl", "--fail", "--user", "alice:123",
+            "-X", "PUT", String.format("%s/%s", url, "tomcat"),
             "--upload-file", String.format("/w/%s", HelmITCase.CHART),
             "--verbose"
         );
         this.containers.assertExec(
             "Init failed",
             new ContainerResultMatcher(new IsEqual<>(0)),
-            "helm", "init", "--stable-repo-url", url, "--client-only"
+            // Helm 2 has no credentials option for the stable repository: it
+            // takes them from the URL, as Go's HTTP client sends them.
+            "helm", "init", "--stable-repo-url", HelmITCase.signedIn(url), "--client-only"
         );
         this.containers.assertExec(
             "Chart repository was not added",
             new ContainerResultMatcher(new IsEqual<>(0)),
-            "helm", "repo", "add", "chartrepo", url
+            "helm", "repo", "add", "--username", "alice", "--password", "123",
+            "chartrepo", url
         );
         this.containers.assertExec(
             "Repo update from chart repository failed",
@@ -87,5 +92,15 @@ final class HelmITCase {
             ),
             "helm", "repo", "update"
         );
+    }
+
+    /**
+     * The repository URL with alice's credentials.
+     *
+     * @param url Repository URL
+     * @return URL that signs in as alice
+     */
+    private static String signedIn(final String url) {
+        return url.replace("http://", "http://alice:123@");
     }
 }

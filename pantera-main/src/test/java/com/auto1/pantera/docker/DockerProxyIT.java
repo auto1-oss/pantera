@@ -8,10 +8,15 @@ import com.auto1.pantera.docker.proxy.ProxyDocker;
 import com.auto1.pantera.test.TestDockerClient;
 import com.auto1.pantera.test.vertxmain.TestVertxMain;
 import com.auto1.pantera.test.vertxmain.TestVertxMainBuilder;
+import org.hamcrest.MatcherAssert;
+import org.hamcrest.core.IsEqual;
+import org.hamcrest.core.IsNot;
+import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.testcontainers.containers.Container;
 
 import javax.ws.rs.core.UriBuilder;
 import java.nio.file.Path;
@@ -45,8 +50,17 @@ final class DockerProxyIT {
 
     @AfterEach
     void tearDown() {
-        client.stop();
-        server.close();
+        // The server holds a fixed port: close it even when the client did
+        // not start, or every later test fails to bind.
+        try {
+            if (client != null) {
+                client.stop();
+            }
+        } finally {
+            if (server != null) {
+                server.close();
+            }
+        }
     }
 
     @Test
@@ -77,13 +91,23 @@ final class DockerProxyIT {
     }
 
     @Test
-    void shouldPushAndPull() throws Exception {
+    void refusesPush() throws Exception {
+        // A proxy is read-only: it answers a push with 405 UNSUPPORTED.
         final String image = client.host() + "/my-docker/alpine:3.11";
         client.login("alice", "123")
                 .pull("alpine:3.11")
-                .tag("alpine:3.11", image)
-                .push(image)
-                .remove(image)
-                .pull(image);
+                .tag("alpine:3.11", image);
+        final Container.ExecResult res = client.executeAndLog("docker", "push", image)
+                .orElseThrow();
+        MatcherAssert.assertThat(
+                "Push to a proxy was not refused",
+                res.getExitCode(),
+                new IsNot<>(new IsEqual<>(0))
+        );
+        MatcherAssert.assertThat(
+                "Push was not refused as unsupported",
+                res.getStderr(),
+                new StringContains("unsupported")
+        );
     }
 }

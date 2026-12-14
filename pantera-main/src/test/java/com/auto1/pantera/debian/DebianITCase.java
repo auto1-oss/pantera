@@ -37,6 +37,7 @@ public final class DebianITCase {
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("debian/debian.yml", "my-debian")
             .withRepoConfig("debian/debian-port.yml", "my-debian-port")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(8081),
         () -> new TestDeployment.ClientContainer("pantera/deb-tests:1.0")
             .withWorkingDirectory("/w")
@@ -57,10 +58,22 @@ public final class DebianITCase {
             ).getBytes(),
             "/etc/apt/sources.list"
         );
+        // apt reads credentials from auth.conf.d; an entry for plain http
+        // names the scheme.
+        this.containers.putBinaryToClient(
+            String.join(
+                "\n",
+                "machine http://pantera:8080 login alice password 123",
+                "machine http://pantera:8081 login alice password 123",
+                ""
+            ).getBytes(),
+            "/etc/apt/auth.conf.d/pantera.conf"
+        );
         this.containers.assertExec(
             "Failed to upload deb package",
             new ContainerResultMatcher(),
-            "curl", String.format("http://pantera:%s/%s/main/aglfn_1.7-3_amd64.deb", port, repo),
+            "curl", "--fail", "--user", "alice:123",
+            String.format("http://pantera:%s/%s/main/aglfn_1.7-3_amd64.deb", port, repo),
             "--upload-file", "/w/aglfn_1.7-3_amd64.deb"
         );
         this.containers.assertExec(

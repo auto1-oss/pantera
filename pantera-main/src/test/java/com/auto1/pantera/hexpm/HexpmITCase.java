@@ -47,6 +47,7 @@ public class HexpmITCase {
     final TestDeployment containers = new TestDeployment(
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("hexpm/hexpm.yml", "my-hexpm")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(8080),
         () -> new TestDeployment.ClientContainer("elixir:1.13.4")
             .withEnv("HEX_UNSAFE_REGISTRY", "1")
@@ -67,7 +68,7 @@ public class HexpmITCase {
         this.containers.assertExec(
             "Failed to upload artifact",
             new ContainerResultMatcher(ContainerResultMatcher.SUCCESS),
-            "curl", "-X", "POST",
+            "curl", "--fail", "--user", "alice:123", "-X", "POST",
             "--data-binary", String.format("@./artifact/%s", HexpmITCase.TAR),
             "http://pantera:8080/my-hexpm/publish?replace=false"
         );

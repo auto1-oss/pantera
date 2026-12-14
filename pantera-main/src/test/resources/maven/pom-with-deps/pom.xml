@@ -40,7 +40,7 @@ SOFTWARE.
             <version>7.0.5</version>
         </dependency>
         <dependency>
-            <groupId>com.auto1.pantera</groupId>
+            <groupId>com.artipie</groupId>
             <artifactId>http</artifactId>
             <version>v1.2.20</version>
         </dependency>
