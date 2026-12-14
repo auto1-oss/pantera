@@ -23,7 +23,11 @@ RUN set -e; \
       if [ "$sum" != "$2" ]; then echo "$1: hash $sum, expected $2" >&2; exit 1; fi; \
     done
 RUN go install "$MINIO" && go install "$MC"
-RUN apt-get update && apt-get install -y --no-install-recommends xz-utils \
+# xz only packs the binaries built above into the tarball; it unpacks
+# nothing fetched. Pinned to the bookworm security release; when Debian
+# supersedes it, `apt-cache policy xz-utils` in this image names the next.
+ARG XZ_UTILS=5.4.1-1+deb12u2
+RUN apt-get update && apt-get install -y --no-install-recommends "xz-utils=$XZ_UTILS" \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /out/bin && cp /go/bin/minio /go/bin/mc /out/bin/ \
  && tar -C /out -cJf /minio-bin-20231120.txz bin
