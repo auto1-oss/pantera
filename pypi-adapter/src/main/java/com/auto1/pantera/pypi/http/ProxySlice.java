@@ -24,6 +24,7 @@ import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.response.CooldownVerdicts;
@@ -605,7 +606,10 @@ final class ProxySlice implements Slice {
      * response — PEP 658 already defines a missing {@code .metadata} as "not
      * available, fall back to the full distribution download", which then
      * correctly re-evaluates cooldown on the actual artifact bytes. Allowed
-     * requests fall through unchanged to the non-artifact serving path.
+     * requests fall through unchanged to the non-artifact serving path. A
+     * version cooldown cannot check (no verdict, or a failed evaluation)
+     * 404s the same way, marked {@code X-Pantera-Cooldown: unavailable}: the
+     * fallback download then serves a cached file and refuses a new one.
      * @checkstyle ParameterNumberCheck (5 lines)
      */
     private CompletableFuture<Response> checkMetadataCooldown(
@@ -615,7 +619,31 @@ final class ProxySlice implements Slice {
         final CooldownRequest request = new CooldownRequest(
             this.rtype, this.rname, info.artifact(), info.version(), user, Instant.now()
         );
-        return this.cooldown.evaluate(request, this.inspector).thenCompose(evaluation -> {
+        return this.cooldown.evaluate(request, this.inspector).exceptionally(err -> {
+            EcsLogger.warn("com.auto1.pantera.pypi")
+                .message("Cooldown evaluation failed; PEP 658 .metadata is hidden")
+                .eventCategory("database")
+                .eventAction("cooldown_evaluate")
+                .eventOutcome("failure")
+                .field("repository.name", this.rname)
+                .field("package.name", info.artifact())
+                .field("package.version", info.version())
+                .error(err)
+                .field("log.source", "application")
+                .log();
+            return CooldownResult.unchecked();
+        }).thenCompose(evaluation -> {
+            if (CooldownVerdicts.refusesDownload(evaluation, false)) {
+                AuditLogger.access(
+                    ctx, this.rtype, this.rname, info.artifact(), info.version(), 0L,
+                    user, AuditLogger.OUTCOME_FAILURE, AuditLogger.REASON_COOLDOWN_UNAVAILABLE
+                );
+                return CompletableFuture.completedFuture(
+                    ResponseBuilder.notFound()
+                        .header("X-Pantera-Cooldown", CooldownVerdicts.UNAVAILABLE)
+                        .build()
+                );
+            }
             if (evaluation.blocked()) {
                 EcsLogger.warn("com.auto1.pantera.pypi")
                     .message("PEP 658 .metadata BLOCKED by cooldown")
