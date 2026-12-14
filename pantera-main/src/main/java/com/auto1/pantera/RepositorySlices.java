@@ -190,6 +190,13 @@ public class RepositorySlices {
     );
 
     /**
+     * Cap on the body of an {@code npm audit} of an npm proxy or group, set by
+     * {@code PANTERA_NPM_AUDIT_MAX_BODY_BYTES} (16 MiB by default), read once.
+     */
+    private static final long NPM_AUDIT_MAX_BODY =
+        com.auto1.pantera.npm.http.audit.AuditBodyCapSlice.configured();
+
+    /**
      * Pantera settings.
      */
     private final Settings settings;
@@ -2205,6 +2212,11 @@ public class RepositorySlices {
      * ({@link AnonymousAccessSlice} treats the audit {@code POST}s as reads), and
      * credentials that do not authenticate get 401, as on every other route.
      *
+     * <p>The proxy and the group read the audit body whole and post it to each
+     * remote or member, so its size is capped outside them, before anything reads it
+     * ({@link com.auto1.pantera.npm.http.audit.AuditBodyCapSlice}): the members of a
+     * group get a body within the group's cap.</p>
+     *
      * @param cfg Repository config
      * @param target Slice answering the audit: the proxy, or the group's audit slice
      * @return Route matching every audit request
@@ -2218,7 +2230,16 @@ public class RepositorySlices {
                 new com.auto1.pantera.http.rt.RtRule.ByPath(".*/-/npm/v1/security/.*")
             ),
             new CombinedAuthzSliceWrap(
-                target,
+                new com.auto1.pantera.npm.http.audit.AuditBodyCapSlice(
+                    target,
+                    com.auto1.pantera.npm.http.audit.AuditBodyCapSlice.cap(
+                        RepositorySlices.NPM_AUDIT_MAX_BODY,
+                        cfg.contentLengthMax(),
+                        com.auto1.pantera.settings.policy.RequestLimitsSettingsLoader
+                            .maxRequestBodyBytes()
+                    ),
+                    cfg.name()
+                ),
                 authentication(),
                 tokens.auth(),
                 new OperationControl(

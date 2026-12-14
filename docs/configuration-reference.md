@@ -1370,6 +1370,16 @@ repo:
     path: /var/pantera/data
 ```
 
+#### npm audit (`npm-proxy`, `npm-group`)
+
+`npm audit` sends the dependency list of the project in the body of a `POST` to `/-/npm/v1/security/advisories/bulk`, `/-/npm/v1/security/audits` or `/-/npm/v1/security/audits/quick`. An `npm-proxy` reads that body whole and posts it to each of its remotes, an `npm-group` to each of its members, so the body is capped before anything reads it:
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `PANTERA_NPM_AUDIT_MAX_BODY_BYTES` (environment variable) | `16777216` (16 MiB) | Largest audit body, in bytes, at least `1048576` (1 MiB). Another value is ignored with a `WARN` (`event.action: npm_audit_cap_load`) and the default applies. Read at startup. |
+
+The cap in force is the lowest of this setting, the repository's `content-length-max` and `max_request_body_bytes`. An audit whose `Content-Length` declares more is answered `413` before any byte is read (a body above `content-length-max` or `max_request_body_bytes` by those limits, which are checked first); a body without `Content-Length` is counted as it arrives and answered `413` once it passes the cap. The audit cap answers `{"error":"audit request body is too large"}`, its access record carries `event.reason: audit_body_too_large`, and a `WARN` record (`event.action: npm_audit`) names the repository, the cap and the bytes. A group posts its members a body within its own cap. An audit needs read access to the repository, see [Package manager notes](admin-guide/authorization.md#package-manager-notes).
+
 ---
 
 ### 2.6 HTTP/3 Protocol Support
@@ -1877,6 +1887,7 @@ a Java system property using the lowercase, dot-separated equivalent (e.g.,
 | `PANTERA_DOCKER_TAG_REFRESH_SECONDS` | `3600` | **Fallback tier only** -- the DB-backed `docker_tag_refresh_seconds` admin setting (see [Docker proxy tag refresh](#docker-proxy-tag-refresh-auth_settings-table)) is primary, and migration V152 seeds its row, so with a database this variable applies only while the row is absent. Seconds a `docker-proxy` serves a cached image tag before it checks the tag against the upstream, `0`-`31536000`; another value is ignored. |
 | `PANTERA_BODY_BUFFER_THRESHOLD` | `1048576` | Request body size threshold (bytes). Below this: buffered in memory. Above: streamed from disk. The `request_timeout` applies to a request with no body or a declared body below this size, from the moment the body is in (HTTP/3 included). |
 | `PANTERA_MAX_REQUEST_BODY_BYTES` | `10737418240` (10 GiB) | **Fallback tier only** -- the DB-backed `max_request_body_bytes` admin setting (see [Security policy settings](#security-policy-settings-auth_settings-table)) is primary; this variable is consulted only while no row has been saved. Hard cap on a single request body (bytes), metered on actual bytes for declared and chunked framing alike; exceeding it answers `413`. Applies regardless of per-repository `content-length-max`. |
+| `PANTERA_NPM_AUDIT_MAX_BODY_BYTES` | `16777216` (16 MiB) | Largest body of an `npm audit` request to an `npm-proxy` or `npm-group` (bytes), at least `1048576`; another value is ignored with a `WARN` and the default applies. Never above the repository's `content-length-max` or `max_request_body_bytes`. A larger body is answered `413`, unread when its `Content-Length` declares it, cut off at the cap otherwise. See [npm audit](#npm-audit-npm-proxy-npm-group). |
 
 ### 7.4 Metrics
 

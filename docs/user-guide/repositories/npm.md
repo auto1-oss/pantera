@@ -230,6 +230,8 @@ Results list each package once, at its highest stable version (its highest prere
 
 An audit of a proxy or group repository needs the same access as an install from it: log in with `npm login` (or configure a token) as a user who may read the repository, unless the repository allows anonymous reads. With credentials that are not accepted the audit fails with `401`; with a user who may not read the repository, with `403`.
 
+The audit request to a proxy or group repository may be up to 16 MiB by default, room for the dependency tree of a large project. A larger one fails with `413` and `{"error":"audit request body is too large"}`; your administrator can raise the limit.
+
 ### Package Signing & `npm audit signatures`
 
 Local repositories sign every published version with the registry's own key (ECDSA P-256, generated automatically on first publish and reused thereafter), the same way the public npm registry signs packages. The public key is served at `GET /-/npm/v1/keys`, so `npm audit signatures` can verify a locally-published package's `dist.signatures` entry against it:

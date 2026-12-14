@@ -23,6 +23,7 @@ import com.auto1.pantera.http.auth.AuthUser;
 import com.auto1.pantera.http.headers.Authorization;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
+import com.auto1.pantera.npm.http.audit.AuditBodyCapSlice;
 import com.auto1.pantera.security.policy.PolicyByUsername;
 import com.auto1.pantera.settings.StorageByAlias;
 import com.auto1.pantera.settings.repo.RepoConfig;
@@ -30,8 +31,10 @@ import com.auto1.pantera.settings.repo.Repositories;
 import com.auto1.pantera.test.TestSettings;
 import com.auto1.pantera.test.TestStoragesCache;
 import com.sun.net.httpserver.HttpServer;
+import io.reactivex.Flowable;
 import java.io.StringReader;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.KeyPair;
@@ -43,6 +46,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.json.Json;
 import javax.json.JsonReader;
 import org.hamcrest.MatcherAssert;
@@ -51,6 +56,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.reactivestreams.Subscriber;
 
 /**
  * {@code npm audit} on an npm proxy and an npm group, through the real
@@ -59,7 +65,8 @@ import org.junit.jupiter.api.io.TempDir;
  * the repository audits it, and the audit reaches the upstream with its body; the
  * token of a user who may not read it gets 403; credentials that do not authenticate
  * get 401; without credentials, only a repository with {@code anonymous_read} serves
- * it. In every refusal the upstream is never asked.
+ * it. A body over the audit cap (16 MiB) gets 413, unread when it is declared, cut
+ * off at the cap when it is streamed. In every refusal the upstream is never asked.
  *
  * @since 2.2.21
  */
@@ -74,6 +81,11 @@ final class NpmAuditRouteTest {
      * Audit body, as {@code npm audit} sends it.
      */
     private static final String BODY = "{\"lodash\":[\"4.17.20\"],\"minimist\":[\"1.2.5\"]}";
+
+    /**
+     * The answer to an audit body over the cap.
+     */
+    private static final String TOO_LARGE = "{\"error\":\"audit request body is too large\"}";
 
     /**
      * Password of the test users.
@@ -245,6 +257,89 @@ final class NpmAuditRouteTest {
         );
     }
 
+    @Test
+    void declaredBodyOverTheCapIsRefusedUnread(@TempDir final Path dir) throws Exception {
+        final RepositorySlices slices = this.slices(dir, false);
+        for (final String repo : List.of("npm-proxy", "npm-group")) {
+            final AtomicBoolean subscribed = new AtomicBoolean();
+            final Response response = NpmAuditRouteTest.audit(
+                slices, repo, NpmAuditRouteTest.reader(),
+                new Content() {
+                    @Override
+                    public Optional<Long> size() {
+                        return Optional.of(AuditBodyCapSlice.DEFAULT_MAX_BODY_BYTES + 1L);
+                    }
+
+                    @Override
+                    public void subscribe(final Subscriber<? super ByteBuffer> subscriber) {
+                        subscribed.set(true);
+                        Flowable.just(
+                            ByteBuffer.wrap(NpmAuditRouteTest.BODY.getBytes(StandardCharsets.UTF_8))
+                        ).subscribe(subscriber);
+                    }
+                }
+            );
+            MatcherAssert.assertThat(
+                String.format("%s: a declared body over the cap is answered 413", repo),
+                response.status().code(), new IsEqual<>(413)
+            );
+            MatcherAssert.assertThat(
+                String.format("%s: the answer says why", repo),
+                response.body().asString(), new IsEqual<>(NpmAuditRouteTest.TOO_LARGE)
+            );
+            MatcherAssert.assertThat(
+                String.format("%s: the body is not read", repo),
+                subscribed.get(), new IsEqual<>(false)
+            );
+        }
+        MatcherAssert.assertThat(
+            "the upstream was never asked", this.asked, new IsEqual<>(List.of())
+        );
+    }
+
+    @Test
+    void streamedBodyOverTheCapIsCutOff(@TempDir final Path dir) throws Exception {
+        final RepositorySlices slices = this.slices(dir, false);
+        final int chunks = 512;
+        for (final String repo : List.of("npm-proxy", "npm-group")) {
+            final AtomicInteger pulled = new AtomicInteger();
+            final Response response = NpmAuditRouteTest.audit(
+                slices, repo, NpmAuditRouteTest.reader(),
+                new Content.From(
+                    Flowable.range(0, chunks).map(
+                        idx -> {
+                            pulled.incrementAndGet();
+                            return ByteBuffer.wrap(new byte[64 * 1024]);
+                        }
+                    )
+                )
+            );
+            MatcherAssert.assertThat(
+                String.format("%s: a streamed body over the cap is answered 413", repo),
+                response.status().code(), new IsEqual<>(413)
+            );
+            MatcherAssert.assertThat(
+                String.format("%s: the answer says why", repo),
+                response.body().asString(), new IsEqual<>(NpmAuditRouteTest.TOO_LARGE)
+            );
+            MatcherAssert.assertThat(
+                String.format("%s: the body is cancelled at the cap, not read to its end", repo),
+                pulled.get(), new IsEqual<>(257)
+            );
+        }
+        MatcherAssert.assertThat(
+            "the upstream was never asked", this.asked, new IsEqual<>(List.of())
+        );
+    }
+
+    /**
+     * Credentials of a user who may read the repositories.
+     * @return Headers
+     */
+    private static Headers reader() {
+        return Headers.from(new Authorization.Basic("alice", NpmAuditRouteTest.PASSWORD));
+    }
+
     /**
      * What the upstream receives for one audit.
      * @return Method, path and body
@@ -264,10 +359,29 @@ final class NpmAuditRouteTest {
     private static Response audit(
         final RepositorySlices slices, final String repo, final Headers headers
     ) throws Exception {
+        return NpmAuditRouteTest.audit(
+            slices, repo, headers,
+            new Content.From(NpmAuditRouteTest.BODY.getBytes(StandardCharsets.UTF_8))
+        );
+    }
+
+    /**
+     * Send an audit with a body.
+     * @param slices Slices
+     * @param repo Repository
+     * @param headers Request headers
+     * @param body Request body
+     * @return Response
+     * @throws Exception On error
+     */
+    private static Response audit(
+        final RepositorySlices slices, final String repo, final Headers headers,
+        final Content body
+    ) throws Exception {
         return slices.slice(new Key.From(repo), 8080).response(
             new RequestLine(RqMethod.POST, "/" + repo + NpmAuditRouteTest.AUDIT),
             headers.add("Content-Type", "application/json"),
-            new Content.From(NpmAuditRouteTest.BODY.getBytes(StandardCharsets.UTF_8))
+            body
         ).get(30, TimeUnit.SECONDS);
     }
 
