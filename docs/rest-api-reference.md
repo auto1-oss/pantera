@@ -4214,7 +4214,7 @@ A drop also removes the rows stored before 2.2.21 that share a key or subkey wit
 
 **Response (404):** the scope holds no key with this id.
 
-**Response (409):** the rows the drop would remove hold every trusted key of a `terraform:` scope: the named key is its last trusted key, or a row the drop takes along is (`maven` pins nothing on first use and never answers 409). Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same. The check and the drop run under one lock of the scope, so two drops sent at the same moment cannot both pass it.
+**Response (409):** the key is the last trusted key of a `terraform:` scope (`maven` pins nothing on first use and never answers 409; rows a drop takes along exist only in `maven`, so a drop in a `terraform:` scope removes only the named key). Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same. The check and the drop run under one lock of the scope, so two drops sent at the same moment cannot both pass it.
 
 ```json
 {
