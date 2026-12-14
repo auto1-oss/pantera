@@ -67,6 +67,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.stream.Collectors;
 
 /**
  * Test for {@link UploadSlice}.
@@ -1007,6 +1008,49 @@ class UploadSliceTest {
         MatcherAssert.assertThat(
             "and the primary is published",
             this.asto.exists(primaryKey).join(), Matchers.is(true)
+        );
+    }
+
+    @Test
+    @DisplayName("After a 503 keyring_unavailable on a primary whose signature came first, a "
+        + "retried signature publishes the pair and leaves nothing staged")
+    void verifyPgpRetryAfterKeyringUnavailableLeavesNothingStaged() throws Exception {
+        final PgpFixture pgp = PgpFixture.generate("restaged@example.com");
+        final Slice slice = new UploadSlice(
+            this.asto, Optional.empty(), "unreadable-retry",
+            com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
+            new MavenHostedPolicy(true, false)
+        );
+        final Key primaryKey = new Key.From("com/example/again/1.0/again-1.0.jar");
+        final byte[] jar = "jar-bytes".getBytes(StandardCharsets.UTF_8);
+        ScopedKeyrings.install(UploadSliceTest.unreadableKeyring());
+        put(slice, "/com/example/again/1.0/again-1.0.jar.asc", pgp.signDetached(jar));
+        MatcherAssert.assertThat(
+            "the primary gets 503 while the keyring cannot be read",
+            put(slice, "/com/example/again/1.0/again-1.0.jar", jar).status(),
+            Matchers.is(RsStatus.SERVICE_UNAVAILABLE)
+        );
+        ScopedKeyrings.install(UploadSliceTest.mavenKeyring(pgp));
+        MatcherAssert.assertThat(
+            "the retried signature publishes",
+            put(slice, "/com/example/again/1.0/again-1.0.jar.asc", pgp.signDetached(jar)).status(),
+            Matchers.is(RsStatus.CREATED)
+        );
+        MatcherAssert.assertThat(
+            "the primary is published",
+            this.asto.exists(primaryKey).join(), Matchers.is(true)
+        );
+        MatcherAssert.assertThat(
+            "with its signature",
+            this.asto.exists(new Key.From(primaryKey.string() + ".asc")).join(),
+            Matchers.is(true)
+        );
+        MatcherAssert.assertThat(
+            "and nothing of it is left staged",
+            this.asto.list(new Key.From(UploadSlice.STAGING_PREFIX)).join().stream()
+                .map(Key::string).filter(path -> path.contains("again-1.0"))
+                .collect(Collectors.toList()),
+            Matchers.empty()
         );
     }
 

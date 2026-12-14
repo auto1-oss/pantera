@@ -910,7 +910,8 @@ public final class UploadSlice implements Slice {
      * <p>VERIFIED promotes: moves the staged primary to its real key,
      * lands the signature at its real key via the caller-supplied {@code
      * landSignature} (a move-from-staging or a fresh save, depending on
-     * which direction triggered this), then runs the same checksums +
+     * which direction triggered this), removes any signature still staged
+     * for it, then runs the same checksums +
      * metadata-regeneration + {@link ArtifactEvent} tail a non-quarantined
      * publish does ({@link #publishPrimary}) — so a PGP-verified hosted
      * publish is indistinguishable from a plain one once it lands. Any
@@ -928,6 +929,7 @@ public final class UploadSlice implements Slice {
         if (result == PgpVerifier.Result.VERIFIED) {
             return this.storage.move(this.stagingKey(primaryKey), primaryKey)
                 .thenCompose(nothing -> landSignature.get())
+                .thenCompose(nothing -> this.deleteStagedSignatures(primaryKey))
                 .thenCompose(
                     nothing -> this.publishPrimary(primaryKey, primaryPath, owner, size, headers)
                 );
@@ -1040,7 +1042,21 @@ public final class UploadSlice implements Slice {
      * @return Completion stage, always resolves
      */
     private CompletableFuture<Void> deleteStagedArtifacts(final Key primaryKey) {
-        CompletableFuture<Void> chain = this.deleteIfExists(this.stagingKey(primaryKey));
+        return this.deleteIfExists(this.stagingKey(primaryKey))
+            .thenCompose(ignored -> this.deleteStagedSignatures(primaryKey));
+    }
+
+    /**
+     * Best-effort delete of every staged {@code .asc}/{@code .sig} of a
+     * primary. Once the primary is published, a signature still staged for
+     * it is stale: one staged by an earlier attempt that a retry answered
+     * with a fresh signature, after a {@code 503 keyring_unavailable} kept
+     * the staged halves.
+     * @param primaryKey Real (unstaged) primary key
+     * @return Completion stage, always resolves
+     */
+    private CompletableFuture<Void> deleteStagedSignatures(final Key primaryKey) {
+        CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
         for (final String suffix : SIGNATURE_SUFFIXES) {
             final Key stagedSig = this.stagingKey(new Key.From(primaryKey.string() + suffix));
             chain = chain.thenCompose(ignored -> this.deleteIfExists(stagedSig));
