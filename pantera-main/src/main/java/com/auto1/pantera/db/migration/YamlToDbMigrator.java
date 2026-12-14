@@ -16,6 +16,7 @@ import com.amihaiemil.eoyaml.YamlMapping;
 import com.amihaiemil.eoyaml.YamlNode;
 import com.amihaiemil.eoyaml.YamlSequence;
 import com.auto1.pantera.api.RepositoryName;
+import com.auto1.pantera.auth.Sha256Bcrypt;
 import com.auto1.pantera.db.dao.AuthProviderDao;
 import com.auto1.pantera.db.dao.RoleDao;
 import com.auto1.pantera.db.dao.RepositoryDao;
@@ -36,7 +37,6 @@ import javax.json.JsonArrayBuilder;
 import javax.json.JsonObject;
 import javax.json.JsonObjectBuilder;
 import javax.sql.DataSource;
-import org.mindrot.jbcrypt.BCrypt;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -253,12 +253,17 @@ public final class YamlToDbMigrator {
                     ).readYamlMapping();
                     final JsonObjectBuilder builder = Json.createObjectBuilder();
                     builder.add("name", name);
-                    // Hash password with bcrypt if type is "plain"
                     final String pass = yaml.string("pass");
                     final String credType = yaml.string("type");
+                    // A sha256 file holds the digest of the password: it is
+                    // stored as a bcrypt hash of the digest. Any other
+                    // password is the password itself, which UserDao
+                    // hashes once (2.2.0 to 2.2.20 hashed a plain one here
+                    // too, and no password matched the stored hash).
+                    String digest = null;
                     if (pass != null) {
-                        if ("plain".equals(credType)) {
-                            builder.add("pass", BCrypt.hashpw(pass, BCrypt.gensalt()));
+                        if ("sha256".equals(credType)) {
+                            digest = pass;
                         } else {
                             builder.add("pass", pass);
                         }
@@ -289,7 +294,11 @@ public final class YamlToDbMigrator {
                         }
                         builder.add("roles", rolesArr);
                     }
-                    dao.addOrUpdate(builder.build(), name);
+                    if (digest == null) {
+                        dao.addOrUpdate(builder.build(), name);
+                    } else {
+                        dao.addOrUpdateHashed(builder.build(), name, Sha256Bcrypt.of(digest));
+                    }
                     LOG.debug("Migrated user: {}", name);
                 } catch (final Exception ex) {
                     LOG.error("Failed to migrate user file: {}", file, ex);

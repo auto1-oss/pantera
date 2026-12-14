@@ -24,8 +24,8 @@ import org.mindrot.jbcrypt.BCrypt;
 /**
  * Database-backed authentication.
  * Authenticates users by querying the {@code users} table for username
- * and comparing the password against the stored {@code password_hash}.
- * Supports plain-text comparison (pantera provider) and SHA-256 hashing.
+ * and comparing the password against the stored {@code password_hash}:
+ * see {@link #accepts(String, String)} for the stored forms.
  *
  * @since 1.21
  */
@@ -128,14 +128,12 @@ public final class AuthFromDb implements Authentication {
                     if (!AuthFromDb.ARTIPIE.equals(provider)) {
                         return Optional.empty();
                     }
-                    // Bcrypt match
-                    if (hash.startsWith("$2") && BCrypt.checkpw(pass, hash)) {
-                        return Optional.of(new AuthUser(name, AuthFromDb.ARTIPIE));
-                    }
-                    // SHA-256 match (legacy passwords from YAML migration)
-                    // Transparently upgrade to bcrypt on successful login.
-                    if (hash.equals(DigestUtils.sha256Hex(pass))) {
-                        this.upgradeHashToBcrypt(name, pass);
+                    if (AuthFromDb.accepts(hash, pass)) {
+                        // A bare SHA-256 digest (imported before 2.2.0) is
+                        // upgraded to bcrypt on a successful login.
+                        if (AuthFromDb.bareDigest(hash, pass)) {
+                            this.upgradeHashToBcrypt(name, pass);
+                        }
                         return Optional.of(new AuthUser(name, AuthFromDb.ARTIPIE));
                     }
                 }
@@ -153,6 +151,32 @@ public final class AuthFromDb implements Authentication {
                 .log();
             return Optional.empty();
         }
+    }
+
+    /**
+     * Whether a stored password accepts a password, by the rule a login
+     * follows: a bcrypt hash of the password, a {@link Sha256Bcrypt} (a
+     * {@code security/users} file of type {@code sha256}), or a bare SHA-256
+     * digest imported before 2.2.0.
+     *
+     * @param hash Stored password, not empty
+     * @param pass Password
+     * @return True on a match
+     */
+    public static boolean accepts(final String hash, final String pass) {
+        return hash.startsWith("$2") && BCrypt.checkpw(pass, hash)
+            || Sha256Bcrypt.accepts(hash, pass)
+            || AuthFromDb.bareDigest(hash, pass);
+    }
+
+    /**
+     * Whether a stored password is the bare SHA-256 digest of a password.
+     * @param hash Stored password
+     * @param pass Password
+     * @return True on a match
+     */
+    private static boolean bareDigest(final String hash, final String pass) {
+        return hash.equals(DigestUtils.sha256Hex(pass));
     }
 
     /**

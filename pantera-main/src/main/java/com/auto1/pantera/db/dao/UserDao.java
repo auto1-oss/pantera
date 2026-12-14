@@ -177,12 +177,49 @@ public final class UserDao implements CrudUsers {
         }
     }
 
+    /**
+     * Add or update a user. A password in {@code pass} (or {@code password})
+     * is the password itself: it is stored as its bcrypt hash.
+     *
+     * @param info User fields
+     * @param uname Username
+     */
     @Override
     public void addOrUpdate(final JsonObject info, final String uname) {
+        this.write(info, uname, UserDao.bcrypt(info));
+    }
+
+    /**
+     * Add or update a user whose password arrives hashed already: the import
+     * of a {@code security/users} file that holds the digest of the password,
+     * not the password. The stored form is written as it is, in the same
+     * transaction as the other fields; the password fields of {@code info}
+     * are ignored. It is not part of {@link CrudUsers}, so the REST API
+     * cannot store a hash a client sends.
+     *
+     * @param info Other user fields
+     * @param uname Username
+     * @param stored Stored form of the password
+     */
+    public void addOrUpdateHashed(final JsonObject info, final String uname, final String stored) {
+        final JsonObjectBuilder rest = Json.createObjectBuilder(info);
+        rest.remove("pass");
+        rest.remove("password");
+        this.write(rest.build(), uname, stored);
+    }
+
+    /**
+     * The upsert in its own transaction.
+     *
+     * @param info User fields
+     * @param uname Username
+     * @param stored Stored form of the password, or {@code null} to keep it
+     */
+    private void write(final JsonObject info, final String uname, final String stored) {
         try (Connection conn = this.source.getConnection()) {
             conn.setAutoCommit(false);
             try {
-                UserDao.upsert(conn, info, uname);
+                UserDao.upsert(conn, info, uname, stored);
                 conn.commit();
             } catch (final Exception ex) {
                 conn.rollback();
@@ -221,7 +258,7 @@ public final class UserDao implements CrudUsers {
         try (Connection conn = this.source.getConnection()) {
             conn.setAutoCommit(false);
             try {
-                UserDao.upsert(conn, rest.build(), uname);
+                UserDao.upsert(conn, rest.build(), uname, null);
                 try (PreparedStatement ps = conn.prepareStatement(
                     "UPDATE users SET password_hash = ?, must_change_password = FALSE, "
                         + "updated_at = NOW() WHERE username = ?"
@@ -257,15 +294,34 @@ public final class UserDao implements CrudUsers {
     }
 
     /**
+     * The bcrypt hash of the password a user document carries.
+     *
+     * @param info User fields
+     * @return Hash, or {@code null} when the document has no password
+     */
+    private static String bcrypt(final JsonObject info) {
+        final String raw;
+        if (info.containsKey("pass")) {
+            raw = info.getString("pass");
+        } else if (info.containsKey("password")) {
+            raw = info.getString("password");
+        } else {
+            raw = null;
+        }
+        return raw != null ? BCrypt.hashpw(raw, BCrypt.gensalt()) : null;
+    }
+
+    /**
      * The user upsert, inside the caller's transaction.
      *
      * @param conn Connection with auto-commit off
-     * @param info User fields
+     * @param info User fields; a password in them is not read
      * @param uname Username
+     * @param pass Stored form of the password, or {@code null} to keep it
      * @throws Exception On a database error
      */
-    private static void upsert(final Connection conn, final JsonObject info, final String uname)
-        throws Exception {
+    private static void upsert(final Connection conn, final JsonObject info, final String uname,
+        final String pass) throws Exception {
         final String sql = String.join(" ",
             "INSERT INTO users (username, password_hash, email, auth_provider, sso_subject)",
             "VALUES (?, ?, ?, ?, ?)",
@@ -276,16 +332,6 @@ public final class UserDao implements CrudUsers {
             "sso_subject = COALESCE(?, users.sso_subject),",
             "updated_at = NOW()"
         );
-        final String rawPass;
-        if (info.containsKey("pass")) {
-            rawPass = info.getString("pass");
-        } else if (info.containsKey("password")) {
-            rawPass = info.getString("password");
-        } else {
-            rawPass = null;
-        }
-        final String pass = rawPass != null
-            ? BCrypt.hashpw(rawPass, BCrypt.gensalt()) : null;
         final String email = info.containsKey("email")
             ? info.getString("email") : null;
         // Map password format types (plain, sha256) to "local" provider.
