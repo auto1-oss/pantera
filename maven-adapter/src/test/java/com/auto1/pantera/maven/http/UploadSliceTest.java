@@ -30,6 +30,7 @@ import com.auto1.pantera.scheduling.ArtifactEvent;
 import com.auto1.pantera.security.pgp.InMemoryScopedKeyring;
 import com.auto1.pantera.security.pgp.ScopedKeyring;
 import com.auto1.pantera.security.pgp.ScopedKeyrings;
+import com.auto1.pantera.security.pgp.TestPgpKeys;
 import com.jcabi.xml.XMLDocument;
 import org.bouncycastle.bcpg.ArmoredOutputStream;
 import org.bouncycastle.bcpg.BCPGOutputStream;
@@ -943,6 +944,87 @@ class UploadSliceTest {
     }
 
     @Test
+    @DisplayName("A signature made by a signing subkey of a trusted maven key verifies: the "
+        + "keyring finds the subkey by its own id")
+    void verifyPgpAcceptsSignatureOfASigningSubkey() {
+        final TestPgpKeys signer = TestPgpKeys.withSigningSubkey("subkey@example.com");
+        final ScopedKeyring keyring = new InMemoryScopedKeyring();
+        keyring.add(ScopedKeyring.MAVEN, signer.armored(), null, "admin");
+        ScopedKeyrings.install(keyring);
+        final Slice slice = new UploadSlice(
+            this.asto, Optional.empty(), "subkey", com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
+            new MavenHostedPolicy(true, false)
+        );
+        final byte[] jar = "subkey-signed".getBytes(StandardCharsets.UTF_8);
+        put(slice, "/com/example/sub/1.0/sub-1.0.jar", jar);
+        final Response resp = put(slice, "/com/example/sub/1.0/sub-1.0.jar.asc", signer.sign(jar));
+        MatcherAssert.assertThat(resp.status(), Matchers.is(RsStatus.CREATED));
+        MatcherAssert.assertThat(
+            "the primary is published",
+            this.asto.exists(new Key.From("com/example/sub/1.0/sub-1.0.jar")).join(),
+            Matchers.is(true)
+        );
+    }
+
+    @Test
+    @DisplayName("A keyring that cannot be read answers 503 keyring_unavailable to the "
+        + "signature, publishes nothing and keeps the staged primary for a retry")
+    void verifyPgpKeyringUnavailableOnSignatureAnswers503() throws Exception {
+        final PgpFixture pgp = PgpFixture.generate("retry@example.com");
+        final Slice slice = new UploadSlice(
+            this.asto, Optional.empty(), "unreadable", com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
+            new MavenHostedPolicy(true, false)
+        );
+        final Key primaryKey = new Key.From("com/example/down/1.0/down-1.0.jar");
+        final byte[] jar = "jar-bytes".getBytes(StandardCharsets.UTF_8);
+        ScopedKeyrings.install(UploadSliceTest.unreadableKeyring());
+        put(slice, "/com/example/down/1.0/down-1.0.jar", jar);
+        final Response resp = put(
+            slice, "/com/example/down/1.0/down-1.0.jar.asc", pgp.signDetached(jar)
+        );
+        MatcherAssert.assertThat(resp.status(), Matchers.is(RsStatus.SERVICE_UNAVAILABLE));
+        MatcherAssert.assertThat(
+            "nothing is published",
+            this.asto.exists(primaryKey).join(),
+            Matchers.is(false)
+        );
+        MatcherAssert.assertThat(
+            "the staged primary waits for a retry",
+            this.asto.exists(new Key.From(UploadSlice.STAGING_PREFIX + "/" + primaryKey.string())).join(),
+            Matchers.is(true)
+        );
+        ScopedKeyrings.install(UploadSliceTest.mavenKeyring(pgp));
+        MatcherAssert.assertThat(
+            "the retried signature publishes",
+            put(slice, "/com/example/down/1.0/down-1.0.jar.asc", pgp.signDetached(jar)).status(),
+            Matchers.is(RsStatus.CREATED)
+        );
+        MatcherAssert.assertThat(this.asto.exists(primaryKey).join(), Matchers.is(true));
+    }
+
+    @Test
+    @DisplayName("A keyring that cannot be read answers 503 keyring_unavailable to a primary "
+        + "whose signature came first, and publishes nothing")
+    void verifyPgpKeyringUnavailableOnPrimaryAnswers503() throws Exception {
+        final PgpFixture pgp = PgpFixture.generate("early@example.com");
+        final Slice slice = new UploadSlice(
+            this.asto, Optional.empty(), "unreadable-early",
+            com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
+            new MavenHostedPolicy(true, false)
+        );
+        final byte[] jar = "jar-bytes".getBytes(StandardCharsets.UTF_8);
+        ScopedKeyrings.install(UploadSliceTest.unreadableKeyring());
+        put(slice, "/com/example/early/1.0/early-1.0.jar.asc", pgp.signDetached(jar));
+        final Response resp = put(slice, "/com/example/early/1.0/early-1.0.jar", jar);
+        MatcherAssert.assertThat(resp.status(), Matchers.is(RsStatus.SERVICE_UNAVAILABLE));
+        MatcherAssert.assertThat(
+            "nothing is published",
+            this.asto.exists(new Key.From("com/example/early/1.0/early-1.0.jar")).join(),
+            Matchers.is(false)
+        );
+    }
+
+    @Test
     @DisplayName("H1 bypass (b) closed: a primary uploaded with verifyPgp on, whose .asc "
         + "never arrives, is never served and never enters maven-metadata.xml")
     void verifyPgpBypassOmissionPrimaryNeverServedWithoutSignature() {
@@ -1111,6 +1193,25 @@ class UploadSliceTest {
         final ScopedKeyring keyring = new InMemoryScopedKeyring();
         keyring.add(ScopedKeyring.MAVEN, pgp.armoredPublicKey(), null, "admin");
         return keyring;
+    }
+
+    /**
+     * A keyring that cannot be read, as the database keyring when the
+     * database is down.
+     * @return Keyring
+     */
+    private static ScopedKeyring unreadableKeyring() {
+        return (ScopedKeyring) java.lang.reflect.Proxy.newProxyInstance(
+            ScopedKeyring.class.getClassLoader(), new Class<?>[] {ScopedKeyring.class},
+            (proxy, method, args) -> {
+                if ("trusted".equals(method.getName())) {
+                    return (com.auto1.pantera.security.pgp.KeyringStore) id -> {
+                        throw new IllegalStateException("The keyring cannot be read");
+                    };
+                }
+                throw new IllegalStateException("The keyring cannot be read");
+            }
+        );
     }
 
     private static void await(final java.util.concurrent.CountDownLatch latch) {
