@@ -443,7 +443,7 @@ public final class ClientBaseUrl {
         final String path = ClientBaseUrl.withoutTrailingSlash(repoPath);
         final String result;
         if (this.canonicalOrigin.isEmpty()) {
-            result = this.served(path);
+            result = this.origin() + this.forwardedPrefix() + path;
         } else if (!this.canonicalPrefix.isEmpty() && path.startsWith(this.canonicalPrefix)) {
             result = this.canonicalOrigin + path;
         } else {

@@ -246,6 +246,14 @@ final class ClientBaseUrlTest {
     // --- Canonical base URL setting (fixwave-h, 2.3.0) ---
 
     @Test
+    void absoluteStripsOneTrailingSlashOnly() {
+        MatcherAssert.assertThat(
+            new ClientBaseUrl(Headers.from("Host", "pantera:8080"), false).absolute("/x//"),
+            new IsEqual<>("http://pantera:8080/x/")
+        );
+    }
+
+    @Test
     void servedOriginIgnoresTheCanonicalBase() {
         ClientBaseUrlSettingsRegistry.install(
             () -> new ClientBaseUrlSettings(false, List.of(), "https://registry.example.com")
