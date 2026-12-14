@@ -1735,7 +1735,8 @@ public final class VertxMain {
         final RepositorySlices slices,
         final Settings settings
     ) {
-        this.vertx.getDelegate().executeBlocking(
+        VertxMain.startOnWorker(
+            this.vertx.getDelegate(), name, prt,
             () -> {
                 // Dedicated ports bypass MainSlice's ApiRoutingSlice/SliceByPath
                 // pipeline entirely, so the internal client-base marker scrub has
@@ -1764,7 +1765,7 @@ public final class VertxMain {
                     );
                     if (!served) {
                         // Not served: no success record (see listenHttp3).
-                        return null;
+                        return false;
                     }
                 } else {
                     synchronized (this.servers) {
@@ -1779,22 +1780,28 @@ public final class VertxMain {
                         }
                     }
                 }
-                return prt;
-            },
-            false
-        ).onComplete(
+                return true;
+            }
+        );
+    }
+
+    /**
+     * Start the listener of a repository on a worker thread, and record how it went.
+     *
+     * @param vertx Vert.x
+     * @param name Repository name
+     * @param prt Dedicated port
+     * @param start Starts the listener; true when it serves the repository, false when
+     *  it does not and has recorded why
+     * @return Completes once the outcome is recorded
+     */
+    static io.vertx.core.Future<Boolean> startOnWorker(
+        final io.vertx.core.Vertx vertx, final String name, final int prt,
+        final java.util.concurrent.Callable<Boolean> start
+    ) {
+        return vertx.executeBlocking(start, false).andThen(
             res -> {
-                if (res.succeeded() && res.result() != null) {
-                    EcsLogger.info("com.auto1.pantera")
-                        .message("Pantera repo was started on port")
-                        .eventCategory("web")
-                        .eventAction("repo_start")
-                        .eventOutcome("success")
-                        .field("repository.name", name)
-                        .field("destination.port", prt)
-                        .field("log.source", "application")
-                        .log();
-                } else {
+                if (res.failed()) {
                     EcsLogger.error("com.auto1.pantera")
                         .message("Failed to start the repository listener on its dedicated port")
                         .eventCategory("web")
@@ -1805,7 +1812,18 @@ public final class VertxMain {
                         .error(res.cause())
                         .field("log.source", "application")
                         .log();
+                } else if (res.result()) {
+                    EcsLogger.info("com.auto1.pantera")
+                        .message("Pantera repo was started on port")
+                        .eventCategory("web")
+                        .eventAction("repo_start")
+                        .eventOutcome("success")
+                        .field("repository.name", name)
+                        .field("destination.port", prt)
+                        .field("log.source", "application")
+                        .log();
                 }
+                // Not served and not failed: the start recorded why (see listenHttp3).
             }
         );
     }
