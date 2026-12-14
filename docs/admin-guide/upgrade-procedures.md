@@ -8,6 +8,11 @@ This page covers the process for upgrading Pantera to a new version, including p
 
 ## Version-Specific Notes
 
+### Upgrading to 2.2.21
+
+- **Migration `V158` reads the whole cooldown history once.** It renames the cooldown records of `file-proxy` repositories from the version `latest` to the file name. The live blocks are few, but the history table (`artifact_cooldowns_history`) has no index on the repository type, so the first node to start 2.2.21 scans it once, and holds the migration lock while it does. On a large history, plan the first start for a quiet time; the other nodes wait for the lock and then skip the migration.
+- **During a rolling upgrade, 2.2.20 nodes still block `file-proxy` files under `latest`.** Such a block, written after `V158` ran, keeps the version `latest` in the admin cooldown list. An unblock of a `file-proxy` file, by its file name or by `latest`, releases both the block of the file and the `latest` one, so it holds on every node.
+
 ### Upgrading to 2.2.16
 
 - **Role grants left by earlier renames and deletes stay as they are.** On 2.2.14 and 2.2.15 a rename, delete or restore of a repository did not change role grants. The upgrade does not rewrite them: a role can still grant on the old name of a renamed repository, which a repository created later under that name inherits, and on a deleted repository. This query lists the grants to check; move or remove them in the role editor:

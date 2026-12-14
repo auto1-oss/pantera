@@ -149,7 +149,9 @@ final class BulkUnblocker {
             );
         }
         final String artifact = new UnblockArtifactName(type, item.artifact()).value();
-        final String version = new UnblockVersion(type, artifact, item.version()).value();
+        final java.util.List<String> versions =
+            new UnblockVersion(type, artifact, item.version()).values();
+        final String version = versions.get(0);
         if (!done.add(String.join("\n", name, artifact, version))) {
             return CompletableFuture.completedFuture(null).thenApply(ignored -> {
                 throw new Duplicate();
@@ -158,7 +160,13 @@ final class BulkUnblocker {
         details.put("repository.type", type);
         details.put("package.name", artifact);
         details.put("package.version", version);
-        return this.release.apply(name, type, artifact, version)
+        CompletableFuture<Void> released = CompletableFuture.completedFuture(null);
+        for (final String each : versions) {
+            released = released.thenCompose(
+                ignored -> this.release.apply(name, type, artifact, each)
+            );
+        }
+        return released
             .whenComplete((ignored, err) -> {
                 if (err != null) {
                     details.put("error", BulkUnblocker.reason(err));

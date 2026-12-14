@@ -64,12 +64,30 @@ final class UnblockVersion {
      * @return Version
      */
     String value() {
-        final String res;
-        if ("file-proxy".equals(this.repoType)
-            && UnblockVersion.PLACEHOLDER.equals(this.version)) {
-            res = FileProxySlice.cooldownVersion(this.artifact);
+        return this.values().get(0);
+    }
+
+    /**
+     * The versions an unblock releases, the version of the block first. For
+     * a file of a {@code file-proxy}, also the placeholder {@code latest}: a
+     * 2.2.20 node still running during an upgrade blocks the file under it.
+     *
+     * @return Versions, never empty
+     */
+    java.util.List<String> values() {
+        final java.util.List<String> res;
+        if ("file-proxy".equals(this.repoType)) {
+            final String file = FileProxySlice.cooldownVersion(this.artifact);
+            if (UnblockVersion.PLACEHOLDER.equals(file)) {
+                res = java.util.List.of(file);
+            } else if (UnblockVersion.PLACEHOLDER.equals(this.version)
+                || file.equals(this.version)) {
+                res = java.util.List.of(file, UnblockVersion.PLACEHOLDER);
+            } else {
+                res = java.util.List.of(this.version);
+            }
         } else {
-            res = this.version;
+            res = java.util.List.of(this.version);
         }
         return res;
     }

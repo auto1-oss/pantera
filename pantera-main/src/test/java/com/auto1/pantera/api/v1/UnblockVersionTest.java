@@ -38,4 +38,22 @@ final class UnblockVersionTest {
             new UnblockVersion(type, artifact, requested).value(), new IsEqual<>(expected)
         );
     }
+
+    @ParameterizedTest
+    @CsvSource({
+        "file-proxy,/tools/cli-1.0.tar.gz,latest,cli-1.0.tar.gz|latest",
+        "file-proxy,/tools/cli-1.0.tar.gz,cli-1.0.tar.gz,cli-1.0.tar.gz|latest",
+        "npm-proxy,lodash,latest,latest",
+        "go-proxy,example.com/mod,v1.2.3,v1.2.3"
+    })
+    void releasesTheBlockAndTheOldPlaceholder(
+        final String type, final String artifact, final String requested, final String expected
+    ) {
+        // While 2.2.20 nodes still run, they block a file under "latest":
+        // an unblock of a file-proxy file releases both rows.
+        MatcherAssert.assertThat(
+            new UnblockVersion(type, artifact, requested).values(),
+            new IsEqual<>(java.util.List.of(expected.split("\\|")))
+        );
+    }
 }

@@ -134,6 +134,27 @@ final class BulkUnblockerTest {
     }
 
     @Test
+    void fileProxyReleasesTheFileAndTheOldPlaceholder() {
+        final RecordingRelease release = new RecordingRelease();
+        final BulkUnblocker.Outcome out = new BulkUnblocker(
+            repo -> "file-proxy", repo -> true, release, new RecordingAudit(), DIRECT
+        ).run(
+            List.of(new BulkUnblockRequest.Item("files", "/tools/cli-1.0.tar.gz", "latest"))
+        ).join();
+        MatcherAssert.assertThat(
+            "the block of the file and a block a 2.2.20 node wrote under latest",
+            release.calls,
+            new IsEqual<>(
+                List.of(
+                    "files|file-proxy|/tools/cli-1.0.tar.gz|cli-1.0.tar.gz",
+                    "files|file-proxy|/tools/cli-1.0.tar.gz|latest"
+                )
+            )
+        );
+        MatcherAssert.assertThat("reported once", out.unblocked().size(), new IsEqual<>(1));
+    }
+
+    @Test
     void rejectedExecutorReportsTheRemainingItemsAsFailed() {
         final AtomicInteger admitted = new AtomicInteger();
         final Executor flaky = task -> {
