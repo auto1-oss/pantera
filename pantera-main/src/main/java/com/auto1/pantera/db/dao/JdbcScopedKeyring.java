@@ -129,8 +129,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     );
 
     /**
-     * Removes one row of a scope ({@link ScopeSnapshot#dropped(List, String)}
-     * decides which rows a drop removes).
+     * Removes a key.
      */
     private static final String DROP =
         "DELETE FROM pgp_keyring WHERE scope = ? AND key_id_hex = ?";
@@ -398,18 +397,24 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     }
 
     @Override
-    public boolean drop(final String scope, final String keyIdHex, final String actor) {
+    public Dropped drop(
+        final String scope, final String keyIdHex, final boolean keepTrusted, final String actor
+    ) {
         final String name = ScopedKeyring.scope(scope);
         final String id = ScopedKeyring.keyIdHex(keyIdHex);
-        final List<String> removed = this.transaction(
+        final Dropped res = this.transaction(
             name,
             conn -> {
-                final List<String> gone;
+                final List<ScopedKey> stored;
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.SCOPE_KEYS)) {
                     stmt.setString(1, name);
                     try (ResultSet rows = stmt.executeQuery()) {
-                        gone = ScopeSnapshot.dropped(JdbcScopedKeyring.keys(rows), id);
+                        stored = JdbcScopedKeyring.keys(rows);
                     }
+                }
+                final List<String> gone = ScopeSnapshot.dropped(stored, id);
+                if (keepTrusted && ScopeSnapshot.lastTrusted(stored, gone)) {
+                    return Dropped.refused();
                 }
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.DROP)) {
                     for (final String row : gone) {
@@ -418,14 +423,13 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                         stmt.executeUpdate();
                     }
                 }
-                return gone;
+                return gone.isEmpty() ? Dropped.none() : Dropped.rows(gone);
             },
             "Failed to drop a PGP key"
         );
-        final boolean res = !removed.isEmpty();
-        if (res) {
+        if (!res.removed().isEmpty()) {
             this.changed(name);
-            ScopeSnapshot.droppedRows(name, id, removed);
+            ScopeSnapshot.droppedRows(name, id, res.removed());
         }
         return res;
     }
@@ -615,7 +619,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     }
 
     /**
-     * Change one key under the lock of its scope.
+     * Approve a key under the lock of its scope.
      *
      * @param scope Scope
      * @param keyIdHex Id of the primary key

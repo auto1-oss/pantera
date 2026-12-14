@@ -330,12 +330,12 @@ public final class ScopeSnapshot {
 
     /**
      * The rows that go when a key is dropped from a scope: its own row, and
-     * the rows a 2.3.0 pre-release stored ({@link ArmoredKey#preRelease})
-     * that share a key or subkey with it ({@link ArmoredKey#ids(String,
-     * String)}). For a key such a pre-release stored once per key and per
-     * subkey, dropping the primary key's row drops its subkeys' rows, and
-     * dropping a subkey's row drops the primary key's row, which trusts that
-     * subkey too, so nothing left trusts a key of the dropped row.
+     * the old rows ({@link ArmoredKey#oldShape}) that share a key or subkey
+     * with it ({@link ArmoredKey#ids(String, String)}). For a key stored once
+     * per key and per subkey, by hand on 2.2.20 or by a 2.3.0 pre-release,
+     * dropping the primary key's row drops its subkeys' rows, and dropping a
+     * subkey's row drops the primary key's row, which trusts that subkey
+     * too, so nothing left trusts a key of the dropped row.
      *
      * <p>Two rows that each hold one key under the id of its primary key
      * never take each other down, whatever ids they share: anyone can
@@ -357,11 +357,11 @@ public final class ScopeSnapshot {
         if (target.isPresent()) {
             final ScopedKeyring.ScopedKey named = target.get();
             final Set<String> gone = ArmoredKey.ids(named.armored(), named.keyIdHex());
-            final boolean old = ArmoredKey.preRelease(named.armored(), named.keyIdHex());
+            final boolean old = ArmoredKey.oldShape(named.armored(), named.keyIdHex());
             res = rows.stream()
                 .filter(
                     row -> row.keyIdHex().equalsIgnoreCase(named.keyIdHex())
-                        || (old || ArmoredKey.preRelease(row.armored(), row.keyIdHex()))
+                        || (old || ArmoredKey.oldShape(row.armored(), row.keyIdHex()))
                         && !Collections.disjoint(ArmoredKey.ids(row.armored(), row.keyIdHex()), gone)
                 )
                 .map(ScopedKeyring.ScopedKey::keyIdHex)
@@ -371,6 +371,25 @@ public final class ScopeSnapshot {
             res = List.of();
         }
         return res;
+    }
+
+    /**
+     * Whether removing rows would leave a scope without the trusted keys it
+     * holds: a trusted row is among them and no trusted row stays. A scope
+     * without a trusted key pins the next key offered on first use.
+     *
+     * @param rows Every stored key of the scope
+     * @param gone Ids of the rows a drop would remove ({@link #dropped})
+     * @return Whether the drop would remove the last trusted key
+     */
+    public static boolean lastTrusted(
+        final List<ScopedKeyring.ScopedKey> rows, final List<String> gone
+    ) {
+        final List<ScopedKeyring.ScopedKey> trusted = rows.stream()
+            .filter(row -> ScopeSnapshot.TRUSTED.equals(row.state()))
+            .collect(Collectors.toList());
+        return trusted.stream().anyMatch(row -> gone.contains(row.keyIdHex()))
+            && trusted.stream().allMatch(row -> gone.contains(row.keyIdHex()));
     }
 
     /**
@@ -387,8 +406,8 @@ public final class ScopeSnapshot {
         if (rows.size() > 1) {
             EcsLogger.info("com.auto1.pantera.security.pgp")
                 .message(
-                    "Dropping a PGP key also dropped the rows a 2.3.0 pre-release stored for its"
-                        + " keys and subkeys: scope " + scope + ", key " + keyIdHex
+                    "Dropping a PGP key also dropped the old rows stored for its keys and"
+                        + " subkeys: scope " + scope + ", key " + keyIdHex
                         + ", rows " + String.join(", ", rows)
                 )
                 .eventCategory("configuration")
@@ -402,12 +421,27 @@ public final class ScopeSnapshot {
     /**
      * Keys and subkeys a stored key stands for
      * ({@link ArmoredKey#keys(String, String)}). A stored key that cannot be
-     * read stands for no key: it is logged and verifies nothing.
+     * read, or whose row is not keyed by 16 upper-case hex digits
+     * ({@link ArmoredKey#keyedById(String)}), stands for no key: it is logged
+     * and verifies nothing.
      *
      * @param row Stored key
      * @return Keys and subkeys by id
      */
     private static Map<Long, ArmoredKey.Signer> parsed(final ScopedKeyring.ScopedKey row) {
+        if (!ArmoredKey.keyedById(row.keyIdHex())) {
+            EcsLogger.warn("com.auto1.pantera.security.pgp")
+                .message(
+                    "Stored PGP key row is not keyed by 16 upper-case hex digits and trusts no"
+                        + " key: scope " + row.scope() + ", key '" + row.keyIdHex() + "'"
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_read")
+                .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+            return Map.of();
+        }
         Map<Long, ArmoredKey.Signer> res;
         try {
             res = ArmoredKey.keys(row.armored(), row.keyIdHex());

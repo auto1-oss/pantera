@@ -724,7 +724,7 @@ final class ProviderDownloadSliceTest {
         final Fixture fix = new Fixture();
         MatcherAssert.assertThat("first", fix.ask().status(), new IsEqual<>(RsStatus.OK));
         fix.keyring.add(SCOPE, second.armored(), null, "admin");
-        fix.keyring.drop(SCOPE, first.keyIdHex(), "admin");
+        fix.keyring.drop(SCOPE, first.keyIdHex(), false, "admin");
         final Answer res = fix.ask();
         MatcherAssert.assertThat(
             "the stored signature is checked against the keys trusted now",

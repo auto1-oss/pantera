@@ -197,21 +197,23 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
     }
 
     @Override
-    public synchronized boolean drop(
-        final String scope, final String keyIdHex, final String actor
+    public synchronized Dropped drop(
+        final String scope, final String keyIdHex, final boolean keepTrusted, final String actor
     ) {
         final String name = ScopedKeyring.scope(scope);
+        final String id = ScopedKeyring.keyIdHex(keyIdHex);
         final Map<String, ScopedKey> scoped = this.keys.get(name);
-        boolean res = false;
+        Dropped res = Dropped.none();
         if (scoped != null) {
-            final List<String> gone = ScopeSnapshot.dropped(
-                new ArrayList<>(scoped.values()), ScopedKeyring.keyIdHex(keyIdHex)
-            );
-            gone.forEach(scoped::remove);
-            if (!gone.isEmpty()) {
+            final List<ScopedKey> rows = new ArrayList<>(scoped.values());
+            final List<String> gone = ScopeSnapshot.dropped(rows, id);
+            if (keepTrusted && ScopeSnapshot.lastTrusted(rows, gone)) {
+                res = Dropped.refused();
+            } else if (!gone.isEmpty()) {
+                gone.forEach(scoped::remove);
                 this.views.remove(name);
-                ScopeSnapshot.droppedRows(name, ScopedKeyring.keyIdHex(keyIdHex), gone);
-                res = true;
+                ScopeSnapshot.droppedRows(name, id, gone);
+                res = Dropped.rows(gone);
             }
         }
         return res;

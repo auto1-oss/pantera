@@ -31,7 +31,11 @@ import java.util.Objects;
  * key id also finds the key by the id of a subkey, since publishers sign with
  * subkeys, but only of a subkey its primary key bound for signing and did not
  * revoke. A primary key that revoked itself gives no key at all
- * ({@link ArmoredKey#keys(String)}).</p>
+ * ({@link ArmoredKey#keys(String)}). Old rows, added by hand on 2.2.20 or
+ * stored by a 2.3.0 pre-release, may hold several keys or sit under the id
+ * of a subkey;
+ * each trusts only its own key, and a row under a subkey's id only that
+ * subkey ({@link ArmoredKey#keys(String, String)}).</p>
  *
  * <p>Implementations may read the database: call them from a worker thread,
  * never from an event loop. A store that cannot be read throws
@@ -91,6 +95,51 @@ public interface ScopedKeyring {
          * An admin allows unsigned packages in the scope.
          */
         UNSIGNED_ALLOWED
+    }
+
+    /**
+     * What a drop did ({@link #drop}).
+     *
+     * @param removed Ids of the rows removed, as stored, in order
+     * @param lastTrusted Whether nothing was removed because the rows the
+     *  drop would remove hold every trusted key of the scope
+     */
+    record Dropped(List<String> removed, boolean lastTrusted) {
+
+        /**
+         * Ctor.
+         * @param removed Ids of the rows removed, as stored, in order
+         * @param lastTrusted Whether nothing was removed because the rows
+         *  the drop would remove hold every trusted key of the scope
+         */
+        public Dropped {
+            removed = List.copyOf(removed);
+        }
+
+        /**
+         * A drop that removed rows.
+         * @param removed Ids of the rows removed, as stored, in order
+         * @return Drop
+         */
+        public static Dropped rows(final List<String> removed) {
+            return new Dropped(removed, false);
+        }
+
+        /**
+         * A drop that found no such key.
+         * @return Drop
+         */
+        public static Dropped none() {
+            return new Dropped(List.of(), false);
+        }
+
+        /**
+         * A drop refused because it would remove the last trusted key.
+         * @return Drop
+         */
+        public static Dropped refused() {
+            return new Dropped(List.of(), true);
+        }
     }
 
     /**
@@ -239,16 +288,23 @@ public interface ScopedKeyring {
     boolean approve(String scope, String keyIdHex, String actor);
 
     /**
-     * Remove a key from a scope, trusted or pending, with the rows a 2.3.0
-     * pre-release stored that share a key or subkey with it
-     * ({@link ScopeSnapshot#dropped}).
+     * Remove a key from a scope, trusted or pending, with the old rows (added
+     * by hand on 2.2.20 or stored by a 2.3.0 pre-release) that share a key or
+     * subkey with it ({@link ScopeSnapshot#dropped}). The rows to remove, and whether they
+     * hold the last trusted keys of the scope, are read under the lock of the
+     * scope that the removal holds, so two drops at the same moment cannot
+     * both pass the check.
      *
      * @param scope Scope
-     * @param keyIdHex Id of the primary key, 16 hex digits
+     * @param keyIdHex Id of the key, 16 hex digits
+     * @param keepTrusted Whether to remove nothing when the drop would leave
+     *  the scope without the trusted keys it holds
+     *  ({@link ScopeSnapshot#lastTrusted})
      * @param actor Admin who drops the key
-     * @return Whether the scope held the key
+     * @return The rows removed: none when the scope does not hold the key or
+     *  keepTrusted refused the drop
      */
-    boolean drop(String scope, String keyIdHex, String actor);
+    Dropped drop(String scope, String keyIdHex, boolean keepTrusted, String actor);
 
     /**
      * Set the mark of a scope; {@link Mark#NONE} removes it.

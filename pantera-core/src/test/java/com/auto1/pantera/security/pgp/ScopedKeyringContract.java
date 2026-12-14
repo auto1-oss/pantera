@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -277,8 +278,9 @@ public abstract class ScopedKeyringContract {
         keyring.offer(ScopedKeyringContract.SCOPE, first.armored(), ScopedKeyringContract.ASKED);
         MatcherAssert.assertThat(
             "a stored key is dropped",
-            keyring.drop(ScopedKeyringContract.SCOPE, first.keyIdHex(), "admin"),
-            new IsEqual<>(true)
+            keyring.drop(ScopedKeyringContract.SCOPE, first.keyIdHex(), false, "admin")
+                .removed(),
+            new IsEqual<>(List.of(first.keyIdHex()))
         );
         MatcherAssert.assertThat(
             "and unknown afterwards",
@@ -292,8 +294,9 @@ public abstract class ScopedKeyringContract {
         );
         MatcherAssert.assertThat(
             "a key that is not stored is not dropped",
-            keyring.drop(ScopedKeyringContract.SCOPE, first.keyIdHex(), "admin"),
-            new IsEqual<>(false)
+            keyring.drop(ScopedKeyringContract.SCOPE, first.keyIdHex(), false, "admin")
+                .removed(),
+            new IsEqual<>(List.of())
         );
     }
 
@@ -432,8 +435,10 @@ public abstract class ScopedKeyringContract {
         );
         MatcherAssert.assertThat(
             "a key is dropped under another spelling",
-            keyring.drop("TERRAFORM:REGISTRY.EXAMPLE.COM/HASHICORP", first.keyIdHex(), "admin"),
-            new IsEqual<>(true)
+            keyring.drop(
+                "TERRAFORM:REGISTRY.EXAMPLE.COM/HASHICORP", first.keyIdHex(), false, "admin"
+            ).removed(),
+            new IsEqual<>(List.of(first.keyIdHex()))
         );
         MatcherAssert.assertThat(
             "and is gone under any spelling",
@@ -547,16 +552,17 @@ public abstract class ScopedKeyringContract {
     }
 
     /**
-     * A 2.3.0 pre-release stored the whole uploaded block in the row of
-     * every key and subkey of it. A row trusts only its own key, with its
-     * subkeys: never another key of the same block.
+     * On 2.2.20 a Maven key was added by hand: a row keyed by the id that
+     * signs, holding the whole block, which could hold several keys. Such a
+     * row trusts only its own key, with its subkeys: never another key of the
+     * same block.
      */
     @Test
     public void rowOfABlockTrustsOnlyItsOwnKey() {
         final ScopedKeyring keyring = this.keyring();
         this.store(
             keyring,
-            ScopedKeyringContract.legacy(
+            ScopedKeyringContract.handAdded(
                 second.keyIdHex(), second.fingerprint(), TestPgpKeys.block(first, second)
             )
         );
@@ -579,9 +585,9 @@ public abstract class ScopedKeyringContract {
     }
 
     /**
-     * The row a 2.3.0 pre-release stored for a subkey trusts that subkey
-     * only, not its primary key: deleting the primary key's row then stopped
-     * the primary key, and it still does.
+     * A row added by hand on 2.2.20 under the id of a subkey trusts that
+     * subkey only, not its primary key, as 2.2.20 did: it looked a key up by
+     * the id that signed.
      */
     @Test
     public void subkeyRowTrustsOnlyTheSubkey() {
@@ -589,7 +595,7 @@ public abstract class ScopedKeyringContract {
         final TestPgpKeys both = TestPgpKeys.generate("both@example.com").withNewSubkey();
         this.store(
             keyring,
-            ScopedKeyringContract.legacy(
+            ScopedKeyringContract.handAdded(
                 TestPgpKeys.hex(both.signingKeyId()), ScopedKeyringContract.OTHER, both.armored()
             )
         );
@@ -609,8 +615,26 @@ public abstract class ScopedKeyringContract {
     }
 
     /**
-     * Dropping a key removes every row that trusts one of its keys: the rows
-     * a 2.3.0 pre-release stored for its subkeys go with it.
+     * A key 2.2.21 stores, one key under the id of its primary key, still
+     * verifies through its signing subkey.
+     */
+    @Test
+    public void keyAddedNowVerifiesThroughItsSubkey() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys both = TestPgpKeys.generate("both@example.com").withNewSubkey();
+        keyring.add(ScopedKeyring.MAVEN, both.armored(), null, "admin");
+        MatcherAssert.assertThat(
+            "the subkey verifies",
+            new PgpVerifier(keyring.trusted(ScopedKeyring.MAVEN))
+                .verify(ScopedKeyringContract.DATA, both.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+    }
+
+    /**
+     * Dropping a key added by hand on 2.2.20 under the id of its primary key
+     * and of its subkey removes both rows: the subkey's row would trust the
+     * subkey of the dropped key.
      */
     @Test
     public void dropRemovesTheRowsOfItsSubkeys() {
@@ -619,9 +643,13 @@ public abstract class ScopedKeyringContract {
         this.storedPerKey(keyring, both);
         keyring.add(ScopedKeyring.MAVEN, first.armored(), null, "admin");
         MatcherAssert.assertThat(
-            "the key is dropped",
-            keyring.drop(ScopedKeyring.MAVEN, both.keyIdHex(), "admin"),
-            new IsEqual<>(true)
+            "the key is dropped with its subkey's row",
+            keyring.drop(ScopedKeyring.MAVEN, both.keyIdHex(), false, "admin")
+                .removed(),
+            new IsEqual<>(
+                List.of(both.keyIdHex(), TestPgpKeys.hex(both.signingKeyId())).stream()
+                    .sorted().collect(Collectors.toList())
+            )
         );
         final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyring.MAVEN));
         MatcherAssert.assertThat(
@@ -643,19 +671,22 @@ public abstract class ScopedKeyringContract {
     }
 
     /**
-     * Dropping the row of a subkey also removes the row of its primary key,
-     * which trusts the subkey too: once dropped, the subkey verifies nothing.
+     * Dropping the row of a subkey added by hand on 2.2.20 also removes the
+     * row of its primary key, which trusts the subkey too: once dropped, the
+     * subkey verifies nothing.
      */
     @Test
-    public void dropOfASubkeyRowRemovesEveryRowThatTrustsIt() {
+    public void dropOfASubkeyRowRemovesItsPrimaryKeyRow() {
         final ScopedKeyring keyring = this.keyring();
         final TestPgpKeys both = TestPgpKeys.generate("both@example.com").withNewSubkey();
         this.storedPerKey(keyring, both);
         keyring.add(ScopedKeyring.MAVEN, first.armored(), null, "admin");
         MatcherAssert.assertThat(
-            "the subkey is dropped",
-            keyring.drop(ScopedKeyring.MAVEN, TestPgpKeys.hex(both.signingKeyId()), "admin"),
-            new IsEqual<>(true)
+            "the subkey is dropped with its primary key's row",
+            keyring.drop(
+                ScopedKeyring.MAVEN, TestPgpKeys.hex(both.signingKeyId()), false, "admin"
+            ).removed().size(),
+            new IsEqual<>(2)
         );
         MatcherAssert.assertThat(
             "it no longer verifies",
@@ -670,20 +701,27 @@ public abstract class ScopedKeyringContract {
     }
 
     /**
-     * Dropping one key of a block a 2.3.0 pre-release stored keeps the
-     * other key of the block trusted.
+     * Dropping one key of a block added by hand on 2.2.20 keeps the other
+     * key of the block trusted.
      */
     @Test
     public void dropOfOneKeyOfABlockKeepsTheOther() {
         final ScopedKeyring keyring = this.keyring();
         final byte[] block = TestPgpKeys.block(first, second);
         this.store(
-            keyring, ScopedKeyringContract.legacy(first.keyIdHex(), first.fingerprint(), block)
+            keyring,
+            ScopedKeyringContract.handAdded(first.keyIdHex(), first.fingerprint(), block)
         );
         this.store(
-            keyring, ScopedKeyringContract.legacy(second.keyIdHex(), second.fingerprint(), block)
+            keyring,
+            ScopedKeyringContract.handAdded(second.keyIdHex(), second.fingerprint(), block)
         );
-        keyring.drop(ScopedKeyring.MAVEN, first.keyIdHex(), "admin");
+        MatcherAssert.assertThat(
+            "only the dropped key's row goes",
+            keyring.drop(ScopedKeyring.MAVEN, first.keyIdHex(), false, "admin")
+                .removed(),
+            new IsEqual<>(List.of(first.keyIdHex()))
+        );
         final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyring.MAVEN));
         MatcherAssert.assertThat(
             "the dropped key no longer verifies",
@@ -722,9 +760,10 @@ public abstract class ScopedKeyringContract {
             new IsEqual<>(ScopedKeyring.Trust.PENDING)
         );
         MatcherAssert.assertThat(
-            "the crafted key is dropped",
-            keyring.drop(ScopedKeyringContract.SCOPE, crafted.keyIdHex(), "admin"),
-            new IsEqual<>(true)
+            "the crafted key is dropped alone",
+            keyring.drop(ScopedKeyringContract.SCOPE, crafted.keyIdHex(), true, "admin")
+                .removed(),
+            new IsEqual<>(List.of(crafted.keyIdHex()))
         );
         MatcherAssert.assertThat(
             "the trusted key keeps its row",
@@ -737,19 +776,105 @@ public abstract class ScopedKeyringContract {
             ),
             new IsEqual<>(PgpVerifier.Result.VERIFIED)
         );
+        final ScopedKeyring.Dropped last =
+            keyring.drop(ScopedKeyringContract.SCOPE, victim.keyIdHex(), true, "admin");
+        MatcherAssert.assertThat(
+            "the trusted key, now the last, is kept by a drop that keeps trust",
+            last.lastTrusted(), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "which removes nothing", last.removed(), new IsEqual<>(List.of())
+        );
     }
 
     /**
-     * An admin adds a key again over the row a 2.3.0 pre-release stored for
-     * it, holding a block of several keys: the row keeps that key alone,
-     * joined with what the block held of it.
+     * 2.2.20 looked a key up by its id written as 16 upper-case hex digits, so
+     * a row added by hand under another spelling of the id trusted nothing.
+     * It still trusts nothing.
+     */
+    @Test
+    public void rowNotKeyedByUpperCaseHexTrustsNothing() {
+        final ScopedKeyring keyring = this.keyring();
+        this.store(
+            keyring,
+            ScopedKeyringContract.handAdded(
+                first.keyIdHex().toLowerCase(Locale.ROOT), first.fingerprint(), first.armored()
+            )
+        );
+        MatcherAssert.assertThat(
+            "the key does not verify",
+            new PgpVerifier(keyring.trusted(ScopedKeyring.MAVEN))
+                .verify(ScopedKeyringContract.DATA, first.sign(ScopedKeyringContract.DATA)),
+            new IsNot<>(new IsEqual<>(PgpVerifier.Result.VERIFIED))
+        );
+        MatcherAssert.assertThat(
+            "and the scope does not know it",
+            keyring.trust(ScopedKeyring.MAVEN, first.keyId()),
+            new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
+        );
+    }
+
+    /**
+     * A drop that keeps the trusted keys of a scope removes nothing when the
+     * rows it would remove hold every trusted key of the scope, also when
+     * the dropped row is pending and only a row it takes along is trusted.
+     * The keyring decides under the lock of the scope, so two such drops at
+     * the same moment cannot both pass.
+     */
+    @Test
+    public void dropKeepingTrustRefusesToRemoveTheLastTrustedKey() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys signer = TestPgpKeys.withSigningSubkey("signer@example.com");
+        keyring.add(ScopedKeyringContract.SCOPE, signer.armored(), null, "admin");
+        final String sub = TestPgpKeys.hex(signer.signingKeyId());
+        this.store(
+            keyring,
+            new ScopedKeyring.ScopedKey(
+                ScopedKeyringContract.SCOPE, sub, ScopedKeyringContract.OTHER,
+                new String(signer.armored(), StandardCharsets.US_ASCII), "pending", null,
+                "admin", Instant.now(), null
+            )
+        );
+        final ScopedKeyring.Dropped refused =
+            keyring.drop(ScopedKeyringContract.SCOPE, sub, true, "admin");
+        MatcherAssert.assertThat(
+            "the drop is refused", refused.lastTrusted(), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "and removes nothing", refused.removed(), new IsEqual<>(List.of())
+        );
+        MatcherAssert.assertThat(
+            "both rows stay",
+            ScopedKeyringContract.ids(keyring.all()),
+            new IsEqual<>(List.of(signer.keyIdHex(), sub).stream().sorted()
+                .collect(Collectors.toList()))
+        );
+        keyring.add(ScopedKeyringContract.SCOPE, first.armored(), null, "admin");
+        final ScopedKeyring.Dropped done =
+            keyring.drop(ScopedKeyringContract.SCOPE, sub, true, "admin");
+        MatcherAssert.assertThat(
+            "with another trusted key left, the drop goes ahead",
+            done.lastTrusted(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "and removes both rows",
+            done.removed(),
+            new IsEqual<>(List.of(signer.keyIdHex(), sub).stream().sorted()
+                .collect(Collectors.toList()))
+        );
+    }
+
+    /**
+     * An admin adds a key again over the row added by hand on 2.2.20 for it,
+     * holding a block of several keys: the row keeps that key alone, joined
+     * with what the block held of it.
      */
     @Test
     public void addOverARowOfABlockKeepsItsOwnKey() {
         final ScopedKeyring keyring = this.keyring();
         this.store(
             keyring,
-            ScopedKeyringContract.legacy(
+            ScopedKeyringContract.handAdded(
                 first.keyIdHex(), first.fingerprint(), TestPgpKeys.block(first, second)
             )
         );
@@ -1489,29 +1614,10 @@ public abstract class ScopedKeyringContract {
     }
 
     /**
-     * Store a key the way a 2.3.0 pre-release did: one trusted {@code maven}
-     * row for its primary key and one for its signing subkey, each holding
-     * the whole key.
-     *
-     * @param keyring Keyring from {@link #keyring()}
-     * @param key Key with a signing subkey
-     */
-    private void storedPerKey(final ScopedKeyring keyring, final TestPgpKeys key) {
-        this.store(
-            keyring, ScopedKeyringContract.legacy(key.keyIdHex(), key.fingerprint(), key.armored())
-        );
-        this.store(
-            keyring,
-            ScopedKeyringContract.legacy(
-                TestPgpKeys.hex(key.signingKeyId()), ScopedKeyringContract.OTHER, key.armored()
-            )
-        );
-    }
-
-    /**
      * Put a stored key into an in-memory keyring as it is, without any
      * check, for the tests of other modules: a row of a shape only the
-     * database can hold, such as one a 2.3.0 pre-release stored.
+     * database can hold, such as one added by hand on 2.2.20 or stored by a
+     * 2.3.0 pre-release.
      *
      * @param keyring In-memory keyring
      * @param key Stored key
@@ -1523,14 +1629,36 @@ public abstract class ScopedKeyringContract {
     }
 
     /**
-     * A trusted {@code maven} row as a 2.3.0 pre-release stored it.
+     * Store a key the way 2.2.20 operators added one by hand, and a 2.3.0
+     * pre-release stored one: a trusted {@code maven} row for its primary key
+     * and one for its signing subkey, each holding the whole key.
      *
-     * @param id Id of the key or subkey of the row
-     * @param fingerprint Fingerprint of that key or subkey
-     * @param armored The whole uploaded block
+     * @param keyring Keyring from {@link #keyring()}
+     * @param key Key with a signing subkey
+     */
+    private void storedPerKey(final ScopedKeyring keyring, final TestPgpKeys key) {
+        this.store(
+            keyring,
+            ScopedKeyringContract.handAdded(key.keyIdHex(), key.fingerprint(), key.armored())
+        );
+        this.store(
+            keyring,
+            ScopedKeyringContract.handAdded(
+                TestPgpKeys.hex(key.signingKeyId()), ScopedKeyringContract.OTHER, key.armored()
+            )
+        );
+    }
+
+    /**
+     * A trusted {@code maven} row as one added by hand on 2.2.20, or stored by
+     * a 2.3.0 pre-release, is after the upgrade.
+     *
+     * @param id Id of the key or subkey the row is keyed by
+     * @param fingerprint Fingerprint stored with it
+     * @param armored The whole block stored in the row
      * @return Stored key
      */
-    private static ScopedKeyring.ScopedKey legacy(
+    private static ScopedKeyring.ScopedKey handAdded(
         final String id, final String fingerprint, final byte[] armored
     ) {
         return new ScopedKeyring.ScopedKey(

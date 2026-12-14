@@ -135,7 +135,10 @@ public final class ScopedKeyrings {
         }
 
         @Override
-        public boolean drop(final String scope, final String keyIdHex, final String actor) {
+        public Dropped drop(
+            final String scope, final String keyIdHex, final boolean keepTrusted,
+            final String actor
+        ) {
             throw NotInstalled.refused();
         }
 

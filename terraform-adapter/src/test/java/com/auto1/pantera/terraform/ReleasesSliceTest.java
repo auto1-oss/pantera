@@ -406,7 +406,7 @@ final class ReleasesSliceTest {
         fix.preseed();
         fix.ask(ZIP);
         fix.awaitStored(ZIP);
-        fix.keyring.drop(SCOPE, ReleasesSliceTest.hashicorp.keyIdHex(), "admin");
+        fix.keyring.drop(SCOPE, ReleasesSliceTest.hashicorp.keyIdHex(), false, "admin");
         final int asked = fix.hosts.asked().size();
         final ProviderPackageSliceTest.Answer mac = fix.ask(MAC_ZIP);
         MatcherAssert.assertThat(

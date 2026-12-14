@@ -510,6 +510,115 @@ final class JdbcScopedKeyringIT extends ScopedKeyringContract {
     }
 
     /**
+     * On 2.2.20 Maven keys were added by hand, a row per id that signs, each
+     * row holding the whole block: a key with its signing subkey stored under
+     * both ids, and a block of two keys stored under each key's id. The rows
+     * of the primary key and of one key of the block were deleted by hand,
+     * which on 2.2.20 stopped trusting them. After the upgrade, every row left
+     * still trusts only the key it is keyed by.
+     */
+    @Test
+    void upgradeKeepsHandAddedMavenRowsToTheirOwnKey() throws Exception {
+        final String name = "pgp_upgrade_" + UUID.randomUUID().toString().replace("-", "");
+        try (Connection conn = JdbcScopedKeyringIT.source.getConnection();
+            Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE DATABASE " + name);
+        }
+        final HikariConfig cfg = new HikariConfig();
+        cfg.setJdbcUrl(JdbcScopedKeyringIT.PG.getJdbcUrl().replace("/artifacts", "/" + name));
+        cfg.setUsername(JdbcScopedKeyringIT.PG.getUsername());
+        cfg.setPassword(JdbcScopedKeyringIT.PG.getPassword());
+        cfg.setMaximumPoolSize(2);
+        final TestPgpKeys signer = TestPgpKeys.generate("subkey@example.com").withNewSubkey();
+        try (HikariDataSource old = new HikariDataSource(cfg)) {
+            Flyway.configure().dataSource(old).locations("classpath:db/migration")
+                .target("154").load().migrate();
+            final String armored = new String(signer.armored(), StandardCharsets.US_ASCII);
+            final String block = new String(
+                TestPgpKeys.block(JdbcScopedKeyringIT.alpha, JdbcScopedKeyringIT.beta),
+                StandardCharsets.US_ASCII
+            );
+            try (Connection conn = old.getConnection();
+                PreparedStatement stmt = conn.prepareStatement(
+                    String.join(
+                        " ",
+                        "INSERT INTO pgp_keyring (key_id_hex, fingerprint, public_key_armored,",
+                        "uploaded_by, description) VALUES (?, ?, ?, 'admin', 'release key')"
+                    )
+                )) {
+                stmt.setString(1, signer.keyIdHex());
+                stmt.setString(2, signer.fingerprint());
+                stmt.setString(3, armored);
+                stmt.executeUpdate();
+                stmt.setString(1, TestPgpKeys.hex(signer.signingKeyId()));
+                stmt.setString(2, "0123456789ABCDEF0123456789ABCDEF01234567");
+                stmt.setString(3, armored);
+                stmt.executeUpdate();
+                stmt.setString(1, JdbcScopedKeyringIT.alpha.keyIdHex());
+                stmt.setString(2, JdbcScopedKeyringIT.alpha.fingerprint());
+                stmt.setString(3, block);
+                stmt.executeUpdate();
+                stmt.setString(1, JdbcScopedKeyringIT.beta.keyIdHex());
+                stmt.setString(2, JdbcScopedKeyringIT.beta.fingerprint());
+                stmt.setString(3, block);
+                stmt.executeUpdate();
+            }
+            try (Connection conn = old.getConnection();
+                PreparedStatement stmt = conn.prepareStatement(
+                    "DELETE FROM pgp_keyring WHERE key_id_hex = ?"
+                )) {
+                stmt.setString(1, signer.keyIdHex());
+                stmt.executeUpdate();
+                stmt.setString(1, JdbcScopedKeyringIT.alpha.keyIdHex());
+                stmt.executeUpdate();
+            }
+            DbManager.migrate(old);
+            MatcherAssert.assertThat(
+                "the rows left are trusted maven keys",
+                JdbcScopedKeyringIT.count(
+                    old,
+                    "SELECT COUNT(*) FROM pgp_keyring WHERE scope = 'maven' AND state = 'trusted'",
+                    null
+                ),
+                new IsEqual<>(2L)
+            );
+            final KeyringStore maven = new JdbcScopedKeyring(old).trusted(ScopedKeyring.MAVEN);
+            MatcherAssert.assertThat(
+                "the signing subkey is found",
+                maven.findByKeyId(signer.signingKeyId()).isPresent(),
+                new IsEqual<>(true)
+            );
+            final PgpVerifier verifier = new PgpVerifier(maven);
+            final byte[] data = "artifact".getBytes(StandardCharsets.UTF_8);
+            MatcherAssert.assertThat(
+                "a signature of the subkey verifies",
+                verifier.verify(data, signer.sign(data)),
+                new IsEqual<>(PgpVerifier.Result.VERIFIED)
+            );
+            MatcherAssert.assertThat(
+                "a signature of the primary key whose row was deleted does not",
+                verifier.verify(data, signer.signWithPrimary(data)),
+                new IsNot<>(new IsEqual<>(PgpVerifier.Result.VERIFIED))
+            );
+            MatcherAssert.assertThat(
+                "the key of the block that kept its row verifies",
+                verifier.verify(data, JdbcScopedKeyringIT.beta.sign(data)),
+                new IsEqual<>(PgpVerifier.Result.VERIFIED)
+            );
+            MatcherAssert.assertThat(
+                "the key of the block whose row was deleted does not",
+                verifier.verify(data, JdbcScopedKeyringIT.alpha.sign(data)),
+                new IsNot<>(new IsEqual<>(PgpVerifier.Result.VERIFIED))
+            );
+        } finally {
+            try (Connection conn = JdbcScopedKeyringIT.source.getConnection();
+                Statement stmt = conn.createStatement()) {
+                stmt.execute("DROP DATABASE IF EXISTS " + name);
+            }
+        }
+    }
+
+    /**
      * Count rows in the test database.
      *
      * @param sql Query that counts, with at most one parameter

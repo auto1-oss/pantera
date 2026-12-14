@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 import org.bouncycastle.bcpg.ArmoredOutputStream;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPPublicKey;
@@ -69,6 +70,11 @@ public final class ArmoredKey {
      * Length of a v4 fingerprint in bytes; the table keeps 40 hex digits.
      */
     private static final int FINGERPRINT = 20;
+
+    /**
+     * A key id as a stored row is keyed by: 16 upper-case hex digits.
+     */
+    private static final Pattern KEY_ID = Pattern.compile("[0-9A-F]{16}");
 
     /**
      * The key.
@@ -164,20 +170,29 @@ public final class ArmoredKey {
      * by key id: those of the key whose primary key has the row's id, with
      * its subkeys, as {@link #keys(String)} gives them.
      *
-     * <p>A 2.3.0 pre-release stored the whole uploaded block, which may hold
-     * several keys, in one row per key and per subkey of it. Such a row
-     * stands for its own key only: a row whose id is a subkey's gives that
-     * subkey alone, when it may verify, and never its primary key; and no row
-     * gives another key of the same block. A row 2.2.21 stores holds one key
-     * under the id of its primary key, and gives that key with its
-     * subkeys.</p>
+     * <p>Rows added by hand on 2.2.20, which looked a key up by the id that
+     * signed, and rows a 2.3.0 pre-release stored once per key and per subkey
+     * of an upload may hold a whole block of several keys, under the id of
+     * any key or subkey of it. Such a row stands for
+     * its own key only: a row whose id is a subkey's gives that subkey alone,
+     * when it may verify, and never its primary key; and no row gives another
+     * key of the same block. A row 2.2.21 stores holds one key under the id
+     * of its primary key, and gives that key with its subkeys.</p>
+     *
+     * <p>A row whose id is not 16 upper-case hex digits
+     * ({@link #keyedById(String)}) gives no key: 2.2.20 and a 2.3.0
+     * pre-release looked a key up only by that spelling of the id, so such a
+     * row trusted nothing.</p>
      *
      * @param armored ASCII-armored public keys as stored
-     * @param keyIdHex Id of the row, 16 hex digits
+     * @param keyIdHex Id of the row, 16 upper-case hex digits
      * @return Keys and subkeys fit to verify, by their 64-bit id
-     * @throws IllegalArgumentException When armored or the id cannot be read
+     * @throws IllegalArgumentException When armored cannot be read
      */
     public static Map<Long, Signer> keys(final String armored, final String keyIdHex) {
+        if (!ArmoredKey.keyedById(keyIdHex)) {
+            return Map.of();
+        }
         final Map<Long, Signer> keys = new HashMap<>();
         try {
             final long id = Long.parseUnsignedLong(keyIdHex, 16);
@@ -202,6 +217,19 @@ public final class ArmoredKey {
             throw new IllegalArgumentException("Stored OpenPGP key cannot be read", err);
         }
         return keys;
+    }
+
+    /**
+     * Whether a stored row is keyed by a key id as 2.2.21 writes one and
+     * 2.2.20 and a 2.3.0 pre-release looked one up: 16 upper-case hex digits.
+     * A row added by hand under another spelling (lower case, fewer digits,
+     * padded) is not.
+     *
+     * @param keyIdHex Id of the row as stored
+     * @return Whether it is spelled as a key id
+     */
+    public static boolean keyedById(final String keyIdHex) {
+        return keyIdHex != null && ArmoredKey.KEY_ID.matcher(keyIdHex).matches();
     }
 
     /**
@@ -238,17 +266,17 @@ public final class ArmoredKey {
     }
 
     /**
-     * Whether a stored row has a shape only a 2.3.0 pre-release stored: its
-     * block holds more than one key, or the row's id is not the id of the
-     * block's primary key (a row per subkey). A row 2.2.21 stores holds one
-     * key under the id of its primary key. A row that cannot be read is not
-     * taken for a pre-release row.
+     * Whether a stored row has a shape only old rows have, added by hand on
+     * 2.2.20 or stored by a 2.3.0 pre-release: its block holds more than one
+     * key, or the row's id is not the id of the block's primary key (a row
+     * under a subkey's id). A row 2.2.21 stores holds one key under the id of its
+     * primary key. A row that cannot be read is not taken for an old one.
      *
      * @param armored ASCII-armored public keys as stored
      * @param keyIdHex Id of the row, 16 hex digits
-     * @return Whether the row is a pre-release row
+     * @return Whether the row has the old shape
      */
-    public static boolean preRelease(final String armored, final String keyIdHex) {
+    public static boolean oldShape(final String armored, final String keyIdHex) {
         boolean res;
         try {
             final long id = Long.parseUnsignedLong(keyIdHex, 16);
@@ -575,8 +603,9 @@ public final class ArmoredKey {
     /**
      * The stored copy of this key, read back without the size limit of given
      * input: a copy stored before the limit, or grown by a join, is still
-     * this key and keeps what it carries. A row a 2.3.0 pre-release stored
-     * may hold other keys beside this one; only this key is taken from it.
+     * this key and keeps what it carries. A row added by hand on 2.2.20, or
+     * stored by a 2.3.0 pre-release, may hold other keys beside this one;
+     * only this key is taken from it.
      *
      * @param stored ASCII-armored stored copy
      * @return The stored copy, as kept
