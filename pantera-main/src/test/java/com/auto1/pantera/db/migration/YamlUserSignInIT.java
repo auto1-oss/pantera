@@ -11,8 +11,11 @@
 package com.auto1.pantera.db.migration;
 
 import com.amihaiemil.eoyaml.Yaml;
+import com.auto1.pantera.LogCapture;
 import com.auto1.pantera.db.DbManager;
 import com.auto1.pantera.db.PostgreSQLTestConfig;
+import com.auto1.pantera.db.dao.SettingsDao;
+import com.auto1.pantera.db.dao.UserDao;
 import com.auto1.pantera.http.auth.LoginSource;
 import com.auto1.pantera.http.auth.PasswordCheck;
 import com.auto1.pantera.scheduling.QuartzService;
@@ -27,10 +30,18 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.List;
 import java.util.Optional;
+import javax.json.Json;
+import javax.json.JsonObjectBuilder;
 import org.apache.commons.codec.digest.DigestUtils;
+import org.hamcrest.Matcher;
 import org.hamcrest.MatcherAssert;
+import org.hamcrest.collection.IsIterableContainingInOrder;
+import org.hamcrest.core.AllOf;
 import org.hamcrest.core.IsEqual;
+import org.hamcrest.core.IsNot;
+import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -57,6 +68,11 @@ final class YamlUserSignInIT {
      */
     @Container
     static final PostgreSQLContainer<?> PG = PostgreSQLTestConfig.createContainer();
+
+    /**
+     * Logger of the start-up check of imported passwords.
+     */
+    private static final String LOGGER = "com.auto1.pantera.db.migration";
 
     /**
      * Where the logins come from: the token endpoint of the REST API.
@@ -146,6 +162,154 @@ final class YamlUserSignInIT {
         );
     }
 
+    @Test
+    void sha256UserOfAnEarlierImportSignsInWithThePassword() throws Exception {
+        final String digest = DigestUtils.sha256Hex("Bob-Secret-1");
+        this.user("bob", "type: sha256", "pass: " + digest);
+        YamlUserSignInIT.earlierImport("bob", digest);
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
+            this.importUsers();
+            MatcherAssert.assertThat(
+                "the start names the user whose password signs in again",
+                YamlUserSignInIT.messages(logs, "imported_password_repair"),
+                YamlUserSignInIT.naming("bob")
+            );
+        }
+        MatcherAssert.assertThat(
+            "the password whose digest the file holds signs in",
+            this.signsIn("bob", "Bob-Secret-1"), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the digest itself no longer does",
+            this.signsIn("bob", digest), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void sha256UserWhosePasswordWasSetAgainKeepsIt() throws Exception {
+        final String digest = DigestUtils.sha256Hex("Bob-Secret-1");
+        this.user("bob", "type: sha256", "pass: " + digest);
+        YamlUserSignInIT.earlierImport("bob", digest);
+        new UserDao(YamlUserSignInIT.source).alterPassword(
+            "bob", Json.createObjectBuilder().add("new_pass", "Bob-Set-Again-1!").build()
+        );
+        final String before = YamlUserSignInIT.stored("bob");
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
+            this.importUsers();
+            MatcherAssert.assertThat(
+                "the start repairs nothing",
+                YamlUserSignInIT.messages(logs, "imported_password_repair"),
+                new IsEqual<>(List.of())
+            );
+            MatcherAssert.assertThat(
+                "and names the user whose password does not match the file",
+                YamlUserSignInIT.messages(logs, "imported_password_check"),
+                YamlUserSignInIT.naming("bob")
+            );
+        }
+        MatcherAssert.assertThat(
+            "the password set again is kept",
+            YamlUserSignInIT.stored("bob"), new IsEqual<>(before)
+        );
+        MatcherAssert.assertThat(
+            "and signs in",
+            this.signsIn("bob", "Bob-Set-Again-1!"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void plainUserOfAnEarlierImportIsNamedAtEveryStartAndKept() throws Exception {
+        this.user("alice", "type: plain", "pass: Alice-Secret-1");
+        this.user("carol", "type: plain", "pass: Carol-Secret-1");
+        YamlUserSignInIT.earlierImport("alice", BCrypt.hashpw("Alice-Secret-1", BCrypt.gensalt()));
+        YamlUserSignInIT.earlierImport("carol", BCrypt.hashpw("Carol-Secret-1", BCrypt.gensalt()));
+        final String before = YamlUserSignInIT.stored("alice");
+        for (int start = 1; start <= 2; start += 1) {
+            try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
+                this.importUsers();
+                final List<String> warned = YamlUserSignInIT.messages(
+                    logs, "imported_password_check"
+                );
+                MatcherAssert.assertThat(
+                    "start " + start + " names the users in one warning",
+                    warned, YamlUserSignInIT.naming("alice, carol")
+                );
+                MatcherAssert.assertThat(
+                    "start " + start + " writes neither the password nor the hash",
+                    warned.get(0),
+                    new AllOf<>(
+                        new IsNot<>(new StringContains("Alice-Secret-1")),
+                        new IsNot<>(new StringContains(before))
+                    )
+                );
+                MatcherAssert.assertThat(
+                    "start " + start + " repairs nothing",
+                    YamlUserSignInIT.messages(logs, "imported_password_repair"),
+                    new IsEqual<>(List.of())
+                );
+            }
+        }
+        MatcherAssert.assertThat(
+            "the stored password is not reset",
+            YamlUserSignInIT.stored("alice"), new IsEqual<>(before)
+        );
+    }
+
+    @Test
+    void passwordSetAgainAfterAnEarlierImportSignsIn() throws Exception {
+        this.user("alice", "type: plain", "pass: Alice-Secret-1");
+        YamlUserSignInIT.earlierImport("alice", BCrypt.hashpw("Alice-Secret-1", BCrypt.gensalt()));
+        new UserDao(YamlUserSignInIT.source).updateWithPassword(
+            Json.createObjectBuilder().build(), "alice", "Alice-Set-Again-1!"
+        );
+        final String before = YamlUserSignInIT.stored("alice");
+        this.importUsers();
+        MatcherAssert.assertThat(
+            "the start keeps the password set again",
+            YamlUserSignInIT.stored("alice"), new IsEqual<>(before)
+        );
+        MatcherAssert.assertThat(
+            "and it signs in",
+            this.signsIn("alice", "Alice-Set-Again-1!"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void usersMatchingTheirFileAreNotNamed() throws Exception {
+        this.user("alice", "type: plain", "pass: Alice-Secret-1");
+        final String digest = DigestUtils.sha256Hex("Bob-Secret-1");
+        this.user("bob", "type: sha256", "pass: " + digest);
+        YamlUserSignInIT.earlierImport("alice", null);
+        YamlUserSignInIT.earlierImport("bob", null);
+        // Stored as an import before 2.2.0 stored them, which a 2.2 start
+        // did not import again because the files were not there then.
+        YamlUserSignInIT.setStored("alice", BCrypt.hashpw("Alice-Secret-1", BCrypt.gensalt()));
+        YamlUserSignInIT.setStored("bob", digest);
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
+            this.importUsers();
+            MatcherAssert.assertThat(
+                YamlUserSignInIT.messages(logs, "imported_password_check"),
+                new IsEqual<>(List.of())
+            );
+        }
+    }
+
+    @Test
+    void importOfThisVersionIsNotChecked() throws Exception {
+        this.user("alice", "type: plain", "pass: Alice-Secret-1");
+        this.importUsers();
+        new UserDao(YamlUserSignInIT.source).alterPassword(
+            "alice", Json.createObjectBuilder().add("new_pass", "Alice-Set-Again-1!").build()
+        );
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
+            this.importUsers();
+            MatcherAssert.assertThat(
+                YamlUserSignInIT.messages(logs, "imported_password_check"),
+                new IsEqual<>(List.of())
+            );
+        }
+    }
+
     /**
      * Write a user file.
      * @param name User name
@@ -198,6 +362,70 @@ final class YamlUserSignInIT {
         }
         return new PasswordCheck(this.settings.authz().authentication(), YamlUserSignInIT.API)
             .now(name, pass).user().isPresent();
+    }
+
+    /**
+     * Store a user and the end of the import the way 2.2.0 to 2.2.20 did:
+     * the import handed {@code UserDao} a bcrypt hash of a plain password,
+     * or the digest of a sha256 one, and {@code UserDao} hashed it.
+     * @param name User name
+     * @param pass What that import handed over, or {@code null} for none
+     */
+    private static void earlierImport(final String name, final String pass) {
+        final JsonObjectBuilder info = Json.createObjectBuilder().add("type", "local");
+        if (pass != null) {
+            info.add("pass", pass);
+        }
+        new UserDao(YamlUserSignInIT.source).addOrUpdate(info.build(), name);
+        new SettingsDao(YamlUserSignInIT.source).put(
+            "migration_completed",
+            Json.createObjectBuilder()
+                .add("completed", true)
+                .add("version", 6)
+                .add("timestamp", System.currentTimeMillis())
+                .build(),
+            "system"
+        );
+    }
+
+    /**
+     * Replace the stored password of a user.
+     * @param name User name
+     * @param hash Stored password
+     * @throws SQLException On a database error
+     */
+    private static void setStored(final String name, final String hash) throws SQLException {
+        try (Connection conn = YamlUserSignInIT.source.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(
+                "UPDATE users SET password_hash = ? WHERE username = ?"
+            )) {
+            stmt.setString(1, hash);
+            stmt.setString(2, name);
+            stmt.executeUpdate();
+        }
+    }
+
+    /**
+     * Messages of the records with an action.
+     * @param logs Captured records
+     * @param action ECS event.action
+     * @return Messages
+     */
+    private static List<String> messages(final LogCapture logs, final String action) {
+        return logs.action(action).stream()
+            .map(event -> String.valueOf(event.get("message")))
+            .toList();
+    }
+
+    /**
+     * One message that names users.
+     * @param names Names, as the message lists them
+     * @return Matcher
+     */
+    private static Matcher<Iterable<? extends String>> naming(final String names) {
+        return new IsIterableContainingInOrder<>(
+            List.<Matcher<? super String>>of(new StringContains(names))
+        );
     }
 
     /**

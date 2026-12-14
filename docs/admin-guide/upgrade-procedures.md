@@ -10,6 +10,20 @@ This page covers the process for upgrading Pantera to a new version, including p
 
 ### Upgrading to 2.2.21
 
+- **Users of `security/users` that 2.2.0 to 2.2.20 imported into the database.** On a server with a database, those versions stored the password of a `type: plain` user file as a bcrypt hash of its own bcrypt hash, so the user could not sign in, and a `type: sha256` user so that the digest in the file signed in instead of the password. 2.2.21 imports them right, but the import runs once per database, and a `plain` password the earlier import stored cannot be recovered. So at every start 2.2.21 checks the users of `security/users` against what that import stored:
+  - A `sha256` user whose stored hash is the one that import made of the digest in the file signs in with the password from then on: the hash is kept and marked `{sha256-bcrypt}`. One `WARN` (`event.action: imported_password_repair`) names these users, at the start that marks them. The digest no longer signs in, so a client that sent it needs the password. During a rolling upgrade such a user signs in only on 2.2.21 nodes.
+  - No password is reset. One `WARN` per start (`event.action: imported_password_check`) names the users whose stored password does not match their file: a `plain` user of the earlier import, or a user whose password was set again since.
+
+  For each user it names who cannot sign in, an administrator sets the password again: **Reset password** on the user's page in the UI, or:
+
+  ```bash
+  curl -X POST http://pantera-host:8086/api/v1/users/alice/password \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"new_pass": "<new password>"}'
+  ```
+
+  The new password must meet the password policy. With a database the file of a user is read only by the import and this check: once the password is set, remove the file from `security/users` to leave the user out of the warning.
 - **Migration `V158` reads the whole cooldown history once.** It renames the cooldown records of `file-proxy` repositories from the version `latest` to the file name. The live blocks are few, but the history table (`artifact_cooldowns_history`) has no index on the repository type, so the first node to start 2.2.21 scans it once, and holds the migration lock while it does. On a large history, plan the first start for a quiet time; the other nodes wait for the lock and then skip the migration.
 - **During a rolling upgrade, 2.2.20 nodes still block `file-proxy` files under `latest`.** Such a block, written after `V158` ran, keeps the version `latest` in the admin cooldown list. An unblock of a `file-proxy` file, by its file name or by `latest`, releases both the block of the file and the `latest` one, so it holds on every node.
 

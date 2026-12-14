@@ -23,6 +23,7 @@ import com.auto1.pantera.db.dao.RepositoryDao;
 import com.auto1.pantera.db.dao.SettingsDao;
 import com.auto1.pantera.db.dao.StorageAliasDao;
 import com.auto1.pantera.db.dao.UserDao;
+import com.auto1.pantera.http.log.EcsLogger;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
@@ -32,6 +33,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.Optional;
 import javax.json.Json;
 import javax.json.JsonArrayBuilder;
 import javax.json.JsonObject;
@@ -44,7 +46,9 @@ import org.slf4j.LoggerFactory;
  * One-time migration from YAML config files to PostgreSQL.
  * Checks for {@code migration_completed} flag in settings table.
  * If absent, reads YAML files and populates DB tables.
- * If present, skips entirely.
+ * If present, skips the import; when 2.2.0 to 2.2.20 made it, the passwords
+ * it stored for the users of {@code security/users} are checked
+ * ({@link ImportedPasswords}).
  *
  * <p>Multiple distinct error sites in this class — distinct failure
  * modes (settings init, per-repo migration, per-user migration,
@@ -83,6 +87,14 @@ public final class YamlToDbMigrator {
      * {@code must_change_password = true}.
      */
     private static final int MIGRATION_VERSION = 6;
+
+    /**
+     * Key of the {@code migration_completed} value that an import of 2.2.21
+     * or later sets: it hashes a plain password once. An import without it
+     * was made by 2.2.0 to 2.2.20, and {@link ImportedPasswords} checks the
+     * passwords it stored at every start.
+     */
+    private static final String HASHED_ONCE = "passwords_hashed_once";
 
     /**
      * DataSource for DB access.
@@ -148,12 +160,16 @@ public final class YamlToDbMigrator {
         bootstrapDefaultProviders();
         bootstrapDefaultAdmin();
         final SettingsDao settings = new SettingsDao(this.source);
-        final int storedVersion = settings.get(YamlToDbMigrator.MIGRATION_KEY)
-            .map(obj -> obj.getInt("version", 0))
-            .orElse(0);
+        final Optional<JsonObject> done = settings.get(YamlToDbMigrator.MIGRATION_KEY);
+        final int storedVersion = done.map(obj -> obj.getInt("version", 0)).orElse(0);
         if (storedVersion >= YamlToDbMigrator.MIGRATION_VERSION) {
             LOG.info("YAML-to-DB migration v{} already completed, skipping",
                 storedVersion);
+            if (!done.get().getBoolean(YamlToDbMigrator.HASHED_ONCE, false)) {
+                // The import was made by 2.2.0 to 2.2.20, every one of
+                // which hashed a plain password twice.
+                this.checkImportedPasswords();
+            }
             return false;
         }
         LOG.info("Running YAML-to-DB migration (v{} -> v{})...",
@@ -174,11 +190,32 @@ public final class YamlToDbMigrator {
                 .add("completed", true)
                 .add("version", YamlToDbMigrator.MIGRATION_VERSION)
                 .add("timestamp", System.currentTimeMillis())
+                .add(YamlToDbMigrator.HASHED_ONCE, true)
                 .build(),
             "system"
         );
         LOG.info("YAML-to-DB migration v{} completed", YamlToDbMigrator.MIGRATION_VERSION);
         return true;
+    }
+
+    /**
+     * Check the passwords an earlier import stored for the users of
+     * {@code security/users}. A failure is logged and never stops the
+     * start.
+     */
+    private void checkImportedPasswords() {
+        try {
+            new ImportedPasswords(this.source, this.securityDir.resolve("users")).check();
+        } catch (final Exception ex) {
+            EcsLogger.error("com.auto1.pantera.db.migration")
+                .message("Cannot check the passwords imported from security/users")
+                .eventCategory("authentication")
+                .eventAction("imported_password_check")
+                .eventOutcome("failure")
+                .error(ex)
+                .field("log.source", "application")
+                .log();
+        }
     }
 
     /**

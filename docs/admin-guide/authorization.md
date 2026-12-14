@@ -272,8 +272,8 @@ permissions:
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `type` | string | Yes | -- | Password encoding: `plain` |
-| `pass` | string | Yes | -- | User password |
+| `type` | string | Yes | -- | Password encoding: `plain`, or `sha256` when `pass` holds the hex SHA-256 digest of the password |
+| `pass` | string | Yes | -- | User password, or its digest for `sha256` |
 | `email` | string | No | -- | User email address |
 | `roles` | list | No | `[]` | Assigned role names |
 | `enabled` | boolean | No | `true` | Whether the account is active |
