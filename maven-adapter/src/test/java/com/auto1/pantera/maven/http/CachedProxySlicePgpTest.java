@@ -39,9 +39,12 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import org.bouncycastle.openpgp.PGPPublicKey;
 import org.hamcrest.MatcherAssert;
+import org.hamcrest.core.Every;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -81,15 +84,16 @@ final class CachedProxySlicePgpTest {
         final TestPgpKeys signer = TestPgpKeys.withSigningSubkey("signer@example.com");
         final ScopedKeyring keyring = new InMemoryScopedKeyring();
         keyring.add(ScopedKeyring.MAVEN, signer.armored(), null, "admin");
-        final Watched watched = new Watched(keyring);
+        final Watched watched = new Watched(keyring, null);
         ScopedKeyrings.install(watched.keyring());
         final InMemoryStorage storage = new InMemoryStorage();
         try (LogCapture log = LogCapture.of("com.auto1.pantera.maven.http")) {
             CachedProxySlicePgpTest.fetch(storage, signer.sign(CachedProxySlicePgpTest.JAR));
-            watched.validity().get(10, TimeUnit.SECONDS);
-            // The verifier has read the keyring; whatever it decides is done
-            // well within this time.
-            Thread.sleep(500L);
+            MatcherAssert.assertThat(
+                "the check verifies the signature",
+                log.await("pgp_verification", 10L).get("event.outcome"),
+                new IsEqual<>("success")
+            );
             MatcherAssert.assertThat(
                 "no verification failed",
                 log.action("pgp_verification_failed").isEmpty(),
@@ -106,6 +110,7 @@ final class CachedProxySlicePgpTest {
             storage.exists(CachedProxySlicePgpTest.KEY).join(),
             new IsEqual<>(true)
         );
+        watched.readMavenOnly();
     }
 
     @Test
@@ -115,18 +120,21 @@ final class CachedProxySlicePgpTest {
         keyring.add(
             "terraform:registry.example.com/example", signer.armored(), null, "admin"
         );
-        final Watched watched = new Watched(keyring);
+        final Watched watched = new Watched(keyring, null);
         ScopedKeyrings.install(watched.keyring());
         final InMemoryStorage storage = new InMemoryStorage();
         CachedProxySlicePgpTest.fetch(storage, signer.sign(CachedProxySlicePgpTest.JAR));
         watched.lookup().get(10, TimeUnit.SECONDS);
         CachedProxySlicePgpTest.awaitRemoved(storage);
+        watched.readMavenOnly();
     }
 
     @Test
     void removesThePrimaryWhenTheKeyringCannotBeRead() throws Exception {
         final TestPgpKeys signer = TestPgpKeys.generate("signer@example.com");
-        final Watched watched = new Watched(null);
+        final Watched watched = new Watched(
+            null, () -> new IllegalStateException("The keyring cannot be read")
+        );
         ScopedKeyrings.install(watched.keyring());
         final InMemoryStorage storage = new InMemoryStorage();
         try (LogCapture log = LogCapture.of("com.auto1.pantera.maven.http")) {
@@ -140,6 +148,33 @@ final class CachedProxySlicePgpTest {
                 new IsEqual<>(List.of("keyring_unavailable"))
             );
         }
+        watched.readMavenOnly();
+    }
+
+    @Test
+    void removesThePrimaryWhenTheCheckFailsUnexpectedly() throws Exception {
+        final TestPgpKeys signer = TestPgpKeys.generate("signer@example.com");
+        final ScopedKeyring keyring = new InMemoryScopedKeyring();
+        keyring.add(ScopedKeyring.MAVEN, signer.armored(), null, "admin");
+        // An unchecked failure of the check that is not the keyring's
+        // IllegalStateException, like a parser error on a malformed .asc.
+        final Watched watched = new Watched(
+            keyring, () -> new IllegalArgumentException("The signature cannot be checked")
+        );
+        ScopedKeyrings.install(watched.keyring());
+        final InMemoryStorage storage = new InMemoryStorage();
+        try (LogCapture log = LogCapture.of("com.auto1.pantera.maven.http")) {
+            CachedProxySlicePgpTest.fetch(storage, signer.sign(CachedProxySlicePgpTest.JAR));
+            watched.lookup().get(10, TimeUnit.SECONDS);
+            CachedProxySlicePgpTest.awaitRemoved(storage);
+            MatcherAssert.assertThat(
+                "the reason is logged",
+                log.action("pgp_verification_failed").stream()
+                    .map(rec -> String.valueOf(rec.get("event.reason"))).toList(),
+                new IsEqual<>(List.of("verification_error"))
+            );
+        }
+        watched.readMavenOnly();
     }
 
     /**
@@ -213,8 +248,8 @@ final class CachedProxySlicePgpTest {
     }
 
     /**
-     * A keyring whose view of scope {@code maven} tells when it is read, or
-     * one that cannot be read at all, as the database keyring when the
+     * A keyring whose view of a scope tells when it is read and which scope
+     * was asked for, or whose lookups fail, as the database keyring when the
      * database is down.
      */
     private static final class Watched {
@@ -225,31 +260,50 @@ final class CachedProxySlicePgpTest {
         private final ScopedKeyring origin;
 
         /**
+         * What a lookup throws, or null for lookups that answer.
+         */
+        private final Supplier<RuntimeException> failure;
+
+        /**
          * Completed with the key id of the first lookup.
          */
         private final CompletableFuture<Long> looked;
 
         /**
-         * Completed once the validity of a key was read.
+         * Scopes whose trusted keys were asked for.
          */
-        private final CompletableFuture<Long> valid;
+        private final List<String> scopes;
 
-        Watched(final ScopedKeyring origin) {
+        Watched(final ScopedKeyring origin, final Supplier<RuntimeException> failure) {
             this.origin = origin;
+            this.failure = failure;
             this.looked = new CompletableFuture<>();
-            this.valid = new CompletableFuture<>();
+            this.scopes = new CopyOnWriteArrayList<>();
         }
 
         CompletableFuture<Long> lookup() {
             return this.looked;
         }
 
-        CompletableFuture<Long> validity() {
-            return this.valid;
-        }
-
         long asked() {
             return this.looked.join();
+        }
+
+        /**
+         * Check, on the test thread, that the slice read the scope maven and
+         * no other.
+         */
+        void readMavenOnly() {
+            MatcherAssert.assertThat(
+                "the slice read the keyring",
+                this.scopes.isEmpty(),
+                new IsEqual<>(false)
+            );
+            MatcherAssert.assertThat(
+                "Maven reads the scope maven",
+                this.scopes,
+                new Every<>(new IsEqual<>(ScopedKeyring.MAVEN))
+            );
         }
 
         ScopedKeyring keyring() {
@@ -258,10 +312,7 @@ final class CachedProxySlicePgpTest {
                 (proxy, method, args) -> {
                     final Object res;
                     if ("trusted".equals(method.getName())) {
-                        MatcherAssert.assertThat(
-                            "Maven reads the scope maven", args[0],
-                            new IsEqual<>(ScopedKeyring.MAVEN)
-                        );
+                        this.scopes.add((String) args[0]);
                         res = this.store((String) args[0]);
                     } else if (this.origin == null) {
                         throw new IllegalStateException("The keyring cannot be read");
@@ -282,18 +333,15 @@ final class CachedProxySlicePgpTest {
                 @Override
                 public Optional<PGPPublicKey> findByKeyId(final long keyId) {
                     Watched.this.looked.complete(keyId);
-                    if (Watched.this.origin == null) {
-                        throw new IllegalStateException("The keyring cannot be read");
+                    if (Watched.this.failure != null) {
+                        throw Watched.this.failure.get();
                     }
                     return Watched.this.origin.trusted(scope).findByKeyId(keyId);
                 }
 
                 @Override
                 public OptionalLong validSeconds(final long keyId) {
-                    final OptionalLong res = Watched.this.origin.trusted(scope)
-                        .validSeconds(keyId);
-                    Watched.this.valid.complete(keyId);
-                    return res;
+                    return Watched.this.origin.trusted(scope).validSeconds(keyId);
                 }
             };
         }

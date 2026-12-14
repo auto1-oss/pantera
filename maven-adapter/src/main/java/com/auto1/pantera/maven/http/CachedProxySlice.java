@@ -107,6 +107,17 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
     private static final String LOGGER = "com.auto1.pantera.maven.http";
 
     /**
+     * Reason logged when the PGP keyring cannot be read.
+     */
+    private static final String KEYRING_UNAVAILABLE = "keyring_unavailable";
+
+    /**
+     * Reason logged when the PGP check of a cached primary fails in any other
+     * way than an unreadable keyring.
+     */
+    private static final String VERIFICATION_ERROR = "verification_error";
+
+    /**
      * Maven metadata file name.
      */
     private static final String METADATA = "maven-metadata.xml";
@@ -1276,25 +1287,18 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                 // What this DOES guarantee: a tampered/unsigned/untrusted
                 // primary is never left in the cache, so every subsequent
                 // request re-fetches and re-evaluates cleanly.
+                // A check that fails in any other way also removes the
+                // primary: nothing unverified stays cached.
                 if (this.verifyPgp) {
                     ascInflight.ifPresent(asc -> artifact.verificationOutcome()
                         .thenCompose(outcome -> outcome instanceof Result.Ok
                             ? this.verifyPgpAfterCommit(key, asc, auditCtx, path, inboundHeaders)
                             : CompletableFuture.<Void>completedFuture(null))
-                        .exceptionally(pgpErr -> {
-                            EcsLogger.warn("com.auto1.pantera.maven.http")
-                                .message("Post-commit PGP verification failed unexpectedly; "
-                                    + "primary left as sha1-verified-only")
-                                .eventCategory("file")
-                                .eventAction("pgp_verification_failed")
-                                .eventOutcome("failure")
-                                .field("repository.name", this.repoName())
-                                .field("url.path", path)
-                                .error(pgpErr)
-                                .field("log.source", "application")
-                                .log();
-                            return null;
-                        }));
+                        .exceptionallyCompose(
+                            pgpErr -> this.uncacheUnverified(
+                                key, path, CachedProxySlice.VERIFICATION_ERROR, pgpErr
+                            )
+                        ));
                 }
                 // Track 5 Phase 1B: pass the upstream response headers (carrying
                 // Last-Modified) through to buildArtifactEvent so the DB
@@ -1923,9 +1927,20 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                         ScopedKeyrings.active().trusted(ScopedKeyring.MAVEN)
                     ).verify(primaryBytes, ascBytes);
                 } catch (final IllegalStateException err) {
-                    return this.uncacheUnverified(key, path, err);
+                    return this.uncacheUnverified(
+                        key, path, CachedProxySlice.KEYRING_UNAVAILABLE, err
+                    );
                 }
                 if (result == PgpVerifier.Result.VERIFIED) {
+                    EcsLogger.debug("com.auto1.pantera.maven.http")
+                        .message("PGP signature of the cached primary verified")
+                        .eventCategory("file")
+                        .eventAction("pgp_verification")
+                        .eventOutcome("success")
+                        .field("repository.name", this.repoName())
+                        .field("url.path", path)
+                        .field("log.source", "application")
+                        .log();
                     return CompletableFuture.<Void>completedFuture(null);
                 }
                 return this.rejectPgpCommit(key, result, auditCtx, path, inboundHeaders);
@@ -1934,26 +1949,31 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
     }
 
     /**
-     * Remove a cached primary whose signature could not be checked because
-     * the keyring cannot be read: it was not found bad, so no failure is
-     * audited, but nothing unverified stays cached.
+     * Remove a cached primary whose signature could not be checked: the
+     * keyring cannot be read ({@value #KEYRING_UNAVAILABLE}), or the check
+     * failed in another way ({@value #VERIFICATION_ERROR}). It was not found
+     * bad, so no failure is audited, but nothing unverified stays cached.
      * @param key Primary artifact key
      * @param path Request path (for logging)
-     * @param err Why the keyring cannot be read
+     * @param reason Why the signature could not be checked
+     * @param err The failure
      * @return Completion stage, resolved once the primary and its sidecars
      *  are deleted
      */
     private CompletionStage<Void> uncacheUnverified(
-        final Key key, final String path, final Throwable err
+        final Key key, final String path, final String reason, final Throwable err
     ) {
         EcsLogger.error("com.auto1.pantera.maven.http")
-            .message("The PGP keyring cannot be read; removing the unverified primary from cache")
+            .message(
+                "The PGP signature of a cached primary could not be checked (" + reason
+                    + "); removing the unverified primary from cache"
+            )
             .eventCategory("file")
             .eventAction("pgp_verification_failed")
             .eventOutcome("failure")
             .field("repository.name", this.repoName())
             .field("url.path", path)
-            .field("event.reason", "keyring_unavailable")
+            .field("event.reason", reason)
             .error(err)
             .field("log.source", "application")
             .log();
