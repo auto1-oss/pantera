@@ -813,6 +813,200 @@ public final class RepositoryHandlerTest extends AsyncApiTestBase {
     }
 
     @Test
+    void putProxyWithAnonymousWriteTrueReturns400(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        this.request(
+            vertx, ctx,
+            HttpMethod.PUT, "/api/v1/repositories/anon-write-proxy",
+            RepositoryHandlerTest.anonymousWriteBody("maven-proxy", true),
+            res -> {
+                Assertions.assertEquals(400, res.statusCode(), "a proxy is refused");
+                Assertions.assertEquals(
+                    "anonymous_write is allowed on hosted repositories only",
+                    res.bodyAsJsonObject().getString("message"),
+                    "with the reason"
+                );
+            }
+        );
+    }
+
+    @Test
+    void putProxyWithAnonymousWriteFalseIsAccepted(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        this.request(
+            vertx, ctx,
+            HttpMethod.PUT, "/api/v1/repositories/anon-write-proxy-off",
+            RepositoryHandlerTest.anonymousWriteBody("maven-proxy", false),
+            res -> Assertions.assertEquals(200, res.statusCode(), "false is no grant")
+        );
+    }
+
+    @Test
+    void putHostedWithAnonymousWriteTrueIsAccepted(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        this.request(
+            vertx, ctx,
+            HttpMethod.PUT, "/api/v1/repositories/anon-write-hosted",
+            RepositoryHandlerTest.anonymousWriteBody("maven", true),
+            res -> Assertions.assertEquals(200, res.statusCode(), "a hosted repository may")
+        );
+    }
+
+    @Test
+    void terraformWithoutAnonymousRead400(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        this.request(
+            vertx, ctx,
+            HttpMethod.PUT, "/api/v1/repositories/tf-no-anon",
+            RepositoryHandlerTest.terraformBody(false, "https://registry.terraform.io"),
+            res -> {
+                Assertions.assertEquals(400, res.statusCode(), "refused");
+                Assertions.assertEquals(
+                    "terraform-proxy repositories require anonymous_read: true",
+                    res.bodyAsJsonObject().getString("message"),
+                    "with the reason"
+                );
+            }
+        );
+    }
+
+    @Test
+    void terraformTwoRemotes400(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        this.request(
+            vertx, ctx,
+            HttpMethod.PUT, "/api/v1/repositories/tf-two",
+            RepositoryHandlerTest.terraformBody(
+                true, "https://registry.terraform.io", "https://registry.opentofu.org"
+            ),
+            res -> {
+                Assertions.assertEquals(400, res.statusCode(), "refused");
+                Assertions.assertEquals(
+                    "terraform-proxy repositories require exactly one remote",
+                    res.bodyAsJsonObject().getString("message"),
+                    "with the reason"
+                );
+            }
+        );
+    }
+
+    @Test
+    void terraformWithAnonymousReadAndOneRemoteIsAccepted(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        this.request(
+            vertx, ctx,
+            HttpMethod.PUT, "/api/v1/repositories/tf-ok",
+            RepositoryHandlerTest.terraformBody(true, "https://registry.terraform.io"),
+            res -> Assertions.assertEquals(200, res.statusCode(), "accepted")
+        );
+    }
+
+    @Test
+    void terraformEmptyDownloadHosts400(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        final JsonObject body = RepositoryHandlerTest.terraformBody(
+            true, "https://registry.terraform.io"
+        );
+        body.getJsonObject("repo").put("download_hosts", new io.vertx.core.json.JsonArray());
+        this.request(
+            vertx, ctx, HttpMethod.PUT, "/api/v1/repositories/tf-empty-hosts", body,
+            res -> {
+                Assertions.assertEquals(400, res.statusCode(), "refused");
+                Assertions.assertTrue(
+                    res.bodyAsJsonObject().getString("message").contains("download_hosts"),
+                    "names the key"
+                );
+            }
+        );
+    }
+
+    @Test
+    void terraformUrlDownloadHost400(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        final JsonObject body = RepositoryHandlerTest.terraformBody(
+            true, "https://registry.terraform.io"
+        );
+        body.getJsonObject("repo").put(
+            "download_hosts", new io.vertx.core.json.JsonArray().add("https://github.com")
+        );
+        this.request(
+            vertx, ctx, HttpMethod.PUT, "/api/v1/repositories/tf-url-host", body,
+            res -> {
+                Assertions.assertEquals(400, res.statusCode(), "refused");
+                Assertions.assertTrue(
+                    res.bodyAsJsonObject().getString("message").contains("download_hosts"),
+                    "names the key"
+                );
+            }
+        );
+    }
+
+    @Test
+    void terraformDownloadHostsNotAList400(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        final JsonObject body = RepositoryHandlerTest.terraformBody(
+            true, "https://registry.terraform.io"
+        );
+        body.getJsonObject("repo").put("download_hosts", "github.com");
+        this.request(
+            vertx, ctx, HttpMethod.PUT, "/api/v1/repositories/tf-str-host", body,
+            res -> Assertions.assertEquals(400, res.statusCode(), "refused")
+        );
+    }
+
+    @Test
+    void terraformValidDownloadHostsAccepted(
+        final Vertx vertx, final VertxTestContext ctx
+    ) throws Exception {
+        final JsonObject body = RepositoryHandlerTest.terraformBody(
+            true, "https://registry.terraform.io"
+        );
+        body.getJsonObject("repo").put(
+            "download_hosts", new io.vertx.core.json.JsonArray().add("Github.com").add("cdn.example.org")
+        );
+        this.request(
+            vertx, ctx, HttpMethod.PUT, "/api/v1/repositories/tf-good-hosts", body,
+            res -> Assertions.assertEquals(200, res.statusCode(), "accepted")
+        );
+    }
+
+    private static JsonObject terraformBody(final boolean anonymous, final String... urls) {
+        final io.vertx.core.json.JsonArray remotes = new io.vertx.core.json.JsonArray();
+        for (final String url : urls) {
+            remotes.add(new JsonObject().put("url", url));
+        }
+        return new JsonObject()
+            .put(
+                "repo",
+                new JsonObject()
+                    .put("type", "terraform-proxy")
+                    .put("storage", new JsonObject().put("type", "fs").put("path", "/tmp"))
+                    .put("anonymous_read", anonymous)
+                    .put("remotes", remotes)
+            );
+    }
+
+    private static JsonObject anonymousWriteBody(final String type, final boolean write) {
+        return new JsonObject()
+            .put(
+                "repo",
+                new JsonObject()
+                    .put("type", type)
+                    .put("storage", new JsonObject().put("type", "fs").put("path", "/tmp"))
+                    .put("anonymous_write", write)
+            );
+    }
+
+    @Test
     void putWithNonBooleanImmutableReturns400(
         final Vertx vertx, final VertxTestContext ctx
     ) throws Exception {
@@ -903,6 +1097,85 @@ public final class RepositoryHandlerTest extends AsyncApiTestBase {
         Assertions.assertEquals(
             0, get.bodyAsJsonObject().getJsonObject("repo").getInteger("tag_refresh_seconds"),
             "the value is stored as given"
+        );
+        ctx.completeNow();
+    }
+
+    @Test
+    void invalidMetadataGlob400(final Vertx vertx, final VertxTestContext ctx)
+        throws Exception {
+        // metadata_paths is a list of globs, metadata_max_age an ISO-8601 duration:
+        // anything else would be ignored by the proxy, so the save refuses it.
+        final WebClient client = WebClient.create(vertx);
+        final Object[][] cases = {
+            {"metadata_paths", new io.vertx.core.json.JsonArray().add("a/[b")},
+            {"metadata_paths", new io.vertx.core.json.JsonArray().add(" ")},
+            {"metadata_paths", new io.vertx.core.json.JsonArray().add(5)},
+            {"metadata_paths", "**/index.json"},
+            {"metadata_max_age", "2 hours"},
+            {"metadata_max_age", "PT0S"},
+            {"metadata_max_age", 7200},
+        };
+        for (final Object[] one : cases) {
+            final JsonObject body = new JsonObject()
+                .put(
+                    "repo",
+                    new JsonObject()
+                        .put("type", "file-proxy")
+                        .put("storage", new JsonObject().put("type", "fs").put("path", "/tmp"))
+                        .put((String) one[0], one[1])
+                );
+            final HttpResponse<Buffer> res = client
+                .put(this.port(), AsyncApiTestBase.HOST, "/api/v1/repositories/metadata-bad")
+                .bearerTokenAuthentication(AsyncApiTestBase.TEST_TOKEN)
+                .sendJsonObject(body).toCompletionStage().toCompletableFuture()
+                .get(AsyncApiTestBase.TEST_TIMEOUT, TimeUnit.SECONDS);
+            Assertions.assertEquals(400, res.statusCode(), one[1] + " answers 400");
+            Assertions.assertTrue(
+                res.bodyAsJsonObject().getString("message").contains((String) one[0]),
+                one[1] + " is refused with a message naming the key"
+            );
+        }
+        final HttpResponse<Buffer> stored = client
+            .get(this.port(), AsyncApiTestBase.HOST, "/api/v1/repositories/metadata-bad")
+            .bearerTokenAuthentication(AsyncApiTestBase.TEST_TOKEN)
+            .send().toCompletionStage().toCompletableFuture()
+            .get(AsyncApiTestBase.TEST_TIMEOUT, TimeUnit.SECONDS);
+        Assertions.assertEquals(404, stored.statusCode(), "nothing was saved");
+        ctx.completeNow();
+    }
+
+    @Test
+    void putWithMetadataKeysIsSavedAndReadBack(final Vertx vertx, final VertxTestContext ctx)
+        throws Exception {
+        final WebClient client = WebClient.create(vertx);
+        final JsonObject body = new JsonObject()
+            .put(
+                "repo",
+                new JsonObject()
+                    .put("type", "file-proxy")
+                    .put("storage", new JsonObject().put("type", "fs").put("path", "/tmp"))
+                    .put("metadata_paths", new io.vertx.core.json.JsonArray().add("**/versions.json"))
+                    .put("metadata_max_age", "PT30M")
+            );
+        final HttpResponse<Buffer> put = client
+            .put(this.port(), AsyncApiTestBase.HOST, "/api/v1/repositories/metadata-ok")
+            .bearerTokenAuthentication(AsyncApiTestBase.TEST_TOKEN)
+            .sendJsonObject(body).toCompletionStage().toCompletableFuture()
+            .get(AsyncApiTestBase.TEST_TIMEOUT, TimeUnit.SECONDS);
+        Assertions.assertEquals(200, put.statusCode(), "valid globs and period are saved");
+        final HttpResponse<Buffer> get = client
+            .get(this.port(), AsyncApiTestBase.HOST, "/api/v1/repositories/metadata-ok")
+            .bearerTokenAuthentication(AsyncApiTestBase.TEST_TOKEN)
+            .send().toCompletionStage().toCompletableFuture()
+            .get(AsyncApiTestBase.TEST_TIMEOUT, TimeUnit.SECONDS);
+        final JsonObject repo = get.bodyAsJsonObject().getJsonObject("repo");
+        Assertions.assertEquals(
+            "PT30M", repo.getString("metadata_max_age"), "the period is stored as given"
+        );
+        Assertions.assertEquals(
+            java.util.List.of("**/versions.json"), repo.getJsonArray("metadata_paths").getList(),
+            "the globs are stored as given"
         );
         ctx.completeNow();
     }

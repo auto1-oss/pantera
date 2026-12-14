@@ -83,6 +83,8 @@ scrape_configs:
 | `jvm_gc_pause_seconds` | Summary | GC pause durations |
 | `jvm_threads_live_threads` | Gauge | Live thread count |
 | `jvm_threads_peak_threads` | Gauge | Peak thread count |
+| `process_files_open_files` | Gauge | File descriptors the process has open (v2.2.21+) |
+| `process_files_max_files` | Gauge | File descriptor limit of the process (v2.2.21+) |
 
 ### HTTP Metrics
 
@@ -284,6 +286,7 @@ The following alert rules are recommended for production Pantera deployments. Ad
 |-------|-----------|-------------|
 | Read Pool Saturated | `pantera.pool.read.queue > 100` for 5m | Read thread pool is backlogged; increase `PANTERA_IO_READ_THREADS` |
 | Write Pool Saturated | `pantera.pool.write.queue > 50` for 5m | Write thread pool is backlogged; increase `PANTERA_IO_WRITE_THREADS` |
+| File Descriptors Running Out | `process_files_open_files / process_files_max_files > 0.8` for 5m | The process uses more than 80% of its file descriptor limit; see the [runbook](../runbooks/file-descriptors.md) |
 | High GC Pause | `rate(jvm_gc_pause_seconds_sum[5m]) > 0.1` | GC is consuming more than 10% of time |
 | Elevated Error Rate | `sum(rate(pantera_http_requests_total{status_code=~"5.."}[5m])) > 1` | More than 1 server error per second |
 | High Request Latency | `histogram_quantile(0.99, sum by (le) (rate(pantera_http_request_duration_seconds_bucket[5m]))) > 10` | p99 latency exceeds 10 seconds |

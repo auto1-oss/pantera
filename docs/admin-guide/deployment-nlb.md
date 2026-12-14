@@ -14,17 +14,11 @@ The Vert.x-served HTTP/1 + HTTP/2 listeners already honor the `meta.http_server.
 
 ## HTTP/3
 
-The HTTP/3 listener is served via Jetty's `QuicheServerConnector`. As of v2.2.0, PROXY-protocol support is opt-in via environment variable:
+HTTP/3 runs over QUIC (UDP). PROXY protocol is TCP-only: a UDP load balancer, including an AWS NLB, passes datagrams untouched and sends no PROXY prelude. To see real client addresses on HTTP/3, enable **client IP preservation** on the NLB's UDP target group, so the QUIC peer Pantera sees is the client.
 
-```
-PANTERA_HTTP3_PROXY_PROTOCOL=true
-```
+HTTP/3 always records the QUIC connection's address. `X-Forwarded-For` and `X-Real-IP` are never read on HTTP/3, even with `trust_forwarded_headers` on. Without client IP preservation every HTTP/3 request shows the load balancer's address.
 
-When set, Pantera prepends Jetty's `ProxyConnectionFactory` to the connector's factory chain. An INFO startup log is emitted with `event.action=http3_proxy_protocol_enabled` and the listener port so operators can confirm activation.
-
-Default is `false` -- enabling PROXY protocol when the LB is not configured to send it will cause every connection to fail at the protocol-prelude parse. Make sure the LB side is sending PROXY v2 before flipping the flag.
-
-The equivalent YAML path (`meta.http3.proxyProtocol`) is not yet wired because `Http3Server`'s constructor does not currently accept a `Settings` object. Use the env var.
+Leave `PANTERA_HTTP3_PROXY_PROTOCOL` unset (default `false`) unless something in front of the listener actually sends a PROXY prelude. When `true`, Pantera prepends Jetty's `ProxyConnectionFactory` and logs `event.action=http3_proxy_protocol_enabled`; behind a UDP load balancer that sends no prelude, every HTTP/3 connection then fails at the prelude parse. There is no YAML equivalent.
 
 ---
 
@@ -33,7 +27,7 @@ The equivalent YAML path (`meta.http3.proxyProtocol`) is not yet wired because `
 1. NLB target-group protocol is TCP (Layer 4). Termination of TLS happens inside Pantera, not the LB.
 2. NLB is configured to send PROXY v2 on every target connection (target-group attribute `proxy_protocol_v2.enabled=true` on AWS NLB).
 3. For HTTP/1 + HTTP/2: set `meta.http_server.use-proxy-protocol: true` in `pantera.yml`.
-4. For HTTP/3: set `PANTERA_HTTP3_PROXY_PROTOCOL=true` in the environment.
+4. For HTTP/3: enable client IP preservation on the UDP target group; PROXY protocol is TCP-only, so leave `PANTERA_HTTP3_PROXY_PROTOCOL` off.
 5. Verify access logs now show real client IPs (`client.ip` in the ECS JSON line), not the LB's IP.
 
 ---

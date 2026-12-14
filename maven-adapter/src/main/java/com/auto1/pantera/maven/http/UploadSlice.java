@@ -34,9 +34,10 @@ import com.auto1.pantera.maven.cooldown.MavenMetadataCoordinates;
 import com.auto1.pantera.maven.metadata.MavenMetadataRegenerator;
 import com.auto1.pantera.maven.metadata.MavenTimestamp;
 import com.auto1.pantera.maven.metadata.Version;
-import com.auto1.pantera.maven.security.KeyringStoreRegistry;
-import com.auto1.pantera.maven.security.PgpVerifier;
 import com.auto1.pantera.scheduling.ArtifactEvent;
+import com.auto1.pantera.security.pgp.PgpVerifier;
+import com.auto1.pantera.security.pgp.ScopedKeyring;
+import com.auto1.pantera.security.pgp.ScopedKeyrings;
 import com.jcabi.xml.XMLDocument;
 
 import java.io.IOException;
@@ -792,7 +793,7 @@ public final class UploadSlice implements Slice {
     ) {
         return this.storage.value(primaryKey).thenCompose(Content::asBytesFuture).thenCompose(
             primaryBytes -> {
-                final PgpVerifier.Result result = new PgpVerifier(KeyringStoreRegistry.active())
+                final PgpVerifier.Result result = new PgpVerifier(ScopedKeyrings.active().trusted(ScopedKeyring.MAVEN))
                     .verify(primaryBytes, sigBytes);
                 if (result == PgpVerifier.Result.VERIFIED) {
                     return this.storage.save(sigKey, new Content.From(sigBytes))
@@ -913,7 +914,7 @@ public final class UploadSlice implements Slice {
         final String owner, final long size, final AuditContext auditCtx,
         final Headers headers, final Supplier<CompletableFuture<Void>> landSignature
     ) {
-        final PgpVerifier.Result result = new PgpVerifier(KeyringStoreRegistry.active())
+        final PgpVerifier.Result result = new PgpVerifier(ScopedKeyrings.active().trusted(ScopedKeyring.MAVEN))
             .verify(primaryBytes, sigBytes);
         if (result == PgpVerifier.Result.VERIFIED) {
             return this.storage.move(this.stagingKey(primaryKey), primaryKey)

@@ -11,6 +11,7 @@
 package com.auto1.pantera.publishdate.sources;
 
 import com.auto1.pantera.publishdate.PublishDateSource;
+import com.auto1.pantera.publishdate.SourceStatus;
 import io.vertx.ext.web.client.WebClient;
 
 import java.net.URI;
@@ -89,14 +90,16 @@ public final class MavenHeadSource implements PublishDateSource {
                 }
                 final var resp = ar.result();
                 final int status = resp.statusCode();
-                if (status >= 500) {
-                    out.completeExceptionally(
-                        new RuntimeException("Maven Central HEAD 5xx: " + status + " for " + path)
-                    );
+                if (SourceStatus.notFound(status)) {
+                    out.complete(Optional.empty());
                     return;
                 }
-                if (status >= 400) {
-                    out.complete(Optional.empty());
+                if (SourceStatus.failed(status)) {
+                    out.completeExceptionally(
+                        new IllegalStateException(
+                            "Maven Central HEAD answered " + status + " for " + path
+                        )
+                    );
                     return;
                 }
                 final String lastModified = resp.getHeader("Last-Modified");

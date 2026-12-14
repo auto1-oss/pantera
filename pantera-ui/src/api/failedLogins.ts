@@ -28,6 +28,10 @@ export interface FailedLoginsSettings {
   failed_logins_forget_after_minutes: string
   failed_logins_count_rejected_keys: string
   failed_logins_lock_all_credentials: string
+  /** 'true' (default): a user failing at several addresses is locked at every address. */
+  failed_logins_full_lock_enabled: string
+  /** Distinct addresses that set the full lock, 2 to 100 (default 3). */
+  failed_logins_full_lock_addresses: string
   failed_logins_second_factor_limit: string
   failed_logins_second_factor_pause_minutes: string
 }
@@ -45,7 +49,7 @@ export async function updateFailedLoginsSettings(
   await getApiClient().put('/admin/failed-logins-settings', settings)
 }
 
-/** Every locked name, oldest lock first. Needs the permission to read users. */
+/** Every lock, one item per name and address, oldest first. Needs the permission to read users. */
 export async function listLockedUsers(): Promise<FailedLogins[]> {
   const { data } = await getApiClient().get<{ items?: FailedLogins[] }>('/locked-users')
   return data.items ?? []
@@ -60,15 +64,17 @@ export async function getFailedLogins(name: string): Promise<FailedLogins> {
 }
 
 /**
- * Remove the lock and the failed-login count of one name. Needs the
+ * Remove the lock and the failed-login count of one name, at every
+ * address, or at one address when `address` is given. Needs the
  * permission to enable or disable a user.
  *
  * @returns whether the name was locked; its count is cleared either way
  */
-export async function unlockUser(name: string): Promise<boolean> {
-  const { data } = await getApiClient().post<{ unlocked?: boolean }>(
-    `/users/${encodeURIComponent(name)}/unlock`,
-  )
+export async function unlockUser(name: string, address?: string): Promise<boolean> {
+  const url = `/users/${encodeURIComponent(name)}/unlock`
+  const { data } = address === undefined
+    ? await getApiClient().post<{ unlocked?: boolean }>(url)
+    : await getApiClient().post<{ unlocked?: boolean }>(url, null, { params: { address } })
   return data.unlocked === true
 }
 

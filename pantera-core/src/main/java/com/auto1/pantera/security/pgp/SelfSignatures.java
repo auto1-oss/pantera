@@ -1,0 +1,262 @@
+/*
+ * Copyright (c) 2025-2026 Auto1 Group
+ * Maintainers: Auto1 DevOps Team
+ * Lead Maintainer: Ayd Asraf
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License v3.0.
+ *
+ * Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
+ */
+package com.auto1.pantera.security.pgp;
+
+import java.util.Iterator;
+import java.util.Optional;
+import java.util.OptionalLong;
+import org.bouncycastle.bcpg.SignatureSubpacketTags;
+import org.bouncycastle.bcpg.sig.KeyFlags;
+import org.bouncycastle.openpgp.PGPException;
+import org.bouncycastle.openpgp.PGPPublicKey;
+import org.bouncycastle.openpgp.PGPSignature;
+import org.bouncycastle.openpgp.PGPSignatureSubpacketVector;
+import org.bouncycastle.openpgp.operator.bc.BcPGPContentVerifierBuilderProvider;
+
+/**
+ * What a primary key says about itself and its subkeys, counting only the
+ * signatures it verifiably made: its self-signatures (a direct-key signature,
+ * a certification of one of its user ids), its subkey bindings and its
+ * revocations. A signature that names the primary key as issuer but does not
+ * verify against it counts for nothing, so nobody without the primary key's
+ * private key can extend its expiry, give it a key flag or bind a subkey.
+ * Bouncy Castle's {@code getValidSeconds()} and key-flag lookups read
+ * signatures without verifying them and are not used.
+ *
+ * <p>Verifying a signature changes the state of its {@link PGPSignature}
+ * object, so two threads must never verify the same one. Use these methods
+ * when a key is parsed or indexed, on objects of that one call; never on a
+ * key that is cached and shared. What they decide is carried with the
+ * indexed key ({@link ArmoredKey.Signer}, {@link KeyringStore#validSeconds(long)}),
+ * so checking a data signature needs no self-signature.</p>
+ *
+ * @since 2.2.21
+ */
+final class SelfSignatures {
+
+    /**
+     * Ctor.
+     */
+    private SelfSignatures() {
+    }
+
+    /**
+     * The newest self-signature of a primary key that verifies: a direct-key
+     * signature or a certification of one of its user ids.
+     *
+     * @param primary Primary key
+     * @return The newest verified self-signature, if any
+     */
+    static Optional<PGPSignature> newest(final PGPPublicKey primary) {
+        PGPSignature newest = null;
+        final Iterator<PGPSignature> direct = primary.getSignaturesOfType(PGPSignature.DIRECT_KEY);
+        while (direct.hasNext()) {
+            final PGPSignature sig = direct.next();
+            if (SelfSignatures.verifies(sig, primary, null)) {
+                newest = SelfSignatures.newer(newest, sig);
+            }
+        }
+        final Iterator<byte[]> ids = primary.getRawUserIDs();
+        while (ids.hasNext()) {
+            final byte[] id = ids.next();
+            final Iterator<PGPSignature> certs = primary.getSignaturesForID(id);
+            while (certs != null && certs.hasNext()) {
+                final PGPSignature sig = certs.next();
+                if (PGPSignature.isCertification(sig.getSignatureType())
+                    && SelfSignatures.certifies(sig, id, primary)) {
+                    newest = SelfSignatures.newer(newest, sig);
+                }
+            }
+        }
+        return Optional.ofNullable(newest);
+    }
+
+    /**
+     * The newest binding of a subkey by a primary key that verifies.
+     *
+     * @param primary Primary key
+     * @param subkey Subkey
+     * @return The newest verified binding, if any
+     */
+    static Optional<PGPSignature> binding(final PGPPublicKey primary, final PGPPublicKey subkey) {
+        PGPSignature newest = null;
+        final Iterator<PGPSignature> bindings =
+            subkey.getSignaturesOfType(PGPSignature.SUBKEY_BINDING);
+        while (bindings.hasNext()) {
+            final PGPSignature sig = bindings.next();
+            if (SelfSignatures.verifies(sig, primary, subkey)) {
+                newest = SelfSignatures.newer(newest, sig);
+            }
+        }
+        return Optional.ofNullable(newest);
+    }
+
+    /**
+     * How long a key is valid after its creation, as its primary key
+     * verifiably said: the expiry of the primary key's newest verified
+     * self-signature for the primary key, of the subkey's newest verified
+     * binding for a subkey. Neither key flags nor revocations are looked at.
+     *
+     * @param primary Primary key
+     * @param key The primary key or one of its subkeys
+     * @return Seconds, zero for ever; empty when the primary key has no
+     *  verified self-signature or the subkey no verified binding: such a key
+     *  verifies nothing
+     */
+    static OptionalLong validity(final PGPPublicKey primary, final PGPPublicKey key) {
+        OptionalLong res = OptionalLong.empty();
+        final Optional<PGPSignature> self = SelfSignatures.newest(primary);
+        if (self.isPresent()) {
+            final Optional<PGPSignature> sig;
+            if (key.getKeyID() == primary.getKeyID()) {
+                sig = self;
+            } else {
+                sig = SelfSignatures.binding(primary, key);
+            }
+            if (sig.isPresent()) {
+                res = OptionalLong.of(SelfSignatures.validSeconds(sig.get()));
+            }
+        }
+        return res;
+    }
+
+    /**
+     * Whether a primary key revoked itself: a key revocation that verifies.
+     *
+     * @param primary Primary key
+     * @return Whether it is revoked
+     */
+    static boolean revoked(final PGPPublicKey primary) {
+        final Iterator<PGPSignature> sigs = primary.getSignaturesOfType(PGPSignature.KEY_REVOCATION);
+        boolean res = false;
+        while (!res && sigs.hasNext()) {
+            res = SelfSignatures.verifies(sigs.next(), primary, null);
+        }
+        return res;
+    }
+
+    /**
+     * Whether a primary key revoked a subkey: a subkey revocation that
+     * verifies.
+     *
+     * @param primary Primary key
+     * @param subkey Subkey
+     * @return Whether it is revoked
+     */
+    static boolean revoked(final PGPPublicKey primary, final PGPPublicKey subkey) {
+        final Iterator<PGPSignature> sigs =
+            subkey.getSignaturesOfType(PGPSignature.SUBKEY_REVOCATION);
+        boolean res = false;
+        while (!res && sigs.hasNext()) {
+            res = SelfSignatures.verifies(sigs.next(), primary, subkey);
+        }
+        return res;
+    }
+
+    /**
+     * Whether a self-signature or binding lets its key sign data: it states
+     * no key flags, or its key flags include {@code SIGN_DATA}.
+     *
+     * @param sig Verified self-signature or binding
+     * @return Whether the key may sign data
+     */
+    static boolean signs(final PGPSignature sig) {
+        final PGPSignatureSubpacketVector hashed = sig.getHashedSubPackets();
+        return hashed == null || !hashed.hasSubpacket(SignatureSubpacketTags.KEY_FLAGS)
+            || (hashed.getKeyFlags() & KeyFlags.SIGN_DATA) != 0;
+    }
+
+    /**
+     * How long a self-signature or binding says its key is valid after the
+     * key's creation.
+     *
+     * @param sig Verified self-signature or binding
+     * @return Seconds, zero when it states no expiry (valid for ever)
+     */
+    static long validSeconds(final PGPSignature sig) {
+        final PGPSignatureSubpacketVector hashed = sig.getHashedSubPackets();
+        final long res;
+        if (hashed == null || !hashed.hasSubpacket(SignatureSubpacketTags.KEY_EXPIRE_TIME)) {
+            res = 0L;
+        } else {
+            res = hashed.getKeyExpirationTime();
+        }
+        return res;
+    }
+
+    /**
+     * Whether a signature over a key, made by a primary key, verifies: a
+     * direct-key signature or revocation of the primary key, or a binding or
+     * revocation of a subkey.
+     *
+     * @param sig Signature
+     * @param primary Primary key, which must have made it
+     * @param subkey Subkey it is about, or null for the primary key itself
+     * @return Whether it verifies
+     */
+    static boolean verifies(
+        final PGPSignature sig, final PGPPublicKey primary, final PGPPublicKey subkey
+    ) {
+        boolean res = false;
+        if (sig.getKeyID() == primary.getKeyID()) {
+            try {
+                sig.init(new BcPGPContentVerifierBuilderProvider(), primary);
+                if (subkey == null) {
+                    res = sig.verifyCertification(primary);
+                } else {
+                    res = sig.verifyCertification(primary, subkey);
+                }
+            } catch (final PGPException | RuntimeException err) {
+                res = false;
+            }
+        }
+        return res;
+    }
+
+    /**
+     * Whether a certification of a user id, made by the primary key that
+     * holds it, verifies.
+     *
+     * @param sig Certification
+     * @param id User id, as stored
+     * @param primary Primary key, which must have made it
+     * @return Whether it verifies
+     */
+    static boolean certifies(final PGPSignature sig, final byte[] id, final PGPPublicKey primary) {
+        boolean res = false;
+        if (sig.getKeyID() == primary.getKeyID()) {
+            try {
+                sig.init(new BcPGPContentVerifierBuilderProvider(), primary);
+                res = sig.verifyCertification(id, primary);
+            } catch (final PGPException | RuntimeException err) {
+                res = false;
+            }
+        }
+        return res;
+    }
+
+    /**
+     * The newer of two signatures.
+     *
+     * @param known Newest signature so far, or null
+     * @param sig Another signature
+     * @return The newer one
+     */
+    private static PGPSignature newer(final PGPSignature known, final PGPSignature sig) {
+        final PGPSignature res;
+        if (known == null || sig.getCreationTime().after(known.getCreationTime())) {
+            res = sig;
+        } else {
+            res = known;
+        }
+        return res;
+    }
+}

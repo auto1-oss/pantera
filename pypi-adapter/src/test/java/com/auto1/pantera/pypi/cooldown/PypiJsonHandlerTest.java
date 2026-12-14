@@ -181,6 +181,29 @@ final class PypiJsonHandlerTest {
     }
 
     @Test
+    void decidesByUploadTimeWhenCooldownCannotCheck() throws Exception {
+        final String yesterday = Instant.now().minus(java.time.Duration.ofDays(1)).toString();
+        this.upstream.put(
+            "/pypi/foo/json",
+            "{\"info\":{\"name\":\"foo\",\"version\":\"1.0.0\"},\"releases\":{"
+                + "\"1.0.0\":[{\"filename\":\"foo-1.0.0.tar.gz\","
+                + "\"upload_time_iso_8601\":\"2024-01-01T00:00:00Z\"}],"
+                + "\"2.0.0\":[{\"filename\":\"foo-2.0.0.tar.gz\","
+                + "\"upload_time_iso_8601\":\"" + yesterday + "\"}],"
+                + "\"3.0.0\":[{\"filename\":\"foo-3.0.0.tar.gz\"}]"
+                + "},\"urls\":[]}"
+        );
+        this.cooldown.unchecked();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/pypi/foo/json"), "alice", Headers.EMPTY
+        ).get();
+        final JsonNode releases = MAPPER.readTree(bodyBytes(resp)).get("releases");
+        assertThat("released long ago: kept", releases.has("1.0.0"), is(true));
+        assertThat("released yesterday: hidden", releases.has("2.0.0"), is(false));
+        assertThat("no upload time: kept", releases.has("3.0.0"), is(true));
+    }
+
+    @Test
     void seededThreeVersionsBlockLatestFallsBackTo_1_1_0() throws Exception {
         // Scenario from the task spec: versions 1.0.0, 1.1.0, 1.2.0 with
         // 1.2.0 blocked; info.version must swap to 1.1.0 and urls must
@@ -365,6 +388,16 @@ final class PypiJsonHandlerTest {
     private static final class ScriptedCooldown implements CooldownService {
         private final Set<String> blocked = new HashSet<>();
         private volatile String lastArtifact;
+        private volatile boolean unchecked;
+
+        void unchecked() {
+            this.unchecked = true;
+        }
+
+        @Override
+        public java.time.Duration window(final CooldownRequest request) {
+            return java.time.Duration.ofDays(7);
+        }
 
         void block(final String... versions) {
             for (final String v : versions) {
@@ -392,6 +425,9 @@ final class PypiJsonHandlerTest {
 
         private CompletableFuture<CooldownResult> decide(final CooldownRequest request) {
             this.lastArtifact = request.artifact();
+            if (this.unchecked) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
             if (!this.blocked.contains(request.version())) {
                 return CompletableFuture.completedFuture(CooldownResult.allowed());
             }

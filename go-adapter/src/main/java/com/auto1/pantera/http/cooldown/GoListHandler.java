@@ -14,9 +14,11 @@ import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.metadata.MetadataParseException;
 import com.auto1.pantera.cooldown.metadata.VersionComparators;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -33,6 +35,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Orchestrates cooldown-aware filtering of Go {@code /@v/list} responses.
@@ -261,7 +264,8 @@ public final class GoListHandler {
                     .build()
             );
         }
-        return this.blockedVersions(module, versions, user).thenApply(blocked -> {
+        final AtomicBoolean unchecked = new AtomicBoolean();
+        return this.blockedVersions(module, versions, user, unchecked).thenApply(blocked -> {
             if (blocked.isEmpty()) {
                 // Fast path: nothing blocked, hand the upstream bytes back
                 // unchanged so any trailing newline / ordering is preserved.
@@ -278,7 +282,7 @@ public final class GoListHandler {
                 AuditLogger.resolution(
                     ctx, this.repoType, this.repoName, module, user, List.copyOf(blocked)
                 );
-                return this.allBlockedResponse(module);
+                return this.allBlockedResponse(module, unchecked.get());
             }
             EcsLogger.info("com.auto1.pantera.http.cooldown")
                 .message("@v/list filtered: removed cooldown-blocked versions"
@@ -309,7 +313,7 @@ public final class GoListHandler {
      * the body verbatim to the operator, so a human-readable reason is
      * appropriate.
      */
-    private Response allBlockedResponse(final String module) {
+    private Response allBlockedResponse(final String module, final boolean unchecked) {
         EcsLogger.info("com.auto1.pantera.http.cooldown")
             .message("@v/list has no non-blocked versions — returning 403")
             .eventCategory("web")
@@ -321,7 +325,7 @@ public final class GoListHandler {
             .field("log.source", "application")
             .log();
         return ResponseBuilder.forbidden()
-            .header("X-Pantera-Cooldown", "all-blocked")
+            .header("X-Pantera-Cooldown", CooldownVerdicts.allHidden(unchecked))
             .textBody(
                 "All versions of '" + module
                     + "' are under cooldown; no versions available."
@@ -332,15 +336,16 @@ public final class GoListHandler {
     /**
      * Evaluate the newest {@link #MAX_VERSIONS_TO_EVALUATE} candidates
      * (by {@link VersionComparators#semver()}) against cooldown and
-     * collect the blocked set (WS4-go.5). Candidates beyond the cap are
-     * never evaluated and therefore never added to the blocked set — the
+     * collect the hidden set (WS4-go.5). Candidates beyond the cap are
+     * never evaluated and therefore never added to the hidden set — the
      * caller still serves them, since cooldown targets recent releases
-     * and older versions pass through as allowed. Evaluation errors are
-     * treated as "not blocked" so a transient inspector failure cannot
-     * cascade to denying every list response.
+     * and older versions pass through as allowed. A version cooldown
+     * cannot check is judged by its release date alone, so a cooldown
+     * outage cannot deny every list response.
      */
     private CompletableFuture<Set<String>> blockedVersions(
-        final String module, final List<String> candidates, final String user
+        final String module, final List<String> candidates, final String user,
+        final AtomicBoolean unchecked
     ) {
         final List<String> sorted = new ArrayList<>(candidates);
         final Comparator<String> semverDesc = VersionComparators.semver().reversed();
@@ -371,7 +376,7 @@ public final class GoListHandler {
         }
         final List<CompletableFuture<Boolean>> futures = new ArrayList<>(bounded.size());
         for (final String version : bounded) {
-            futures.add(this.isBlocked(module, version, user));
+            futures.add(this.isBlocked(module, version, user, unchecked));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
             .thenApply(ignored -> {
@@ -387,10 +392,13 @@ public final class GoListHandler {
 
     /**
      * Ask the cooldown service whether {@code version} is currently
-     * blocked for this repo. Swallows per-version errors to "allowed".
+     * hidden for this repo. A version cooldown cannot check (no verdict,
+     * or a failed evaluation) is judged by its release date alone
+     * ({@link CooldownVerdicts#listHides}).
      */
     private CompletableFuture<Boolean> isBlocked(
-        final String module, final String version, final String user
+        final String module, final String version, final String user,
+        final AtomicBoolean unchecked
     ) {
         final CooldownRequest req = new CooldownRequest(
             this.repoType,
@@ -401,10 +409,9 @@ public final class GoListHandler {
             Instant.now()
         );
         return this.cooldown.evaluate(req, this.inspector)
-            .thenApply(result -> result.blocked())
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.http.cooldown")
-                    .message("Cooldown evaluation failed; treating version as allowed")
+                    .message("Cooldown evaluation failed; the version is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -414,8 +421,14 @@ public final class GoListHandler {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return false;
-            });
+                return CooldownResult.unchecked();
+            })
+            .thenCompose(
+                result -> CooldownVerdicts.listHides(
+                    this.cooldown, req, CooldownVerdicts.noted(result, unchecked),
+                    () -> this.inspector.releaseDate(module, version)
+                )
+            );
     }
 
     /**

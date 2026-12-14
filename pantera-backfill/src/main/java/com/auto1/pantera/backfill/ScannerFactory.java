@@ -80,6 +80,7 @@ public final class ScannerFactory {
                 break;
             case "file":
             case "file-proxy":
+            case "terraform-proxy":
                 scanner = new FileScanner(lower);
                 break;
             case "deb":

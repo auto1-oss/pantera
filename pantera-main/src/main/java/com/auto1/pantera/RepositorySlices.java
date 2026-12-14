@@ -42,6 +42,7 @@ import com.auto1.pantera.docker.http.DockerSlice;
 import com.auto1.pantera.docker.http.OciErrorsSlice;
 import com.auto1.pantera.docker.http.TrimmedDocker;
 import com.auto1.pantera.cooldown.api.CooldownService;
+import com.auto1.pantera.cooldown.config.CooldownSettings;
 import com.auto1.pantera.cooldown.CooldownSupport;
 import com.auto1.pantera.cooldown.RepoConfigCooldownOverrides;
 import com.auto1.pantera.files.FilesSlice;
@@ -114,6 +115,7 @@ import org.eclipse.jetty.client.AbstractConnectionPool;
 import org.eclipse.jetty.client.Destination;
 
 import java.net.URI;
+import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -298,6 +300,13 @@ public class RepositorySlices {
     private final ArtifactDeletion deletion;
 
     /**
+     * Pins of the Terraform provider package sums, shared by every
+     * terraform-proxy repository: in the database when there is one (every
+     * node sees the same pins), else in memory.
+     */
+    private final com.auto1.pantera.terraform.ShasumPins shasumPins;
+
+    /**
      * @param settings Pantera settings
      * @param repos Repositories
      * @param tokens Tokens: authentication and generation
@@ -357,6 +366,7 @@ public class RepositorySlices {
         this.deletion = new ArtifactDeletion(
             settings == null ? null : settings.artifactIndex(), this.metaCache
         );
+        this.shasumPins = RepositorySlices.shasumPins(settings);
         this.repos = repos;
         this.tokens = tokens;
         this.cooldown = cooldown;
@@ -600,16 +610,25 @@ public class RepositorySlices {
      * Member slice that serves through the repository's CURRENT slice,
      * resolved on every request, so a group embedding it follows the
      * repository's config changes. Its requests are marked as a group's
-     * member calls ({@link com.auto1.pantera.group.MemberCallSlice}).
+     * member calls ({@link com.auto1.pantera.group.MemberCallSlice}) that
+     * carry the calling group's anonymous-read decision.
      *
      * @param name Repository name
      * @param port Server port
+     * @param group Calling group's anonymous-access policy
+     * @param groupName Calling group's name
+     * @param readLike Requests of the group that read in meaning
      * @return Delegating slice
      */
-    private Slice currentSlice(final String name, final int port) {
+    private Slice currentSlice(
+        final String name, final int port,
+        final AnonymousAccessSlice.Policy group, final String groupName,
+        final com.auto1.pantera.http.rt.RtRule readLike
+    ) {
         final Key key = new Key.From(name);
         return new com.auto1.pantera.group.MemberCallSlice(
-            (line, headers, body) -> this.slice(key, port, 0).response(line, headers, body)
+            (line, headers, body) -> this.slice(key, port, 0).response(line, headers, body),
+            group, groupName, readLike
         );
     }
 
@@ -976,6 +995,43 @@ public class RepositorySlices {
         return this.cooldown;
     }
 
+    /**
+     * Pins of the Terraform provider package sums: in the database when
+     * there is one.
+     *
+     * @param settings Settings, null in some tests
+     * @return Pins
+     */
+    private static com.auto1.pantera.terraform.ShasumPins shasumPins(final Settings settings) {
+        final Optional<javax.sql.DataSource> database;
+        if (settings == null) {
+            database = Optional.empty();
+        } else {
+            database = settings.artifactsDatabase();
+        }
+        return database.<com.auto1.pantera.terraform.ShasumPins>map(
+            com.auto1.pantera.db.dao.JdbcShasumPins::new
+        ).orElseGet(com.auto1.pantera.terraform.InMemoryShasumPins::new);
+    }
+
+    /**
+     * Cooldown window of a terraform-proxy repository, read on every
+     * request so a change of the settings applies at once.
+     *
+     * @param name Repository name
+     * @return The window; zero when cooldown is off for the repository
+     */
+    private Duration terraformWindow(final String name) {
+        final CooldownSettings cds = this.settings == null ? null : this.settings.cooldown();
+        final Duration window;
+        if (cds == null || !cds.effectiveEnabled("terraform-proxy", name)) {
+            window = Duration.ZERO;
+        } else {
+            window = cds.effectiveMinimumAllowedAge("terraform-proxy", name);
+        }
+        return window;
+    }
+
     private Optional<Queue<ArtifactEvent>> artifactEvents() {
         return this.settings.artifactMetadata()
             .map(MetadataEventQueues::eventQueue);
@@ -1036,8 +1092,48 @@ public class RepositorySlices {
                         new AdapterBasicPermission(cfg.name(), Action.Standard.READ)
                     )
                 );
-                // Browsing disabled for proxy repos - files are fetched on-demand from upstream
-                slice = trimPathSlice(this.proxyEvict(cfg, fileProxySlice));
+                // A listing (path ending with a slash) shows the cache and never
+                // asks the upstream: FileProxySlice lists the storage in plain
+                // text and answers a browser 404, so BrowsableSlice renders its
+                // HTML index of the same storage, behind the same credentials.
+                slice = browsableTrimPathSlice(this.proxyEvict(cfg, fileProxySlice), cfg);
+                break;
+            case "terraform-proxy":
+                clientLease = jettyClientSlices(cfg); // NOPMD CloseResource - lifecycle owned by clientLease (closed in finally/exception handlers)
+                clientSlices = clientLease.client();
+                // Terraform and OpenTofu CLIs fetch providers anonymously from the
+                // download URLs of the registry answers, so the repository requires
+                // anonymous_read (checked on save); an Authorization header that is
+                // present is still validated, as for every other proxy type.
+                // A listing under /releases/ shows the cache and never asks an
+                // upstream: ReleasesSlice lists the storage in plain text and
+                // answers a browser 404, so BrowsableSlice renders its HTML index
+                // of the same storage, behind the same credentials (as file-proxy).
+                // Only /releases is browsable: the registry routes keep their 404s.
+                slice = trimPathSlice(this.releasesBrowsable(
+                    this.proxyEvict(
+                        cfg,
+                        new CombinedAuthzSliceWrap(
+                            new TimeoutSlice(
+                                new com.auto1.pantera.adapters.terraform.TerraformProxy(
+                                    clientSlices, cfg, artifactEvents(), this.cooldown,
+                                    this.shasumPins, () -> terraformWindow(cfg.name()),
+                                    Duration.ofSeconds(
+                                        settings.httpClientSettings().proxyTimeout()
+                                    )
+                                ),
+                                settings.httpClientSettings().proxyTimeout()
+                            ),
+                            authentication(),
+                            tokens.auth(),
+                            new OperationControl(
+                                securityPolicy(),
+                                new AdapterBasicPermission(cfg.name(), Action.Standard.READ)
+                            )
+                        )
+                    ),
+                    cfg
+                ));
                 break;
             case "npm":
                 // `url:` is OPTIONAL for hosted npm since 2.2.6: when absent the
@@ -1407,7 +1503,9 @@ public class RepositorySlices {
                 // The same member list backs the merged keys and search routes.
                 final java.util.List<String> auditMemberNames = cfg.members();
                 final java.util.List<Slice> auditMemberSlices = auditMemberNames.stream()
-                    .map(name -> this.currentSlice(name, port))
+                    .map(name -> this.currentSlice(
+                        name, port, anonymousPolicy(cfg), cfg.name(), readLike(cfg)
+                    ))
                     .collect(java.util.stream.Collectors.toList());
                 final Slice npmGroupAuditSlice = new com.auto1.pantera.npm.http.audit.GroupAuditSlice(
                     auditMemberNames, auditMemberSlices
@@ -1911,13 +2009,14 @@ public class RepositorySlices {
         // T-S07: outermost anonymous-access gate. Sits OUTSIDE the
         // adapter's own auth (filters / metrics / content-length) so
         // unauthenticated reads/writes are rejected with 401 before
-        // any per-adapter logic runs. Policy defaults: proxies allow
-        // anon read (curlable maven/npm clients); hosted repos require
-        // auth for both directions.
+        // any per-adapter logic runs. Policy defaults: both flags are off
+        // everywhere; anonymous_write counts on hosted repositories only.
         // A few client requests cannot carry an Authorization header and
-        // are validated downstream instead (see credentialBootstrap).
+        // are validated downstream instead (see credentialBootstrap); a few
+        // are never served as anonymous (see neverGranted).
         final Slice gated = new AnonymousAccessSlice(
-            withContentLength, anonymousPolicy(cfg), cfg.name(), credentialBootstrap(cfg)
+            withContentLength, anonymousPolicy(cfg), cfg.name(), credentialBootstrap(cfg),
+            neverGranted(cfg), readLike(cfg)
         );
         // Docker clients parse OCI error bodies and the adapter advertises
         // a Basic+Bearer challenge: give the body-less 401/413 produced by
@@ -1977,12 +2076,63 @@ public class RepositorySlices {
     }
 
     /**
+     * Requests that read in meaning although their method is not a read, for
+     * the anonymous-access gate and the member calls of a group: the
+     * {@code POST}s of {@code npm audit} on an npm repository
+     * ({@code LocalAuditSlice.READ_LIKE}), so {@code anonymous_read} covers
+     * them. Nothing is read-like on any other type.
+     *
+     * @param cfg Repo config
+     * @return Rule of the requests that count as reads
+     */
+    private static com.auto1.pantera.http.rt.RtRule readLike(final RepoConfig cfg) {
+        final com.auto1.pantera.http.rt.RtRule res;
+        if (cfg.type().startsWith("npm")) {
+            res = com.auto1.pantera.npm.http.audit.LocalAuditSlice.READ_LIKE;
+        } else {
+            res = (line, headers) -> false;
+        }
+        return res;
+    }
+
+    /**
+     * Requests a repository never serves as {@code anonymous}, whatever its
+     * {@code anonymous_read} flag: the anonymous-access gate passes them on
+     * without the grant, so the adapter asks for credentials as it always
+     * did. That is the docker {@code /v2/} ping of a repository on its own
+     * port (on the main port {@code DockerRoutingSlice} answers it): a
+     * {@code 200} tells a docker client that it needs no credentials, so
+     * {@code docker login} would accept anything and {@code docker push}
+     * would never send any.
+     *
+     * @param cfg Repo config
+     * @return Rule of the requests never granted
+     */
+    private static com.auto1.pantera.http.rt.RtRule neverGranted(final RepoConfig cfg) {
+        final com.auto1.pantera.http.rt.RtRule res;
+        if (cfg.type().startsWith("docker")) {
+            res = new com.auto1.pantera.http.rt.RtRule.All(
+                new com.auto1.pantera.http.rt.RtRule.Any(
+                    com.auto1.pantera.http.rt.MethodRule.GET,
+                    com.auto1.pantera.http.rt.MethodRule.HEAD
+                ),
+                new com.auto1.pantera.http.rt.RtRule.ByPath("^/v2/?$")
+            );
+        } else {
+            res = (line, headers) -> false;
+        }
+        return res;
+    }
+
+    /**
      * Resolve the per-repo anonymous-access policy from YAML. BOTH
      * {@code anonymous_read} and {@code anonymous_write} default to
      * {@code false} (deny-by-default). An admin must explicitly opt in
      * via the per-repo YAML to allow unauthenticated reads (typical for
-     * curlable OSS-mirror proxy repos) or unauthenticated writes
-     * (rare; usually wrong).
+     * curlable OSS-mirror proxy repos) or unauthenticated uploads
+     * (rare; usually wrong). {@code anonymous_write} is for hosted
+     * repositories only: on a proxy or a group it is ignored with one WARN
+     * ({@link RepoConfig#anonymousWrite()}).
      *
      * <p>This is the more secure default — it matches the deny-by-default
      * stance that Artifactory's hosted-default and Nexus's
@@ -1993,7 +2143,7 @@ public class RepositorySlices {
      * repo:
      *   type: maven-proxy
      *   anonymous_read: true     # allow curl / mvn without credentials
-     *   anonymous_write: false   # uploads still require auth (default)
+     *   anonymous_write: false   # hosted repositories only; uploads still need auth (default)
      * }</pre>
      *
      * <p><b>Breaking change vs prior 2.2.0 behaviour</b>: proxy repos
@@ -2009,10 +2159,8 @@ public class RepositorySlices {
      */
     private static AnonymousAccessSlice.Policy anonymousPolicy(final RepoConfig cfg) {
         final String readYaml = cfg.repoYaml().string("anonymous_read");
-        final String writeYaml = cfg.repoYaml().string("anonymous_write");
         final boolean read = readYaml != null && Boolean.parseBoolean(readYaml);
-        final boolean write = writeYaml != null && Boolean.parseBoolean(writeYaml);
-        return new AnonymousAccessSlice.Policy(read, write);
+        return new AnonymousAccessSlice.Policy(read, cfg.anonymousWrite());
     }
 
     /**
@@ -2454,10 +2602,24 @@ public class RepositorySlices {
      * (e.g., "/" instead of "/reponame") when generating directory listings.
      *
      * @param origin Origin slice (the adapter slice)
-     * @param storage Repository storage for directory listings
+     * @param cfg Repository config: its storage and name
      * @return Slice chain: TrimPathSlice(BrowsableSlice(origin))
      */
     private Slice browsableTrimPathSlice(final Slice origin, final RepoConfig cfg) {
+        return trimPathSlice(this.browsable(origin, cfg));
+    }
+
+    /**
+     * A slice that renders the HTML directory listing of the repository
+     * storage for a browser whose request the origin answers 404, behind the
+     * repository's credential check. It sees the path as the origin does, so
+     * it goes inside the {@link TrimPathSlice}.
+     *
+     * @param origin Origin slice (the adapter slice)
+     * @param cfg Repository config: its storage and name
+     * @return BrowsableSlice(origin)
+     */
+    private Slice browsable(final Slice origin, final RepoConfig cfg) {
         // SECURITY (2.2.9): the directory listing is a repository READ and
         // must be served only after credential VALIDATION — BrowsableSlice
         // used to infer "auth passed" from an origin 404, which an
@@ -2472,9 +2634,31 @@ public class RepositorySlices {
                     new AdapterBasicPermission(cfg.name(), Action.Standard.READ)
                 )
             );
-        return trimPathSlice(
-            new com.auto1.pantera.http.slice.BrowsableSlice(origin, cfg.storage(), gate)
-        );
+        return new com.auto1.pantera.http.slice.BrowsableSlice(origin, cfg.storage(), gate);
+    }
+
+    /**
+     * A terraform-proxy behind the browse page for its {@code /releases}
+     * tree only: a browser gets the HTML listing of the cached releases, and
+     * every registry route (providers, modules, the {@code v1} API) keeps its
+     * own answers, a 404 included.
+     *
+     * @param terraform The repository's slice, its path trimmed
+     * @param cfg Repository config
+     * @return Slice
+     */
+    private Slice releasesBrowsable(final Slice terraform, final RepoConfig cfg) {
+        final Slice browse = this.browsable(terraform, cfg);
+        return (line, headers, body) -> {
+            final String path = line.uri().getPath();
+            final Slice target;
+            if ("/releases".equals(path) || path.startsWith("/releases/")) {
+                target = browse;
+            } else {
+                target = terraform;
+            }
+            return target.response(line, headers, body);
+        };
     }
 
     /**
@@ -2489,7 +2673,8 @@ public class RepositorySlices {
      * a member that has rules is asked only for the paths they match. Every
      * member slice it gives marks its requests as a group's member calls
      * ({@link com.auto1.pantera.group.MemberCallSlice}), so a member does not
-     * count them as requests of clients.
+     * count them as requests of clients, and carry the group's anonymous-read
+     * decision for reads.
      * @param cfg Group configuration
      * @return Resolver of member slices
      */
@@ -2502,8 +2687,9 @@ public class RepositorySlices {
         } else {
             members = new com.auto1.pantera.group.RoutedMembers(this::slice, rules);
         }
+        final AnonymousAccessSlice.Policy policy = anonymousPolicy(cfg);
         return (name, port, depth) -> new com.auto1.pantera.group.MemberCallSlice(
-            members.slice(name, port, depth)
+            members.slice(name, port, depth), policy, cfg.name(), readLike(cfg)
         );
     }
 

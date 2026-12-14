@@ -306,6 +306,48 @@ final class DockerTagsListHandlerTest {
             .orElse("");
     }
 
+    @Test
+    void decidesByDateWhenCooldownCannotCheck() throws Exception {
+        this.upstream.put(
+            "/v2/library/nginx/tags/list", tagsJson("library/nginx", "1.24", "1.25", "latest")
+        );
+        this.cooldown.unchecked();
+        final Response resp = new DockerTagsListHandler(
+            this.upstream, this.cooldown,
+            new CooldownInspector() {
+                @Override
+                public CompletableFuture<Optional<Instant>> releaseDate(
+                    final String artifact, final String version
+                ) {
+                    final Optional<Instant> date;
+                    if ("1.24".equals(version)) {
+                        date = Optional.of(Instant.parse("2024-01-01T00:00:00Z"));
+                    } else if ("1.25".equals(version)) {
+                        date = Optional.of(Instant.now().minus(java.time.Duration.ofDays(1)));
+                    } else {
+                        date = Optional.empty();
+                    }
+                    return CompletableFuture.completedFuture(date);
+                }
+
+                @Override
+                public CompletableFuture<List<CooldownDependency>> dependencies(
+                    final String artifact, final String version
+                ) {
+                    return CompletableFuture.completedFuture(List.of());
+                }
+            },
+            "docker-proxy", "docker-test"
+        ).handle(
+            new RequestLine(RqMethod.GET, "/v2/library/nginx/tags/list"), Headers.EMPTY, "alice"
+        ).get();
+        assertThat(
+            "old and undated kept, young hidden",
+            tagsOf(MAPPER.readTree(bodyToBytes(resp))),
+            containsInAnyOrder("1.24", "latest")
+        );
+    }
+
     /** Minimal scripted {@link Slice}: serves canned bodies for exact paths. */
     private static final class ScriptedSlice implements Slice {
         private final Map<String, byte[]> script = new HashMap<>();
@@ -334,6 +376,16 @@ final class DockerTagsListHandlerTest {
     /** Scripted {@link CooldownService}: flags listed tags as blocked. */
     private static final class ScriptedCooldown implements CooldownService {
         private final Set<String> blocked = new HashSet<>();
+        private volatile boolean unchecked;
+
+        void unchecked() {
+            this.unchecked = true;
+        }
+
+        @Override
+        public java.time.Duration window(final CooldownRequest request) {
+            return java.time.Duration.ofDays(7);
+        }
 
         void block(final String... versions) {
             for (final String v : versions) {
@@ -345,6 +397,9 @@ final class DockerTagsListHandlerTest {
         public CompletableFuture<CooldownResult> evaluate(
             final CooldownRequest request, final CooldownInspector inspector
         ) {
+            if (this.unchecked) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
             if (!this.blocked.contains(request.version())) {
                 return CompletableFuture.completedFuture(CooldownResult.allowed());
             }

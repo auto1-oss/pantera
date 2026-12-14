@@ -4,7 +4,7 @@
 
 The report answers one question: **who fails to sign in, with what, and from where?** It lists rejected API keys with their owner, failed password logins with the user's delay and lock, and sign-ins whose password was right but whose second factor was not confirmed. Use it to find the tool that still sends an old key or password before that tool locks its user or reaches the directory behind an identity provider.
 
-- **UI:** *Administration → Sign-in failures*. At the top, the users locked now, with where their last failed login came from, **Unlock** per name and **Unlock all** (see [Failed Logins](failed-logins.md#unlocking)); below them three tabs. Each tab can be filtered by user, by client address and by reason, and sorted by a click on a column head (the server sorts: counts, dates, user, client address). The locked users can be filtered by a part of the name, address or client program and sorted the same way. An unlock in either place updates the other.
+- **UI:** *Administration → Sign-in failures*. At the top, the locks now, one row per name and client address (a lock at every address is tagged **All addresses**), with where the last failed login came from, **Unlock** per row (**Unlock user** for a lock at every address) and **Unlock all** (see [Failed Logins](failed-logins.md#unlocking)); below them three tabs. Each tab can be filtered by user, by client address and by reason, and sorted by a click on a column head (the server sorts: counts, dates, user, client address). The locked users can be filtered by a part of the name, address or client program and sorted the same way. An unlock in either place updates the other.
 - **API:** `GET /api/v1/sign-in-failures/api-keys`, `/passwords` and `/second-factor`. See the [REST API reference](../rest-api-reference.md#get-apiv1sign-in-failuresapi-keys).
 - **Every user** sees their own rejected keys on their profile page, and with `GET /api/v1/auth/rejected-keys`.
 
@@ -52,7 +52,7 @@ The client is told the reason too: the `401` says "API key expired", "API key re
 
 One line per user and client address: failed logins (these are the ones that count towards the lock), logins refused without a check during a delay or a lock, the reason of the last one (`wrong_credentials`, `login_delayed`, `account_locked`), when first and last, the client program and the sign-in path (`ui` for the sign-in form, `api`, `repository`).
 
-Each line also shows the user's state now: the failed logins on record, a running delay, a lock and since when, and the last unlock by an administrator with the administrator's name. A locked user can be unlocked from the list.
+Each line also shows the user's state now. `locked` and the delay belong to the line's address; the failure count and `locked_at` are the user's, at every address together. The state is: the failed logins on record, a running delay, a lock and since when, and the last unlock by an administrator with the administrator's name. A locked user can be unlocked from the list.
 
 A name need not be a Pantera user: a login that is checked with an identity provider is a failed login of the directory account behind it, whether or not Pantera knows the user.
 

@@ -17,7 +17,11 @@ import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
+import com.auto1.pantera.http.slice.EcsLoggingSlice;
+import com.auto1.pantera.security.AnonymousAccessSlice;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -82,6 +86,36 @@ final class UpstreamPassthroughSliceTest {
             "the internal pantera_login header is never forwarded upstream",
             seen.get().find("pantera_login").isEmpty(),
             new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void doesNotForwardPanteraInternalHeaders() {
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        final Slice remote = (line, headers, body) -> {
+            seen.set(headers);
+            return CompletableFuture.completedFuture(ResponseBuilder.ok().jsonBody("{}").build());
+        };
+        new UpstreamPassthroughSlice(remote, "search").response(
+            new RequestLine(RqMethod.GET, "/-/v1/search?text=lodash"),
+            new Headers()
+                .add(AnonymousAccessSlice.GRANT, "npm-proxy")
+                .add(EcsLoggingSlice.INTERNAL_ROUTING_HEADER, "true")
+                .add("x-pantera-ctx-client-ip", "203.0.113.5")
+                .add("Accept", "application/json"),
+            Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(
+            "no internal X-Pantera-* request header reaches the upstream",
+            seen.get().stream()
+                .filter(hdr -> hdr.getKey().toLowerCase(Locale.ROOT).startsWith("x-pantera-"))
+                .count(),
+            new IsEqual<>(0L)
+        );
+        MatcherAssert.assertThat(
+            "client headers the upstream needs are still forwarded",
+            seen.get().values("Accept"),
+            new IsEqual<>(List.of("application/json"))
         );
     }
 

@@ -249,7 +249,25 @@ public final class VertxMain {
             writeDs = Optional.empty();
             quartz = new QuartzService();
         }
+        // Keys per scope with trust on first use, and the trusted keys of scope
+        // maven that Maven/Gradle signature checks (verifyPgp) read: shared by
+        // every node through the database; without one they are kept in memory
+        // and a restart forgets them.
+        com.auto1.pantera.security.pgp.ScopedKeyrings.install(
+            sharedDs.<com.auto1.pantera.security.pgp.ScopedKeyring>map(
+                com.auto1.pantera.db.dao.JdbcScopedKeyring::new
+            ).orElseGet(com.auto1.pantera.security.pgp.InMemoryScopedKeyring::new)
+        );
         this.settings = new SettingsFromPath(this.config).find(sharedDs, writeDs);
+        // A change of the PGP keyring made through another node's admin API:
+        // forget the cached lookups here too, on a worker, never on the
+        // pub/sub thread.
+        this.settings.cacheInvalidationPubSub().ifPresent(
+            bus -> com.auto1.pantera.api.v1.PgpKeyringSync.subscribe(
+                bus, com.auto1.pantera.security.pgp.ScopedKeyrings::active,
+                com.auto1.pantera.http.context.HandlerExecutor.get()
+            )
+        );
         // Apply logging configuration from YAML settings
         if (settings.logging().configured()) {
             settings.logging().apply();
@@ -319,8 +337,10 @@ public final class VertxMain {
             enabled = com.auto1.pantera.auth.UserEnabledCheck.ALWAYS_ENABLED;
         }
         // The same gate refuses the tokens of a user locked after failed
-        // logins: an API key, a session and a refresh token alike. The lock
-        // is answered from memory (FailedLogins.locked).
+        // logins: an API key, a session and a refresh token alike, from the
+        // client address that is locked or from anywhere once the user is
+        // locked at every address. The lock is answered from memory
+        // (FailedLogins.locked).
         final java.util.Optional<com.auto1.pantera.auth.failedlogins.FailedLogins> failedLogins =
             settings.failedLogins();
         final com.auto1.pantera.auth.UserEnabledCheck enabledCheck =
@@ -332,7 +352,17 @@ public final class VertxMain {
 
                 @Override
                 public boolean isLocked(final String username) {
-                    return failedLogins.map(logins -> logins.locked(username)).orElse(false);
+                    // No address: only the lock of every address applies.
+                    return failedLogins.map(
+                        logins -> logins.policy().lockAllCredentials()
+                            && logins.fullyLocked(username)
+                    ).orElse(false);
+                }
+
+                @Override
+                public boolean isLocked(final String username, final String address) {
+                    return failedLogins.map(logins -> logins.locked(username, address))
+                        .orElse(false);
                 }
             };
         // Revocation blocklist — DB-durable and Valkey-accelerated (WS2.1,
@@ -470,6 +500,12 @@ public final class VertxMain {
         com.auto1.pantera.adapters.docker.DockerTagRefreshSettingsLoader.install(
             sharedDs.map(ds -> new com.auto1.pantera.db.dao.AuthSettingsDao(ds)).orElse(null)
         );
+        // Metadata paths of file-proxy repositories and the age of their copy
+        // that starts a background refresh (file_proxy_metadata_*): same
+        // lifecycle, and the loader feeds files-adapter's registry.
+        com.auto1.pantera.settings.FileProxyMetadataSettingsLoader.install(
+            sharedDs.map(ds -> new com.auto1.pantera.db.dao.AuthSettingsDao(ds)).orElse(null)
+        );
         if (sharedDs.isPresent()) {
             // auth_settings sends no change notification: each node re-reads
             // the age every 30 s, so a change saved on one node reaches the
@@ -481,6 +517,16 @@ public final class VertxMain {
                         com.auto1.pantera.adapters.docker.DockerTagRefreshSettingsLoader.installed()
                     ).ifPresent(
                         com.auto1.pantera.adapters.docker.DockerTagRefreshSettingsLoader::refresh
+                    )
+                )
+            );
+            this.vertx.getDelegate().setPeriodic(
+                java.time.Duration.ofSeconds(30).toMillis(),
+                id -> java.util.concurrent.CompletableFuture.runAsync(
+                    () -> java.util.Optional.ofNullable(
+                        com.auto1.pantera.settings.FileProxyMetadataSettingsLoader.installed()
+                    ).ifPresent(
+                        com.auto1.pantera.settings.FileProxyMetadataSettingsLoader::refresh
                     )
                 )
             );
@@ -548,17 +594,6 @@ public final class VertxMain {
                 .field("log.source", "application")
                 .log();
         }
-        // WS4-maven.1: install the JDBC-backed PGP keyring store so any repo
-        // with `verifyPgp: true` (parsed by RepositorySlices below) consults
-        // admin-uploaded trusted keys. DB-less boots (tests, embedded) never
-        // install anything — KeyringStoreRegistry.active() then degrades to
-        // an always-empty store, which is the documented fail-closed
-        // behaviour for "verifyPgp enabled without any uploaded keys".
-        sharedDs.ifPresent(ds ->
-            com.auto1.pantera.maven.security.KeyringStoreRegistry.install(
-                new com.auto1.pantera.maven.security.JdbcKeyringStore(ds)
-            )
-        );
         // WS2.3 (2.3.0): broadcast breaker/bulkhead settings-loader
         // invalidation cross-node. Previously loader.invalidate() (called
         // by AdminAuthHandler after a PUT) only ever updated the receiving
@@ -1556,6 +1591,7 @@ public final class VertxMain {
             .eventOutcome("success")
             .field("log.source", "application")
             .log();
+        VertxMain.checkFileLimit();
         final VertxMain app = new VertxMain(config, port);
 
         // Register shutdown hook to ensure proper cleanup on JVM exit
@@ -1633,8 +1669,9 @@ public final class VertxMain {
                                     // exactly as the HTTP/1.1/2 listeners do via
                                     // VertxSliceServer. Without it the dedicated HTTP/3
                                     // listener would honour those forged headers.
+                                    // The peer is the QUIC connection's address.
                                     final Http3Server server = new Http3Server(
-                                        new EcsLoggingSlice(new LoggingSlice(slice)), prt,
+                                        peer -> VertxMain.http3Entry(slice, peer), prt,
                                         new SslFactoryFromYaml(repo.repoYaml()).build()
                                     );
                                     server.start();
@@ -1728,7 +1765,7 @@ public final class VertxMain {
                             // wrapper that strips client-sent internal headers and
                             // re-stamps request context, matching the HTTP/1.1/2 path.
                             final Http3Server server = new Http3Server(
-                                new EcsLoggingSlice(new LoggingSlice(slice)), prt,
+                                peer -> VertxMain.http3Entry(slice, peer), prt,
                                 new SslFactoryFromYaml(cfg.repoYaml()).build()
                             );
                             server.start();
@@ -1742,7 +1779,8 @@ public final class VertxMain {
                         if (!exists) {
                             this.listenOn(
                                 slice, prt, this.vertx, settings.metrics(),
-                                settings.httpServerRequestTimeout()
+                                settings.httpServerRequestTimeout(),
+                                settings.proxyProtocol()
                             );
                         }
                     }
@@ -1853,6 +1891,18 @@ public final class VertxMain {
         );
         this.servers.add(server);
         return server.start();
+    }
+
+    /**
+     * Entry slice of an HTTP/3 listener: the client-facing wrapper with the QUIC
+     * peer. Forwarded headers are never read: nothing in front of a QUIC
+     * listener rewrites them, so on HTTP/3 they are client-written.
+     * @param slice Repository slice
+     * @param peer Address of the QUIC peer, null when unknown
+     * @return Entry slice
+     */
+    static Slice http3Entry(final Slice slice, final String peer) {
+        return new EcsLoggingSlice(new LoggingSlice(slice), peer, null, true);
     }
 
     /**
@@ -1974,6 +2024,7 @@ public final class VertxMain {
                 registry = apm;
             }
             VertxMain.configureMeters(registry);
+            VertxMain.bindProcessMeters(registry);
             options.setMetricsOptions(micrometer);
             res = Vertx.vertx(options);
 
@@ -2021,6 +2072,56 @@ public final class VertxMain {
             .log();
 
         return res;
+    }
+
+    /**
+     * Binds the open and maximum file descriptor meters
+     * ({@code process.files.open}, {@code process.files.max}). The JVM
+     * binders Vert.x registers do not include them.
+     *
+     * @param registry Registry
+     */
+    static void bindProcessMeters(final MeterRegistry registry) {
+        new io.micrometer.core.instrument.binder.system.FileDescriptorMetrics()
+            .bindTo(registry);
+    }
+
+    /**
+     * Whether a file descriptor limit is too low for a busy registry.
+     *
+     * @param max Limit, negative when unknown
+     * @return True when the limit is known and below 65536
+     */
+    static boolean fileLimitLow(final long max) {
+        return max > 0 && max < 65_536L;
+    }
+
+    /**
+     * Reads the file descriptor limit of the process and warns when it is low.
+     */
+    static void checkFileLimit() {
+        long max = -1L;
+        if (java.lang.management.ManagementFactory.getOperatingSystemMXBean()
+            instanceof com.sun.management.UnixOperatingSystemMXBean) {
+            max = ((com.sun.management.UnixOperatingSystemMXBean)
+                java.lang.management.ManagementFactory.getOperatingSystemMXBean())
+                .getMaxFileDescriptorCount();
+        }
+        if (VertxMain.fileLimitLow(max)) {
+            EcsLogger.warn("com.auto1.pantera")
+                .message(
+                    String.format(
+                        "File descriptor limit is %d, below the recommended 65536; "
+                        + "raise nofile in the container definition",
+                        max
+                    )
+                )
+                .eventCategory("host")
+                .eventAction("file_descriptor_limit_low")
+                .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+        }
     }
 
     /**

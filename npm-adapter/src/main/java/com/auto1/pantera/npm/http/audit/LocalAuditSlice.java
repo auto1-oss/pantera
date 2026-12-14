@@ -17,6 +17,8 @@ import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.rq.RequestLine;
+import com.auto1.pantera.http.rt.MethodRule;
+import com.auto1.pantera.http.rt.RtRule;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -44,6 +46,22 @@ import java.util.concurrent.CompletableFuture;
  * @since 1.2
  */
 public final class LocalAuditSlice implements Slice {
+
+    /**
+     * The audit requests: {@code POST} to {@code /-/npm/v1/security/advisories/bulk},
+     * {@code /-/npm/v1/security/audits} or {@code /-/npm/v1/security/audits/quick}
+     * (what {@code npm audit} sends, and what every npm repository mode
+     * routes to its audit slice). They are {@code POST}s that read in meaning:
+     * the anonymous-access gate and a group's member calls treat them as reads,
+     * so {@code anonymous_read} covers {@code npm audit}. Nothing else is
+     * matched.
+     */
+    public static final RtRule READ_LIKE = new RtRule.All(
+        MethodRule.POST,
+        new RtRule.ByPath(
+            ".*/-/npm/v1/security/(?:advisories/bulk|audits(?:/quick)?)"
+        )
+    );
 
     /**
      * Empty bulk-advisory response: no known advisories for any package.

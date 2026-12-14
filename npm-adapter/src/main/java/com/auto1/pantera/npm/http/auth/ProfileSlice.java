@@ -15,6 +15,7 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.auth.AuthUser;
 import com.auto1.pantera.http.headers.Login;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.npm.model.User;
@@ -73,6 +74,15 @@ public final class ProfileSlice implements Slice {
     ) {
         final String owner = new Login(headers).getValue();
         return body.asBytesFuture().thenCompose(ignored -> {
+            if (AuthUser.ANONYMOUS.name().equals(owner)) {
+                // The "anonymous" identity of a repository that allows
+                // anonymous reads is nobody's profile.
+                return CompletableFuture.completedFuture(
+                    ResponseBuilder.unauthorized()
+                        .jsonBody("{\"error\": \"Authentication required\"}")
+                        .build()
+                );
+            }
             if (this.users.isEmpty()) {
                 return CompletableFuture.completedFuture(
                     ResponseBuilder.ok().jsonBody(ProfileSlice.profileJson(owner, null)).build()

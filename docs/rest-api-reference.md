@@ -25,12 +25,13 @@ Repository-facing endpoints (health, version, import, artifact serving) are on p
 11. [Settings](#11-settings)
 12. [Auth Provider Management](#12-auth-provider-management)
 13. [Admin: Auth Settings](#13-admin-auth-settings)
-14. [Dashboard](#14-dashboard)
-15. [Health and System](#15-health-and-system)
-16. [Import](#16-import)
-17. [Error Format](#17-error-format)
-18. [Pagination](#18-pagination)
-19. [Admin: Cache Tools](#19-admin-cache-tools)
+14. [Admin: PGP Keyring](#14-admin-pgp-keyring)
+15. [Dashboard](#15-dashboard)
+16. [Health and System](#16-health-and-system)
+17. [Import](#17-import)
+18. [Error Format](#18-error-format)
+19. [Pagination](#19-pagination)
+20. [Admin: Cache Tools](#20-admin-cache-tools)
 
 ---
 
@@ -560,14 +561,24 @@ Create a new repository or update an existing one. If the repository exists, the
 |----------------|--------|----------|--------------------------------------------------------|
 | `repo.type`    | string | Yes      | Repository type (e.g. `maven`, `npm`, `docker-proxy`)  |
 | `repo.storage` | string | Yes      | Storage alias name (e.g. `default`)                    |
+| `repo.anonymous_read` | boolean | No | When `true`, a `GET`/`HEAD`/`OPTIONS` without credentials is served as `anonymous`. Default `false` for every type. On a group it decides for everything read through the group |
+| `repo.anonymous_write` | boolean | No | When `true`, uploads without credentials are served (never a delete). Hosted repositories only. Default `false` |
 | `repo.immutable` | boolean | No     | Local repositories except `docker`: when `true` (the default when the key is absent) a stored artifact is never overwritten; `false` lets users with `write` overwrite. See [Immutable artifacts](configuration-reference.md#immutable-artifacts) |
 | `repo.tag_refresh_seconds` | integer | No | `docker-proxy` only: seconds a cached image tag is served before the upstream is asked for its digest again, `0` (every request) to `31536000`. Absent: the global `docker_tag_refresh_seconds` applies (see [`/admin/docker-settings`](#get-apiv1admindocker-settings)) |
+| `repo.metadata_paths` | array of strings | No | `file-proxy` only: globs (relative to the repository root) of the files refreshed in the background once their cached copy is older than `repo.metadata_max_age`. Absent: the global `file_proxy_metadata_paths` applies (see [`/admin/file-proxy-metadata-settings`](#get-apiv1adminfile-proxy-metadata-settings)) |
+| `repo.metadata_max_age` | string | No | `file-proxy` only: ISO-8601 duration (e.g. `PT30M`). Absent: the global `file_proxy_metadata_max_age` applies |
 
-Supported `repo.type` values: `file`, `file-proxy`, `file-group`, `maven`, `maven-proxy`, `maven-group`, `gradle`, `gradle-proxy`, `gradle-group`, `npm`, `npm-proxy`, `npm-group`, `pypi`, `pypi-proxy`, `pypi-group`, `docker`, `docker-proxy`, `docker-group`, `go`, `go-proxy`, `go-group`, `php`, `php-proxy`, `php-group`, `gem`, `gem-group`, `helm`, `rpm`, `nuget`, `deb`, `conda`, `conan`, `hexpm`.
+Supported `repo.type` values: `file`, `file-proxy`, `file-group`, `maven`, `maven-proxy`, `maven-group`, `gradle`, `gradle-proxy`, `gradle-group`, `npm`, `npm-proxy`, `npm-group`, `pypi`, `pypi-proxy`, `pypi-group`, `docker`, `docker-proxy`, `docker-group`, `go`, `go-proxy`, `go-group`, `php`, `php-proxy`, `php-group`, `gem`, `gem-group`, `helm`, `rpm`, `nuget`, `deb`, `conda`, `conan`, `hexpm`, `terraform-proxy`.
+
+A `terraform-proxy` (a Terraform / OpenTofu registry proxy, see [Terraform repositories](user-guide/repositories/terraform.md)) is refused with `400` unless it has `anonymous_read: true`, exactly one entry in `remotes`, and, when `download_hosts` is given, a non-empty list of bare host names (no scheme, port or path).
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `repo.download_hosts` | array of strings | No | `terraform-proxy` only: the hosts a provider package, module archive or HashiCorp release may be downloaded from. Absent: `releases.hashicorp.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `codeload.github.com`. Entries are bare host names; an invalid or empty list answers `400` |
 
 **Response (200):** Empty body on success.
 
-**Response (400):** Invalid body, including a `repo.type` that is not supported (the message lists the supported types), a `repo.immutable` that is not a JSON boolean (`immutable must be a boolean`; the string `"false"` is refused too), or a `repo.tag_refresh_seconds` that is not a JSON integer from 0 to 31536000 (`tag_refresh_seconds must be an integer from 0 to 31536000`; a string such as `"600"` is refused too).
+**Response (400):** Invalid body, including `repo.anonymous_write: true` on a proxy or a group (`anonymous_write is allowed on hosted repositories only`; a full-body `PUT` that echoes a stored legacy `true` on a proxy gets the same `400` until it is set to `false`), a `repo.type` that is not supported (the message lists the supported types), a `repo.immutable` that is not a JSON boolean (`immutable must be a boolean`; the string `"false"` is refused too), or a `repo.tag_refresh_seconds` that is not a JSON integer from 0 to 31536000 (`tag_refresh_seconds must be an integer from 0 to 31536000`; a string such as `"600"` is refused too). A `repo.metadata_paths` that is not an array of valid globs (`metadata_paths must be a list of valid globs: ...`) or a `repo.metadata_max_age` that is not a positive ISO-8601 duration (`metadata_max_age must be a positive ISO-8601 duration such as PT2H`) is refused too.
 
 For a group, `repo.routing` is checked (v2.2.15+): `Invalid routing rules: rule 2: 'jboss' is not a member of the group; rule 3: pattern is not a valid regular expression: ...`. Rules are numbered from 1 in the order sent. A rule is refused when it is not an object, names no `member`, names a repository that is not in `repo.members`, names a member that is a group, has neither `prefix` nor `pattern` or both, has a `pattern` that is not a valid regular expression, or repeats an earlier rule. Nothing is saved when one rule is refused. See [Routing rules](configuration-reference.md#routing-rules).
 
@@ -973,6 +984,67 @@ curl -X POST http://localhost:8086/api/v1/repositories/libs-release/routing/test
   -H "Content-Type: application/json" \
   -d '{"path": "com/acme/app/1.0/app-1.0.pom"}'
 ```
+
+### POST /api/v1/repositories/access-policy/bulk
+
+Set `anonymous_read` and/or `anonymous_write` on many repositories in one request. Each repository is saved on its own: one that cannot be changed is reported in `skipped` and the rest continue.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_repository_permissions:update`
+
+**Request Body:**
+
+```json
+{
+  "selector": { "type": "proxy", "names": ["npm-proxy", "pypi-proxy"] },
+  "anonymous_read": true
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `selector.type` | string | Yes | `hosted`, `proxy`, `group` or `all` |
+| `selector.names` | array of strings | No | Narrows the selection to these repositories |
+| `anonymous_read` | boolean | One of the two | New value of `anonymous_read` |
+| `anonymous_write` | boolean | One of the two | New value of `anonymous_write` |
+
+A flag that is left out keeps each repository's current value. An unset `anonymous_read` reads as `false` for every kind.
+
+With `anonymous_write: true`, a repository that is not hosted is skipped entirely: its `anonymous_read` change in the same request is not applied either, and it is reported in `skipped` with the reason `anonymous_write_not_hosted`.
+
+**Response (200):**
+
+```json
+{
+  "updated": [
+    {
+      "name": "npm-proxy",
+      "previous": { "anonymous_read": false, "anonymous_write": false },
+      "current":  { "anonymous_read": true,  "anonymous_write": false }
+    }
+  ],
+  "skipped": [
+    { "name": "pypi-proxy", "reason": "no_change" }
+  ]
+}
+```
+
+`skipped[].reason` is `not_found`, `no_change`, `anonymous_write_not_hosted`, `anonymous_read_required` or `save_failed: <message>`.
+
+A `terraform-proxy` repository must keep `anonymous_read: true` (Terraform and OpenTofu fetch provider packages without credentials): a request that would set it to `false` skips the repository with the reason `anonymous_read_required`, whatever else the request changes.
+
+**Response (400):** a missing or invalid `selector`, a flag that is not a boolean, or neither flag given (`at least one of anonymous_read or anonymous_write must be set`).
+
+**curl example:**
+
+```bash
+curl -X POST http://localhost:8086/api/v1/repositories/access-policy/bulk \
+  -H "Authorization: Bearer eyJhbGciOi..." \
+  -H "Content-Type: application/json" \
+  -d '{"selector": {"type": "hosted"}, "anonymous_write": false}'
+```
+
+---
 
 ---
 
@@ -3343,6 +3415,75 @@ curl -X PUT http://localhost:8086/api/v1/admin/docker-settings \
 
 ---
 
+### GET /api/v1/admin/file-proxy-metadata-settings
+
+Retrieve the global metadata rule of `file-proxy` repositories: the globs of the paths that are refreshed in the background and the age of a cached copy that starts a refresh. The value in force: the `file_proxy_metadata_paths` / `file_proxy_metadata_max_age` rows, else `PANTERA_FILE_PROXY_METADATA_PATHS` / `PANTERA_FILE_PROXY_METADATA_MAX_AGE`, else `["**/index.json"]` and `PT2H`. See [File proxy metadata refresh](configuration-reference.md#file-proxy-metadata-refresh-auth_settings-table).
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Response (200):** the paths are a JSON array, the age an ISO-8601 string.
+
+```json
+{
+  "file_proxy_metadata_paths": ["**/index.json"],
+  "file_proxy_metadata_max_age": "PT2H"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `file_proxy_metadata_paths` | array of strings | Globs relative to the repository root. A repository's own `metadata_paths` overrides them. |
+| `file_proxy_metadata_max_age` | string (ISO-8601) | Age of a cached copy that starts a background refresh. A repository's own `metadata_max_age` overrides it. |
+
+**curl example:**
+
+```bash
+curl http://localhost:8086/api/v1/admin/file-proxy-metadata-settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+---
+
+### PUT /api/v1/admin/file-proxy-metadata-settings
+
+Set one or both values. `file_proxy_metadata_paths` is a JSON array of globs that compile (`PathMatcher` syntax; `[]` refreshes nothing); `file_proxy_metadata_max_age` is a positive ISO-8601 duration string. A value of another type, a glob that does not compile, a blank glob, a zero or negative duration, a `null`, an empty body or any other key answers `400` and writes nothing. The rows are written to `auth_settings` and apply to the next request of the node that served the `PUT`, without a restart, and within 30 seconds on every other node of a cluster. Every update is logged (`event.category=configuration`, `event.action=file_proxy_metadata_settings_update`) and audited with the action `FILE_PROXY_METADATA_SETTINGS`.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Request Body:**
+
+```json
+{
+  "file_proxy_metadata_paths": ["**/index.json", "**/versions.json"],
+  "file_proxy_metadata_max_age": "PT30M"
+}
+```
+
+**Response (204):** No content.
+
+**Response (400):**
+
+```json
+{
+  "error": "BAD_REQUEST",
+  "message": "Invalid file-proxy metadata setting: file_proxy_metadata_paths 'a/[b' is not a valid glob: Missing ']'",
+  "status": 400
+}
+```
+
+**curl example:**
+
+```bash
+curl -X PUT http://localhost:8086/api/v1/admin/file-proxy-metadata-settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"file_proxy_metadata_max_age": "PT30M"}'
+```
+
+---
+
 ### GET /api/v1/admin/request-limits-settings
 
 Retrieve the request &amp; storage limits (2.2.9): the hard cap on a single request body and the directories a local-filesystem (`fs`, `vertx-file`) repository or alias storage path may live under. Environment fallbacks `PANTERA_MAX_REQUEST_BODY_BYTES` / `PANTERA_FS_STORAGE_ROOTS` apply only while no row has been saved.
@@ -3468,6 +3609,8 @@ Retrieve the policy of failed sign-ins (2.2.15): the delay and the lock after wr
   "failed_logins_forget_after_minutes": "0",
   "failed_logins_count_rejected_keys": "false",
   "failed_logins_lock_all_credentials": "true",
+  "failed_logins_full_lock_enabled": "true",
+  "failed_logins_full_lock_addresses": "3",
   "failed_logins_second_factor_limit": "5",
   "failed_logins_second_factor_pause_minutes": "15"
 }
@@ -3484,7 +3627,7 @@ curl http://localhost:8086/api/v1/admin/failed-logins-settings \
 
 ### PUT /api/v1/admin/failed-logins-settings
 
-Partial updates are accepted; omitted keys keep their current values. The merged policy is validated: a value outside its range, or a longest delay below the first delay, answers `400` and writes nothing. The change applies to the next login on every node. Setting `failed_logins_lock_after` to `0` unlocks every locked user within 15 seconds; setting `failed_logins_second_factor_limit` to `0` switches the pause off.
+Partial updates are accepted; omitted keys keep their current values. The merged policy is validated: a value outside its range, or a longest delay below the first delay, answers `400` and writes nothing. The change applies to the next login on every node. Setting `failed_logins_lock_after` to `0` unlocks every locked user within 15 seconds; setting `failed_logins_second_factor_limit` to `0` switches the pause off. `failed_logins_full_lock_addresses` is 2 to 100; switching `failed_logins_full_lock_enabled` off unlocks nobody who is already locked at every address.
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_admin_permissions:admin`
@@ -3559,7 +3702,7 @@ Partial updates are accepted; omitted keys keep their current values. The change
 
 ### GET /api/v1/locked-users
 
-List the user names locked after failed logins, oldest lock first (2.2.15). A locked name need not be a Pantera user.
+List the locks after failed logins, oldest first (2.2.15): one item per user name and client address, and one for a name locked at every address. A locked name need not be a Pantera user.
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_user_permissions:read`
@@ -3571,11 +3714,13 @@ List the user names locked after failed logins, oldest lock first (2.2.15). A lo
   "items": [
     {
       "name": "alice@example.com",
+      "address": "203.0.113.9",
+      "scope": "address",
       "locked": true,
       "failures": 3,
       "locked_at": "2026-01-01T10:00:04.099Z",
       "last_failure_at": "2026-01-01T10:00:04.099Z",
-      "client_ip": "192.0.2.7",
+      "client_ip": "203.0.113.9",
       "user_agent": "Apache-Maven/3.9.9",
       "path": "repository",
       "credential": "password",
@@ -3587,7 +3732,7 @@ List the user names locked after failed logins, oldest lock first (2.2.15). A lo
 }
 ```
 
-`path` is `repository`, `ui` or `api`; `credential` is `password` or `api_key`.
+`address` is the client address the lock is for: `*` for a lock at every address, empty for the requests whose address is unknown. `scope` is `address`, or `all` for the lock at every address (`address` `*`) (2.2.21). `path` is `repository`, `ui` or `api`; `credential` is `password` or `api_key`.
 
 `account_status` says whether the name is a Pantera user (2.2.19): `enabled` or `disabled` for a user, `none` for a name no user has, `unknown` when the installation keeps no users or the lookup failed. A name matches a user whatever the case of either. `account_name` is the user's name as it is stored, `null` for anything but a user. The four sign-in failures lists below carry the same two fields for their `user`; there an empty `user` is `none`.
 
@@ -3595,7 +3740,7 @@ List the user names locked after failed logins, oldest lock first (2.2.15). A lo
 
 ### GET /api/v1/users/:name/failed-logins
 
-The failed logins counted for one user name: the count, whether the name is locked, and where the last failed login came from. A name without failed logins answers `{"name": "...", "failures": 0, "locked": false}`.
+The failed logins counted for one user name: the count, whether the name is locked, and where the last failed login came from. A name without failed logins answers `{"name": "...", "failures": 0, "locked": false, "fully_locked": false}`. `locked` is true when the name is locked at one address at least, `fully_locked` when it is locked at every address (2.2.21).
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_user_permissions:read`
@@ -3604,10 +3749,12 @@ The failed logins counted for one user name: the count, whether the name is lock
 
 ### POST /api/v1/users/:name/unlock
 
-Remove the lock and the count of one user name.
+Remove the lock and the count of one user name (2.2.15). Without a query parameter every row of the name is cleared: the locks and counts of every address and the lock at every address. With `address` only that row is cleared: a client address, `*` for the lock at every address alone (it ends the full lock and the pause and starts the count towards it again; failures from before the unlock at addresses without a lock do not count again, a lock still in force does; the rows of the single addresses keep their counts and locks), or an empty value for the requests whose address is unknown.
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_user_permissions:enable`
+
+**Query parameter:** `address` (optional, 2.2.21).
 
 **Response (200):**
 
@@ -3615,7 +3762,12 @@ Remove the lock and the count of one user name.
 { "name": "alice@example.com", "unlocked": true }
 ```
 
-`unlocked` is `false` when the name was not locked.
+With `address` the answer also carries it: `{ "name": "alice@example.com", "unlocked": true, "address": "203.0.113.9" }`. `unlocked` is `false` when nothing was locked.
+
+```bash
+curl -X POST "http://localhost:8086/api/v1/users/alice@example.com/unlock?address=203.0.113.9" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
 
 ---
 
@@ -3673,103 +3825,6 @@ Immediately revoke all tokens (access, refresh, and API) for the specified user.
 
 ```bash
 curl -X POST http://localhost:8086/api/v1/admin/revoke-user/jdoe \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
-```
-
----
-
-### GET /api/v1/admin/pgp-keys
-
-List trusted PGP public keys registered for Maven/Gradle `.asc` signature verification (WS4-maven.3). Never returns the armored key material — identity/provenance fields only.
-
-**Authentication:** JWT Bearer token required.
-**Permission:** `api_role_permissions:read`
-
-**Response (200):**
-
-```json
-{
-  "keys": [
-    {
-      "key_id_hex": "DEADBEEF12345678",
-      "fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567",
-      "uploaded_by": "admin",
-      "uploaded_at": "2026-07-25T10:00:00Z",
-      "description": "Release signing key"
-    }
-  ]
-}
-```
-
-**curl example:**
-
-```bash
-curl http://localhost:8086/api/v1/admin/pgp-keys \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
-```
-
----
-
-### POST /api/v1/admin/pgp-keys
-
-Upload an ASCII-armored PGP public key block. The block may contain a master key plus sub-keys — one row is registered per key found, since a `.asc` signature may be produced by any of them. Repos with `verifyPgp: true` (see `configuration-reference.md`) consult this keyring on every proxy fetch and hosted store; the in-process cache is invalidated immediately so the very next verification sees the new key.
-
-**Authentication:** JWT Bearer token required.
-**Permission:** `api_role_permissions:update`
-
-**Request Body:**
-
-```json
-{
-  "public_key_armored": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n...\n-----END PGP PUBLIC KEY BLOCK-----",
-  "description": "Release signing key"
-}
-```
-
-**Response (201):**
-
-```json
-{
-  "keys": [
-    {"key_id_hex": "DEADBEEF12345678", "fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567"}
-  ]
-}
-```
-
-**Response (400):** malformed or empty `public_key_armored`.
-
-**curl example:**
-
-```bash
-curl -X POST http://localhost:8086/api/v1/admin/pgp-keys \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "{\"public_key_armored\": \"$(cat signer-public-key.asc | sed 's/"/\\"/g')\"}"
-```
-
----
-
-### DELETE /api/v1/admin/pgp-keys/:keyId
-
-Remove a trusted key by its 16-char hex long key id. The in-process cache is invalidated immediately, so the next verification of that signer returns `UNTRUSTED_KEY`.
-
-**Authentication:** JWT Bearer token required.
-**Permission:** `api_role_permissions:update`
-
-**Path Parameters:**
-
-| Parameter | Description |
-|-----------|-------------|
-| `keyId` | 16-char uppercase hex long key id (the `key_id_hex` from the list response) |
-
-**Response (204):** no body.
-
-**Response (404):** no key with that id.
-
-**curl example:**
-
-```bash
-curl -X DELETE http://localhost:8086/api/v1/admin/pgp-keys/DEADBEEF12345678 \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
@@ -3962,7 +4017,294 @@ Partial updates are accepted. `sign_in_report_enabled` is `true` or `false`; `si
 
 ---
 
-## 14. Dashboard
+## 14. Admin: PGP Keyring
+
+Trusted OpenPGP public keys, kept per scope (2.2.21). A scope is either `maven` or `terraform:<registry host>/<namespace>`. The `maven` scope holds the keys that Maven and Gradle repositories with `verifyPgp: true` verify `.asc`/`.sig` signatures against (2.3.0); nothing is pinned in it on first use. A `terraform:` scope is a Terraform registry namespace, e.g. `terraform:registry.terraform.io/hashicorp`. HashiCorp's releases under `/releases/` of a `terraform-proxy` are checked against `terraform:registry.terraform.io/hashicorp`, the scope of its providers (a release never offers or pins a key there). Scope names are case-insensitive: every route takes a scope in any spelling and answers it in lower case; a blank scope answers `400`.
+
+A key reaches a scope in two ways: an admin adds it (`POST /api/v1/admin/pgp-keys`), or it is offered when a package signed with it is fetched. An offered key is pinned on first use (state `trusted`, `uploaded_by: first-use`) when the scope has no trusted key; a different key offered later is stored `pending` until an admin approves or drops it. A key that verifies nothing (its primary key is revoked, or neither the primary key nor any subkey may sign data) is never pinned: it is stored `pending` and logged (`event.action: pgp_key_unusable`).
+
+Only what a key's primary key verifiably signed is stored: its revocations and direct-key signatures, its user ids with its own certifications of them, and the subkeys it bound or revoked, with those bindings and revocations. Certifications made by other keys, user attributes, user ids and subkeys the primary key did not certify, and every signature that does not verify are dropped. A key takes at most 64 KiB (65536 bytes) as given and as stored. A key offered or added again with the fingerprint of a stored key keeps its state and takes what the new copy adds that its primary key signed: a later expiry, a new signing subkey, a new user id or a revocation. An offered copy that would make the stored key larger than 64 KiB is not joined; the stored copy is kept and the offer is logged (`event.action: pgp_key_too_large`). A stored copy that cannot be read is never replaced by an offer (`event.action: pgp_key_refresh`, failure) nor by an admin (`400`).
+
+A key verifies a data signature only when its own signatures allow it: a primary key that has a verified self-signature, unless the newest one states key flags without signing; a subkey when its newest binding by the primary key verifies and allows signing and the primary key did not revoke it. A key whose primary key has no verified self-signature verifies nothing. Whether a key had expired is read from that same verified self-signature or binding, at the time the data signature was made. All of this is decided once, when the keys of a scope are read, not on each check.
+
+A scope may carry a mark: `unsigned_waiting` once a package without a signature was asked for, `unsigned_allowed` once an admin allows packages without a signature.
+
+Every change applies at once on the node that served it and is announced to the other nodes of a cluster over Valkey (cache-invalidation namespace `pgp-keyring`); a node that misses the announcement reads the database again within 30 seconds. Every change is logged (`event.category=configuration`) and audited, naming the admin:
+
+| Route | `event.action` | Audit action |
+|-------|----------------|--------------|
+| `POST /api/v1/admin/pgp-keys` | `pgp_key_add` | `PGP_KEY_ADD` |
+| `POST /api/v1/admin/pgp-keys/:keyId/approve` | `pgp_key_approve` | `PGP_KEY_APPROVE` |
+| `DELETE /api/v1/admin/pgp-keys/:keyId` | `pgp_key_drop` | `PGP_KEY_DROP` |
+| `PUT /api/v1/admin/pgp-scopes/mark` | `pgp_scope_mark` | `PGP_SCOPE_MARK` |
+
+A request that is refused (`400`, `404`, `409`) changes nothing and is not audited.
+
+### GET /api/v1/admin/pgp-keys
+
+List the stored keys, trusted and pending, ordered by scope and key id. The armored key material is never returned.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Query Parameters:**
+
+| Parameter | Description |
+|-----------|-------------|
+| `scope` | Optional. Only the keys of this scope. |
+
+**Response (200):**
+
+```json
+{
+  "keys": [
+    {
+      "scope": "terraform:registry.example.com/example",
+      "key_id_hex": "DEADBEEF12345678",
+      "fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567",
+      "state": "trusted",
+      "requested_for": "registry.example.com/example/thing 1.2.3",
+      "uploaded_by": "first-use",
+      "uploaded_at": "2026-12-01T10:00:00Z",
+      "description": null
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `scope` | string | Scope, in lower case. |
+| `key_id_hex` | string | 64-bit id of the primary key, 16 upper-case hex digits. |
+| `fingerprint` | string | Fingerprint of the primary key, 40 upper-case hex digits. |
+| `state` | string | `trusted` or `pending`. |
+| `requested_for` | string or null | What offered the key on first use. |
+| `uploaded_by` | string | The admin who added the key, or `first-use`. |
+| `uploaded_at` | string (ISO-8601) | When the key was stored. |
+| `description` | string or null | What the admin wrote about the key. |
+
+**curl example:**
+
+```bash
+curl "http://localhost:8086/api/v1/admin/pgp-keys?scope=terraform:registry.example.com/example" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+---
+
+### POST /api/v1/admin/pgp-keys
+
+Trust one OpenPGP v4 public key in a scope, keeping only what its primary key signed (see above). A key the scope already holds becomes `trusted` and is joined with the stored copy, so a revocation the stored copy carries is kept.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Request Body:**
+
+```json
+{
+  "scope": "maven",
+  "public_key_armored": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n...\n-----END PGP PUBLIC KEY BLOCK-----",
+  "description": "Release signing key"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `scope` | string | Optional, default `maven`. |
+| `public_key_armored` | string | Exactly one OpenPGP v4 public key (a primary key with its subkeys), ASCII-armored, at most 64 KiB. |
+| `description` | string | Optional. |
+
+**Response (201):**
+
+```json
+{
+  "keys": [
+    {
+      "scope": "maven",
+      "key_id_hex": "DEADBEEF12345678",
+      "fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567"
+    }
+  ]
+}
+```
+
+**Response (400):** `public_key_armored` is missing, takes more than 64 KiB, or is not exactly one OpenPGP v4 public key (two keys in one block, a v3 or v6 key, anything else); the key joined with the stored copy of the same key would take more than 64 KiB, or that stored copy cannot be read (the stored row is left as it is); the scope is blank; or the body is not a JSON object. Export a large key without the certifications of other keys (`gpg --export --armor --export-options export-minimal <key id>`).
+
+**Response (409):** the key verifies nothing (its primary key is revoked, or neither the primary key nor any subkey may sign data), so it is not added:
+
+```json
+{
+  "error": "pgp_key_unusable",
+  "message": "The key has no key that may sign (revoked, or no signing key) and is not added",
+  "status": 409
+}
+```
+
+**curl example:**
+
+```bash
+jq -n --arg key "$(cat signer-public-key.asc)" \
+  '{scope: "maven", public_key_armored: $key, description: "Release signing key"}' \
+| curl -X POST http://localhost:8086/api/v1/admin/pgp-keys \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d @-
+```
+
+---
+
+### POST /api/v1/admin/pgp-keys/:keyId/approve
+
+Trust a pending key.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Path and Query Parameters:**
+
+| Parameter | Description |
+|-----------|-------------|
+| `keyId` | The `key_id_hex` of the key, 16 hex digits. |
+| `scope` | Required. Scope of the key. |
+
+**Response (204):** No content.
+
+**Response (404):** the scope holds no pending key with this id (a trusted key is not approved again).
+
+**Response (409):** the key cannot sign anything (its primary key is revoked, or it has no key bound for signing), so it is not approved:
+
+```json
+{
+  "error": "pgp_key_unusable",
+  "message": "Key DEADBEEF12345678 has no key that may sign (revoked, or no signing key) and is not approved",
+  "status": 409
+}
+```
+
+**Response (400):** `scope` is missing or blank, or `keyId` is not 16 hex digits.
+
+**curl example:**
+
+```bash
+curl -X POST "http://localhost:8086/api/v1/admin/pgp-keys/DEADBEEF12345678/approve?scope=terraform:registry.example.com/example" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+---
+
+### DELETE /api/v1/admin/pgp-keys/:keyId
+
+Drop a key, trusted or pending. To replace a leaked key, add or approve its replacement first, then drop the leaked one.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Path and Query Parameters:**
+
+| Parameter | Description |
+|-----------|-------------|
+| `keyId` | The `key_id_hex` of the key, 16 hex digits. |
+| `scope` | Required. Scope of the key. |
+| `force` | Optional. `true` drops the last trusted key of a scope. |
+
+**Response (204):** No content.
+
+**Response (404):** the scope holds no key with this id.
+
+**Response (409):** the key is the last trusted key of a `terraform:` scope (`maven` pins nothing on first use and never answers 409). Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same. The check reads the scope before the drop: two drops of the two last trusted keys of a scope sent at the same moment can both pass it and leave the scope without a trusted key. Drop keys of one scope one at a time.
+
+```json
+{
+  "error": "last_trusted_key",
+  "message": "Key DEADBEEF12345678 is the last trusted key of scope terraform:registry.example.com/example: without it the next key offered for the scope is pinned on first use. Add force=true to drop it",
+  "status": 409
+}
+```
+
+**Response (400):** `scope` is missing or blank, or `keyId` is not 16 hex digits.
+
+**curl example:**
+
+```bash
+curl -X DELETE "http://localhost:8086/api/v1/admin/pgp-keys/DEADBEEF12345678?scope=maven" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+---
+
+### GET /api/v1/admin/pgp-scopes
+
+List the scopes that carry a mark, ordered by scope. A scope without a mark expects a signature and is not listed.
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Response (200):**
+
+```json
+{
+  "scopes": [
+    {
+      "scope": "terraform:registry.example.com/example",
+      "mark": "unsigned_waiting",
+      "requested_for": "registry.example.com/example/thing 1.2.3",
+      "marked_by": null,
+      "marked_at": "2026-12-01T10:00:00Z"
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `scope` | string | Scope, in lower case. |
+| `mark` | string | `unsigned_waiting` or `unsigned_allowed`. |
+| `requested_for` | string or null | What asked for a package without a signature. |
+| `marked_by` | string or null | The admin who set the mark; null while it waits. |
+| `marked_at` | string (ISO-8601) | When the mark was set. |
+
+**curl example:**
+
+```bash
+curl http://localhost:8086/api/v1/admin/pgp-scopes \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+---
+
+### PUT /api/v1/admin/pgp-scopes/mark
+
+Allow packages without a signature in a scope (`unsigned_allowed`), or expect a signature again (`none`, which removes the mark).
+
+**Authentication:** JWT Bearer token required.
+**Permission:** `api_admin_permissions:admin`
+
+**Request Body:**
+
+```json
+{
+  "scope": "terraform:registry.example.com/example",
+  "mark": "unsigned_allowed"
+}
+```
+
+**Response (204):** No content.
+
+**Response (400):** `scope` is missing or blank, `mark` is neither `unsigned_allowed` nor `none`, or the body is not a JSON object.
+
+**curl example:**
+
+```bash
+curl -X PUT http://localhost:8086/api/v1/admin/pgp-scopes/mark \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"scope": "terraform:registry.example.com/example", "mark": "unsigned_allowed"}'
+```
+
+---
+
+## 15. Dashboard
 
 Dashboard endpoints provide aggregated statistics for the Pantera UI. Responses are served from a 30-second in-memory cache.
 
@@ -4059,7 +4401,7 @@ curl "http://localhost:8086/api/v1/dashboard/requests?period=7d" \
 
 ---
 
-## 15. Health and System
+## 16. Health and System
 
 These endpoints are served on the **repository port** (default 8080), not the management API port.
 
@@ -4150,7 +4492,7 @@ curl http://localhost:8087/metrics/vertx
 
 ---
 
-## 16. Import
+## 17. Import
 
 The import endpoint is served on the **repository port** (default 8080). It provides a bulk import mechanism for migrating artifacts from external registries into Pantera.
 
@@ -4282,7 +4624,7 @@ curl -X PUT http://localhost:8080/.import/maven-local/com/example/lib/1.0/lib-1.
 
 ---
 
-## 17. Error Format
+## 18. Error Format
 
 All API errors follow a consistent JSON format:
 
@@ -4317,7 +4659,7 @@ A `500` caused by an exception answers `message: "Internal server error"`; the e
 
 ---
 
-## 18. Pagination
+## 19. Pagination
 
 All list endpoints use a consistent pagination format:
 
@@ -4343,7 +4685,7 @@ Default page size is 20. Maximum page size is 100. Requesting a page beyond the 
 
 ---
 
-## 19. Admin: Cache Tools
+## 20. Admin: Cache Tools
 
 Diagnostics and invalidation for the negative (404) cache, plus the request
 troubleshooter. All endpoints are admin only (`api_admin_permissions:admin`), and

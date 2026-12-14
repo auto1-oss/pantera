@@ -202,6 +202,24 @@ SOFTWARE.
             <version>4.4.0</version>
             <scope>test</scope>
         </dependency>
+        <!-- ScopedKeyringContract, run against the database keyring. -->
+        <dependency>
+            <groupId>com.auto1.pantera</groupId>
+            <artifactId>pantera-core</artifactId>
+            <version>2.3.0</version>
+            <type>test-jar</type>
+            <classifier>pgp-contract</classifier>
+            <scope>test</scope>
+        </dependency>
+        <!-- ShasumPinsContract, run against the database pins. -->
+        <dependency>
+            <groupId>com.auto1.pantera</groupId>
+            <artifactId>terraform-adapter</artifactId>
+            <version>2.3.0</version>
+            <type>test-jar</type>
+            <classifier>pins-contract</classifier>
+            <scope>test</scope>
+        </dependency>
         <!-- Hamcrest is required in the main code for github auth -->
         <dependency>
             <groupId>org.hamcrest</groupId>
@@ -331,6 +349,12 @@ SOFTWARE.
         <dependency>
             <groupId>com.auto1.pantera</groupId>
             <artifactId>go-adapter</artifactId>
+            <version>2.3.0</version>
+            <scope>compile</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.auto1.pantera</groupId>
+            <artifactId>terraform-adapter</artifactId>
             <version>2.3.0</version>
             <scope>compile</scope>
         </dependency>

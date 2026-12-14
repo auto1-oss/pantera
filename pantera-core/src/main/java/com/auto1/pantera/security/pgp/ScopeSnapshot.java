@@ -1,0 +1,357 @@
+/*
+ * Copyright (c) 2025-2026 Auto1 Group
+ * Maintainers: Auto1 DevOps Team
+ * Lead Maintainer: Ayd Asraf
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License v3.0.
+ *
+ * Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
+ */
+package com.auto1.pantera.security.pgp;
+
+import com.auto1.pantera.http.log.EcsLogger;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.Set;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import org.bouncycastle.openpgp.PGPPublicKey;
+
+/**
+ * What one scope of a {@link ScopedKeyring} holds, read at one moment: its
+ * keys, indexed by the id of every key and subkey, and its mark. Only keys in
+ * state {@code trusted} are handed out for verification; a pending key, or a
+ * subkey of one, is only ever {@link ScopedKeyring.Trust#PENDING}.
+ *
+ * @since 2.2.21
+ */
+public final class ScopeSnapshot {
+
+    /**
+     * State of a trusted key.
+     */
+    public static final String TRUSTED = "trusted";
+
+    /**
+     * State of a pending key.
+     */
+    public static final String PENDING = "pending";
+
+    /**
+     * Trusted keys of the scope.
+     */
+    private final List<ScopedKeyring.ScopedKey> keys;
+
+    /**
+     * Trusted keys and subkeys by key id, with their primary keys.
+     */
+    private final Map<Long, ArmoredKey.Signer> trusted;
+
+    /**
+     * Ids of pending keys and subkeys.
+     */
+    private final Set<Long> pending;
+
+    /**
+     * Mark of the scope.
+     */
+    private final ScopedKeyring.Mark mark;
+
+    /**
+     * Ctor.
+     *
+     * @param rows Every stored key of the scope, trusted or pending
+     * @param mark Mark of the scope
+     */
+    public ScopeSnapshot(final List<ScopedKeyring.ScopedKey> rows, final ScopedKeyring.Mark mark) {
+        this.keys = rows.stream()
+            .filter(row -> ScopeSnapshot.TRUSTED.equals(row.state()))
+            .sorted(Comparator.comparing(ScopedKeyring.ScopedKey::keyIdHex))
+            .collect(Collectors.toUnmodifiableList());
+        this.trusted = new HashMap<>();
+        this.pending = new HashSet<>();
+        for (final ScopedKeyring.ScopedKey row : rows) {
+            final Map<Long, ArmoredKey.Signer> parsed = ScopeSnapshot.parsed(row);
+            if (ScopeSnapshot.TRUSTED.equals(row.state())) {
+                this.trusted.putAll(parsed);
+            } else {
+                this.pending.addAll(parsed.keySet());
+            }
+        }
+        this.mark = mark;
+    }
+
+    /**
+     * What the scope says about a key.
+     *
+     * @param keyId Id of a key or subkey
+     * @return Trust of the key
+     */
+    public ScopedKeyring.Trust trust(final long keyId) {
+        final ScopedKeyring.Trust res;
+        if (this.trusted.containsKey(keyId)) {
+            res = ScopedKeyring.Trust.TRUSTED;
+        } else if (this.pending.contains(keyId)) {
+            res = ScopedKeyring.Trust.PENDING;
+        } else {
+            res = ScopedKeyring.Trust.UNKNOWN;
+        }
+        return res;
+    }
+
+    /**
+     * A trusted key or subkey.
+     *
+     * @param keyId Id of the key or subkey
+     * @return The key, when the scope trusts it
+     */
+    public Optional<PGPPublicKey> trustedKey(final long keyId) {
+        return Optional.ofNullable(this.trusted.get(keyId)).map(ArmoredKey.Signer::key);
+    }
+
+    /**
+     * How long a trusted key or subkey is valid, as decided when the scope
+     * was read.
+     *
+     * @param keyId Id of the key or subkey
+     * @return Seconds, zero for ever; empty when the scope does not trust it
+     */
+    public OptionalLong validSeconds(final long keyId) {
+        final ArmoredKey.Signer signer = this.trusted.get(keyId);
+        final OptionalLong res;
+        if (signer == null) {
+            res = OptionalLong.empty();
+        } else {
+            res = OptionalLong.of(signer.validSeconds());
+        }
+        return res;
+    }
+
+    /**
+     * The trusted keys of a scope as a {@link KeyringStore}, reading the
+     * scope as it is on every lookup.
+     *
+     * @param snapshot What the scope holds now
+     * @return Trusted keys, with how long each is valid
+     */
+    public static KeyringStore store(final Supplier<ScopeSnapshot> snapshot) {
+        return new KeyringStore() {
+            @Override
+            public Optional<PGPPublicKey> findByKeyId(final long keyId) {
+                return snapshot.get().trustedKey(keyId);
+            }
+
+            @Override
+            public OptionalLong validSeconds(final long keyId) {
+                return snapshot.get().validSeconds(keyId);
+            }
+        };
+    }
+
+    /**
+     * The stored copy of a key with what an offered copy adds to it
+     * ({@link ArmoredKey#refreshes(String)}), when that fits in the store. A
+     * joined key over {@value ArmoredKey#MAX_BYTES} bytes is not stored; it
+     * is logged ({@code pgp_key_too_large}) and the stored copy is kept. A
+     * stored copy that cannot be read as the key is kept as it is, logged
+     * ({@code pgp_key_refresh}, failure).
+     *
+     * @param scope Scope, in lower case
+     * @param offered The offered copy
+     * @param stored ASCII-armored stored copy
+     * @return The key to store, when the offer changes the stored copy
+     */
+    public static Optional<ArmoredKey> refresh(
+        final String scope, final ArmoredKey offered, final String stored
+    ) {
+        Optional<ArmoredKey> joined;
+        try {
+            joined = offered.refreshes(stored);
+        } catch (final IllegalStateException err) {
+            EcsLogger.warn("com.auto1.pantera.security.pgp")
+                .message(
+                    "The stored copy of a PGP key cannot be read and is not refreshed by the"
+                        + " copy offered; it is kept as it is: scope " + scope
+                        + ", key " + offered.keyIdHex()
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_refresh")
+                .eventOutcome("failure")
+                .error(err)
+                .field("log.source", "application")
+                .log();
+            joined = Optional.empty();
+        }
+        final Optional<ArmoredKey> res;
+        if (joined.isPresent() && !joined.get().fits()) {
+            EcsLogger.warn("com.auto1.pantera.security.pgp")
+                .message(
+                    "An offered copy of a stored PGP key is not joined with it: together they"
+                        + " take more than " + ArmoredKey.MAX_BYTES + " bytes; the stored copy"
+                        + " is kept: scope " + scope + ", key " + offered.keyIdHex()
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_too_large")
+                .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+            res = Optional.empty();
+        } else {
+            res = joined;
+        }
+        return res;
+    }
+
+    /**
+     * The trusted keys.
+     *
+     * @return Trusted keys, ordered by key id
+     */
+    public List<ScopedKeyring.ScopedKey> trustedKeys() {
+        return this.keys;
+    }
+
+    /**
+     * The mark of the scope.
+     *
+     * @return Mark
+     */
+    public ScopedKeyring.Mark mark() {
+        return this.mark;
+    }
+
+    /**
+     * What an offer of a key comes to, given the key the scope holds under
+     * its id. A different key under the same 64-bit id (a collision) is not
+     * stored and never trusted: only the stored key can be. A collision is
+     * logged.
+     *
+     * @param scope Scope, in lower case
+     * @param state State of the stored key
+     * @param fingerprint Fingerprint of the stored key
+     * @param offered The offered key
+     * @return {@link ScopedKeyring.Trust#TRUSTED} when the stored key is the
+     *  offered one and trusted, {@link ScopedKeyring.Trust#PENDING} otherwise
+     */
+    public static ScopedKeyring.Trust offered(
+        final String scope, final String state, final String fingerprint,
+        final ArmoredKey offered
+    ) {
+        final boolean same = offered.fingerprint().equalsIgnoreCase(fingerprint);
+        if (!same) {
+            EcsLogger.warn("com.auto1.pantera.security.pgp")
+                .message(
+                    "A different PGP key arrived under the id of a stored key and is not trusted:"
+                        + " scope " + scope + ", key " + offered.keyIdHex()
+                        + ", stored fingerprint " + fingerprint
+                        + ", offered fingerprint " + offered.fingerprint()
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_id_collision")
+                .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+        }
+        final ScopedKeyring.Trust res;
+        if (same && ScopeSnapshot.TRUSTED.equals(state)) {
+            res = ScopedKeyring.Trust.TRUSTED;
+        } else {
+            res = ScopedKeyring.Trust.PENDING;
+        }
+        return res;
+    }
+
+    /**
+     * Log that an offered key that may not sign was stored as pending: it is
+     * never pinned on first use, and only an admin can trust it.
+     *
+     * @param scope Scope, in lower case
+     * @param key The offered key
+     * @param requestedFor What asked for the key
+     */
+    public static void unusable(
+        final String scope, final ArmoredKey key, final String requestedFor
+    ) {
+        EcsLogger.warn("com.auto1.pantera.security.pgp")
+            .message(
+                "An offered PGP key has no key that may sign (revoked, or no signing key)"
+                    + " and is stored as pending, never pinned: scope " + scope
+                    + ", key " + key.keyIdHex() + ", fingerprint " + key.fingerprint()
+                    + ", requested for " + requestedFor
+            )
+            .eventCategory("configuration")
+            .eventAction("pgp_key_unusable")
+            .eventOutcome("failure")
+            .field("log.source", "application")
+            .log();
+    }
+
+    /**
+     * Log that a stored key took what a copy offered later adds to it: a new
+     * subkey, a later expiry or a revocation. A key that may no longer sign
+     * after it is logged as unusable.
+     *
+     * @param scope Scope, in lower case
+     * @param key The stored key as it is now
+     * @param state State of the stored key, which the refresh keeps
+     */
+    public static void refreshed(final String scope, final ArmoredKey key, final String state) {
+        final String what = "scope " + scope + ", key " + key.keyIdHex() + ", state " + state;
+        if (key.usable()) {
+            EcsLogger.info("com.auto1.pantera.security.pgp")
+                .message(
+                    "A stored PGP key took the certifications of a copy offered later: " + what
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_refresh")
+                .eventOutcome("success")
+                .field("log.source", "application")
+                .log();
+        } else {
+            EcsLogger.warn("com.auto1.pantera.security.pgp")
+                .message(
+                    "A stored PGP key took the certifications of a copy offered later and has"
+                        + " no key that may sign any more (revoked): " + what
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_unusable")
+                .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+        }
+    }
+
+    /**
+     * Keys and subkeys of a stored key. A stored key that cannot be read
+     * stands for no key: it is logged and verifies nothing.
+     *
+     * @param row Stored key
+     * @return Keys and subkeys by id
+     */
+    private static Map<Long, ArmoredKey.Signer> parsed(final ScopedKeyring.ScopedKey row) {
+        Map<Long, ArmoredKey.Signer> res;
+        try {
+            res = ArmoredKey.keys(row.armored());
+        } catch (final IllegalArgumentException err) {
+            EcsLogger.warn("com.auto1.pantera.security.pgp")
+                .message(
+                    "Stored PGP key cannot be read and is ignored: scope " + row.scope()
+                        + ", key " + row.keyIdHex()
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_read")
+                .eventOutcome("failure")
+                .error(err)
+                .field("log.source", "application")
+                .log();
+            res = Map.of();
+        }
+        return res;
+    }
+}

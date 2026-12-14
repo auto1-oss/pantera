@@ -1,0 +1,4 @@
+{"versions":[
+ {"version":"1.0.0","protocols":["5.0"],"platforms":[{"os":"linux","arch":"amd64"}],"discovered":"2026-01-02T03:04:05Z"},
+ {"version":"1.1.0","protocols":["5.0","6.0"],"platforms":[{"os":"linux","arch":"amd64"},{"os":"darwin","arch":"arm64"}],"discovered":"2026-02-03T00:00:00Z"}
+]}

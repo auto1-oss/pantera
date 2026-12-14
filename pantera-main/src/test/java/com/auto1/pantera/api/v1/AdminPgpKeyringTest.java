@@ -1,0 +1,904 @@
+/*
+ * Copyright (c) 2025-2026 Auto1 Group
+ * Maintainers: Auto1 DevOps Team
+ * Lead Maintainer: Ayd Asraf
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License v3.0.
+ *
+ * Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
+ */
+package com.auto1.pantera.api.v1;
+
+import com.auto1.pantera.api.AuthTokenRest;
+import com.auto1.pantera.audit.AuditEvent;
+import com.auto1.pantera.audit.AuditService;
+import com.auto1.pantera.audit.AuditServiceRegistry;
+import com.auto1.pantera.security.pgp.InMemoryScopedKeyring;
+import com.auto1.pantera.security.pgp.ScopedKeyring;
+import com.auto1.pantera.security.pgp.TestPgpKeys;
+import com.auto1.pantera.security.policy.Policy;
+import com.auto1.pantera.test.InMemoryAuthSettings;
+import io.vertx.core.Vertx;
+import io.vertx.core.buffer.Buffer;
+import io.vertx.core.http.HttpMethod;
+import io.vertx.core.http.HttpServer;
+import io.vertx.core.json.JsonArray;
+import io.vertx.core.json.JsonObject;
+import io.vertx.ext.auth.User;
+import io.vertx.ext.web.Router;
+import io.vertx.ext.web.client.HttpRequest;
+import io.vertx.ext.web.client.HttpResponse;
+import io.vertx.ext.web.client.WebClient;
+import io.vertx.ext.web.handler.BodyHandler;
+import io.vertx.junit5.VertxExtension;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.math.BigInteger;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.PermissionCollection;
+import java.security.Permissions;
+import java.security.SecureRandom;
+import java.util.Date;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import org.bouncycastle.bcpg.ArmoredOutputStream;
+import org.bouncycastle.bcpg.PublicKeyAlgorithmTags;
+import org.bouncycastle.bcpg.PublicKeyPacket;
+import org.bouncycastle.crypto.generators.RSAKeyPairGenerator;
+import org.bouncycastle.crypto.params.RSAKeyGenerationParameters;
+import org.bouncycastle.openpgp.PGPPublicKeyRing;
+import org.bouncycastle.openpgp.PGPUtil;
+import org.bouncycastle.openpgp.operator.bc.BcPGPKeyPair;
+import org.hamcrest.MatcherAssert;
+import org.hamcrest.core.IsEqual;
+import org.hamcrest.core.IsNull;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.extension.ExtendWith;
+
+/**
+ * HTTP contract of the PGP keyring admin routes ({@code /api/v1/admin/pgp-keys},
+ * {@code /api/v1/admin/pgp-scopes}) against the real {@link AdminAuthHandler}
+ * over an in-memory keyring: no database, no Docker.
+ *
+ * @since 2.2.21
+ */
+@ExtendWith(VertxExtension.class)
+@Timeout(60)
+final class AdminPgpKeyringTest {
+
+    /**
+     * Keys endpoint.
+     */
+    private static final String KEYS = "/api/v1/admin/pgp-keys";
+
+    /**
+     * Scopes endpoint.
+     */
+    private static final String SCOPES = "/api/v1/admin/pgp-scopes";
+
+    /**
+     * A Terraform scope.
+     */
+    private static final String SCOPE = "terraform:registry.example.com/hashicorp";
+
+    /**
+     * The same scope, spelled otherwise.
+     */
+    private static final String SPELLED = "Terraform:Registry.Example.com/HashiCorp";
+
+    /**
+     * Another Terraform scope.
+     */
+    private static final String OTHER = "terraform:registry.example.com/other";
+
+    /**
+     * What asked for a key on first use.
+     */
+    private static final String ASKED = "registry.example.com/hashicorp/aws 5.0.0";
+
+    /**
+     * A key whose primary key signs.
+     */
+    private static TestPgpKeys first;
+
+    /**
+     * Another key whose primary key signs.
+     */
+    private static TestPgpKeys second;
+
+    /**
+     * A key whose primary key is revoked.
+     */
+    private static TestPgpKeys withdrawn;
+
+    /**
+     * A key with no key that may sign.
+     */
+    private static TestPgpKeys signless;
+
+    /**
+     * Keyring under test.
+     */
+    private ScopedKeyring keyring;
+
+    /**
+     * Audit events recorded.
+     */
+    private final List<AuditEvent> audit = new CopyOnWriteArrayList<>();
+
+    @BeforeAll
+    static void keys() {
+        AdminPgpKeyringTest.first = TestPgpKeys.generate("first@example.com");
+        AdminPgpKeyringTest.second = TestPgpKeys.generate("second@example.com");
+        AdminPgpKeyringTest.withdrawn = TestPgpKeys.withRevokedPrimary("withdrawn@example.com");
+        AdminPgpKeyringTest.signless = TestPgpKeys.withoutSigningKey("signless@example.com");
+    }
+
+    @BeforeEach
+    void setUp() {
+        this.keyring = new InMemoryScopedKeyring();
+        AuditServiceRegistry.instance().setSharedService(
+            (AuditService) event -> {
+                this.audit.add(event);
+                return CompletableFuture.completedFuture(null);
+            }
+        );
+    }
+
+    @AfterEach
+    void tearDown() {
+        AuditServiceRegistry.instance().clear();
+    }
+
+    @Test
+    void listFiltersByScope(final Vertx vertx) throws Exception {
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, second.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.add(AdminPgpKeyringTest.OTHER, second.armored(), "release key", "root");
+        final int port = this.serve(vertx, Policy.FREE);
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.GET,
+            AdminPgpKeyringTest.KEYS + "?scope=" + AdminPgpKeyringTest.query(AdminPgpKeyringTest.SPELLED),
+            null
+        );
+        MatcherAssert.assertThat("GET answers 200", res.statusCode(), new IsEqual<>(200));
+        final JsonArray keys = res.bodyAsJsonObject().getJsonArray("keys");
+        MatcherAssert.assertThat(
+            "the keys of the scope, under any spelling of it",
+            AdminPgpKeyringTest.ids(keys),
+            new IsEqual<>(
+                List.of(first.keyIdHex(), second.keyIdHex()).stream().sorted()
+                    .collect(Collectors.toList())
+            )
+        );
+        final JsonObject pinned = AdminPgpKeyringTest.find(keys, first.keyIdHex());
+        MatcherAssert.assertThat(
+            "a key names its scope", pinned.getString("scope"),
+            new IsEqual<>(AdminPgpKeyringTest.SCOPE)
+        );
+        MatcherAssert.assertThat(
+            "its state", pinned.getString("state"), new IsEqual<>("trusted")
+        );
+        MatcherAssert.assertThat(
+            "its fingerprint", pinned.getString("fingerprint").matches("[0-9A-F]{40}"),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "what asked for it", pinned.getString("requested_for"),
+            new IsEqual<>(AdminPgpKeyringTest.ASKED)
+        );
+        MatcherAssert.assertThat(
+            "who stored it", pinned.getString("uploaded_by"), new IsEqual<>("first-use")
+        );
+        MatcherAssert.assertThat(
+            "when, as an ISO instant",
+            pinned.getString("uploaded_at").endsWith("Z"), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "and its description, none for a pinned key",
+            pinned.getValue("description"), new IsNull<>()
+        );
+        MatcherAssert.assertThat(
+            "the other key waits",
+            AdminPgpKeyringTest.find(keys, second.keyIdHex()).getString("state"),
+            new IsEqual<>("pending")
+        );
+        MatcherAssert.assertThat(
+            "the key material is never listed",
+            pinned.fieldNames().stream().anyMatch(name -> name.contains("armored")),
+            new IsEqual<>(false)
+        );
+        final JsonArray all = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.GET, AdminPgpKeyringTest.KEYS, null
+        ).bodyAsJsonObject().getJsonArray("keys");
+        MatcherAssert.assertThat(
+            "without a scope, every key of every scope", all.size(), new IsEqual<>(3)
+        );
+        MatcherAssert.assertThat(
+            "with its description",
+            all.getJsonObject(2).getString("description"), new IsEqual<>("release key")
+        );
+    }
+
+    @Test
+    void addDefaultsToMaven(final Vertx vertx) throws Exception {
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, this.serve(vertx, Policy.FREE), HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+            new JsonObject()
+                .put("public_key_armored", AdminPgpKeyringTest.text(first.armored()))
+                .put("description", "release key")
+        );
+        MatcherAssert.assertThat("POST answers 201", res.statusCode(), new IsEqual<>(201));
+        final JsonObject added = res.bodyAsJsonObject().getJsonArray("keys").getJsonObject(0);
+        MatcherAssert.assertThat(
+            "a key without a scope goes to maven", added.getString("scope"),
+            new IsEqual<>("maven")
+        );
+        MatcherAssert.assertThat(
+            "under its primary key id", added.getString("key_id_hex"),
+            new IsEqual<>(first.keyIdHex())
+        );
+        MatcherAssert.assertThat(
+            "with its fingerprint", added.getString("fingerprint").matches("[0-9A-F]{40}"),
+            new IsEqual<>(true)
+        );
+        final ScopedKeyring.ScopedKey stored = this.keyring.trustedKeys("maven").get(0);
+        MatcherAssert.assertThat(
+            "the key is trusted in maven", stored.keyIdHex(), new IsEqual<>(first.keyIdHex())
+        );
+        MatcherAssert.assertThat(
+            "uploaded by the admin", stored.uploadedBy(), new IsEqual<>("alice")
+        );
+        MatcherAssert.assertThat(
+            "with its description", stored.description(), new IsEqual<>("release key")
+        );
+    }
+
+    @Test
+    void addUnusable409(final Vertx vertx) throws Exception {
+        final int port = this.serve(vertx, Policy.FREE);
+        for (final TestPgpKeys key : List.of(withdrawn, signless)) {
+            final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+                new JsonObject().put("scope", AdminPgpKeyringTest.SCOPE)
+                    .put("public_key_armored", AdminPgpKeyringTest.text(key.armored()))
+            );
+            MatcherAssert.assertThat(
+                "a key that verifies nothing is not added", res.statusCode(), new IsEqual<>(409)
+            );
+            MatcherAssert.assertThat(
+                "the answer says why", res.bodyAsJsonObject().getString("error"),
+                new IsEqual<>("pgp_key_unusable")
+            );
+        }
+        MatcherAssert.assertThat("nothing is stored", this.keyring.all(), new IsEqual<>(List.of()));
+        MatcherAssert.assertThat("nothing is audited", this.audit.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void addRefusedByKeyring400(final Vertx vertx) throws Exception {
+        final ScopedKeyring memory = this.keyring;
+        this.keyring = (ScopedKeyring) java.lang.reflect.Proxy.newProxyInstance(
+            ScopedKeyring.class.getClassLoader(), new Class<?>[] {ScopedKeyring.class},
+            (proxy, method, args) -> {
+                if ("add".equals(method.getName())) {
+                    throw new IllegalArgumentException("cannot be joined with its stored copy");
+                }
+                try {
+                    return method.invoke(memory, args);
+                } catch (final java.lang.reflect.InvocationTargetException err) {
+                    throw err.getCause();
+                }
+            }
+        );
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, this.serve(vertx, Policy.FREE), HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+            new JsonObject().put("public_key_armored", AdminPgpKeyringTest.text(first.armored()))
+        );
+        MatcherAssert.assertThat(
+            "a key the keyring refuses answers 400", res.statusCode(), new IsEqual<>(400)
+        );
+        MatcherAssert.assertThat(
+            "with the keyring's reason", res.bodyAsJsonObject().getString("message"),
+            new org.hamcrest.core.StringContains("cannot be joined")
+        );
+        MatcherAssert.assertThat("nothing is audited", this.audit.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void approvePendingMakesTrusted(final Vertx vertx) throws Exception {
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, second.armored(), AdminPgpKeyringTest.ASKED);
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, this.serve(vertx, Policy.FREE), HttpMethod.POST,
+            AdminPgpKeyringTest.approve(
+                second.keyIdHex().toLowerCase(java.util.Locale.ROOT), AdminPgpKeyringTest.SPELLED
+            ),
+            null
+        );
+        MatcherAssert.assertThat("approve answers 204", res.statusCode(), new IsEqual<>(204));
+        MatcherAssert.assertThat(
+            "the pending key is trusted",
+            this.keyring.trust(AdminPgpKeyringTest.SCOPE, second.keyId()),
+            new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+        );
+    }
+
+    @Test
+    void approveUnknown404(final Vertx vertx) throws Exception {
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
+        final int port = this.serve(vertx, Policy.FREE);
+        MatcherAssert.assertThat(
+            "a key the scope does not hold is not approved",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.POST,
+                AdminPgpKeyringTest.approve(second.keyIdHex(), AdminPgpKeyringTest.SCOPE), null
+            ).statusCode(),
+            new IsEqual<>(404)
+        );
+        MatcherAssert.assertThat(
+            "nor is a key that is trusted already",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.POST,
+                AdminPgpKeyringTest.approve(first.keyIdHex(), AdminPgpKeyringTest.SCOPE), null
+            ).statusCode(),
+            new IsEqual<>(404)
+        );
+        MatcherAssert.assertThat(
+            "nor a key of another scope",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.POST,
+                AdminPgpKeyringTest.approve(first.keyIdHex(), AdminPgpKeyringTest.OTHER), null
+            ).statusCode(),
+            new IsEqual<>(404)
+        );
+        MatcherAssert.assertThat("nothing is audited", this.audit.isEmpty(), new IsEqual<>(true));
+    }
+
+    @Test
+    void approveUnusable409(final Vertx vertx) throws Exception {
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.offer(
+            AdminPgpKeyringTest.SCOPE, withdrawn.armored(), AdminPgpKeyringTest.ASKED
+        );
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, this.serve(vertx, Policy.FREE), HttpMethod.POST,
+            AdminPgpKeyringTest.approve(withdrawn.keyIdHex(), AdminPgpKeyringTest.SCOPE), null
+        );
+        MatcherAssert.assertThat(
+            "a key that may not sign is not approved", res.statusCode(), new IsEqual<>(409)
+        );
+        MatcherAssert.assertThat(
+            "the answer says why", res.bodyAsJsonObject().getString("error"),
+            new IsEqual<>("pgp_key_unusable")
+        );
+        MatcherAssert.assertThat(
+            "the key stays pending",
+            this.keyring.all().stream()
+                .filter(key -> key.keyIdHex().equals(withdrawn.keyIdHex()))
+                .map(ScopedKeyring.ScopedKey::state).collect(Collectors.toList()),
+            new IsEqual<>(List.of("pending"))
+        );
+    }
+
+    @Test
+    void dropTrustedRemoves(final Vertx vertx) throws Exception {
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.add(AdminPgpKeyringTest.SCOPE, second.armored(), "second", "root");
+        final int port = this.serve(vertx, Policy.FREE);
+        MatcherAssert.assertThat(
+            "a trusted key is dropped",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.DELETE,
+                AdminPgpKeyringTest.key(first.keyIdHex(), AdminPgpKeyringTest.SPELLED), null
+            ).statusCode(),
+            new IsEqual<>(204)
+        );
+        MatcherAssert.assertThat(
+            "and unknown afterwards",
+            this.keyring.trust(AdminPgpKeyringTest.SCOPE, first.keyId()),
+            new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
+        );
+        MatcherAssert.assertThat(
+            "a key that is not stored answers 404",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.DELETE,
+                AdminPgpKeyringTest.key(first.keyIdHex(), AdminPgpKeyringTest.SCOPE), null
+            ).statusCode(),
+            new IsEqual<>(404)
+        );
+        MatcherAssert.assertThat(
+            "the other key is kept",
+            this.keyring.trust(AdminPgpKeyringTest.SCOPE, second.keyId()),
+            new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+        );
+    }
+
+    @Test
+    void dropLastTrustedKey409WithoutForce(final Vertx vertx) throws Exception {
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, second.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.add("maven", first.armored(), "maven key", "root");
+        final int port = this.serve(vertx, Policy.FREE);
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.DELETE,
+            AdminPgpKeyringTest.key(first.keyIdHex(), AdminPgpKeyringTest.SCOPE), null
+        );
+        MatcherAssert.assertThat(
+            "the last trusted key of a scope is not dropped", res.statusCode(),
+            new IsEqual<>(409)
+        );
+        MatcherAssert.assertThat(
+            "the answer says why", res.bodyAsJsonObject().getString("error"),
+            new IsEqual<>("last_trusted_key")
+        );
+        MatcherAssert.assertThat(
+            "the key stays trusted",
+            this.keyring.trust(AdminPgpKeyringTest.SCOPE, first.keyId()),
+            new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+        );
+        MatcherAssert.assertThat(
+            "a pending key of the scope is dropped all the same",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.DELETE,
+                AdminPgpKeyringTest.key(second.keyIdHex(), AdminPgpKeyringTest.SCOPE), null
+            ).statusCode(),
+            new IsEqual<>(204)
+        );
+        MatcherAssert.assertThat(
+            "the last key of maven is dropped: maven pins nothing on first use",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.DELETE, AdminPgpKeyringTest.key(first.keyIdHex(), "maven"),
+                null
+            ).statusCode(),
+            new IsEqual<>(204)
+        );
+    }
+
+    @Test
+    void dropLastTrustedKeyWithForce204(final Vertx vertx) throws Exception {
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, this.serve(vertx, Policy.FREE), HttpMethod.DELETE,
+            AdminPgpKeyringTest.key(first.keyIdHex(), AdminPgpKeyringTest.SCOPE) + "&force=true",
+            null
+        );
+        MatcherAssert.assertThat(
+            "with force, the last trusted key is dropped", res.statusCode(), new IsEqual<>(204)
+        );
+        MatcherAssert.assertThat(
+            "the scope has no trusted key",
+            this.keyring.trustedKeys(AdminPgpKeyringTest.SCOPE), new IsEqual<>(List.of())
+        );
+        MatcherAssert.assertThat(
+            "the drop is audited as forced",
+            this.audit.get(0).details().get("force"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void markUnsignedAllowed(final Vertx vertx) throws Exception {
+        this.keyring.unsignedWaiting(AdminPgpKeyringTest.SCOPE, AdminPgpKeyringTest.ASKED);
+        final int port = this.serve(vertx, Policy.FREE);
+        JsonArray scopes = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.GET, AdminPgpKeyringTest.SCOPES, null
+        ).bodyAsJsonObject().getJsonArray("scopes");
+        MatcherAssert.assertThat("one scope is marked", scopes.size(), new IsEqual<>(1));
+        MatcherAssert.assertThat(
+            "it waits for an admin", scopes.getJsonObject(0).getString("mark"),
+            new IsEqual<>("unsigned_waiting")
+        );
+        MatcherAssert.assertThat(
+            "for the request that asked", scopes.getJsonObject(0).getString("requested_for"),
+            new IsEqual<>(AdminPgpKeyringTest.ASKED)
+        );
+        MatcherAssert.assertThat(
+            "an admin allows unsigned packages",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.PUT, AdminPgpKeyringTest.SCOPES + "/mark",
+                new JsonObject().put("scope", AdminPgpKeyringTest.SPELLED)
+                    .put("mark", "unsigned_allowed")
+            ).statusCode(),
+            new IsEqual<>(204)
+        );
+        MatcherAssert.assertThat(
+            "the scope allows them",
+            this.keyring.mark(AdminPgpKeyringTest.SCOPE),
+            new IsEqual<>(ScopedKeyring.Mark.UNSIGNED_ALLOWED)
+        );
+        scopes = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.GET, AdminPgpKeyringTest.SCOPES, null
+        ).bodyAsJsonObject().getJsonArray("scopes");
+        MatcherAssert.assertThat(
+            "the list names the scope in lower case", scopes.getJsonObject(0).getString("scope"),
+            new IsEqual<>(AdminPgpKeyringTest.SCOPE)
+        );
+        MatcherAssert.assertThat(
+            "the admin who marked it", scopes.getJsonObject(0).getString("marked_by"),
+            new IsEqual<>("alice")
+        );
+        MatcherAssert.assertThat(
+            "and when", scopes.getJsonObject(0).getString("marked_at").endsWith("Z"),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the mark is removed again",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.PUT, AdminPgpKeyringTest.SCOPES + "/mark",
+                new JsonObject().put("scope", AdminPgpKeyringTest.SCOPE).put("mark", "none")
+            ).statusCode(),
+            new IsEqual<>(204)
+        );
+        MatcherAssert.assertThat(
+            "a signature is expected again",
+            this.keyring.mark(AdminPgpKeyringTest.SCOPE),
+            new IsEqual<>(ScopedKeyring.Mark.NONE)
+        );
+    }
+
+    @Test
+    void nonAdmin403(final Vertx vertx) throws Exception {
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, second.armored(), AdminPgpKeyringTest.ASKED);
+        final Policy<PermissionCollection> none = user -> new Permissions();
+        final int port = this.serve(vertx, none);
+        final Object[][] calls = {
+            {HttpMethod.GET, AdminPgpKeyringTest.KEYS, null},
+            {
+                HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+                new JsonObject().put("public_key_armored", AdminPgpKeyringTest.text(first.armored())),
+            },
+            {
+                HttpMethod.POST,
+                AdminPgpKeyringTest.approve(second.keyIdHex(), AdminPgpKeyringTest.SCOPE), null,
+            },
+            {
+                HttpMethod.DELETE,
+                AdminPgpKeyringTest.key(second.keyIdHex(), AdminPgpKeyringTest.SCOPE), null,
+            },
+            {HttpMethod.GET, AdminPgpKeyringTest.SCOPES, null},
+            {
+                HttpMethod.PUT, AdminPgpKeyringTest.SCOPES + "/mark",
+                new JsonObject().put("scope", AdminPgpKeyringTest.SCOPE)
+                    .put("mark", "unsigned_allowed"),
+            },
+        };
+        for (final Object[] one : calls) {
+            MatcherAssert.assertThat(
+                String.format("%s %s is forbidden", one[0], one[1]),
+                AdminPgpKeyringTest.call(
+                    vertx, port, (HttpMethod) one[0], (String) one[1], (JsonObject) one[2]
+                ).statusCode(),
+                new IsEqual<>(403)
+            );
+        }
+        MatcherAssert.assertThat(
+            "nothing changed",
+            this.keyring.all().stream().map(ScopedKeyring.ScopedKey::state).sorted()
+                .collect(Collectors.toList()),
+            new IsEqual<>(List.of("pending", "trusted"))
+        );
+        MatcherAssert.assertThat(
+            "no scope is marked", this.keyring.marks(), new IsEqual<>(List.of())
+        );
+    }
+
+    @Test
+    void everyMutationAudited(final Vertx vertx) throws Exception {
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, second.armored(), AdminPgpKeyringTest.ASKED);
+        final int port = this.serve(vertx, Policy.FREE);
+        AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+            new JsonObject().put("scope", AdminPgpKeyringTest.OTHER)
+                .put("public_key_armored", AdminPgpKeyringTest.text(first.armored()))
+        );
+        AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.POST,
+            AdminPgpKeyringTest.approve(second.keyIdHex(), AdminPgpKeyringTest.SCOPE), null
+        );
+        AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.DELETE,
+            AdminPgpKeyringTest.key(first.keyIdHex(), AdminPgpKeyringTest.SCOPE), null
+        );
+        AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.PUT, AdminPgpKeyringTest.SCOPES + "/mark",
+            new JsonObject().put("scope", AdminPgpKeyringTest.SCOPE).put("mark", "unsigned_allowed")
+        );
+        MatcherAssert.assertThat(
+            "one audit event per change, in order",
+            this.audit.stream().map(AuditEvent::action).collect(Collectors.toList()),
+            new IsEqual<>(
+                List.of("PGP_KEY_ADD", "PGP_KEY_APPROVE", "PGP_KEY_DROP", "PGP_SCOPE_MARK")
+            )
+        );
+        MatcherAssert.assertThat(
+            "each names the admin",
+            this.audit.stream().map(AuditEvent::actor).distinct().collect(Collectors.toList()),
+            new IsEqual<>(List.of("alice"))
+        );
+        MatcherAssert.assertThat(
+            "each succeeded",
+            this.audit.stream().allMatch(AuditEvent::success), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "each names its scope",
+            this.audit.stream().map(event -> event.details().get("scope"))
+                .collect(Collectors.toList()),
+            new IsEqual<>(
+                List.of(
+                    AdminPgpKeyringTest.OTHER, AdminPgpKeyringTest.SCOPE,
+                    AdminPgpKeyringTest.SCOPE, AdminPgpKeyringTest.SCOPE
+                )
+            )
+        );
+        MatcherAssert.assertThat(
+            "the key events name the key",
+            this.audit.subList(0, 3).stream().map(AuditEvent::target)
+                .collect(Collectors.toList()),
+            new IsEqual<>(List.of(first.keyIdHex(), second.keyIdHex(), first.keyIdHex()))
+        );
+        MatcherAssert.assertThat(
+            "the mark event names the mark",
+            this.audit.get(3).details().get("mark"), new IsEqual<>("unsigned_allowed")
+        );
+    }
+
+    @Test
+    void invalidInputRefused(final Vertx vertx) throws Exception {
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, second.armored(), AdminPgpKeyringTest.ASKED);
+        final int port = this.serve(vertx, Policy.FREE);
+        final String armored = AdminPgpKeyringTest.text(first.armored());
+        final Object[][] calls = {
+            {"a blank scope filter", HttpMethod.GET, AdminPgpKeyringTest.KEYS + "?scope=%20", null},
+            {
+                "a blank scope", HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+                new JsonObject().put("scope", " ").put("public_key_armored", armored),
+            },
+            {
+                "two keys in one block", HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+                new JsonObject().put(
+                    "public_key_armored",
+                    AdminPgpKeyringTest.together(first.armored(), second.armored())
+                ),
+            },
+            {
+                "a v6 key", HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+                new JsonObject().put("public_key_armored", AdminPgpKeyringTest.v6()),
+            },
+            {
+                "something else than a key", HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+                new JsonObject().put("public_key_armored", "not a key"),
+            },
+            {
+                "no key", HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+                new JsonObject().put("description", "nothing"),
+            },
+            {
+                "an approval without a scope", HttpMethod.POST,
+                AdminPgpKeyringTest.KEYS + "/" + second.keyIdHex() + "/approve", null,
+            },
+            {
+                "an approval of a malformed key id", HttpMethod.POST,
+                AdminPgpKeyringTest.approve("not-a-key-id", AdminPgpKeyringTest.SCOPE), null,
+            },
+            {
+                "a drop without a scope", HttpMethod.DELETE,
+                AdminPgpKeyringTest.KEYS + "/" + second.keyIdHex(), null,
+            },
+            {
+                "a drop with a blank scope", HttpMethod.DELETE,
+                AdminPgpKeyringTest.key(second.keyIdHex(), " "), null,
+            },
+            {
+                "a mark an admin does not set", HttpMethod.PUT,
+                AdminPgpKeyringTest.SCOPES + "/mark",
+                new JsonObject().put("scope", AdminPgpKeyringTest.SCOPE)
+                    .put("mark", "unsigned_waiting"),
+            },
+            {
+                "a mark without a scope", HttpMethod.PUT, AdminPgpKeyringTest.SCOPES + "/mark",
+                new JsonObject().put("mark", "unsigned_allowed"),
+            },
+        };
+        for (final Object[] one : calls) {
+            MatcherAssert.assertThat(
+                String.format("%s is refused with 400", one[0]),
+                AdminPgpKeyringTest.call(
+                    vertx, port, (HttpMethod) one[1], (String) one[2], (JsonObject) one[3]
+                ).statusCode(),
+                new IsEqual<>(400)
+            );
+        }
+        MatcherAssert.assertThat(
+            "nothing is stored", this.keyring.all().size(), new IsEqual<>(2)
+        );
+        MatcherAssert.assertThat(
+            "nothing is marked", this.keyring.marks(), new IsEqual<>(List.of())
+        );
+        MatcherAssert.assertThat("nothing is audited", this.audit.isEmpty(), new IsEqual<>(true));
+    }
+
+    /**
+     * Serve the admin routes behind a fake authenticated user {@code alice}.
+     *
+     * @param vertx Vert.x
+     * @param policy Policy of the user
+     * @return Port
+     * @throws Exception When the server does not start
+     */
+    private int serve(final Vertx vertx, final Policy<?> policy) throws Exception {
+        final Router router = Router.router(vertx);
+        router.route().handler(BodyHandler.create());
+        router.route().handler(
+            ctx -> {
+                ctx.setUser(
+                    User.create(
+                        new JsonObject()
+                            .put(AuthTokenRest.SUB, "alice")
+                            .put(AuthTokenRest.CONTEXT, "test")
+                    )
+                );
+                ctx.next();
+            }
+        );
+        new AdminAuthHandler(
+            new InMemoryAuthSettings().dao(), null, null, policy, this.keyring
+        ).register(router);
+        final HttpServer server = vertx.createHttpServer().requestHandler(router)
+            .listen(0).toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+        return server.actualPort();
+    }
+
+    /**
+     * Call the server.
+     *
+     * @param vertx Vert.x
+     * @param port Port
+     * @param method Method
+     * @param path Path and query
+     * @param body JSON body, or null
+     * @return Response
+     * @throws Exception When the call fails
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    private static HttpResponse<Buffer> call(
+        final Vertx vertx, final int port, final HttpMethod method, final String path,
+        final JsonObject body
+    ) throws Exception {
+        final HttpRequest<Buffer> req = WebClient.create(vertx)
+            .request(method, port, "localhost", path);
+        final var future = body == null ? req.send() : req.sendJsonObject(body);
+        return future.toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Path of an approval.
+     *
+     * @param id Key id
+     * @param scope Scope
+     * @return Path and query
+     */
+    private static String approve(final String id, final String scope) {
+        return AdminPgpKeyringTest.KEYS + "/" + id + "/approve?scope="
+            + AdminPgpKeyringTest.query(scope);
+    }
+
+    /**
+     * Path of a key.
+     *
+     * @param id Key id
+     * @param scope Scope
+     * @return Path and query
+     */
+    private static String key(final String id, final String scope) {
+        return AdminPgpKeyringTest.KEYS + "/" + id + "?scope=" + AdminPgpKeyringTest.query(scope);
+    }
+
+    /**
+     * A query parameter value.
+     *
+     * @param value Value
+     * @return Encoded value
+     */
+    private static String query(final String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Armored bytes as text.
+     *
+     * @param armored Armored bytes
+     * @return Text
+     */
+    private static String text(final byte[] armored) {
+        return new String(armored, StandardCharsets.US_ASCII);
+    }
+
+    /**
+     * Key ids of listed keys.
+     *
+     * @param keys Listed keys
+     * @return Their ids, sorted
+     */
+    private static List<String> ids(final JsonArray keys) {
+        return keys.stream().map(JsonObject.class::cast)
+            .map(key -> key.getString("key_id_hex")).sorted().collect(Collectors.toList());
+    }
+
+    /**
+     * A listed key by its id.
+     *
+     * @param keys Listed keys
+     * @param id Key id
+     * @return The key
+     */
+    private static JsonObject find(final JsonArray keys, final String id) {
+        return keys.stream().map(JsonObject.class::cast)
+            .filter(key -> id.equals(key.getString("key_id_hex"))).findFirst().orElseThrow();
+    }
+
+    /**
+     * Two keys in one armored block.
+     *
+     * @param one A key, armored
+     * @param two Another key, armored
+     * @return One armored block holding both
+     * @throws IOException On a failure
+     */
+    private static String together(final byte[] one, final byte[] two) throws IOException {
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ArmoredOutputStream armor = new ArmoredOutputStream(bytes)) {
+            armor.write(AdminPgpKeyringTest.binary(one));
+            armor.write(AdminPgpKeyringTest.binary(two));
+        }
+        return bytes.toString(StandardCharsets.US_ASCII);
+    }
+
+    /**
+     * An armored key, binary.
+     *
+     * @param armored Armored key
+     * @return Binary key
+     * @throws IOException On a failure
+     */
+    private static byte[] binary(final byte[] armored) throws IOException {
+        try (InputStream decoder = PGPUtil.getDecoderStream(new ByteArrayInputStream(armored))) {
+            return decoder.readAllBytes();
+        }
+    }
+
+    /**
+     * An OpenPGP v6 public key, armored: the keyring keeps v4 keys only.
+     *
+     * @return Armored key
+     * @throws Exception On a failure
+     */
+    private static String v6() throws Exception {
+        final RSAKeyPairGenerator rsa = new RSAKeyPairGenerator();
+        rsa.init(
+            new RSAKeyGenerationParameters(BigInteger.valueOf(0x10001), new SecureRandom(), 2048, 12)
+        );
+        final BcPGPKeyPair pair = new BcPGPKeyPair(
+            PublicKeyPacket.VERSION_6, PublicKeyAlgorithmTags.RSA_GENERAL, rsa.generateKeyPair(),
+            new Date()
+        );
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ArmoredOutputStream armor = new ArmoredOutputStream(bytes)) {
+            new PGPPublicKeyRing(List.of(pair.getPublicKey())).encode(armor);
+        }
+        return bytes.toString(StandardCharsets.US_ASCII);
+    }
+}

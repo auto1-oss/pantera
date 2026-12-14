@@ -623,7 +623,8 @@ public final class CacheManifests implements Manifests {
         // Get inspector release date asynchronously (FIX: removed blocking .join())
         final CompletionStage<Optional<Long>> inspectorReleaseFuture = this.inspector
             .map(ins -> ins.releaseDate(this.name, ref.digest())
-                .thenApply(opt -> opt.map(Instant::toEpochMilli)))
+                .thenApply(opt -> opt.map(Instant::toEpochMilli))
+                .exceptionally(err -> Optional.empty()))
             .orElse(CompletableFuture.completedFuture(Optional.empty()));
 
         return inspectorReleaseFuture.thenCompose(inspectorRelease -> {

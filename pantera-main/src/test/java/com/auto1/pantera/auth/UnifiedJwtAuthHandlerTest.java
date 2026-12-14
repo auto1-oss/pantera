@@ -12,17 +12,23 @@ package com.auto1.pantera.auth;
 
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.algorithms.Algorithm;
+import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.auth.AuthUser;
+import com.auto1.pantera.http.log.EcsMdc;
+import com.auto1.pantera.http.slice.EcsLoggingSlice;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 
 /**
  * Tests for {@link UnifiedJwtAuthHandler}.
@@ -230,6 +236,49 @@ class UnifiedJwtAuthHandlerTest {
             counted.user(token).toCompletableFuture().join();
         MatcherAssert.assertThat(result.isPresent(), new IsEqual<>(true));
         MatcherAssert.assertThat(calls.get(), new IsEqual<>(1));
+    }
+
+    @Test
+    void lockIsAskedForTheAddressOfTheRequest() {
+        final List<String> asked = new CopyOnWriteArrayList<>();
+        final UnifiedJwtAuthHandler recording = new UnifiedJwtAuthHandler(
+            this.publicKey, null, null,
+            new UserEnabledCheck() {
+                @Override
+                public boolean isEnabled(final String username) {
+                    return true;
+                }
+
+                @Override
+                public boolean isLocked(final String username, final String address) {
+                    asked.add(address);
+                    return false;
+                }
+            }
+        );
+        final String token = JWT.create()
+            .withSubject("alice")
+            .withClaim("context", "jwt")
+            .withClaim("type", "access")
+            .withJWTId("00000000-0000-0000-0000-000000000009")
+            .withExpiresAt(Instant.now().plusSeconds(3600))
+            .sign(this.algorithm);
+        recording.check(
+            token, Headers.from(EcsLoggingSlice.CTX_CLIENT_IP_HEADER, "192.0.2.7")
+        ).toCompletableFuture().join();
+        MDC.put(EcsMdc.CLIENT_IP, "198.51.100.9");
+        try {
+            recording.validated(token);
+            recording.user(token).toCompletableFuture().join();
+        } finally {
+            MDC.remove(EcsMdc.CLIENT_IP);
+        }
+        recording.validated(token, "203.0.113.5");
+        MatcherAssert.assertThat(
+            "the request's address, else the one of the logging context, else the one given",
+            asked,
+            new IsEqual<>(List.of("192.0.2.7", "198.51.100.9", "198.51.100.9", "203.0.113.5"))
+        );
     }
 
     @Test

@@ -26,7 +26,7 @@ import org.slf4j.MDC;
  *
  * @since 2.2.9
  */
-final class AdminMutation {
+public final class AdminMutation {
 
     /**
      * Routing-context key the API entry handler binds the client IP under
@@ -49,7 +49,7 @@ final class AdminMutation {
      *
      * @param ctx Routing context of the admin request
      */
-    AdminMutation(final RoutingContext ctx) {
+    public AdminMutation(final RoutingContext ctx) {
         this.ctx = ctx;
     }
 
@@ -58,7 +58,7 @@ final class AdminMutation {
      *
      * @return User name, {@code unknown} when absent
      */
-    String actor() {
+    public String actor() {
         final String user;
         if (this.ctx.user() != null && this.ctx.user().principal() != null) {
             user = this.ctx.user().principal().getString("sub", "unknown");
@@ -78,7 +78,7 @@ final class AdminMutation {
      * @param details Structured audit payload
      * @param error Failure, or null on success
      */
-    void record(
+    public void record(
         final String action, final String audit, final String target,
         final String message, final Map<String, Object> details, final Throwable error
     ) {

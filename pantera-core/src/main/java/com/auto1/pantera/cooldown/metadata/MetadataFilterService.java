@@ -13,10 +13,13 @@ package com.auto1.pantera.cooldown.metadata;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.cache.CooldownCache;
+import com.auto1.pantera.cooldown.api.CooldownBlock;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.config.CooldownSettings;
 import com.auto1.pantera.cooldown.metrics.CooldownMetrics;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.log.EcsLogger;
 import java.util.Locale;
 
@@ -292,7 +295,7 @@ public final class MetadataFilterService implements CooldownMetadataService {
             packageName,
             () -> rawMetadata.get().thenCompose(
                 raw -> this.computeFilteredMetadata(
-                    repoType, repoName, packageName, raw,
+                    this.cooldown, repoType, repoName, packageName, raw,
                     parser, filter, rewriter, startTime, auditCtx, owner
                 )
             )
@@ -335,11 +338,32 @@ public final class MetadataFilterService implements CooldownMetadataService {
         return cause;
     }
 
+    @Override
+    public <T> CompletableFuture<byte[]> filterByReleaseDates(
+        final String repoType,
+        final String repoName,
+        final String packageName,
+        final byte[] rawMetadata,
+        final MetadataParser<T> parser,
+        final MetadataFilter<T> filter,
+        final MetadataRewriter<T> rewriter
+    ) {
+        return this.computeFilteredMetadata(
+            new DatesOnly(this.settings.effectiveMinimumAllowedAge(repoType, repoName)),
+            repoType, repoName, packageName, rawMetadata, parser, filter, rewriter,
+            System.nanoTime(), AuditContext.NONE, MetadataFilterService.DEFAULT_OWNER
+        ).thenApply(FilteredMetadataCache.CacheEntry::data);
+    }
+
     /**
      * Compute filtered metadata (called on cache miss).
      * Returns CacheEntry with dynamic TTL based on earliest blockedUntil.
+     *
+     * @param cooldown Cooldown that judges the versions
      */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
     private <T> CompletableFuture<FilteredMetadataCache.CacheEntry> computeFilteredMetadata(
+        final CooldownService cooldown,
         final String repoType,
         final String repoName,
         final String packageName,
@@ -379,8 +403,9 @@ public final class MetadataFilterService implements CooldownMetadataService {
             // for those formats and shouldBlockNewArtifact(req, empty) would
             // otherwise fail-open ("no release date — allowing").
             final Map<String, Instant> extracted = parser.extractReleaseDates(parsed);
+            final Set<String> datesFailed = java.util.concurrent.ConcurrentHashMap.newKeySet();
             final Map<String, Instant> releaseDates = this.resolveReleaseDates(
-                repoType, packageName, parser, parsed, extracted, allVersions
+                repoType, packageName, parser, parsed, extracted, allVersions, datesFailed
             );
 
             // Step 2c: Pre-warm CooldownCache L1 with release dates from metadata.
@@ -438,7 +463,7 @@ public final class MetadataFilterService implements CooldownMetadataService {
                 }
                 
                 // Take all versions from index 0 to cutoffIndex (exclusive) - these are newer than cutoff
-                versionsToEvaluate = cutoffIndex > 0 
+                versionsToEvaluate = cutoffIndex > 0
                     ? sortedVersions.subList(0, cutoffIndex)
                     : Collections.emptyList();
             } else {
@@ -466,9 +491,9 @@ public final class MetadataFilterService implements CooldownMetadataService {
                 .log();
 
             return new FilterContext<>(
-                repoType, repoName, packageName, parsed,
+                cooldown, repoType, repoName, packageName, parsed,
                 allVersions, sortedVersions, versionsToEvaluate,
-                parser, filter, rewriter, releaseDates, startTime, auditCtx, owner
+                parser, filter, rewriter, releaseDates, datesFailed, startTime, auditCtx, owner
             );
         }, this.executor).thenCompose(computed -> {
             if (computed instanceof FilteredMetadataCache.CacheEntry) {
@@ -495,8 +520,10 @@ public final class MetadataFilterService implements CooldownMetadataService {
      * The whole-batch registry phase is gated by a 2-second {@code allOf}
      * timeout (NOT a per-version wall) so a slow registry can't reintroduce
      * the 1.7-second-per-version perf bug that {@code dbdde1736} fixed.
-     * Versions whose date is still unknown after all three sources fail-open
-     * (evaluated with {@code Optional.empty()}, allowed).
+     * A version whose registry lookup failed or did not finish in time is
+     * put in {@code failed}: cooldown cannot check it, and the list hides it
+     * without an evaluation. A version no source has a date for is evaluated
+     * with {@code Optional.empty()} ("no date").
      *
      * @param repoType Repository type
      * @param packageName Package / artifact name
@@ -504,6 +531,8 @@ public final class MetadataFilterService implements CooldownMetadataService {
      * @param parsed Parsed metadata
      * @param extracted Inline release dates from the parser
      * @param allVersions Every version in the parsed metadata
+     * @param failed Receives the versions whose registry lookup failed or
+     *  did not finish in time
      * @param <T> Parsed metadata type
      * @return Effective release-date map for evaluation
      */
@@ -513,7 +542,8 @@ public final class MetadataFilterService implements CooldownMetadataService {
         final MetadataParser<T> parser,
         final T parsed,
         final Map<String, Instant> extracted,
-        final List<String> allVersions
+        final List<String> allVersions,
+        final Set<String> failed
     ) {
         final java.util.Map<String, java.time.Instant> mutable;
         if (extracted.isEmpty()) {
@@ -530,8 +560,10 @@ public final class MetadataFilterService implements CooldownMetadataService {
                 }
             }
         }
-        this.backfillFromRegistry(repoType, packageName, allVersions, mutable);
-        return java.util.Collections.unmodifiableMap(mutable);
+        this.backfillFromRegistry(repoType, packageName, allVersions, mutable, failed);
+        // A snapshot: a lookup that answers after the backfill gave up on
+        // it stays a failed one for this list.
+        return Map.copyOf(mutable);
     }
 
     /**
@@ -550,7 +582,8 @@ public final class MetadataFilterService implements CooldownMetadataService {
         final String repoType,
         final String packageName,
         final List<String> allVersions,
-        final Map<String, Instant> mutable
+        final Map<String, Instant> mutable,
+        final Set<String> failed
     ) {
         final com.auto1.pantera.publishdate.PublishDateRegistry registry =
             com.auto1.pantera.publishdate.PublishDateRegistries.instance();
@@ -589,7 +622,12 @@ public final class MetadataFilterService implements CooldownMetadataService {
                     com.auto1.pantera.publishdate.PublishDateRegistry.Mode.NETWORK_FALLBACK
                 )
                 .thenAccept(opt -> opt.ifPresent(instant -> mutable.put(version, instant)))
-                .exceptionally(err -> null)
+                .exceptionally(
+                    err -> {
+                        failed.add(version);
+                        return null;
+                    }
+                )
             );
         }
         try {
@@ -597,6 +635,12 @@ public final class MetadataFilterService implements CooldownMetadataService {
                 lookups.toArray(new CompletableFuture[0])
             ).get(2, java.util.concurrent.TimeUnit.SECONDS);
         } catch (final java.util.concurrent.TimeoutException ex) {
+            // A lookup still running has no answer: its date is not "none".
+            for (int idx = 0; idx < cap; idx++) {
+                if (!lookups.get(idx).isDone()) {
+                    failed.add(missing.get(idx));
+                }
+            }
             EcsLogger.debug("com.auto1.pantera.cooldown.metadata")
                 .message("Publish-date registry backfill timed out; proceeding with partial dates")
                 .eventCategory("database")
@@ -629,12 +673,23 @@ public final class MetadataFilterService implements CooldownMetadataService {
      * network fetch on the hot path.
      */
     private <T> CompletableFuture<FilteredMetadataCache.CacheEntry> evaluateAndFilter(final FilterContext<T> ctx) {
-        // Step 4: Evaluate cooldown for each version with known release date (no I/O)
-        final List<CompletableFuture<VersionBlockResult>> futures = ctx.versionsToEvaluate.stream()
-            .limit(this.maxVersionsToEvaluate)
+        // Step 4: Evaluate cooldown for each version with known release date (no I/O).
+        // A version whose date lookup failed is judged too, beyond the
+        // limit: its date is not "none", cooldown cannot check it, and the
+        // list hides it (evaluateVersion).
+        final List<String> evaluated = new ArrayList<>(
+            ctx.versionsToEvaluate.stream().limit(this.maxVersionsToEvaluate).toList()
+        );
+        for (final String version : ctx.allVersions) {
+            if (ctx.datesFailed.contains(version) && !ctx.releaseDates.containsKey(version)
+                && !evaluated.contains(version)) {
+                evaluated.add(version);
+            }
+        }
+        final List<CompletableFuture<VersionBlockResult>> futures = evaluated.stream()
             .map(version -> this.evaluateVersion(
-                ctx.repoType, ctx.repoName, ctx.packageName, version,
-                ctx.releaseDates, ctx.owner
+                ctx.cooldown, ctx.repoType, ctx.repoName, ctx.packageName, version,
+                ctx.releaseDates, ctx.datesFailed, ctx.owner
             ))
             .collect(Collectors.toList());
 
@@ -643,8 +698,12 @@ public final class MetadataFilterService implements CooldownMetadataService {
                 // Step 5: Collect blocked versions and find earliest blockedUntil
                 final Set<String> blockedVersions = new HashSet<>();
                 Instant earliestBlockedUntil = null;
+                // Whether cooldown could not check a version: the list was
+                // then decided by release dates, and is kept briefly.
+                boolean unchecked = false;
                 for (final CompletableFuture<VersionBlockResult> future : futures) {
                     final VersionBlockResult result = future.join();
+                    unchecked = unchecked || result.unchecked;
                     if (result.blocked) {
                         blockedVersions.add(result.version);
                         // Track earliest blockedUntil for cache TTL
@@ -670,9 +729,14 @@ public final class MetadataFilterService implements CooldownMetadataService {
 
                 // Step 6: Check if all versions are blocked
                 if (blockedVersions.size() == ctx.allVersions.size()) {
-                    // Mark as all-blocked in database and update gauge metric
-                    this.cooldown.markAllBlocked(ctx.repoType, ctx.repoName, ctx.packageName);
-                    throw new AllVersionsBlockedException(ctx.packageName, blockedVersions);
+                    // Mark as all-blocked in database and update gauge metric,
+                    // only when cooldown judged every version.
+                    if (!unchecked) {
+                        ctx.cooldown.markAllBlocked(ctx.repoType, ctx.repoName, ctx.packageName);
+                    }
+                    throw new AllVersionsBlockedException(
+                        ctx.packageName, blockedVersions, unchecked
+                    );
                 }
 
                 // artifact.audit resolution record: fires at the filterMetadata
@@ -742,6 +806,14 @@ public final class MetadataFilterService implements CooldownMetadataService {
                 // TTL = min(blockedUntil) - now, or max TTL if no blocked versions.
                 // The blocked-version set rides along so cache-hit serves can
                 // still emit an accurate artifact_resolution audit record.
+                // A list decided by dates because cooldown could not check is
+                // kept only until cooldown may work again.
+                if (unchecked) {
+                    final Instant soon = Instant.now().plusSeconds(CooldownVerdicts.RETRY_AFTER);
+                    if (earliestBlockedUntil == null || soon.isBefore(earliestBlockedUntil)) {
+                        earliestBlockedUntil = soon;
+                    }
+                }
                 if (earliestBlockedUntil != null) {
                     return FilteredMetadataCache.CacheEntry.withBlockedVersions(
                         resultBytes, earliestBlockedUntil, this.maxTtl, blockedVersions
@@ -757,12 +829,15 @@ public final class MetadataFilterService implements CooldownMetadataService {
      * fetch entirely; the cooldown service decides from cache + DB plus
      * the supplied date.
      */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
     private CompletableFuture<VersionBlockResult> evaluateVersion(
+        final CooldownService cooldown,
         final String repoType,
         final String repoName,
         final String packageName,
         final String version,
         final Map<String, Instant> releaseDates,
+        final Set<String> datesFailed,
         final String owner
     ) {
         // Attribute to the request-captured owner (threaded from
@@ -783,16 +858,46 @@ public final class MetadataFilterService implements CooldownMetadataService {
             Instant.now()
         );
         final Optional<Instant> knownDate = Optional.ofNullable(releaseDates.get(version));
-        return this.cooldown.evaluateWithKnownDate(request, knownDate)
-            .thenApply(result -> {
-                if (result.blocked()) {
-                    final Instant blockedUntil = result.block()
-                        .map(block -> block.blockedUntil())
-                        .orElse(null);
-                    return new VersionBlockResult(version, true, blockedUntil);
+        if (knownDate.isEmpty() && datesFailed.contains(version)) {
+            // The date lookup failed or did not finish. Only the version's
+            // block row can decide it, as it decides a download: a block in
+            // force hides it, a block an administrator released (or that
+            // ended) keeps it. Without a row, or when the row cannot be
+            // read, cooldown cannot check the version: it is hidden, and
+            // the list is kept only until cooldown may check again. It is
+            // never evaluated without a date: that would read "no date"
+            // from the publish-date table, allow the version and remember
+            // it, and a download would then be let through unchecked.
+            return cooldown.storedVerdict(request).handle(
+                (row, err) -> {
+                    final VersionBlockResult res;
+                    if (err != null || row == null || row.isEmpty()
+                        || !row.get().evaluated() && !row.get().blocked()) {
+                        res = new VersionBlockResult(version, true, null, true);
+                    } else {
+                        res = new VersionBlockResult(
+                            version, row.get().blocked(),
+                            row.get().block().map(CooldownBlock::blockedUntil).orElse(null),
+                            false
+                        );
+                    }
+                    return res;
                 }
-                return new VersionBlockResult(version, false, null);
-            });
+            );
+        }
+        return cooldown.evaluateWithKnownDate(request, knownDate)
+            .thenCompose(
+                result -> CooldownVerdicts.listHides(
+                    cooldown, request, result,
+                    () -> CompletableFuture.completedFuture(knownDate)
+                ).thenApply(
+                    hidden -> new VersionBlockResult(
+                        version, hidden,
+                        result.block().map(CooldownBlock::blockedUntil).orElse(null),
+                        !result.evaluated() && !result.blocked()
+                    )
+                )
+            );
     }
 
     /**
@@ -1041,6 +1146,7 @@ public final class MetadataFilterService implements CooldownMetadataService {
      * Context for filtering operation.
      */
     private static final class FilterContext<T> {
+        final CooldownService cooldown;
         final String repoType;
         final String repoName;
         final String packageName;
@@ -1052,11 +1158,13 @@ public final class MetadataFilterService implements CooldownMetadataService {
         final MetadataFilter<T> filter;
         final MetadataRewriter<T> rewriter;
         final Map<String, Instant> releaseDates;
+        final Set<String> datesFailed;
         final long startTime;
         final AuditContext auditContext;
         final String owner;
 
         FilterContext(
+            final CooldownService cooldown,
             final String repoType,
             final String repoName,
             final String packageName,
@@ -1068,10 +1176,12 @@ public final class MetadataFilterService implements CooldownMetadataService {
             final MetadataFilter<T> filter,
             final MetadataRewriter<T> rewriter,
             final Map<String, Instant> releaseDates,
+            final Set<String> datesFailed,
             final long startTime,
             final AuditContext auditContext,
             final String owner
         ) {
+            this.cooldown = cooldown;
             this.repoType = repoType;
             this.repoName = repoName;
             this.packageName = packageName;
@@ -1083,6 +1193,7 @@ public final class MetadataFilterService implements CooldownMetadataService {
             this.filter = filter;
             this.rewriter = rewriter;
             this.releaseDates = releaseDates;
+            this.datesFailed = datesFailed;
             this.startTime = startTime;
             this.auditContext = auditContext;
             this.owner = owner;
@@ -1097,11 +1208,81 @@ public final class MetadataFilterService implements CooldownMetadataService {
         final String version;
         final boolean blocked;
         final Instant blockedUntil;
+        final boolean unchecked;
 
-        VersionBlockResult(final String version, final boolean blocked, final Instant blockedUntil) {
+        VersionBlockResult(
+            final String version, final boolean blocked, final Instant blockedUntil,
+            final boolean unchecked
+        ) {
             this.version = version;
             this.blocked = blocked;
             this.blockedUntil = blockedUntil;
+            this.unchecked = unchecked;
+        }
+    }
+
+    /**
+     * A cooldown that checks nothing: every version is decided by its
+     * release date alone, with the window in force.
+     *
+     * @since 2.2.21
+     */
+    private static final class DatesOnly implements CooldownService {
+
+        /**
+         * Window in force.
+         */
+        private final Duration span;
+
+        /**
+         * Ctor.
+         *
+         * @param span Window in force
+         */
+        DatesOnly(final Duration span) {
+            this.span = span;
+        }
+
+        @Override
+        public CompletableFuture<CooldownResult> evaluate(
+            final CooldownRequest request,
+            final com.auto1.pantera.cooldown.api.CooldownInspector inspector
+        ) {
+            return CompletableFuture.completedFuture(CooldownResult.unchecked());
+        }
+
+        @Override
+        public CompletableFuture<CooldownResult> evaluateWithKnownDate(
+            final CooldownRequest request, final Optional<Instant> date
+        ) {
+            return CompletableFuture.completedFuture(CooldownResult.unchecked());
+        }
+
+        @Override
+        public Duration window(final CooldownRequest request) {
+            return this.span;
+        }
+
+        @Override
+        public CompletableFuture<Void> unblock(
+            final String type, final String name, final String artifact,
+            final String version, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Void> unblockAll(
+            final String type, final String name, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<List<CooldownBlock>> activeBlocks(
+            final String type, final String name
+        ) {
+            return CompletableFuture.completedFuture(List.of());
         }
     }
 }

@@ -27,6 +27,7 @@ import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.resilience.SingleFlight;
 import com.auto1.pantera.publishdate.PublishDateRegistries;
 import com.auto1.pantera.publishdate.PublishDateRegistry;
+import com.auto1.pantera.publishdate.PublishDateUnavailable;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -536,18 +537,23 @@ final class JdbcCooldownService implements CooldownService {
             return CompletableFuture.completedFuture(CooldownResult.allowed());
         }
 
-        // Circuit breaker: Auto-allow if service is degraded
+        // Circuit breaker: the service is degraded, the version is not
+        // judged. Callers follow one rule (CooldownVerdicts): a cached
+        // version is served, one not cached yet is refused, a list decides
+        // by the release date alone.
         if (!this.circuitBreaker.shouldEvaluate()) {
             EcsLogger.warn("com.auto1.pantera.cooldown")
-                .message("Circuit breaker OPEN - auto-allowing artifact")
+                .message("Circuit breaker OPEN - artifact not evaluated;"
+                    + " versions not cached yet are refused")
                 .eventCategory("database")
-                .eventAction("allowed")
-                .eventOutcome("success")
+                .eventAction("evaluate")
+                .eventOutcome("failure")
+                .field("event.reason", "cooldown_unavailable")
                 .field("package.name", request.artifact())
                 .field("package.version", request.version())
                 .field("log.source", "application")
                 .log();
-            return CompletableFuture.completedFuture(CooldownResult.allowed());
+            return CompletableFuture.completedFuture(CooldownResult.unchecked());
         }
         
         EcsLogger.debug("com.auto1.pantera.cooldown")
@@ -564,13 +570,68 @@ final class JdbcCooldownService implements CooldownService {
         return this.evaluateSingleFlight.load(
             CooldownKey.of(request),
             () -> this.evaluateCoalesced(request, inspector)
-        );
+        ).exceptionally(err -> this.failed(request, err));
+    }
+
+    @Override
+    public CompletableFuture<Optional<CooldownResult>> storedVerdict(
+        final CooldownRequest request
+    ) {
+        final CompletableFuture<Optional<CooldownResult>> res;
+        if (!this.applies(request)) {
+            res = CompletableFuture.completedFuture(Optional.of(CooldownResult.allowed()));
+        } else if (!this.circuitBreaker.shouldEvaluate()) {
+            // The database is not asked while the breaker is open: no row
+            // can be read, the version cannot be checked.
+            res = CompletableFuture.completedFuture(Optional.empty());
+        } else {
+            // The row alone, as evaluateFromDatabase reads it before any
+            // release-date lookup; nothing is remembered in the decision
+            // cache, and no date is looked up.
+            res = CompletableFuture.supplyAsync(
+                () -> this.checkExistingBlockWithTimestamp(request), this.executor
+            ).thenCompose(
+                row -> {
+                    final CompletableFuture<Optional<CooldownResult>> found;
+                    if (row.isEmpty()) {
+                        found = CompletableFuture.completedFuture(Optional.empty());
+                    } else if (row.get().blocked) {
+                        found = this.getBlockResult(request).thenApply(Optional::of);
+                    } else {
+                        found = CompletableFuture.completedFuture(
+                            Optional.of(CooldownResult.allowed())
+                        );
+                    }
+                    return found;
+                }
+            ).whenComplete(
+                (row, err) -> {
+                    if (err == null) {
+                        this.circuitBreaker.recordSuccess();
+                    } else {
+                        this.circuitBreaker.recordFailure();
+                    }
+                }
+            );
+        }
+        return res;
     }
 
     @Override
     public boolean applies(final CooldownRequest request) {
         return this.effectiveEnabled(request)
             && !this.settings.exempt(request.repoName(), request.artifact());
+    }
+
+    @Override
+    public Duration window(final CooldownRequest request) {
+        final Duration window;
+        if (this.applies(request)) {
+            window = this.effectiveDuration(request);
+        } else {
+            window = Duration.ZERO;
+        }
+        return window;
     }
 
     @Override
@@ -583,12 +644,131 @@ final class JdbcCooldownService implements CooldownService {
             return CompletableFuture.completedFuture(CooldownResult.allowed());
         }
         if (!this.circuitBreaker.shouldEvaluate()) {
-            return CompletableFuture.completedFuture(CooldownResult.allowed());
+            return CompletableFuture.completedFuture(CooldownResult.unchecked());
         }
         return this.evaluateSingleFlight.load(
             CooldownKey.of(request),
             () -> this.evaluateCoalescedKnownDate(request, knownReleaseDate)
-        );
+        ).exceptionally(err -> this.failed(request, err));
+    }
+
+    /**
+     * The result of an evaluation once it completed: what the decision
+     * cache did not remember ({@link Uncached}) is answered as it is; any
+     * other failure is no verdict ({@link CooldownResult#unchecked()}) and
+     * counts against the circuit breaker. A success counts for it.
+     *
+     * @param request Cooldown request
+     * @param result Result, null when the evaluation failed
+     * @param error Failure, null when it completed
+     * @return Result for the caller
+     */
+    private CooldownResult settled(
+        final CooldownRequest request, final CooldownResult result, final Throwable error
+    ) {
+        final CooldownResult res;
+        if (error == null) {
+            this.circuitBreaker.recordSuccess();
+            res = result;
+        } else {
+            final Throwable cause = JdbcCooldownService.unwrap(error);
+            if (cause instanceof Uncached uncached) {
+                if (uncached.failure()) {
+                    this.circuitBreaker.recordFailure();
+                } else {
+                    this.circuitBreaker.recordSuccess();
+                }
+                res = uncached.result();
+            } else {
+                this.circuitBreaker.recordFailure();
+                res = this.failed(request, cause);
+            }
+        }
+        return res;
+    }
+
+    /**
+     * A failed evaluation: no verdict.
+     *
+     * @param request Cooldown request
+     * @param error Failure
+     * @return {@link CooldownResult#unchecked()}
+     */
+    private CooldownResult failed(final CooldownRequest request, final Throwable error) {
+        final Throwable cause = JdbcCooldownService.unwrap(error);
+        final CooldownResult res;
+        if (cause instanceof Uncached uncached) {
+            res = uncached.result();
+        } else {
+            EcsLogger.error("com.auto1.pantera.cooldown")
+                .message("Cooldown evaluation failed; the version is not checked"
+                    + " (not cached yet: refused)")
+                .eventCategory("database")
+                .eventAction("evaluate")
+                .eventOutcome("failure")
+                .field("event.reason", "cooldown_unavailable")
+                .field("repository.name", request.repoName())
+                .field("package.name", request.artifact())
+                .field("package.version", request.version())
+                .error(cause)
+                .field("log.source", "application")
+                .log();
+            res = CooldownResult.unchecked();
+        }
+        return res;
+    }
+
+    /**
+     * Whether an insert failed only because the row exists already: a
+     * unique violation (SQL state {@code 23505}).
+     *
+     * @param error Failure
+     * @return True for a unique violation
+     */
+    private static boolean duplicate(final Throwable error) {
+        Throwable cause = error;
+        boolean res = false;
+        while (cause != null && !res) {
+            res = cause instanceof java.sql.SQLException sql
+                && "23505".equals(sql.getSQLState());
+            cause = cause.getCause();
+        }
+        return res;
+    }
+
+    /**
+     * Whether a failed release-date lookup is a failure of the database: the
+     * table of publish dates could not be read
+     * ({@link PublishDateUnavailable#database()}). A date source that failed
+     * or timed out, fresh or replayed from the registry's memory of recent
+     * failures, is not one, and does not count against the circuit breaker.
+     *
+     * @param error Failure
+     * @return True when the table of publish dates could not be read
+     */
+    private static boolean databaseFailed(final Throwable error) {
+        Throwable cause = error;
+        boolean res = false;
+        while (cause != null && !res) {
+            res = cause instanceof PublishDateUnavailable unavailable && unavailable.database();
+            cause = cause.getCause();
+        }
+        return res;
+    }
+
+    /**
+     * The cause of a completion failure.
+     *
+     * @param error Failure
+     * @return Its cause, past {@link java.util.concurrent.CompletionException}s
+     */
+    private static Throwable unwrap(final Throwable error) {
+        Throwable cause = error;
+        while (cause instanceof java.util.concurrent.CompletionException
+            && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause;
     }
 
     /**
@@ -632,13 +812,7 @@ final class JdbcCooldownService implements CooldownService {
             }
             this.recordVersionAllowedMetric(request.repoType(), request.repoName());
             return CompletableFuture.completedFuture(CooldownResult.allowed());
-        }).whenComplete((result, error) -> {
-            if (error != null) {
-                this.circuitBreaker.recordFailure();
-            } else {
-                this.circuitBreaker.recordSuccess();
-            }
-        });
+        }).handle((result, error) -> this.settled(request, result, error));
     }
 
     /**
@@ -688,23 +862,7 @@ final class JdbcCooldownService implements CooldownService {
                 this.recordVersionAllowedMetric(request.repoType(), request.repoName());
                 return CompletableFuture.completedFuture(CooldownResult.allowed());
             }
-        }).whenComplete((result, error) -> {
-            if (error != null) {
-                this.circuitBreaker.recordFailure();
-                EcsLogger.error("com.auto1.pantera.cooldown")
-                    .message("Cooldown evaluation failed")
-                    .eventCategory("database")
-                    .eventAction("evaluate")
-                    .eventOutcome("failure")
-                    .field("package.name", request.artifact())
-                    .field("package.version", request.version())
-                    .field("error.message", error.getMessage())
-                    .field("log.source", "application")
-                    .log();
-            } else {
-                this.circuitBreaker.recordSuccess();
-            }
-        });
+        }).handle((result, error) -> this.settled(request, result, error));
     }
 
     @Override
@@ -1193,35 +1351,45 @@ final class JdbcCooldownService implements CooldownService {
         // Budget is slightly larger than the per-source HTTP timeout so the
         // source's own timeout fires (populating its negative cache) rather
         // than the parent cancelling first and leaving the source dangling.
+        // A lookup that failed is not "no release date": the version cannot
+        // be checked, and that is neither a verdict nor remembered.
         return inspector.releaseDate(request.artifact(), request.version())
             .orTimeout(1_700, java.util.concurrent.TimeUnit.MILLISECONDS)
-            .exceptionally(error -> {
-                // One record per package and minute: a listing asks for many
-                // versions of one package and they fail together.
-                JdbcCooldownService.DATE_FAILURES.admit(
-                    request.repoName() + '|' + request.artifact()
-                ).ifPresent(
-                    skipped -> EcsLogger.warn("com.auto1.pantera.cooldown")
-                        .message(
-                            "Failed to fetch release date; the version is allowed ("
-                                + skipped + " more failure(s) of this package not logged)"
-                        )
-                        .eventCategory("database")
-                        .eventAction("release_date_fetch")
-                        .eventOutcome("failure")
-                        .field("repository.name", request.repoName())
-                        .field("repository.type", request.repoType())
-                        .field("package.name", request.artifact())
-                        .field("package.version", request.version())
-                        .error(error)
-                        .field("log.source", "application")
-                        .log()
-                );
-                return Optional.empty();
+            .handle((release, error) -> {
+                if (error != null) {
+                    // One record per package and minute: a listing asks for many
+                    // versions of one package and they fail together.
+                    JdbcCooldownService.DATE_FAILURES.admit(
+                        request.repoName() + '|' + request.artifact()
+                    ).ifPresent(
+                        skipped -> EcsLogger.warn("com.auto1.pantera.cooldown")
+                            .message(
+                                "Failed to fetch release date; the version is not checked ("
+                                    + skipped + " more failure(s) of this package not logged)"
+                            )
+                            .eventCategory("database")
+                            .eventAction("release_date_fetch")
+                            .eventOutcome("failure")
+                            .field("event.reason", "cooldown_unavailable")
+                            .field("repository.name", request.repoName())
+                            .field("repository.type", request.repoType())
+                            .field("package.name", request.artifact())
+                            .field("package.version", request.version())
+                            .error(error)
+                            .field("log.source", "application")
+                            .log()
+                    );
+                    // Only a failed read of the publish-date table is a
+                    // database failure; a date source that failed or timed
+                    // out is not.
+                    throw new Uncached(
+                        CooldownResult.unchecked(), JdbcCooldownService.databaseFailed(error),
+                        "release date lookup failed"
+                    );
+                }
+                return release;
             })
-            .thenCompose(release -> {
-                    return this.shouldBlockNewArtifact(request, release);
-            });
+            .thenCompose(release -> this.shouldBlockNewArtifact(request, release));
     }
 
     /**
@@ -1253,7 +1421,19 @@ final class JdbcCooldownService implements CooldownService {
                     request.version(),
                     PublishDateRegistry.Mode.CACHE_ONLY
                 )
-                .exceptionally(ex -> Optional.empty())
+                .handle((dbDate, ex) -> {
+                    if (ex != null) {
+                        // The lookup failed: the version cannot be checked.
+                        // The database failed only when the table could not
+                        // be read; a source failure the registry remembers
+                        // and replays here is not one.
+                        throw new Uncached(
+                            CooldownResult.unchecked(), JdbcCooldownService.databaseFailed(ex),
+                            "publish date lookup failed"
+                        );
+                    }
+                    return dbDate;
+                })
                 .thenCompose(dbDate -> {
                     if (dbDate.isPresent()) {
                         return this.shouldBlockNewArtifact(request, dbDate);
@@ -1269,7 +1449,12 @@ final class JdbcCooldownService implements CooldownService {
                         .field("package.version", request.version())
                         .field("log.source", "application")
                         .log();
-                    this.cache.put(request.repoName(), request.artifact(), request.version(), false);
+                    // "No date" is an answer, not a failure (a failed lookup
+                    // fails the future above): allowed, and remembered like
+                    // any allowed version.
+                    this.cache.put(
+                        request.repoName(), request.artifact(), request.version(), false
+                    );
                     return CompletableFuture.completedFuture(false);
                 });
         }
@@ -1316,6 +1501,23 @@ final class JdbcCooldownService implements CooldownService {
                     return true;
                 })
                 .exceptionally(error -> {
+                    if (JdbcCooldownService.duplicate(error)) {
+                        // Another node inserted the same block first: the
+                        // row exists and the database did not fail. The
+                        // decided block is the answer; the next request
+                        // reads the row.
+                        throw new Uncached(
+                            CooldownResult.blocked(
+                                new CooldownBlock(
+                                    request.repoType(), request.repoName(), request.artifact(),
+                                    request.version(), CooldownReason.FRESH_RELEASE,
+                                    request.requestedAt(), until,
+                                    java.util.Collections.emptyList()
+                                )
+                            ),
+                            false, "block exists already"
+                        );
+                    }
                     EcsLogger.error("com.auto1.pantera.cooldown")
                         .message("Failed to create block (blocking anyway)")
                         .eventCategory("database")
@@ -1326,10 +1528,19 @@ final class JdbcCooldownService implements CooldownService {
                         .field("error.message", error.getMessage())
                         .field("log.source", "application")
                         .log();
-                    // Still cache as blocked with dynamic TTL
-                    this.cache.putBlocked(request.repoName(), request.artifact(),
-                        request.version(), until);
-                    return true;
+                    // The decided block is the answer, without a read of the
+                    // row that is not there. It is not remembered either: the
+                    // next request decides again and tries to save it again.
+                    throw new Uncached(
+                        CooldownResult.blocked(
+                            new CooldownBlock(
+                                request.repoType(), request.repoName(), request.artifact(),
+                                request.version(), CooldownReason.FRESH_RELEASE,
+                                request.requestedAt(), until, java.util.Collections.emptyList()
+                            )
+                        ),
+                        true, "block could not be saved"
+                    );
                 });
         }
 
@@ -1744,6 +1955,52 @@ final class JdbcCooldownService implements CooldownService {
                 .error(e)
                 .field("log.source", "application")
                 .log();
+        }
+    }
+
+    /**
+     * A result that is answered but not remembered in the decision cache as
+     * an ordinary decision: the version could not be checked (its release
+     * date could not be looked up), or a block was decided and could not be
+     * saved (or another node saved it first). It travels as the failure of
+     * the cache lookup, which remembers results only, and {@link #settled}
+     * answers it.
+     *
+     * @since 2.2.21
+     */
+    private static final class Uncached extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        /**
+         * Result to answer.
+         */
+        private final transient CooldownResult answer;
+
+        /**
+         * Whether it counts against the circuit breaker (the database failed).
+         */
+        private final boolean fault;
+
+        /**
+         * Ctor.
+         *
+         * @param answer Result to answer
+         * @param fault Whether the database failed
+         * @param why What happened
+         */
+        Uncached(final CooldownResult answer, final boolean fault, final String why) {
+            super(why, null, false, false);
+            this.answer = answer;
+            this.fault = fault;
+        }
+
+        CooldownResult result() {
+            return this.answer;
+        }
+
+        boolean failure() {
+            return this.fault;
         }
     }
 }

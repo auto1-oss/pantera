@@ -87,6 +87,12 @@ The 2.2.0 release ships four alert-specific runbooks under `docs/runbooks/`. Ope
 | `upstream-429-sustained` | [Upstream 429 Sustained](../runbooks/upstream-429-sustained.md) |
 | `low-conditional-get-hit-rate` | [Low Conditional-GET Hit Rate](../runbooks/low-conditional-get-hit-rate.md) |
 
+From 2.2.21 one more runbook covers the open-files alert (`process_files_open_files / process_files_max_files > 0.8` for 5 minutes, see [Monitoring](monitoring.md#alerting-recommendations)):
+
+| Alert | Runbook |
+|---|---|
+| file descriptors running out | [File descriptors running out](../runbooks/file-descriptors.md) |
+
 Each runbook covers what the signal means, the metric to confirm the diagnosis, and the immediate operator action. The companion Grafana dashboards live under [Observability: Grafana Dashboards](../observability/dashboards.md).
 
 ---
