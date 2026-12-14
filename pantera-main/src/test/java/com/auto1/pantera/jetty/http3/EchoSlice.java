@@ -27,6 +27,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
@@ -63,6 +64,11 @@ public final class EchoSlice implements Slice {
     private final AtomicLong generated = new AtomicLong();
 
     /**
+     * Requests that reached the slice.
+     */
+    private final AtomicInteger arrived = new AtomicInteger();
+
+    /**
      * Holds {@code /hold}.
      */
     private final CountDownLatch hold = new CountDownLatch(1);
@@ -78,6 +84,7 @@ public final class EchoSlice implements Slice {
     public CompletableFuture<Response> response(
         final RequestLine line, final Headers headers, final Content body
     ) {
+        this.arrived.incrementAndGet();
         final String path = line.uri().getPath();
         final CompletableFuture<Response> res;
         switch (path) {
@@ -167,6 +174,14 @@ public final class EchoSlice implements Slice {
      */
     public long produced() {
         return this.generated.get();
+    }
+
+    /**
+     * Requests that reached the slice so far.
+     * @return Request count
+     */
+    public int arrived() {
+        return this.arrived.get();
     }
 
     /**

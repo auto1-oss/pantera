@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import org.eclipse.jetty.http.HttpFields;
@@ -384,6 +385,48 @@ final class Http3ServerTest {
             }
         }
         MatcherAssert.assertThat(ok, new IsEqual<>((int) Http3Server.STREAMS + 50));
+    }
+
+    @Test
+    void streamPastTheConcurrentStreamCapIsRefusedWhileTheCapIsHeld() throws Exception {
+        // The listener lets a client open Http3Server.STREAMS request streams at once
+        // (QUIC initial_max_streams_bidi); quiche refuses the client one more stream.
+        final List<Http3TestClient.Exchange> held = new ArrayList<>();
+        for (long idx = 0L; idx < Http3Server.STREAMS; idx += 1L) {
+            held.add(
+                this.client.start(this.client.request("GET", "/hold", HttpFields.EMPTY), null)
+            );
+        }
+        final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(Http3TestClient.TIMEOUT);
+        while (this.slice.arrived() < Http3Server.STREAMS && System.nanoTime() < until) {
+            Thread.sleep(10L);
+        }
+        String refusal = "not refused";
+        try {
+            this.client.start(this.client.request("GET", "/echo/past", HttpFields.EMPTY), null);
+        } catch (final ExecutionException ex) {
+            Throwable cause = ex;
+            while (cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            refusal = cause.getMessage();
+        }
+        MatcherAssert.assertThat(
+            "one stream past the cap is refused and does not reach the slice",
+            refusal.contains("QUICHE_ERR_STREAM_LIMIT") + " " + this.slice.arrived(),
+            new IsEqual<>("true " + Http3Server.STREAMS)
+        );
+        this.slice.release();
+        int ok = 0;
+        for (final Http3TestClient.Exchange exchange : held) {
+            if (exchange.reply().get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS).status() == 200) {
+                ok += 1;
+            }
+        }
+        MatcherAssert.assertThat(
+            "the streams that held the cap are served", ok,
+            new IsEqual<>((int) Http3Server.STREAMS)
+        );
     }
 
     @Test
