@@ -164,6 +164,26 @@ final class JdbcCooldownServiceTest {
     }
 
     @Test
+    void unblockWithoutABlockLeavesTheActiveBlocksGauge() {
+        com.auto1.pantera.metrics.MicrometerMetrics.initialize(
+            new io.micrometer.core.instrument.simple.SimpleMeterRegistry()
+        );
+        com.auto1.pantera.cooldown.metrics.CooldownMetrics.getInstance()
+            .updateActiveBlocks("file-proxy", "gauge-files", 1);
+        // A file-proxy unblock also releases the "latest" block a 2.2.20 node
+        // may have written; where there is none, no block was released.
+        this.service.unblock(
+            "file-proxy", "gauge-files", "/tools/cli-1.0.tar.gz", "latest", "admin"
+        ).join();
+        MatcherAssert.assertThat(
+            com.auto1.pantera.metrics.MicrometerMetrics.getInstance().getRegistry()
+                .find("pantera.cooldown.active_blocks.repo")
+                .tag("repo_name", "gauge-files").gauge().value(),
+            new IsEqual<>(1.0)
+        );
+    }
+
+    @Test
     void allowsAfterManualUnblock() {
         this.insertArtifact("maven-proxy", "central", "com.test.pkg", "1.0.0");
         final CooldownRequest request =

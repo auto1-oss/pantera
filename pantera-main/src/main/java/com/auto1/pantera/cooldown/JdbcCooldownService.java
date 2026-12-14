@@ -886,8 +886,13 @@ final class JdbcCooldownService implements CooldownService {
             () -> {
                 final Optional<DbBlockRecord> released =
                     this.unblockSingle(repoType, repoName, artifact, version, actor);
-                // Decrement active blocks metric (O(1), no DB query)
-                this.decrementActiveBlocksMetric(repoType, repoName);
+                // Decrement active blocks metric (O(1), no DB query), only for a
+                // block this call released: an unblock of a version with no
+                // active block (a file-proxy unblock asks for "latest" too)
+                // leaves the gauge alone.
+                if (released.isPresent()) {
+                    this.decrementActiveBlocksMetric(repoType, repoName);
+                }
                 // Unmark all-blocked status and decrement metric
                 this.unmarkAllBlockedPackage(repoType, repoName, artifact);
                 return released;
