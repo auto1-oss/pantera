@@ -332,6 +332,8 @@ event.action:"response_stream" AND event.reason:"client_disconnected"
 | `WARN` | `request_timeout` | `request_timeout` | The repository did not answer within `request_timeout`; answered `503`. |
 | `WARN` | `request_body_limit` | -- | A body over the request-size limit, answered `413` (`http.request.body.bytes` is the declared length, `-1` when the limit tripped on the bytes read). |
 | `ERROR` | `request_serve` | the cause token | The repository failed or threw; answered `500`. |
+| `WARN` | `response_stream` | the cause token | The body of an answer sent without one (`HEAD`, `204`, `304`) failed while it was dropped; the client got its answer. |
+| `WARN` | `repo_start` (logger `com.auto1.pantera`) | `http3_port_taken` | A repository names a UDP port whose HTTP/3 listener already serves another repository; it is not served. |
 
 **Credentials withheld from an untrusted host.** Upstream credentials are sent only to the upstream host and to hosts in `upstream_credential_allow_hosts`. When a bearer-token realm (`event.action: bearer_realm_untrusted`, logger `com.auto1.pantera.http.client.auth`) or a PyPI file mirror (`event.action: mirror_credentials_withheld`, logger `com.auto1.pantera.pypi`) is on another host, the request goes out anonymously and one `WARN` is written for the first occurrence per upstream host and untrusted host (`destination.address`), then at most once an hour with the number of occurrences in between. The message names the setting to change. For Docker Hub the realm host is `auth.docker.io`: list it for authenticated pulls. A public mirror such as `files.pythonhosted.org` needs nothing.
 
