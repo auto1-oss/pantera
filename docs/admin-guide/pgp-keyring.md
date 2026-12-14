@@ -68,7 +68,7 @@ To replace a key that leaked or was revoked:
 1. **Add key** (or approve the pending key) for the replacement, in the same scope.
 2. **Drop** the leaked key.
 
-Do it in this order. In a `terraform:` scope, dropping the **last trusted key** is refused by the API with `409 last_trusted_key`. The page then asks you to confirm: without a trusted key the scope is pinned on first use again, and the next key the registry advertises would be trusted automatically. Confirm only to re-pin on purpose; the page then repeats the call with `force=true`. Drop the keys of one scope one at a time. In `maven` nothing is pinned on first use, so the last key is dropped without the confirmation. Dropping the last key of `terraform:registry.terraform.io/hashicorp` also leaves releases that are not cached yet refused until a key is trusted again.
+Do it in this order. In a `terraform:` scope, a drop that would remove the **last trusted key**, the named key or a line the drop takes along (see [Maven keys added by hand on 2.2.20](#maven-keys-added-by-hand-on-2220)), is refused by the API with `409 last_trusted_key`. The page then asks you to confirm: without a trusted key the scope is pinned on first use again, and the next key the registry advertises would be trusted automatically. Confirm only to re-pin on purpose; the page then repeats the call with `force=true`. The check and the drop run under one lock of the scope, so two drops sent at the same moment cannot both remove the last trusted key. In `maven` nothing is pinned on first use, so the last key is dropped without the confirmation. Dropping the last key of `terraform:registry.terraform.io/hashicorp` also leaves releases that are not cached yet refused until a key is trusted again.
 
 ## Pre-seeding a publisher's key
 
@@ -89,6 +89,14 @@ jq -n --arg key "$(cat hashicorp-public-key.asc)" --arg scope "terraform:registr
 ```
 
 The key must be one OpenPGP v4 public key (a primary key with its subkeys), at most 64 KiB.
+
+## Maven keys added by hand on 2.2.20
+
+2.2.20 had no admin API for keys: Maven keys were inserted into the `pgp_keyring` table by hand, a line per key id, and a line could hold a whole exported block, with several keys or a key with its subkeys, sometimes stored once under the id of each key and subkey. The upgrade to 2.2.21 keeps these lines as trusted keys of `maven`. Each line trusts only the key it is keyed by: a primary key's line trusts that key with its subkeys, a subkey's line trusts that subkey alone, and no line trusts another key of the same block. 2.2.x verifies no Maven signature, so this decides what the keys trust once a version that does reads them.
+
+A primary key's line trusts all of that key's subkeys. If you deleted the line of a subkey by hand on 2.2.20 to stop trusting that subkey while its primary key's line stayed, the subkey is trusted again after the upgrade. Check such keys: drop them, then add them again without that subkey.
+
+**Drop** also removes the lines of this old shape (a block of several keys, or a line under a subkey's id) that share a key or subkey with the dropped key: dropping a primary key's line also drops the lines of its subkeys, and dropping a subkey's line also drops its primary key's line. Two lines that each hold one key under its own id, as every line added in 2.2.21 does, never drop each other. The `PGP_KEY_DROP` audit lists every line removed (`dropped`). **Add key** over an old line that holds several keys keeps the added key alone.
 
 ## How changes spread
 

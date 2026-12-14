@@ -4197,6 +4197,8 @@ curl -X POST "http://localhost:8086/api/v1/admin/pgp-keys/DEADBEEF12345678/appro
 
 Drop a key, trusted or pending. To replace a leaked key, add or approve its replacement first, then drop the leaked one.
 
+A drop also removes the rows stored before 2.2.21 that share a key or subkey with the dropped key. Only `maven` keys added by hand on 2.2.20 have such rows, a block of several keys or a row under a subkey's id: dropping the primary key's row drops its subkeys' rows, and dropping a subkey's row drops its primary key's row (see [PGP Keyring](admin-guide/pgp-keyring.md#maven-keys-added-by-hand-on-2220)). Two rows that each hold one key under its primary key id never drop each other, whatever key ids they share. The `PGP_KEY_DROP` audit lists every row removed (`dropped`, a JSON array of key ids).
+
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_admin_permissions:admin`
 
@@ -4212,12 +4214,12 @@ Drop a key, trusted or pending. To replace a leaked key, add or approve its repl
 
 **Response (404):** the scope holds no key with this id.
 
-**Response (409):** the key is the last trusted key of a `terraform:` scope (`maven` pins nothing on first use and never answers 409). Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same. The check reads the scope before the drop: two drops of the two last trusted keys of a scope sent at the same moment can both pass it and leave the scope without a trusted key. Drop keys of one scope one at a time.
+**Response (409):** the rows the drop would remove hold every trusted key of a `terraform:` scope: the named key is its last trusted key, or a row the drop takes along is (`maven` pins nothing on first use and never answers 409). Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same. The check and the drop run under one lock of the scope, so two drops sent at the same moment cannot both pass it.
 
 ```json
 {
   "error": "last_trusted_key",
-  "message": "Key DEADBEEF12345678 is the last trusted key of scope terraform:registry.example.com/example: without it the next key offered for the scope is pinned on first use. Add force=true to drop it",
+  "message": "Dropping key DEADBEEF12345678 would remove the last trusted key of scope terraform:registry.example.com/example: without a trusted key the next key offered for the scope is pinned on first use. Add force=true to drop it",
   "status": 409
 }
 ```
