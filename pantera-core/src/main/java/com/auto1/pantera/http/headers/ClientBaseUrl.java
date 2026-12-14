@@ -443,13 +443,36 @@ public final class ClientBaseUrl {
         final String path = ClientBaseUrl.withoutTrailingSlash(repoPath);
         final String result;
         if (this.canonicalOrigin.isEmpty()) {
-            result = this.origin() + this.forwardedPrefix() + path;
+            result = this.served(path);
         } else if (!this.canonicalPrefix.isEmpty() && path.startsWith(this.canonicalPrefix)) {
             result = this.canonicalOrigin + path;
         } else {
             result = this.canonicalOrigin + this.canonicalPrefix + path;
         }
         return result;
+    }
+
+    /**
+     * Prepend the origin this request was served on to a repository path,
+     * whatever the canonical base URL setting says (tier 3 of {@link
+     * #absolute(String)}).
+     *
+     * <p>For a repository served on its own port: the canonical base names
+     * the main port's origin, which does not serve that repository, so its
+     * links must point at the origin the client reached. The scheme follows
+     * {@link #origin()}: a forced {@code client_base_scheme}, {@code https}
+     * for a request received over HTTP/3, a trusted {@code
+     * X-Forwarded-Proto}, else {@code http}. The authority is the {@code Host}
+     * header ({@code :authority} on HTTP/3), subject to the host allowlist,
+     * or a trusted {@code X-Forwarded-Host}; a trusted {@code
+     * X-Forwarded-Prefix} is kept.</p>
+     *
+     * @param repoPath Repository base path
+     * @return Absolute URL without a trailing slash
+     */
+    public String served(final String repoPath) {
+        return this.origin() + this.forwardedPrefix()
+            + ClientBaseUrl.withoutTrailingSlash(repoPath);
     }
 
     /**

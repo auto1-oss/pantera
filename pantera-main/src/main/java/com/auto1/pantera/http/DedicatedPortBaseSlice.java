@@ -32,6 +32,11 @@ import java.util.regex.Pattern;
  * over the derived base. The dedicated-port listener scrubs any inbound copy
  * of the header first ({@link InternalHeaderScrubSlice}).</p>
  *
+ * <p>The derived base is the origin the request was served on ({@link
+ * ClientBaseUrl#served(String)}), never the canonical {@code
+ * client_base_url}: that names the main port, and the main port does not
+ * serve a repository that has its own port.</p>
+ *
  * @since 2.2.21
  */
 public final class DedicatedPortBaseSlice implements Slice {
@@ -86,7 +91,7 @@ public final class DedicatedPortBaseSlice implements Slice {
                 () -> {
                     final Optional<String> derived;
                     if (first.matches()) {
-                        derived = client.derive(first.group(1), "");
+                        derived = Optional.of(client.served(first.group(1)));
                     } else {
                         derived = Optional.empty();
                     }
