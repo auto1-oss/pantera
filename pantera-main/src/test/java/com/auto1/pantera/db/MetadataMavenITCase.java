@@ -123,8 +123,9 @@ public final class MetadataMavenITCase {
     ) {
         // A proxy records its artifact after it read the release date from
         // the origin and the events job ran: about 12 s for a Docker Hub
-        // image, so 10 s was too short.
-        Awaitility.await().atMost(30, TimeUnit.SECONDS).until(
+        // image on a laptop. The bound is ten times that, so a slow machine
+        // does not fail; the wait ends as soon as the rows are there.
+        Awaitility.await().atMost(120, TimeUnit.SECONDS).until(
             () -> {
                 // The database the deployment runs beside Pantera.
                 final String[] address = containers.postgresAddress().split(":");
