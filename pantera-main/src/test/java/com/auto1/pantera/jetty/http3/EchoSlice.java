@@ -243,9 +243,6 @@ public final class EchoSlice implements Slice {
     }
 
     /**
-     * Wait for {@link #release()}.
-     */
-    /**
      * Reads one buffer of the body, answers 200, and stays subscribed without asking
      * for more: a slice that answers before it read the whole upload.
      */
@@ -292,6 +289,9 @@ public final class EchoSlice implements Slice {
         }
     }
 
+    /**
+     * Wait for {@link #release()}.
+     */
     private void await() {
         try {
             this.hold.await();
