@@ -10,10 +10,16 @@
  */
 package com.auto1.pantera.http;
 
+import com.amihaiemil.eoyaml.Yaml;
 import com.auto1.pantera.asto.Content;
+import com.auto1.pantera.asto.Key;
+import com.auto1.pantera.cache.StoragesCache;
 import com.auto1.pantera.http.headers.ClientBaseUrl;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
+import com.auto1.pantera.settings.StorageByAlias;
+import com.auto1.pantera.settings.repo.RepoConfig;
+import com.auto1.pantera.settings.repo.Repositories;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
 import org.hamcrest.core.IsEqual;
@@ -22,7 +28,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.net.URI;
+import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -264,7 +272,88 @@ class ApiRoutingSliceTest {
                 captured.set(line.uri().getPath());
                 return ResponseBuilder.ok().completedFuture();
             },
+            known::contains,
+            "my-gem"::equals
+        ).response(
+            new RequestLine(RqMethod.POST, input),
+            Headers.EMPTY,
+            Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(captured.get(), Matchers.equalTo(expected));
+    }
+
+    /**
+     * A repository named in front of {@code /api} whose type has no API of
+     * its own under {@code /api} loses the {@code /api} segment, as in
+     * 2.2.20: a ChartMuseum-style Helm delete and a Hex client whose
+     * {@code HEX_API_URL} ends in {@code /api}.
+     */
+    @ParameterizedTest
+    @CsvSource({
+        "DELETE,/my-helm/api/charts/tomcat/0.4.1,/my-helm/charts/tomcat/0.4.1",
+        "POST,/my-hex/api/packages/decimal/releases,/my-hex/packages/decimal/releases",
+        "GET,/my-hex/api/packages/decimal,/my-hex/packages/decimal"
+    })
+    void dropsTheApiSegmentOfOtherRepositoryTypes(
+        final String method, final String input, final String expected
+    ) {
+        final Set<String> known = Set.of("my-helm", "my-hex");
+        final AtomicReference<String> captured = new AtomicReference<>();
+        new ApiRoutingSlice(
+            (line, headers, body) -> {
+                captured.set(line.uri().getPath());
+                return ResponseBuilder.ok().completedFuture();
+            },
             known::contains
+        ).response(
+            new RequestLine(RqMethod.valueOf(method), input),
+            Headers.EMPTY,
+            Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(captured.get(), Matchers.equalTo(expected));
+    }
+
+    /**
+     * With the repository registry, the type of the repository named in
+     * front of {@code /api} decides: a gem repository keeps its API path,
+     * a Helm repository loses the {@code /api} segment.
+     */
+    @ParameterizedTest
+    @CsvSource({
+        "gem,/my-repo/api/v1/gems,/my-repo/api/v1/gems",
+        "gem-group,/my-repo/api/v1/dependencies,/my-repo/api/v1/dependencies",
+        "helm,/my-repo/api/charts/tomcat/0.4.1,/my-repo/charts/tomcat/0.4.1",
+        "hexpm,/my-repo/api/packages/decimal/releases,/my-repo/packages/decimal/releases"
+    })
+    void theRepositoryTypeDecidesWhetherApiStays(
+        final String type, final String input, final String expected
+    ) {
+        final RepoConfig cfg = RepoConfig.from(
+            Yaml.createYamlMappingBuilder().add(
+                "repo", Yaml.createYamlMappingBuilder().add("type", type).build()
+            ).build(),
+            new StorageByAlias(Yaml.createYamlMappingBuilder().build()),
+            new Key.From("my-repo"),
+            new StoragesCache(),
+            false
+        );
+        final AtomicReference<String> captured = new AtomicReference<>();
+        new ApiRoutingSlice(
+            (line, headers, body) -> {
+                captured.set(line.uri().getPath());
+                return ResponseBuilder.ok().completedFuture();
+            },
+            new Repositories() {
+                @Override
+                public Optional<RepoConfig> config(final String name) {
+                    return "my-repo".equals(name) ? Optional.of(cfg) : Optional.empty();
+                }
+
+                @Override
+                public Collection<RepoConfig> configs() {
+                    return List.of(cfg);
+                }
+            }
         ).response(
             new RequestLine(RqMethod.POST, input),
             Headers.EMPTY,
