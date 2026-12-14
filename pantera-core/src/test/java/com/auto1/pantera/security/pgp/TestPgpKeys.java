@@ -17,6 +17,7 @@ import java.math.BigInteger;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.Locale;
@@ -54,6 +55,16 @@ import org.bouncycastle.openpgp.operator.bc.BcPGPKeyPair;
  * later expiry, a new subkey, a revocation or more user ids; and the ways
  * someone without its private key can tamper with it: certifications made by
  * another key, some of them under the primary key's id.
+ *
+ * <p>Every binding of a subkey that may sign carries the subkey's
+ * back-signature, an embedded primary key binding signature (type
+ * {@code 0x19}) made by the subkey, as GnuPG writes it; a subkey for
+ * encryption only has none, as with GnuPG. The bindings made when a key is
+ * generated carry it in the hashed area (Bouncy Castle's key ring
+ * generator), a binding made again ({@link #extended(Duration)}) in the
+ * unhashed area (GnuPG). The one key bound without its subkey's
+ * back-signature is the crafted key of {@link #withSubkeyOf(TestPgpKeys)}:
+ * nobody without the other key's private subkey can make one.</p>
  *
  * @since 2.2.21
  */
@@ -238,6 +249,14 @@ public final class TestPgpKeys {
             final PGPSignatureSubpacketGenerator hashed = new PGPSignatureSubpacketGenerator();
             hashed.setKeyFlags(false, KeyFlags.SIGN_DATA);
             hashed.setKeyExpirationTime(false, valid.getSeconds());
+            final PGPSignatureSubpacketGenerator unhashed = new PGPSignatureSubpacketGenerator();
+            unhashed.addEmbeddedSignature(
+                false,
+                TestPgpKeys.certify(
+                    PGPSignature.PRIMARYKEY_BINDING, this.signer,
+                    this.published.getPublicKey(), subkey, null, null
+                )
+            );
             return new TestPgpKeys(
                 PGPPublicKeyRing.insertPublicKey(
                     this.published,
@@ -245,7 +264,8 @@ public final class TestPgpKeys {
                         subkey,
                         TestPgpKeys.certify(
                             PGPSignature.SUBKEY_BINDING, this.master.getPrivateKey(),
-                            this.published.getPublicKey(), subkey, hashed.generate()
+                            this.published.getPublicKey(), subkey, hashed.generate(),
+                            unhashed.generate()
                         )
                     )
                 ),
@@ -253,6 +273,8 @@ public final class TestPgpKeys {
             );
         } catch (final PGPException err) {
             throw new IllegalStateException(err);
+        } catch (final IOException err) {
+            throw new UncheckedIOException(err);
         }
     }
 
@@ -318,21 +340,51 @@ public final class TestPgpKeys {
 
     /**
      * This key as published again with another key's signing subkey, its
-     * public part only, bound for signing by this key's primary key. Anyone
-     * can publish such a key without the other key's private keys: a binding
-     * needs no back-signature by the subkey. The other key's subkey id is
-     * then also an id of this key.
+     * public part only, bound for signing by this key's primary key, without
+     * the subkey's back-signature: the crafted key of the negative tests.
+     * Anyone can publish such a key without the other key's private keys.
+     * The other key's subkey id is then also an id of this key.
      *
      * @param other Key that signs with a subkey
      * @return The key as published again; it still signs with its own key
      */
     public TestPgpKeys withSubkeyOf(final TestPgpKeys other) {
+        return this.withSubkeyOf(other, false);
+    }
+
+    /**
+     * This key as published again with another key's signing subkey, its
+     * public part only, bound for signing by this key's primary key. Without
+     * the other key's private subkey no back-signature over this primary key
+     * can be made: the binding carries none, or the back-signature the
+     * subkey made for the other key's primary key, copied into the unhashed
+     * area, where nothing the primary key signs covers it.
+     *
+     * @param other Key that signs with a subkey
+     * @param copied Whether the binding carries the back-signature copied from
+     *  the other key's binding
+     * @return The key as published again; it still signs with its own key
+     */
+    public TestPgpKeys withSubkeyOf(final TestPgpKeys other, final boolean copied) {
         try {
             PGPPublicKey bare = other.published.getPublicKey(other.signer.getKeyID());
+            final PGPSignatureSubpacketGenerator unhashed = new PGPSignatureSubpacketGenerator();
             final Iterator<PGPSignature> bindings =
                 bare.getSignaturesOfType(PGPSignature.SUBKEY_BINDING);
             while (bindings.hasNext()) {
-                bare = PGPPublicKey.removeCertification(bare, bindings.next());
+                final PGPSignature binding = bindings.next();
+                if (copied) {
+                    for (final PGPSignatureSubpacketVector area : Arrays.asList(
+                        binding.getHashedSubPackets(), binding.getUnhashedSubPackets()
+                    )) {
+                        if (area != null) {
+                            for (final PGPSignature back : area.getEmbeddedSignatures()) {
+                                unhashed.addEmbeddedSignature(false, back);
+                            }
+                        }
+                    }
+                }
+                bare = PGPPublicKey.removeCertification(bare, binding);
             }
             final PGPSignatureSubpacketGenerator hashed = new PGPSignatureSubpacketGenerator();
             hashed.setKeyFlags(false, KeyFlags.SIGN_DATA);
@@ -343,7 +395,8 @@ public final class TestPgpKeys {
                         bare,
                         TestPgpKeys.certify(
                             PGPSignature.SUBKEY_BINDING, this.master.getPrivateKey(),
-                            this.published.getPublicKey(), bare, hashed.generate()
+                            this.published.getPublicKey(), bare, hashed.generate(),
+                            unhashed.generate()
                         )
                     )
                 ),
@@ -351,7 +404,47 @@ public final class TestPgpKeys {
             );
         } catch (final PGPException err) {
             throw new IllegalStateException(err);
+        } catch (final IOException err) {
+            throw new UncheckedIOException(err);
         }
+    }
+
+    /**
+     * Whether the newest binding of the subkey that signs carries an
+     * embedded primary key binding signature (type {@code 0x19}), in either
+     * area, whether it verifies or not.
+     *
+     * @return False for a key that signs with its primary key
+     */
+    public boolean backSigned() {
+        return this.backSigned(this.signer.getKeyID());
+    }
+
+    /**
+     * Whether the newest binding of a subkey of this key carries an embedded
+     * primary key binding signature (type {@code 0x19}), in either area,
+     * whether it verifies or not.
+     *
+     * @param id Id of the subkey
+     * @return False for the primary key or an id this key does not hold
+     */
+    public boolean backSigned(final long id) {
+        final PGPPublicKey subkey = this.published.getPublicKey(id);
+        boolean res = false;
+        if (subkey != null && subkey.getKeyID() != this.keyId()) {
+            PGPSignature newest = null;
+            final Iterator<PGPSignature> bindings =
+                subkey.getSignaturesOfType(PGPSignature.SUBKEY_BINDING);
+            while (bindings.hasNext()) {
+                final PGPSignature binding = bindings.next();
+                if (newest == null || binding.getCreationTime().after(newest.getCreationTime())) {
+                    newest = binding;
+                }
+            }
+            res = newest != null && (TestPgpKeys.embedsBackSignature(newest.getHashedSubPackets())
+                || TestPgpKeys.embedsBackSignature(newest.getUnhashedSubPackets()));
+        }
+        return res;
     }
 
     /**
@@ -741,7 +834,13 @@ public final class TestPgpKeys {
                 if (!valid.isZero()) {
                     subflags.setKeyExpirationTime(false, valid.getSeconds());
                 }
-                gen.addSubKey(sub, subflags.generate(), null);
+                if (kind == Subkey.ENCRYPTION) {
+                    gen.addSubKey(sub, subflags.generate(), null);
+                } else {
+                    // A subkey that may sign signs its own binding back, as
+                    // GnuPG makes it.
+                    gen.addSubKey(sub, subflags.generate(), null, TestPgpKeys.signer(sub));
+                }
             }
             PGPPublicKeyRing published = gen.generatePublicKeyRing();
             final PGPPublicKey master = published.getPublicKey();
@@ -811,7 +910,7 @@ public final class TestPgpKeys {
             final PGPSignatureSubpacketGenerator subflags = new PGPSignatureSubpacketGenerator();
             subflags.setKeyFlags(false, KeyFlags.SIGN_DATA);
             final PGPKeyRingGenerator gen = TestPgpKeys.generator(binder, "binder", null);
-            gen.addSubKey(sub, subflags.generate(), null);
+            gen.addSubKey(sub, subflags.generate(), null, TestPgpKeys.signer(sub));
             return new TestPgpKeys(
                 PGPPublicKeyRing.insertPublicKey(
                     this.published, gen.generatePublicKeyRing().getPublicKey(sub.getKeyID())
@@ -865,6 +964,29 @@ public final class TestPgpKeys {
         final int type, final PGPPrivateKey key, final PGPPublicKey master,
         final PGPPublicKey subkey, final PGPSignatureSubpacketVector hashed
     ) throws PGPException {
+        return TestPgpKeys.certify(type, key, master, subkey, hashed, null);
+    }
+
+    /**
+     * A certification by a key, with subpackets in both areas: a binding or
+     * revocation of a subkey, a subkey's back-signature (type {@code 0x19},
+     * made by the subkey), or a revocation of a primary key.
+     *
+     * @param type Signature type
+     * @param key Private key that certifies
+     * @param master Primary key
+     * @param subkey Subkey, or null to certify the primary key
+     * @param hashed Hashed subpackets to state, or null for none
+     * @param unhashed Unhashed subpackets, or null for none
+     * @return The certification
+     * @throws PGPException On a PGP failure
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    private static PGPSignature certify(
+        final int type, final PGPPrivateKey key, final PGPPublicKey master,
+        final PGPPublicKey subkey, final PGPSignatureSubpacketVector hashed,
+        final PGPSignatureSubpacketVector unhashed
+    ) throws PGPException {
         final PGPSignatureGenerator gen = new PGPSignatureGenerator(
             new BcPGPContentSignerBuilder(
                 PublicKeyAlgorithmTags.RSA_GENERAL, HashAlgorithmTags.SHA256
@@ -874,11 +996,46 @@ public final class TestPgpKeys {
         if (hashed != null) {
             gen.setHashedSubpackets(hashed);
         }
+        if (unhashed != null) {
+            gen.setUnhashedSubpackets(unhashed);
+        }
         final PGPSignature res;
         if (subkey == null) {
             res = gen.generateCertification(master);
         } else {
             res = gen.generateCertification(master, subkey);
+        }
+        return res;
+    }
+
+    /**
+     * What makes the back-signature of a subkey that may sign: the subkey.
+     *
+     * @param sub Subkey
+     * @return Signer of its back-signature
+     */
+    private static BcPGPContentSignerBuilder signer(final PGPKeyPair sub) {
+        return new BcPGPContentSignerBuilder(
+            sub.getPublicKey().getAlgorithm(), HashAlgorithmTags.SHA256
+        );
+    }
+
+    /**
+     * Whether subpackets embed a primary key binding signature.
+     *
+     * @param area Hashed or unhashed subpackets, or null
+     * @return Whether one is embedded
+     */
+    private static boolean embedsBackSignature(final PGPSignatureSubpacketVector area) {
+        boolean res = false;
+        if (area != null) {
+            try {
+                for (final PGPSignature sig : area.getEmbeddedSignatures()) {
+                    res = res || sig.getSignatureType() == PGPSignature.PRIMARYKEY_BINDING;
+                }
+            } catch (final PGPException err) {
+                throw new IllegalStateException(err);
+            }
         }
         return res;
     }

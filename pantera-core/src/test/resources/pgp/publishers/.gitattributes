@@ -1,0 +1,3 @@
+# Signed files and their signatures, byte for byte as their publishers serve them:
+# git must never change a line ending in them.
+* -text

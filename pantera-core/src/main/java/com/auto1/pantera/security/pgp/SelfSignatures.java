@@ -18,6 +18,7 @@ import org.bouncycastle.bcpg.sig.KeyFlags;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPPublicKey;
 import org.bouncycastle.openpgp.PGPSignature;
+import org.bouncycastle.openpgp.PGPSignatureList;
 import org.bouncycastle.openpgp.PGPSignatureSubpacketVector;
 import org.bouncycastle.openpgp.operator.bc.BcPGPContentVerifierBuilderProvider;
 
@@ -175,6 +176,30 @@ final class SelfSignatures {
     }
 
     /**
+     * Whether a binding of a subkey carries the subkey's back-signature: an
+     * embedded signature (subpacket 32) of type {@code 0x19}, a primary key
+     * binding signature, that verifies as made by the subkey over the
+     * primary key and the subkey (RFC 4880 5.2.1 and 5.2.3.26; RFC 9580
+     * keeps the rule). A subkey that may sign is used only with one: a
+     * binding alone is made by the primary key, so anyone can bind another
+     * key's public signing subkey to a primary key of their own, and only
+     * the subkey's own back-signature says it belongs there. Either area of
+     * the binding counts: GnuPG writes the back-signature unhashed, and only
+     * the subkey can make one that verifies.
+     *
+     * @param binding Verified binding of the subkey by the primary key
+     * @param primary Primary key
+     * @param subkey Subkey
+     * @return Whether a back-signature of the subkey verifies
+     */
+    static boolean crossCertified(
+        final PGPSignature binding, final PGPPublicKey primary, final PGPPublicKey subkey
+    ) {
+        return SelfSignatures.backSigned(binding.getHashedSubPackets(), primary, subkey)
+            || SelfSignatures.backSigned(binding.getUnhashedSubPackets(), primary, subkey);
+    }
+
+    /**
      * How long a self-signature or binding says its key is valid after the
      * key's creation.
      *
@@ -238,6 +263,43 @@ final class SelfSignatures {
                 res = sig.verifyCertification(id, primary);
             } catch (final PGPException | RuntimeException err) {
                 res = false;
+            }
+        }
+        return res;
+    }
+
+    /**
+     * Whether one area of a binding embeds a back-signature of the subkey
+     * that verifies.
+     *
+     * @param area Hashed or unhashed subpackets of the binding, or null
+     * @param primary Primary key
+     * @param subkey Subkey, which must have made the back-signature
+     * @return Whether one verifies
+     */
+    private static boolean backSigned(
+        final PGPSignatureSubpacketVector area, final PGPPublicKey primary,
+        final PGPPublicKey subkey
+    ) {
+        PGPSignatureList embedded = null;
+        if (area != null) {
+            try {
+                embedded = area.getEmbeddedSignatures();
+            } catch (final PGPException | RuntimeException err) {
+                embedded = null;
+            }
+        }
+        boolean res = false;
+        if (embedded != null) {
+            for (final PGPSignature back : embedded) {
+                if (!res && back.getSignatureType() == PGPSignature.PRIMARYKEY_BINDING) {
+                    try {
+                        back.init(new BcPGPContentVerifierBuilderProvider(), subkey);
+                        res = back.verifyCertification(primary, subkey);
+                    } catch (final PGPException | RuntimeException err) {
+                        res = false;
+                    }
+                }
             }
         }
         return res;

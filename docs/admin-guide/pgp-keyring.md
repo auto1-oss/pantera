@@ -50,6 +50,24 @@ A revocation therefore reaches Pantera as soon as the publisher's updated key is
 
 A key is **unusable** when its primary key is revoked, or when neither the primary key nor any subkey may sign data. An unusable key is never pinned on first use: it is stored `pending` and logged. Approving it, or adding it with **Add key**, is refused with `409 pgp_key_unusable`, and the page says so. Ask the publisher for a current key.
 
+## Signing subkeys need their back-signature
+
+Since 2.2.21 a subkey that may sign verifies a package only when its binding carries the subkey's **back-signature**: a signature the subkey makes over the primary key (an embedded primary key binding signature, RFC 4880 §5.2.1). The binding alone is made by the primary key, so anyone can bind another publisher's public signing subkey to a key of their own; only the back-signature shows the subkey belongs there. A subkey for encryption only needs none. GnuPG has written back-signatures since version 1.4 (2004) and refuses a signing subkey without one; the keys of HashiCorp, OpenTofu and the Apache Commons KEYS checked for this release all carry them.
+
+What you see when a stored key has a signing subkey without its back-signature:
+
+- The key stays in the scope with its state. Its primary key, and every subkey with a back-signature, still verify. The subkey without one verifies nothing: a package signed with it is refused as signed by an unknown key.
+- The log has one `WARN` each time the keys of the scope are read: `event.action: pgp_key_read`, `event.outcome: failure`, `event.reason: subkey_not_cross_certified`, with the scope, the key id and the ids of the subkeys left out.
+- A new key whose only signing key is such a subkey is unusable (see above): it is not pinned, and **Add key** or approval is refused with `409 pgp_key_unusable`.
+
+What to do: export the key again from a current GnuPG, which writes the back-signatures, and add it again with **Add key** in the same scope. The new copy is joined with the stored one, and the subkey verifies again.
+
+```bash
+gpg --export --armor --export-options export-minimal <key id>
+```
+
+When the key is the publisher's, ask the publisher for a current export. A subkey whose binding gpg reports as not cross-certified (`gpg --check-signatures <key id>`) was never the publisher's to bind: drop the key or keep it without that subkey.
+
 ## Packages without a signature
 
 A scope expects a signature by default. When a package without one is requested, the scope is listed in **Waiting for approval** with a mark `unsigned_waiting`, and the request is refused. Two choices:

@@ -323,8 +323,8 @@ public final class AdminAuthHandler {
                 ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
             } else if (added.isEmpty()) {
                 ApiResponse.sendError(ctx, 409, "pgp_key_unusable",
-                    "The key has no key that may sign (revoked, or no signing key) and is not"
-                        + " added");
+                    "The key has no key that may sign (revoked, no signing key, or signing"
+                        + " subkeys without their back-signature) and is not added");
             } else {
                 final ArmoredKey key = added.get();
                 final Map<String, Object> details = new LinkedHashMap<>();
@@ -406,8 +406,8 @@ public final class AdminAuthHandler {
                 ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
             } else if (change == KeyChange.UNUSABLE) {
                 ApiResponse.sendError(ctx, 409, "pgp_key_unusable",
-                    "Key " + id.get() + " has no key that may sign (revoked, or no signing key)"
-                        + " and is not approved");
+                    "Key " + id.get() + " has no key that may sign (revoked, no signing key,"
+                        + " or signing subkeys without their back-signature) and is not approved");
             } else if (change == KeyChange.NOT_FOUND) {
                 ApiResponse.sendError(ctx, 404, "NOT_FOUND",
                     "No pending key " + id.get() + " in scope " + scope.get());

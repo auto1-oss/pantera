@@ -281,8 +281,9 @@ public final class ScopeSnapshot {
     ) {
         EcsLogger.warn("com.auto1.pantera.security.pgp")
             .message(
-                "An offered PGP key has no key that may sign (revoked, or no signing key)"
-                    + " and is stored as pending, never pinned: scope " + scope
+                "An offered PGP key has no key that may sign (revoked, no signing key, or"
+                    + " signing subkeys without their back-signature) and is stored as pending,"
+                    + " never pinned: scope " + scope
                     + ", key " + key.keyIdHex() + ", fingerprint " + key.fingerprint()
                     + ", requested for " + requestedFor
             )
@@ -423,7 +424,9 @@ public final class ScopeSnapshot {
      * ({@link ArmoredKey#keys(String, String)}). A stored key that cannot be
      * read, or whose row is not keyed by 16 upper-case hex digits
      * ({@link ArmoredKey#keyedById(String)}), stands for no key: it is logged
-     * and verifies nothing.
+     * and verifies nothing. A stored key whose subkeys bound to sign carry no
+     * back-signature keeps its other keys; the subkeys left out are logged
+     * once for each read of the row.
      *
      * @param row Stored key
      * @return Keys and subkeys by id
@@ -444,7 +447,9 @@ public final class ScopeSnapshot {
         }
         Map<Long, ArmoredKey.Signer> res;
         try {
-            res = ArmoredKey.keys(row.armored(), row.keyIdHex());
+            final ArmoredKey.Read read = ArmoredKey.read(row.armored(), row.keyIdHex());
+            ScopeSnapshot.unbacked(row, read.unbacked());
+            res = read.keys();
         } catch (final IllegalArgumentException err) {
             EcsLogger.warn("com.auto1.pantera.security.pgp")
                 .message(
@@ -460,5 +465,33 @@ public final class ScopeSnapshot {
             res = Map.of();
         }
         return res;
+    }
+
+    /**
+     * Log the subkeys bound to sign that a stored key leaves out because
+     * their bindings carry no back-signature of the subkey that verifies.
+     * Anyone can bind another key's public signing subkey to a primary key
+     * of their own; only the subkey's back-signature shows it belongs there.
+     * A current GnuPG writes one for every subkey that may sign.
+     *
+     * @param row Stored key
+     * @param subkeys Ids of the subkeys left out
+     */
+    private static void unbacked(final ScopedKeyring.ScopedKey row, final List<String> subkeys) {
+        if (!subkeys.isEmpty()) {
+            EcsLogger.warn("com.auto1.pantera.security.pgp")
+                .message(
+                    "Stored PGP key binds signing subkeys without their back-signature; they"
+                        + " verify nothing, its other keys still do. Export the key again from"
+                        + " a current GnuPG and add it again: scope " + row.scope()
+                        + ", key " + row.keyIdHex() + ", subkeys " + String.join(", ", subkeys)
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_read")
+                .eventOutcome("failure")
+                .field("event.reason", "subkey_not_cross_certified")
+                .field("log.source", "application")
+                .log();
+        }
     }
 }

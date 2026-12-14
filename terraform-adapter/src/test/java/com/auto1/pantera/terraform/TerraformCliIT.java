@@ -263,8 +263,9 @@ final class TerraformCliIT {
 
     @BeforeAll
     static void prepare(@TempDir final Path tmp) throws Exception {
-        // The primary keys sign: a signing subkey of TestPgpKeys has no
-        // cross-signature, and the CLIs refuse such a key.
+        // The primary keys sign. A signing subkey of TestPgpKeys carries its
+        // back-signature, as GnuPG writes it, so the CLIs would take one
+        // too; the keys without a subkey keep these runs short.
         TerraformCliIT.first = TestPgpKeys.generate("Dummy Provider <first@example.com>");
         TerraformCliIT.second = TestPgpKeys.generate("Dummy Provider <second@example.com>");
         TerraformCliIT.plain = TerraformCliIT.module().archive(
