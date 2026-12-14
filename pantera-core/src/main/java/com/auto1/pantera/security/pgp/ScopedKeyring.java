@@ -87,6 +87,51 @@ public interface ScopedKeyring {
     }
 
     /**
+     * What a drop did ({@link #drop}).
+     *
+     * @param removed Ids of the rows removed, as stored, in order
+     * @param lastTrusted Whether nothing was removed because the rows the
+     *  drop would remove hold every trusted key of the scope
+     */
+    record Dropped(List<String> removed, boolean lastTrusted) {
+
+        /**
+         * Ctor.
+         * @param removed Ids of the rows removed, as stored, in order
+         * @param lastTrusted Whether nothing was removed because the rows
+         *  the drop would remove hold every trusted key of the scope
+         */
+        public Dropped {
+            removed = List.copyOf(removed);
+        }
+
+        /**
+         * A drop that removed rows.
+         * @param removed Ids of the rows removed, as stored, in order
+         * @return Drop
+         */
+        public static Dropped rows(final List<String> removed) {
+            return new Dropped(removed, false);
+        }
+
+        /**
+         * A drop that found no such key.
+         * @return Drop
+         */
+        public static Dropped none() {
+            return new Dropped(List.of(), false);
+        }
+
+        /**
+         * A drop refused because it would remove the last trusted key.
+         * @return Drop
+         */
+        public static Dropped refused() {
+            return new Dropped(List.of(), true);
+        }
+    }
+
+    /**
      * A stored key.
      *
      * @param scope Scope, in lower case
@@ -232,14 +277,23 @@ public interface ScopedKeyring {
     boolean approve(String scope, String keyIdHex, String actor);
 
     /**
-     * Remove a key from a scope, trusted or pending.
+     * Remove a key from a scope, trusted or pending, with the rows stored
+     * before 2.2.21 that share a key or subkey with it
+     * ({@link ScopeSnapshot#dropped}). The rows to remove, and whether they
+     * hold the last trusted keys of the scope, are read under the lock of the
+     * scope that the removal holds, so two drops at the same moment cannot
+     * both pass the check.
      *
      * @param scope Scope
-     * @param keyIdHex Id of the primary key, 16 hex digits
+     * @param keyIdHex Id of the key, 16 hex digits
+     * @param keepTrusted Whether to remove nothing when the drop would leave
+     *  the scope without the trusted keys it holds
+     *  ({@link ScopeSnapshot#lastTrusted})
      * @param actor Admin who drops the key
-     * @return Whether the scope held the key
+     * @return The rows removed: none when the scope does not hold the key or
+     *  keepTrusted refused the drop
      */
-    boolean drop(String scope, String keyIdHex, String actor);
+    Dropped drop(String scope, String keyIdHex, boolean keepTrusted, String actor);
 
     /**
      * Set the mark of a scope; {@link Mark#NONE} removes it.

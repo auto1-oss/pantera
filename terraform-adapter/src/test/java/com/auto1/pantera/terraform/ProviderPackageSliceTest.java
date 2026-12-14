@@ -559,7 +559,7 @@ final class ProviderPackageSliceTest {
         final Fixture fix = this.fixture();
         fix.ask(ZIP);
         fix.awaitStored(ZIP);
-        fix.keyring.drop(SCOPE, publisher.keyIdHex(), "admin");
+        fix.keyring.drop(SCOPE, publisher.keyIdHex(), false, "admin");
         fix.cooldown.breakDown();
         final int asked = fix.hosts.asked().size();
         final Answer res = fix.ask(ZIP);

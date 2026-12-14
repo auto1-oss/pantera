@@ -131,8 +131,10 @@ final class WatchedKeyring implements ScopedKeyring {
     }
 
     @Override
-    public boolean drop(final String scope, final String keyIdHex, final String actor) {
-        return this.origin.drop(scope, keyIdHex, actor);
+    public Dropped drop(
+        final String scope, final String keyIdHex, final boolean keepTrusted, final String actor
+    ) {
+        return this.origin.drop(scope, keyIdHex, keepTrusted, actor);
     }
 
     @Override

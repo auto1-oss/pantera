@@ -11,6 +11,7 @@
 package com.auto1.pantera.security.pgp;
 
 import com.auto1.pantera.http.log.EcsLogger;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -322,6 +323,96 @@ public final class ScopeSnapshot {
                 .eventCategory("configuration")
                 .eventAction("pgp_key_unusable")
                 .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+        }
+    }
+
+    /**
+     * The rows that go when a key is dropped from a scope: its own row, and
+     * the rows stored before 2.2.21 ({@link ArmoredKey#oldShape}) that share
+     * a key or subkey with it ({@link ArmoredKey#ids(String, String)}). For
+     * a key 2.2.20 operators added by hand once per key and per subkey,
+     * dropping the primary key's row drops its subkeys' rows, and dropping a
+     * subkey's row drops the primary key's row, which trusts that subkey
+     * too, so nothing left trusts a key of the dropped row.
+     *
+     * <p>Two rows that each hold one key under the id of its primary key
+     * never take each other down, whatever ids they share: anyone can
+     * publish a key that binds another key's public subkey, and dropping
+     * such a key must not drop the other one.</p>
+     *
+     * @param rows Every stored key of the scope, trusted or pending
+     * @param keyIdHex Id of the dropped key, 16 hex digits
+     * @return Ids of the rows to remove, as stored, in order; empty when the
+     *  scope does not hold the key
+     */
+    public static List<String> dropped(
+        final List<ScopedKeyring.ScopedKey> rows, final String keyIdHex
+    ) {
+        final Optional<ScopedKeyring.ScopedKey> target = rows.stream()
+            .filter(row -> row.keyIdHex().equalsIgnoreCase(keyIdHex))
+            .findFirst();
+        final List<String> res;
+        if (target.isPresent()) {
+            final ScopedKeyring.ScopedKey named = target.get();
+            final Set<String> gone = ArmoredKey.ids(named.armored(), named.keyIdHex());
+            final boolean old = ArmoredKey.oldShape(named.armored(), named.keyIdHex());
+            res = rows.stream()
+                .filter(
+                    row -> row.keyIdHex().equalsIgnoreCase(named.keyIdHex())
+                        || (old || ArmoredKey.oldShape(row.armored(), row.keyIdHex()))
+                        && !Collections.disjoint(ArmoredKey.ids(row.armored(), row.keyIdHex()), gone)
+                )
+                .map(ScopedKeyring.ScopedKey::keyIdHex)
+                .sorted()
+                .collect(Collectors.toUnmodifiableList());
+        } else {
+            res = List.of();
+        }
+        return res;
+    }
+
+    /**
+     * Whether removing rows would leave a scope without the trusted keys it
+     * holds: a trusted row is among them and no trusted row stays. A scope
+     * without a trusted key pins the next key offered on first use.
+     *
+     * @param rows Every stored key of the scope
+     * @param gone Ids of the rows a drop would remove ({@link #dropped})
+     * @return Whether the drop would remove the last trusted key
+     */
+    public static boolean lastTrusted(
+        final List<ScopedKeyring.ScopedKey> rows, final List<String> gone
+    ) {
+        final List<ScopedKeyring.ScopedKey> trusted = rows.stream()
+            .filter(row -> ScopeSnapshot.TRUSTED.equals(row.state()))
+            .collect(Collectors.toList());
+        return trusted.stream().anyMatch(row -> gone.contains(row.keyIdHex()))
+            && trusted.stream().allMatch(row -> gone.contains(row.keyIdHex()));
+    }
+
+    /**
+     * Log that dropping a key removed more rows than its own
+     * ({@link #dropped(List, String)}): {@code pgp_key_drop}.
+     *
+     * @param scope Scope, in lower case
+     * @param keyIdHex Id of the dropped key
+     * @param rows Ids of every row removed
+     */
+    public static void droppedRows(
+        final String scope, final String keyIdHex, final List<String> rows
+    ) {
+        if (rows.size() > 1) {
+            EcsLogger.info("com.auto1.pantera.security.pgp")
+                .message(
+                    "Dropping a PGP key also dropped the rows stored before 2.2.21 for its keys"
+                        + " and subkeys: scope " + scope + ", key " + keyIdHex
+                        + ", rows " + String.join(", ", rows)
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_drop")
+                .eventOutcome("success")
                 .field("log.source", "application")
                 .log();
         }

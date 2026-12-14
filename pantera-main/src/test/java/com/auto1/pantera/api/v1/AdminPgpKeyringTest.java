@@ -16,6 +16,7 @@ import com.auto1.pantera.audit.AuditService;
 import com.auto1.pantera.audit.AuditServiceRegistry;
 import com.auto1.pantera.security.pgp.InMemoryScopedKeyring;
 import com.auto1.pantera.security.pgp.ScopedKeyring;
+import com.auto1.pantera.security.pgp.ScopedKeyringContract;
 import com.auto1.pantera.security.pgp.TestPgpKeys;
 import com.auto1.pantera.security.policy.Policy;
 import com.auto1.pantera.test.InMemoryAuthSettings;
@@ -42,6 +43,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.PermissionCollection;
 import java.security.Permissions;
 import java.security.SecureRandom;
+import java.time.Instant;
 import java.util.Date;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -463,6 +465,117 @@ final class AdminPgpKeyringTest {
                 null
             ).statusCode(),
             new IsEqual<>(204)
+        );
+    }
+
+    @Test
+    void dropOfAPendingKeyKeepsTheTrustedKeyWhoseSubkeyItBinds(final Vertx vertx)
+        throws Exception {
+        final TestPgpKeys victim = TestPgpKeys.withSigningSubkey("victim@example.com");
+        final TestPgpKeys crafted = TestPgpKeys.generate("crafted@example.com")
+            .withSubkeyOf(victim);
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, victim.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.offer(
+            AdminPgpKeyringTest.SCOPE, crafted.armored(), AdminPgpKeyringTest.ASKED
+        );
+        final int port = this.serve(vertx, Policy.FREE);
+        MatcherAssert.assertThat(
+            "the pending key is dropped",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.DELETE,
+                AdminPgpKeyringTest.key(crafted.keyIdHex(), AdminPgpKeyringTest.SCOPE), null
+            ).statusCode(),
+            new IsEqual<>(204)
+        );
+        MatcherAssert.assertThat(
+            "the trusted key stays trusted",
+            this.keyring.trust(AdminPgpKeyringTest.SCOPE, victim.signingKeyId()),
+            new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+        );
+        MatcherAssert.assertThat(
+            "only the dropped key is gone",
+            this.keyring.all().stream().map(ScopedKeyring.ScopedKey::keyIdHex)
+                .collect(Collectors.toList()),
+            new IsEqual<>(List.of(victim.keyIdHex()))
+        );
+        MatcherAssert.assertThat(
+            "the audit names the rows removed",
+            this.audit.get(0).details().get("dropped"),
+            new IsEqual<>(List.of(crafted.keyIdHex()))
+        );
+        final HttpResponse<Buffer> last = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.DELETE,
+            AdminPgpKeyringTest.key(victim.keyIdHex(), AdminPgpKeyringTest.SCOPE), null
+        );
+        MatcherAssert.assertThat(
+            "the trusted key, now the last, is not dropped without force",
+            last.statusCode(), new IsEqual<>(409)
+        );
+        MatcherAssert.assertThat(
+            "the answer says why", last.bodyAsJsonObject().getString("error"),
+            new IsEqual<>("last_trusted_key")
+        );
+    }
+
+    @Test
+    void dropReachingTheLastTrustedKeyThroughAnotherRow409(final Vertx vertx) throws Exception {
+        final TestPgpKeys signer = TestPgpKeys.withSigningSubkey("signer@example.com");
+        this.keyring.add(AdminPgpKeyringTest.SCOPE, signer.armored(), null, "root");
+        final String sub = TestPgpKeys.hex(signer.signingKeyId());
+        // A row under the id of the key's subkey, holding the whole key, as
+        // 2.2.20 operators added keys by hand: dropping it also drops the
+        // key's own row, which trusts that subkey.
+        ScopedKeyringContract.storeAsIs(
+            (InMemoryScopedKeyring) this.keyring,
+            new ScopedKeyring.ScopedKey(
+                AdminPgpKeyringTest.SCOPE, sub, "0123456789ABCDEF0123456789ABCDEF01234567",
+                AdminPgpKeyringTest.text(signer.armored()), "pending", null, "admin",
+                Instant.now(), null
+            )
+        );
+        final int port = this.serve(vertx, Policy.FREE);
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.DELETE,
+            AdminPgpKeyringTest.key(sub, AdminPgpKeyringTest.SCOPE), null
+        );
+        MatcherAssert.assertThat(
+            "a drop that would leave the scope without a trusted key is refused",
+            res.statusCode(), new IsEqual<>(409)
+        );
+        MatcherAssert.assertThat(
+            "the answer says why", res.bodyAsJsonObject().getString("error"),
+            new IsEqual<>("last_trusted_key")
+        );
+        MatcherAssert.assertThat(
+            "without calling the pending key trusted",
+            res.bodyAsJsonObject().getString("message"),
+            new IsEqual<>(
+                String.join(
+                    "",
+                    "Dropping key ", sub, " would remove the last trusted key of scope ",
+                    AdminPgpKeyringTest.SCOPE, ": without a trusted key the next key offered",
+                    " for the scope is pinned on first use. Add force=true to drop it"
+                )
+            )
+        );
+        MatcherAssert.assertThat(
+            "the key stays trusted",
+            this.keyring.trust(AdminPgpKeyringTest.SCOPE, signer.signingKeyId()),
+            new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+        );
+        MatcherAssert.assertThat(
+            "with force, both rows go",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.DELETE,
+                AdminPgpKeyringTest.key(sub, AdminPgpKeyringTest.SCOPE) + "&force=true", null
+            ).statusCode(),
+            new IsEqual<>(204)
+        );
+        MatcherAssert.assertThat(
+            "the audit names both rows",
+            this.audit.get(0).details().get("dropped"),
+            new IsEqual<>(List.of(signer.keyIdHex(), sub).stream().sorted()
+                .collect(Collectors.toList()))
         );
     }
 

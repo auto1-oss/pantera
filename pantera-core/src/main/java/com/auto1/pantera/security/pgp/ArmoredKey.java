@@ -19,12 +19,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import org.bouncycastle.bcpg.ArmoredOutputStream;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPPublicKey;
@@ -200,6 +202,64 @@ public final class ArmoredKey {
             throw new IllegalArgumentException("Stored OpenPGP key cannot be read", err);
         }
         return keys;
+    }
+
+    /**
+     * The ids of every key and subkey a stored row stands for, whether it
+     * may sign or not, as 16 upper-case hex digits: the row's own id, and,
+     * when a primary key in the row has that id, the ids of its subkeys. A
+     * row whose id is a subkey's, or that cannot be read, stands for its own
+     * id alone (see {@link #keys(String, String)}).
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @param keyIdHex Id of the row, 16 hex digits
+     * @return Ids the row stands for
+     */
+    public static Set<String> ids(final String armored, final String keyIdHex) {
+        final Set<String> ids = new HashSet<>();
+        ids.add(keyIdHex.toUpperCase(Locale.ROOT));
+        List<PGPPublicKeyRing> rings;
+        long id;
+        try {
+            id = Long.parseUnsignedLong(keyIdHex, 16);
+            rings = ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8));
+        } catch (final IOException | PGPException | RuntimeException err) {
+            id = 0L;
+            rings = List.of();
+        }
+        for (final PGPPublicKeyRing ring : rings) {
+            if (ring.getPublicKey().getKeyID() == id) {
+                for (final PGPPublicKey key : ArmoredKey.list(ring.getPublicKeys())) {
+                    ids.add(ArmoredKey.hex(key.getKeyID()));
+                }
+            }
+        }
+        return ids;
+    }
+
+    /**
+     * Whether a stored row has a shape only rows stored before 2.2.21 have,
+     * added by hand on 2.2.20: its block holds more than one key, or the
+     * row's id is not the id of the block's primary key (a row under a
+     * subkey's id). A row 2.2.21 stores holds one key under the id of its
+     * primary key. A row that cannot be read is not taken for an old one.
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @param keyIdHex Id of the row, 16 hex digits
+     * @return Whether the row has the old shape
+     */
+    public static boolean oldShape(final String armored, final String keyIdHex) {
+        boolean res;
+        try {
+            final long id = Long.parseUnsignedLong(keyIdHex, 16);
+            final List<PGPPublicKeyRing> rings =
+                ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8));
+            res = rings.size() > 1
+                || rings.size() == 1 && rings.get(0).getPublicKey().getKeyID() != id;
+        } catch (final IOException | PGPException | RuntimeException err) {
+            res = false;
+        }
+        return res;
     }
 
     /**

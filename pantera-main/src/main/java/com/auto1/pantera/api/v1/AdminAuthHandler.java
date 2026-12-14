@@ -204,7 +204,7 @@ public final class AdminAuthHandler {
     private static final Pattern KEY_ID = Pattern.compile("[0-9A-Fa-f]{16}");
 
     /**
-     * What an approval or a drop came to.
+     * What an approval came to.
      */
     private enum KeyChange {
         /**
@@ -213,19 +213,14 @@ public final class AdminAuthHandler {
         DONE,
 
         /**
-         * The scope holds no such key (approval: no such pending key).
+         * The scope holds no such pending key.
          */
         NOT_FOUND,
 
         /**
          * The key may not sign, so it is not approved.
          */
-        UNUSABLE,
-
-        /**
-         * The key is the last trusted key of a scope pinned on first use.
-         */
-        LAST_TRUSTED
+        UNUSABLE
     }
 
     /**
@@ -424,10 +419,13 @@ public final class AdminAuthHandler {
 
     /**
      * DELETE /api/v1/admin/pgp-keys/:keyId?scope=[&force=true] — drop a key,
-     * trusted or pending. 404 when the scope holds no such key; 409
-     * {@code last_trusted_key} for the last trusted key of a
-     * {@code terraform:} scope unless {@code force=true}: without a trusted
-     * key, the next key offered for the scope is pinned on first use. The
+     * trusted or pending, with the rows stored before 2.2.21 that share a key
+     * with it ({@link ScopeSnapshot#dropped}); the audit lists every row the
+     * keyring removed. 404 when the scope holds no such key; 409
+     * {@code last_trusted_key} when the rows the drop would remove hold every
+     * trusted key of a {@code terraform:} scope, unless {@code force=true}:
+     * without a trusted key, the next key offered for the scope is pinned on
+     * first use. The keyring checks this under the lock of the scope. The
      * scope that pins nothing on first use ({@code maven}) never
      * answers it. HashiCorp's releases read the scope of its providers
      * ({@code terraform:registry.terraform.io/hashicorp}), so that scope is
@@ -447,45 +445,38 @@ public final class AdminAuthHandler {
         final boolean force = "true".equalsIgnoreCase(ctx.request().getParam("force"));
         final AdminMutation mutation = new AdminMutation(ctx);
         final String actor = mutation.actor();
+        final boolean keep = !force && scope.get().startsWith(AdminAuthHandler.FIRST_USE);
         CompletableFuture.supplyAsync(
             () -> {
-                final List<ScopedKeyring.ScopedKey> rows = this.stored(scope.get());
-                final Optional<ScopedKeyring.ScopedKey> row = rows.stream()
-                    .filter(key -> key.keyIdHex().equals(id.get())).findFirst();
-                final KeyChange res;
-                if (row.isEmpty()) {
-                    res = KeyChange.NOT_FOUND;
-                } else if (!force && scope.get().startsWith(AdminAuthHandler.FIRST_USE)
-                    && ScopeSnapshot.TRUSTED.equals(row.get().state())
-                    && rows.stream().filter(key -> ScopeSnapshot.TRUSTED.equals(key.state()))
-                        .count() == 1L) {
-                    res = KeyChange.LAST_TRUSTED;
-                } else if (this.keyring.drop(scope.get(), id.get(), actor)) {
+                final ScopedKeyring.Dropped res =
+                    this.keyring.drop(scope.get(), id.get(), keep, actor);
+                if (!res.removed().isEmpty()) {
                     this.sync.changed(this.keyring, scope.get());
-                    res = KeyChange.DONE;
-                } else {
-                    res = KeyChange.NOT_FOUND;
                 }
                 return res;
             },
             HandlerExecutor.get()
-        ).whenComplete((change, err) -> {
-            if (err != null || change == KeyChange.DONE) {
+        ).whenComplete((dropped, err) -> {
+            if (err != null || !dropped.removed().isEmpty()) {
                 mutation.record(
                     "pgp_key_drop", "PGP_KEY_DROP", id.get(),
                     "Admin dropped PGP key " + id.get() + " from scope " + scope.get()
                         + (force ? " (forced)" : ""),
-                    Map.of("scope", scope.get(), "key_id_hex", id.get(), "force", force), err
+                    Map.of(
+                        "scope", scope.get(), "key_id_hex", id.get(), "force", force,
+                        "dropped", err == null ? dropped.removed() : List.of()
+                    ),
+                    err
                 );
             }
             if (err != null) {
                 ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
-            } else if (change == KeyChange.LAST_TRUSTED) {
+            } else if (dropped.lastTrusted()) {
                 ApiResponse.sendError(ctx, 409, "last_trusted_key",
-                    "Key " + id.get() + " is the last trusted key of scope " + scope.get()
-                        + ": without it the next key offered for the scope is pinned on first"
-                        + " use. Add force=true to drop it");
-            } else if (change == KeyChange.NOT_FOUND) {
+                    "Dropping key " + id.get() + " would remove the last trusted key of scope "
+                        + scope.get() + ": without a trusted key the next key offered for the"
+                        + " scope is pinned on first use. Add force=true to drop it");
+            } else if (dropped.removed().isEmpty()) {
                 ApiResponse.sendError(ctx, 404, "NOT_FOUND",
                     "No key " + id.get() + " in scope " + scope.get());
             } else {
