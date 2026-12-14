@@ -55,6 +55,15 @@ SOFTWARE.
       <artifactId>pantera-core</artifactId>
       <version>2.3.0</version>
     </dependency>
+    <!-- TestPgpKeys: keys with signing subkeys for the verifyPgp tests. -->
+    <dependency>
+      <groupId>com.auto1.pantera</groupId>
+      <artifactId>pantera-core</artifactId>
+      <version>2.3.0</version>
+      <type>test-jar</type>
+      <classifier>pgp-contract</classifier>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>com.jcabi.incubator</groupId>
       <artifactId>xembly</artifactId>

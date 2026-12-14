@@ -1894,6 +1894,10 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
      * Per the 00-security-integrity-decisions.md/S4 policy, a missing
      * signature is treated the same as a failed one when {@code verifyPgp}
      * is enabled (Maven-Central-tier semantics — reject unless verified).
+     * The signer must be a trusted key of scope {@link ScopedKeyring#MAVEN},
+     * or a subkey of one. A keyring that cannot be read verifies nothing
+     * either: the primary leaves the cache, so the next request fetches and
+     * checks it again.
      *
      * @param key Primary artifact key (already committed to storage)
      * @param ascInflight The {@code .asc} fetch kicked off alongside the primary
@@ -1913,14 +1917,50 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
         return ascInflight.thenCompose(ascOpt ->
             storage.value(key).thenCompose(Content::asBytesFuture).thenCompose(primaryBytes -> {
                 final byte[] ascBytes = ascOpt.map(CachedProxySlice::readAllQuietly).orElse(null);
-                final PgpVerifier.Result result = new PgpVerifier(ScopedKeyrings.active().trusted(ScopedKeyring.MAVEN))
-                    .verify(primaryBytes, ascBytes);
+                final PgpVerifier.Result result;
+                try {
+                    result = new PgpVerifier(
+                        ScopedKeyrings.active().trusted(ScopedKeyring.MAVEN)
+                    ).verify(primaryBytes, ascBytes);
+                } catch (final IllegalStateException err) {
+                    return this.uncacheUnverified(key, path, err);
+                }
                 if (result == PgpVerifier.Result.VERIFIED) {
                     return CompletableFuture.<Void>completedFuture(null);
                 }
                 return this.rejectPgpCommit(key, result, auditCtx, path, inboundHeaders);
             })
         );
+    }
+
+    /**
+     * Remove a cached primary whose signature could not be checked because
+     * the keyring cannot be read: it was not found bad, so no failure is
+     * audited, but nothing unverified stays cached.
+     * @param key Primary artifact key
+     * @param path Request path (for logging)
+     * @param err Why the keyring cannot be read
+     * @return Completion stage, resolved once the primary and its sidecars
+     *  are deleted
+     */
+    private CompletionStage<Void> uncacheUnverified(
+        final Key key, final String path, final Throwable err
+    ) {
+        EcsLogger.error("com.auto1.pantera.maven.http")
+            .message("The PGP keyring cannot be read; removing the unverified primary from cache")
+            .eventCategory("file")
+            .eventAction("pgp_verification_failed")
+            .eventOutcome("failure")
+            .field("repository.name", this.repoName())
+            .field("url.path", path)
+            .field("event.reason", "keyring_unavailable")
+            .error(err)
+            .field("log.source", "application")
+            .log();
+        final Storage storage = this.rawStorage.orElseThrow();
+        return storage.delete(key)
+            .exceptionally(ignored -> null)
+            .thenCompose(ignored -> deleteSidecarsQuietly(storage, key));
     }
 
     /**
