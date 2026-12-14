@@ -20,7 +20,6 @@ import com.auto1.pantera.jetty.http3.Http3Server;
 import com.auto1.pantera.jetty.http3.Http3Streams;
 import com.auto1.pantera.settings.MetricsContext;
 import com.auto1.pantera.settings.StorageByAlias;
-import com.auto1.pantera.settings.policy.RequestLimitsSettingsLoader;
 import com.auto1.pantera.settings.repo.RepoConfig;
 import com.auto1.pantera.settings.repo.Repositories;
 import com.auto1.pantera.test.TestSettings;
@@ -33,6 +32,7 @@ import java.security.interfaces.RSAPublicKey;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.eclipse.jetty.http.HttpFields;
@@ -42,6 +42,8 @@ import org.eclipse.jetty.http.HttpVersion;
 import org.eclipse.jetty.http.MetaData;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
+import org.hamcrest.core.IsEqual;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -49,10 +51,13 @@ import org.junit.jupiter.api.io.TempDir;
  * A repository on its own port answers or reads some requests before any credential is
  * checked: a path its route does not match, a path its filters exclude, the reserved
  * keys of an npm repository, the {@code npm audit} requests of an npm repository, proxy
- * and group, and the tag list of a docker proxy, which cooldown reads first. A request with an {@code Authorization} header reaches all of them
- * unchecked, so the body it declares must not size any buffer. Each request declares
- * 1 GiB and sends no DATA; the HTTP/3 listener reads its head on the test thread, whose
- * allocations are measured.
+ * and group, and the tag list of a docker proxy, which cooldown reads first. A request
+ * with an {@code Authorization} header reaches all of them unchecked, so the body it
+ * declares must not size any buffer. Each request declares 1 GiB and sends no DATA; the
+ * HTTP/3 listener reads its head on the test thread, whose allocations are measured.
+ * The listener's request-size limit is pinned above the declared body, and each request
+ * must reach the read of its body before anything is answered: a request answered first
+ * (a 413, a 401) reads nothing, so its measure would prove nothing.
  *
  * @since 2.2.21
  */
@@ -67,6 +72,11 @@ final class UncheckedBodyMemoryTest {
      * Declared body: streamed, far above the buffering threshold, within the limit.
      */
     private static final long DECLARED = 1L << 30;
+
+    /**
+     * Request-size limit of the listener: the default, whatever the environment sets.
+     */
+    private static final long LIMIT = 10L << 30;
 
     /**
      * Credentials no one checked yet.
@@ -91,6 +101,7 @@ final class UncheckedBodyMemoryTest {
     @Test
     void pathOutsideTheRouteReservesNothingForTheDeclaredBody() throws Exception {
         MatcherAssert.assertThat(
+            "no buffer is sized by the declared body",
             UncheckedBodyMemoryTest.allocated(this.server("my-npm", ""), "PUT", "/"),
             Matchers.lessThan(UncheckedBodyMemoryTest.BOUND)
         );
@@ -111,6 +122,7 @@ final class UncheckedBodyMemoryTest {
             )
         );
         MatcherAssert.assertThat(
+            "no buffer is sized by the declared body",
             UncheckedBodyMemoryTest.allocated(server, "PUT", "/my-npm/tool"),
             Matchers.lessThan(UncheckedBodyMemoryTest.BOUND)
         );
@@ -119,6 +131,7 @@ final class UncheckedBodyMemoryTest {
     @Test
     void reservedNpmKeyReservesNothingForTheDeclaredBody() throws Exception {
         MatcherAssert.assertThat(
+            "no buffer is sized by the declared body",
             UncheckedBodyMemoryTest.allocated(
                 this.server("my-npm", ""), "PUT", "/my-npm/.registry-keys.json"
             ),
@@ -129,6 +142,7 @@ final class UncheckedBodyMemoryTest {
     @Test
     void npmAuditReservesNothingForTheDeclaredBody() throws Exception {
         MatcherAssert.assertThat(
+            "no buffer is sized by the declared body",
             UncheckedBodyMemoryTest.allocated(
                 this.server("my-npm", ""), "POST", "/my-npm" + UncheckedBodyMemoryTest.AUDIT
             ),
@@ -139,6 +153,7 @@ final class UncheckedBodyMemoryTest {
     @Test
     void npmProxyAuditReservesNothingForTheDeclaredBody() throws Exception {
         MatcherAssert.assertThat(
+            "no buffer is sized by the declared body",
             UncheckedBodyMemoryTest.allocated(
                 this.server("my-npm-proxy", ""), "POST",
                 "/my-npm-proxy" + UncheckedBodyMemoryTest.AUDIT
@@ -150,6 +165,7 @@ final class UncheckedBodyMemoryTest {
     @Test
     void npmGroupAuditReservesNothingForTheDeclaredBody() throws Exception {
         MatcherAssert.assertThat(
+            "no buffer is sized by the declared body",
             UncheckedBodyMemoryTest.allocated(
                 this.server("my-npm-group", ""), "POST",
                 "/my-npm-group" + UncheckedBodyMemoryTest.AUDIT
@@ -161,6 +177,7 @@ final class UncheckedBodyMemoryTest {
     @Test
     void dockerProxyTagListReservesNothingForTheDeclaredBody() throws Exception {
         MatcherAssert.assertThat(
+            "no buffer is sized by the declared body",
             UncheckedBodyMemoryTest.allocated(
                 this.server("my-docker-proxy", ""), "GET", "/v2/library/alpine/tags/list"
             ),
@@ -170,7 +187,8 @@ final class UncheckedBodyMemoryTest {
 
     /**
      * Bytes the thread that reads a request head allocates for it. The same head is read
-     * once before, so that what is measured is the request, not class loading.
+     * once before, so that what is measured is the request, not class loading. The
+     * request must have reached the read of its body, with nothing answered before it.
      * @param server Server
      * @param method Request method
      * @param path Request path
@@ -181,11 +199,36 @@ final class UncheckedBodyMemoryTest {
     ) {
         final com.sun.management.ThreadMXBean threads =
             (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        Assumptions.assumeTrue(
+            threads.isThreadAllocatedMemorySupported()
+                && threads.isThreadAllocatedMemoryEnabled(),
+            "the JVM measures what a thread allocates"
+        );
         final long thread = Thread.currentThread().threadId();
         Http3Streams.head(server, UncheckedBodyMemoryTest.request(method, path));
         final long before = threads.getThreadAllocatedBytes(thread);
-        Http3Streams.head(server, UncheckedBodyMemoryTest.request(method, path));
-        return threads.getThreadAllocatedBytes(thread) - before;
+        final List<String> calls =
+            Http3Streams.head(server, UncheckedBodyMemoryTest.request(method, path));
+        final long allocated = threads.getThreadAllocatedBytes(thread) - before;
+        MatcherAssert.assertThat(
+            String.format(
+                "%s %s reached the read of its body before any answer; stream calls: %s",
+                method, path, calls
+            ),
+            UncheckedBodyMemoryTest.readBeforeAnswer(calls),
+            new IsEqual<>(true)
+        );
+        return allocated;
+    }
+
+    /**
+     * Whether the body was read before any answer was sent.
+     * @param calls Methods called on the stream, in order
+     * @return True when {@code read} comes before any {@code respond}
+     */
+    private static boolean readBeforeAnswer(final List<String> calls) {
+        final int read = calls.indexOf("read");
+        return read >= 0 && !calls.subList(0, read).contains("respond");
     }
 
     /**
@@ -256,7 +299,7 @@ final class UncheckedBodyMemoryTest {
         final MetricsContext mctx = new MetricsContext(Yaml.createYamlMappingBuilder().build());
         return new Http3Server(
             (peer, span) -> VertxMain.http3Entry(mctx, repo, peer, span), 0, null,
-            RequestLimitsSettingsLoader.maxRequestBodyBytes(), Duration.ZERO
+            () -> UncheckedBodyMemoryTest.LIMIT, Duration.ZERO
         );
     }
 
