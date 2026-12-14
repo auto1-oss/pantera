@@ -31,7 +31,7 @@ routing patterns.
    - [Proxy Repository](#23-proxy-repository)
    - [Group Repository](#24-group-repository)
    - [Type-Specific Settings](#25-type-specific-settings)
-   - [HTTP/3 Protocol Support](#26-http3-protocol-support-experimental)
+   - [HTTP/3 Protocol Support](#26-http3-protocol-support)
    - [Repository Filters](#27-repository-filters)
 3. [Storage Configuration](#3-storage-configuration)
    - [Filesystem (fs)](#31-filesystem-fs)
@@ -1369,15 +1369,16 @@ repo:
 
 ---
 
-### 2.6 HTTP/3 Protocol Support (Experimental)
+### 2.6 HTTP/3 Protocol Support
 
-HTTP/3 (via Jetty HTTP/3) can be enabled per repository. Experimental — protocol support and client tooling maturity vary by package ecosystem.
+A repository can be served over HTTP/3 (QUIC, through Jetty and the quiche library). HTTP/3 requests go through the same chain as HTTP/1.1 and HTTP/2: authentication and permissions, anonymous access, the request-size limit, the request timeout, the access log and every repository type.
 
 **Server-side (per-repository):**
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `http3` | boolean | No | `false` | Enable HTTP/3 listener for this repo's port |
+| `port` | integer | If `http3: true` | -- | UDP port of the repository's HTTP/3 listener |
+| `http3` | boolean | No | `false` | Serve this repository over HTTP/3 on `port` |
 | `http3_ssl.jks.path` | string | If `http3: true` | -- | Path to JKS keystore (HTTP/3 requires TLS) |
 | `http3_ssl.jks.password` | string | If `http3: true` | -- | Keystore password |
 
@@ -1393,17 +1394,44 @@ repo:
       password: secret
 ```
 
-Multiple repositories can share the same HTTP/3 port.
+**Enabling it.**
 
-**Experimental.** HTTP/3 is experimental: do not enable it on a server that clients depend on until request bodies are served (they are answered `501` today) and a real QUIC smoke test has passed.
+1. Give the repository its own `port` and `http3: true`. The repository is then served over HTTP/3 only, on UDP port `port`, at `https://<host>:<port>/<repository>/<path>`. It gets no HTTP/1.1 or HTTP/2 listener, and the main port does not route to a repository that has its own port, so a client that cannot speak HTTP/3 cannot reach it.
+2. HTTP/3 always uses TLS. Point `http3_ssl.jks` at a JKS keystore that holds the server certificate and its key. The certificate must name the host clients connect to.
+3. Open the port for UDP: publish it as UDP on the container (`-p 5647:5647/udp`, or `"5647:5647/udp"` in compose) and allow UDP to it in firewalls and security groups. A TCP-only port mapping makes every HTTP/3 client time out.
+4. One HTTP/3 listener serves one repository. When two repositories name the same `port`, the first one started keeps it and the other is not served.
+5. Check it with a curl that lists `HTTP3` under `Features` in `curl -V`:
+
+   ```bash
+   curl --http3-only -u <user>:<password> https://<host>:5647/<repository>/<path>
+   ```
+
+**Image.** The QUIC library (quiche, loaded through Jetty's JNA binding) is built for glibc. The published image is based on Alpine (musl) and cannot run the HTTP/3 listener: a repository with `http3: true` does not start there, and the log says why (`ERROR`, `event.action: repo_start`, `HTTP/3 cannot start: the QUIC library (quiche) cannot be loaded`). Run HTTP/3 on a glibc-based image, such as one built from `pantera-main/Dockerfile-ubuntu`. Do not add glibc compatibility packages (`gcompat`, `libstdc++`) to the Alpine image: the library then loads, but when a QUIC connection closes, Jetty 12.1.15's binding reads memory it has just freed, which crashes the JVM on musl.
+
+**Request bodies.** An upload is streamed to the repository as it arrives, with flow control, and is never held in memory whole. The request-size limit is the same as on HTTP/1.1 and HTTP/2: the `max_request_body_bytes` setting (fallback `PANTERA_MAX_REQUEST_BODY_BYTES`, default 10 GiB). A declared `Content-Length` above it is answered `413` before a byte is read; a body without `Content-Length` is counted as it arrives and answered `413` when it passes the limit. The repository's own `content-length-max` applies as well. `Expect: 100-continue` gets an interim `100`. Trailers are ignored. A body that does not match its `Content-Length` is answered `400`.
+
+**Timeouts.** The `request_timeout` of [`meta.http_server`](#18-metahttp_server) applies as on HTTP/1.1 and HTTP/2: to a request without a body and to one whose declared body is smaller than `PANTERA_BODY_BUFFER_THRESHOLD` (1 MiB by default). A repository that does not answer in time is answered `503` (`Processing timed out after <n> ms`, `WARN` `request_timeout`). A larger upload is streamed and not timed. An HTTP/3 stream with no traffic for 60 seconds is reset (`WARN`, `event.reason: idle_timeout`); the QUIC connection idle timeout is 60 seconds too.
 
 **Client address.** HTTP/3 always records the address of the QUIC connection's peer. `X-Forwarded-For` and `X-Real-IP` are never read on HTTP/3, even with `trust_forwarded_headers` on: nothing in front of a QUIC listener rewrites them, so they are client-written. Behind a network load balancer, HTTP/3 (UDP) sees the real client only when the load balancer preserves client addresses on its UDP listener; otherwise every request shows the load balancer's address, so enable client IP preservation there. `PANTERA_HTTP3_PROXY_PROTOCOL=true` makes the HTTP/3 listener parse a PROXY prelude, but UDP load balancers do not send PROXY headers, so leave it off unless something in front of the listener sends one.
 
-**Client-side (outbound proxy requests):**
+**Load balancers.** QUIC carries its own TLS, so a load balancer in front of the listener forwards UDP datagrams to `port` and leaves TLS to Pantera (an NLB UDP listener, not a TLS listener). A QUIC connection lives on one node: the load balancer must send all datagrams of a client's flow to the same node, which an NLB does by hashing the flow. See [Deployment behind an NLB](admin-guide/deployment-nlb.md).
 
-| Environment variable | Default | Description |
-|---------------------|---------|-------------|
-| `http3.client` | `false` | Use HTTP/3 for all outbound proxy requests when upstream supports it |
+**Differences from HTTP/1.1 and HTTP/2.**
+
+| Behaviour | HTTP/1.1 and HTTP/2 | HTTP/3 |
+|---|---|---|
+| `Host` | The `Host` header | `:authority` becomes `Host`. A request with two `Host` headers, with neither `Host` nor `:authority`, or with both naming different hosts is answered `400` (RFC 9114 section 4.3.1). |
+| Reason phrase | HTTP/1.1 sends one | None (HTTP/3 has no reason phrase, like HTTP/2). |
+| Connection headers | Sent on HTTP/1.1 | `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding` and `Upgrade` are never sent (RFC 9114 section 4.2), like HTTP/2. |
+| Response compression | gzip/deflate when the client asks | Not compressed. |
+| Header compression | -- | QPACK with its static table only: the listener offers no dynamic table, so every request head is encoded on its own. |
+| Elastic APM | One transaction per request | No transaction. |
+| A request head that cannot be read | `400` | `400`. A header block that Jetty's QPACK decoder rejects (a non-numeric `Content-Length`, for one) closes the whole QUIC connection instead (RFC 9204). |
+| An upload the repository has not started reading | The client is paused by TCP flow control | The client is paused by QUIC flow control. While it waits, Jetty reads nothing else on that QUIC connection, so other requests on the same connection wait until the repository reads the body or answers. After an answer, the rest of the body is refused with `STOP_SENDING` (`H3_NO_ERROR`). |
+
+**Known limitation (Jetty 12.1.15).** Now and then the first request on a new QUIC connection gets no answer: Pantera logs no record of it, and the client waits until its own timeout. Later requests on the same connection and new connections work. In local tests with curl (a 4 MiB upload as the first request) this hit 2 connections out of 70. A client that retries is delayed, not failed.
+
+**Outbound requests.** HTTP/3 is a listener feature only: requests to upstream registries do not use it. The `http_client.http3` key is read but has no effect.
 
 ---
 
@@ -1838,7 +1866,7 @@ a Java system property using the lowercase, dot-separated equivalent (e.g.,
 | `PANTERA_DEDUP_MAX_AGE_MS` | `300000` | Maximum age of in-flight dedup entries (ms) -- 5 minutes |
 | `PANTERA_DOCKER_CACHE_EXPIRY_HOURS` | `24` | Docker proxy cache entry lifetime (hours) |
 | `PANTERA_DOCKER_TAG_REFRESH_SECONDS` | `3600` | **Fallback tier only** -- the DB-backed `docker_tag_refresh_seconds` admin setting (see [Docker proxy tag refresh](#docker-proxy-tag-refresh-auth_settings-table)) is primary, and migration V152 seeds its row, so with a database this variable applies only while the row is absent. Seconds a `docker-proxy` serves a cached image tag before it checks the tag against the upstream, `0`-`31536000`; another value is ignored. |
-| `PANTERA_BODY_BUFFER_THRESHOLD` | `1048576` | Request body size threshold (bytes). Below this: buffered in memory. Above: streamed from disk. |
+| `PANTERA_BODY_BUFFER_THRESHOLD` | `1048576` | Request body size threshold (bytes). Below this: buffered in memory. Above: streamed from disk. The `request_timeout` applies to a request with no body or a declared body below this size (HTTP/3 included). |
 | `PANTERA_MAX_REQUEST_BODY_BYTES` | `10737418240` (10 GiB) | **Fallback tier only** -- the DB-backed `max_request_body_bytes` admin setting (see [Security policy settings](#security-policy-settings-auth_settings-table)) is primary; this variable is consulted only while no row has been saved. Hard cap on a single request body (bytes), metered on actual bytes for declared and chunked framing alike; exceeding it answers `413`. Applies regardless of per-repository `content-length-max`. |
 
 ### 7.4 Metrics

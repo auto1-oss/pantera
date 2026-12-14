@@ -31,7 +31,7 @@ Cancelling clients used to cost Pantera real resources; now they cost nothing.
 
 - **Partial-download caches.** If a cache-miss download is cancelled mid-write, the temp file is deleted and the cache slot remains empty. The next client request will trigger a fresh upstream fetch. No partial artifact is ever committed to the cache.
 - **Shared in-flight fetches.** When multiple clients request the same artifact at the same time, Pantera coalesces them into a single upstream fetch (see `SingleFlight`). A single client cancelling does NOT cancel the coalesced fetch -- the remaining clients still receive the response. Only when every subscribed client cancels does the upstream fetch get cancelled.
-- **HTTP/3 large uploads.** Pantera enforces a per-stream buffer cap on HTTP/3 (default 16 MiB). Uploads exceeding that cap are rejected; see [Admin: Environment Variables](../../admin-guide/environment-variables.md#http-3) for the tunable.
+- **HTTP/3 uploads.** An upload over HTTP/3 is streamed to the repository as it arrives and is never held in memory whole. The request-size limit is the same as on HTTP/1.1 and HTTP/2; see [HTTP/3 Protocol Support](../configuration-reference.md#26-http3-protocol-support).
 
 ---
 

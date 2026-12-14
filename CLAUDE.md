@@ -45,6 +45,7 @@ A change is done when ALL of the following hold — do not open or update a PR b
 
 Local stack — `cd pantera-main/docker-compose/` first, then `docker compose up` / `docker compose down`. To run new code: rebuild the image first:
 `docker build -t pantera:<version> --build-arg JAR_FILE=pantera-main-<version>.jar -f pantera-main/Dockerfile pantera-main`, then down/up.
+HTTP/3 on the local stack is opt-in and needs a glibc image (the Alpine image cannot load quiche): build one from `pantera-main/Dockerfile-ubuntu`, then `PANTERA_VERSION=<that tag> docker compose -f docker-compose.yaml -f docker-compose.http3.yaml up -d pantera` publishes UDP 9443 and mounts `pantera/http3/` (git-ignored keystore; the overlay's header has the `keytool` line). Check with a curl whose `curl -V` lists `HTTP3` (the Debian-based `golang` image has one; Alpine's curl does not): `curl --http3-only -k https://host.docker.internal:9443/<repo>/<path>`.
 
 **Do NOT read `.env` files** — they hold local secrets that must not be inspected by tooling.
 
