@@ -15,6 +15,7 @@ import com.auto1.pantera.test.TestDeployment;
 import org.hamcrest.core.IsEqual;
 import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -91,6 +92,43 @@ final class HelmITCase {
                 new StringContains("Update Complete.")
             ),
             "helm", "repo", "update"
+        );
+    }
+
+    /**
+     * A ChartMuseum-style client deletes a chart version by
+     * {@code DELETE /<repo>/api/charts/<name>/<version>}.
+     *
+     * @throws Exception On error
+     */
+    @Test
+    void deletesAChartThroughTheChartMuseumApi() throws Exception {
+        this.containers.assertExec(
+            "Failed to upload helm archive",
+            new ContainerResultMatcher(new IsEqual<>(0)),
+            "curl", "--fail", "--user", "alice:123",
+            "-X", "PUT", "http://pantera:8080/my-helm/tomcat",
+            "--upload-file", String.format("/w/%s", HelmITCase.CHART)
+        );
+        this.containers.assertExec(
+            "The chart is not served after its upload",
+            new ContainerResultMatcher(new IsEqual<>(0), new StringContains("200")),
+            "curl", "--silent", "--output", "/dev/null", "--write-out", "%{http_code}",
+            "--user", "alice:123",
+            String.format("http://pantera:8080/my-helm/tomcat/%s", HelmITCase.CHART)
+        );
+        this.containers.assertExec(
+            "The chart version was not deleted",
+            new ContainerResultMatcher(new IsEqual<>(0)),
+            "curl", "--fail", "--user", "alice:123",
+            "-X", "DELETE", "http://pantera:8080/my-helm/api/charts/tomcat/0.4.1"
+        );
+        this.containers.assertExec(
+            "The chart is still served after its deletion",
+            new ContainerResultMatcher(new IsEqual<>(0), new StringContains("404")),
+            "curl", "--silent", "--output", "/dev/null", "--write-out", "%{http_code}",
+            "--user", "alice:123",
+            String.format("http://pantera:8080/my-helm/tomcat/%s", HelmITCase.CHART)
         );
     }
 
