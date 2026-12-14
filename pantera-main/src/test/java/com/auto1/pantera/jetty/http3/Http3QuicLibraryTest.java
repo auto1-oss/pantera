@@ -40,8 +40,52 @@ final class Http3QuicLibraryTest {
     }
 
     @Test
+    void refusalNamesWhyTheLibraryDidNotLoad() {
+        MatcherAssert.assertThat(
+            Assertions.assertThrows(
+                PanteraException.class,
+                () -> Http3Server.requireQuic(Http3QuicLibraryTest.Unlinked.class.getName())
+            ).getMessage(),
+            Matchers.containsString("libstdc++.so.6: cannot open shared object file")
+        );
+    }
+
+    @Test
     void loadsTheQuicLibraryOfThisPlatform() {
         Assertions.assertDoesNotThrow(() -> Http3Server.requireQuic(Http3Server.QUICHE));
+    }
+
+    /**
+     * A class whose initialisation fails as Jetty's {@code Quiche} does when the native
+     * library cannot be linked: the binding's own failure is suppressed under Jetty's.
+     * @since 2.2.21
+     */
+    static final class Unlinked {
+        /**
+         * Never set.
+         */
+        static final Object BINDING = Http3QuicLibraryTest.Unlinked.binding();
+
+        /**
+         * Ctor.
+         */
+        private Unlinked() {
+        }
+
+        /**
+         * Fails as Jetty does.
+         * @return Never
+         */
+        private static Object binding() {
+            final IllegalStateException err =
+                new IllegalStateException("no quiche binding implementation found");
+            err.addSuppressed(
+                new UnsatisfiedLinkError(
+                    "libquiche.so: libstdc++.so.6: cannot open shared object file"
+                )
+            );
+            throw err;
+        }
     }
 
     /**

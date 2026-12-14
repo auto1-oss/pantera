@@ -48,10 +48,10 @@ import org.eclipse.jetty.util.ssl.SslContextFactory;
  * HTTP/3 listener of a repository port: Jetty's HTTP/3 server over QUIC (quiche), which
  * hands every request to the same slice chain as the HTTP/1.1 and HTTP/2 listener.
  *
- * <p>Each request stream is served by an {@link Http3Exchange}. Request bodies are read
- * from the stream as the slice consumes them, under the same request-size limit as on
- * HTTP/1.1; responses are streamed with backpressure. See {@link Http3Exchange} for the
- * rules.</p>
+ * <p>Each request stream is served by an {@link Http3Exchange}. As on HTTP/1.1, a small
+ * declared request body is read whole before the slice runs and a larger one is read
+ * from the stream as the slice consumes it, under the same request-size limit;
+ * responses are streamed with backpressure. See {@link Http3Exchange} for the rules.</p>
  *
  * @since 0.31
  */
@@ -67,6 +67,11 @@ public final class Http3Server {
      * Jetty's QUIC entry point. Initialising it loads the native quiche library.
      */
     static final String QUICHE = "org.eclipse.jetty.quic.quiche.Quiche";
+
+    /**
+     * Requests a QUIC connection may have open at once.
+     */
+    static final long STREAMS = 100L;
 
     /**
      * Request timeout when none is given, as on the HTTP/1.1 and HTTP/2 listener.
@@ -140,6 +145,12 @@ public final class Http3Server {
     private final Duration timeout;
 
     /**
+     * Bytes a client may send on a request stream before the body is read; 0 keeps
+     * Jetty's default (16 MiB).
+     */
+    private long window;
+
+    /**
      * Ctor.
      *
      * @param slice Pantera slice
@@ -208,15 +219,41 @@ public final class Http3Server {
             Class.forName(name);
         } catch (final ClassNotFoundException | LinkageError err) {
             throw new PanteraException(
-                String.join(
-                    " ",
-                    "HTTP/3 cannot start: the QUIC library (quiche) cannot be loaded.",
-                    "It is built for glibc and does not load on a musl image such as Alpine;",
-                    "run HTTP/3 on a glibc-based image"
+                String.format(
+                    "HTTP/3 cannot start: the QUIC library (quiche) cannot be loaded: %s."
+                        + " The library is built for glibc; a musl image such as Alpine"
+                        + " cannot load it",
+                    Http3Server.why(err)
                 ),
                 err
             );
         }
+    }
+
+    /**
+     * Why the QUIC library did not load: the first failure Jetty suppressed under its
+     * own (the binding's failure, such as a missing shared library), else the deepest
+     * cause.
+     * @param err Failure of the class initialisation
+     * @return Description of the failure
+     */
+    private static String why(final Throwable err) {
+        Throwable cursor = err;
+        Throwable deepest = err;
+        String res = null;
+        int hops = 0;
+        while (cursor != null && res == null && hops < 8) {
+            if (cursor.getSuppressed().length > 0) {
+                res = cursor.getSuppressed()[0].toString();
+            }
+            deepest = cursor;
+            cursor = cursor.getCause();
+            hops += 1;
+        }
+        if (res == null) {
+            res = deepest.toString();
+        }
+        return res;
     }
 
     /**
@@ -232,8 +269,13 @@ public final class Http3Server {
             final QuicheServerQuicConfiguration quic = HTTP3ServerQuicConfiguration.configure(
                 new QuicheServerQuicConfiguration(pemDir)
             );
-            // Concurrent requests per QUIC connection.
-            quic.setBidirectionalMaxStreams(1024 * 1024);
+            // Concurrent requests per QUIC connection, as on HTTP/2 (Vert.x
+            // SETTINGS_MAX_CONCURRENT_STREAMS 100). quiche raises the limit as
+            // requests end, so a connection serves any number of them in turn.
+            quic.setBidirectionalMaxStreams(Http3Server.STREAMS);
+            if (this.window > 0L) {
+                quic.setRemoteBidirectionalStreamMaxData(this.window);
+            }
             final RawHTTP3ServerConnectionFactory http3 =
                 new RawHTTP3ServerConnectionFactory(this.listener());
             http3.getHTTP3Configuration().setStreamIdleTimeout(Http3Server.IDLE_TIMEOUT);
@@ -274,6 +316,15 @@ public final class Http3Server {
         } catch (final Exception err) {
             throw new PanteraException(err);
         }
+    }
+
+    /**
+     * Set how many bytes a client may send on a request stream before the body is
+     * read. Tests shrink it so that a held upload is small; call before {@link #start()}.
+     * @param bytes Receive window of a request stream
+     */
+    void receiveWindow(final long bytes) {
+        this.window = bytes;
     }
 
     /**
@@ -341,7 +392,7 @@ public final class Http3Server {
                 .field("event.reason", "bad_request")
                 .field("http.response.status_code", status)
                 .field("network.protocol.version", "3")
-                .field("error.message", String.valueOf(failure.getMessage()))
+                .error(failure)
                 .traceContext(null, Http3Server.peer(stream))
                 .field("log.source", "application")
                 .log();

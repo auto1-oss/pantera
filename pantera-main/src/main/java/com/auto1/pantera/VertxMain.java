@@ -21,6 +21,7 @@ import com.auto1.pantera.http.BaseSlice;
 import com.auto1.pantera.http.InternalHeaderScrubSlice;
 import com.auto1.pantera.http.MainSlice;
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.headers.ClientBaseUrl;
 import com.auto1.pantera.http.misc.ConfigDefaults;
 import com.auto1.pantera.http.misc.RepoNameMeterFilter;
 import com.auto1.pantera.http.misc.StorageExecutors;
@@ -70,6 +71,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
  * Vertx server entry point.
@@ -124,6 +126,11 @@ public final class VertxMain {
     private final Map<Integer, Http3Server> http3;
 
     /**
+     * Port and the repository its http3 server serves.
+     */
+    private final Map<Integer, String> http3Repos;
+
+    /**
      * Config watch service for hot reload.
      */
     private com.auto1.pantera.settings.ConfigWatchService configWatch;
@@ -161,6 +168,7 @@ public final class VertxMain {
         this.port = port;
         this.servers = java.util.Collections.synchronizedList(new ArrayList<>(0));
         this.http3 = new ConcurrentHashMap<>(0);
+        this.http3Repos = new ConcurrentHashMap<>(0);
     }
 
     /**
@@ -1611,8 +1619,9 @@ public final class VertxMain {
                             slices.slice(new Key.From(name), prt)
                         );
                         if (repo.startOnHttp3()) {
-                            this.http3.computeIfAbsent(
-                                prt, key -> {
+                            final boolean served = VertxMain.listenHttp3(
+                                this.http3Repos, this.http3, name, prt,
+                                () -> {
                                     // The same entry chain as the HTTP/1.1/2 listener
                                     // (see http3Entry), the same request-size limit
                                     // and request timeout. The peer is the QUIC
@@ -1630,6 +1639,9 @@ public final class VertxMain {
                                     return server;
                                 }
                             );
+                            if (!served) {
+                                return;
+                            }
                         } else {
                             this.listenOn(
                                 slice,
@@ -1711,8 +1723,9 @@ public final class VertxMain {
                     slices.slice(new Key.From(name), prt)
                 );
                 if (cfg.startOnHttp3()) {
-                    this.http3.computeIfAbsent(
-                        prt, key -> {
+                    final boolean served = VertxMain.listenHttp3(
+                        this.http3Repos, this.http3, name, prt,
+                        () -> {
                             // See startRepos: the same entry chain, request-size
                             // limit and request timeout as the HTTP/1.1/2 path.
                             final Http3Server server = new Http3Server(
@@ -1728,6 +1741,10 @@ public final class VertxMain {
                             return server;
                         }
                     );
+                    if (!served) {
+                        // Not served: no success record (see listenHttp3).
+                        return null;
+                    }
                 } else {
                     synchronized (this.servers) {
                         final boolean exists = this.servers.stream()
@@ -1746,7 +1763,7 @@ public final class VertxMain {
             false
         ).onComplete(
             res -> {
-                if (res.succeeded()) {
+                if (res.succeeded() && res.result() != null) {
                     EcsLogger.info("com.auto1.pantera")
                         .message("Pantera repo was started on port")
                         .eventCategory("web")
@@ -1850,13 +1867,65 @@ public final class VertxMain {
     }
 
     /**
+     * Start the HTTP/3 listener of a repository's port, unless another repository has
+     * it. One HTTP/3 listener serves one repository: the first one started keeps the
+     * port, and the same repository started again (its configuration changed) keeps
+     * its listener. Any other repository on that port is not served, and a WARN says
+     * so.
+     * @param repos Repository each HTTP/3 port serves
+     * @param servers HTTP/3 listener of each port
+     * @param name Repository
+     * @param port UDP port
+     * @param server Builds and starts the listener
+     * @return True when the repository is served on the port
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    static boolean listenHttp3(
+        final Map<Integer, String> repos, final Map<Integer, Http3Server> servers,
+        final String name, final int port, final Supplier<Http3Server> server
+    ) {
+        servers.computeIfAbsent(
+            port, key -> {
+                final Http3Server started = server.get();
+                repos.put(port, name);
+                return started;
+            }
+        );
+        final String owner = repos.get(port);
+        final boolean served = name.equals(owner);
+        if (!served) {
+            EcsLogger.warn("com.auto1.pantera")
+                .message(
+                    String.format(
+                        "Repository not served over HTTP/3: UDP port %d already serves"
+                            + " repository '%s'; one HTTP/3 listener serves one repository",
+                        port, owner
+                    )
+                )
+                .eventCategory("web")
+                .eventAction("repo_start")
+                .eventOutcome("failure")
+                .field("event.reason", "http3_port_taken")
+                .field("repository.name", name)
+                .field("destination.port", port)
+                .field("log.source", "application")
+                .log();
+        }
+        return served;
+    }
+
+    /**
      * Entry slice of an HTTP/3 listener: the chain the HTTP/1.1/2 listener puts in
      * front of a repository ({@link BaseSlice}: metrics, the 500 for a slice that
      * throws, the path-traversal guard), inside the client-facing access-log wrapper
      * with the QUIC peer. The wrapper drops client-sent internal headers
      * (X-Pantera-Internal, pantera_login, X-Pantera-Ctx-*) and re-stamps the request
      * context. Forwarded headers are never read: nothing in front of a QUIC
-     * listener rewrites them, so on HTTP/3 they are client-written.
+     * listener rewrites them, so on HTTP/3 they are client-written. Below the wrapper
+     * the request is marked as received over HTTP/3 ({@link ClientBaseUrl#TRANSPORT}),
+     * so the URLs repositories write into responses (npm tarballs, Composer, Conan,
+     * Hex, Terraform) say {@code https} and the request's {@code :authority}; the
+     * wrapper drops a client-sent marker on every listener.
      * @param mctx Metrics context
      * @param slice Repository slice
      * @param peer Address of the QUIC peer, null when unknown
@@ -1866,7 +1935,13 @@ public final class VertxMain {
     static Slice http3Entry(
         final MetricsContext mctx, final Slice slice, final String peer, final SpanContext span
     ) {
-        return new EcsLoggingSlice(new BaseSlice(mctx, slice), peer, span, true);
+        final Slice base = new BaseSlice(mctx, slice);
+        return new EcsLoggingSlice(
+            (line, headers, body) -> base.response(
+                line, headers.copy().add(ClientBaseUrl.TRANSPORT, ClientBaseUrl.HTTP3), body
+            ),
+            peer, span, true
+        );
     }
 
     /**

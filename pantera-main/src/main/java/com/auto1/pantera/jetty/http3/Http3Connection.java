@@ -72,6 +72,12 @@ public final class Http3Connection {
     private final Stream.Server stream;
 
     /**
+     * Gets the failure of a body that was drained, not sent: a {@code HEAD}, 1xx,
+     * {@code 204} or {@code 304} answer.
+     */
+    private final Consumer<Throwable> drained;
+
+    /**
      * Body writer, once a response with a body is being sent.
      */
     private volatile Writer writer;
@@ -81,7 +87,17 @@ public final class Http3Connection {
      * @param stream HTTP/3 server stream
      */
     public Http3Connection(final Stream.Server stream) {
+        this(stream, error -> { });
+    }
+
+    /**
+     * Ctor.
+     * @param stream HTTP/3 server stream
+     * @param drained Gets the failure of a body that was drained, not sent
+     */
+    public Http3Connection(final Stream.Server stream, final Consumer<Throwable> drained) {
         this.stream = stream;
+        this.drained = drained;
     }
 
     /**
@@ -292,7 +308,7 @@ public final class Http3Connection {
     /**
      * Reads and drops the body of a response that carries none on the wire.
      */
-    private static final class Drain implements Subscriber<ByteBuffer> {
+    private final class Drain implements Subscriber<ByteBuffer> {
         @Override
         public void onSubscribe(final Subscription sub) {
             sub.request(Long.MAX_VALUE);
@@ -305,7 +321,8 @@ public final class Http3Connection {
 
         @Override
         public void onError(final Throwable error) {
-            // Nothing to send it to: the response went out without a body.
+            // The response went out without a body; the failure is only recorded.
+            Http3Connection.this.drained.accept(error);
         }
 
         @Override

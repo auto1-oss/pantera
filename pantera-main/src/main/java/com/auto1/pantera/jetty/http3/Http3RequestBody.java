@@ -125,7 +125,9 @@ final class Http3RequestBody implements Publisher<ByteBuffer> {
             sub.onSubscribe(new Demand());
             this.drain();
         } else {
-            sub.onSubscribe(new Demand());
+            // A subscription of its own that does nothing: requests on it must not
+            // drive the reads of the subscriber that owns the body.
+            sub.onSubscribe(new Refused());
             sub.onError(
                 new IllegalStateException("The body of an HTTP/3 request can be read once")
             );
@@ -331,6 +333,21 @@ final class Http3RequestBody implements Publisher<ByteBuffer> {
         public void cancel() {
             Http3RequestBody.this.cancelled = true;
             Http3RequestBody.this.drain();
+        }
+    }
+
+    /**
+     * The subscription of a subscriber that came after the one that reads the body.
+     */
+    private static final class Refused implements Subscription {
+        @Override
+        public void request(final long count) {
+            // Refused: the subscriber gets onError.
+        }
+
+        @Override
+        public void cancel() {
+            // Refused: nothing to cancel.
         }
     }
 

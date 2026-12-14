@@ -15,6 +15,7 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.headers.Authorization;
+import com.auto1.pantera.http.headers.ClientBaseUrl;
 import com.auto1.pantera.http.headers.Login;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.slice.EcsLoggingSlice;
@@ -97,6 +98,21 @@ final class LoginHeaderSpoofTest {
         ).join();
         MatcherAssert.assertThat(
             new Login(seen.get()).getValue(), new IsEqual<>("UNKNOWN")
+        );
+    }
+
+    @Test
+    void entryDropsClientSentTransport() {
+        // Only the HTTP/3 listener may say a request came over HTTP/3: the
+        // marker turns client-facing URLs to https and stops forwarded headers.
+        final AtomicReference<Headers> seen = new AtomicReference<>();
+        new EcsLoggingSlice(LoginHeaderSpoofTest.recording(seen), "10.0.0.7").response(
+            new RequestLine("GET", "/a.txt"),
+            Headers.from("x-pantera-ctx-transport", ClientBaseUrl.HTTP3),
+            Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(
+            seen.get().values(ClientBaseUrl.TRANSPORT), new IsEqual<>(List.of())
         );
     }
 

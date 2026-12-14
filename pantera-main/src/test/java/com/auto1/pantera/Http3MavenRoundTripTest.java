@@ -34,6 +34,7 @@ import java.security.interfaces.RSAPublicKey;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.Optional;
 import org.eclipse.jetty.http.HttpFields;
 import org.hamcrest.MatcherAssert;
@@ -41,6 +42,7 @@ import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
@@ -49,6 +51,7 @@ import org.junit.jupiter.api.io.TempDir;
  *
  * @since 2.2.21
  */
+@Timeout(value = 2L, unit = TimeUnit.MINUTES)
 final class Http3MavenRoundTripTest {
 
     /**
@@ -207,7 +210,7 @@ final class Http3MavenRoundTripTest {
     /**
      * Repositories with one repository.
      */
-    private static final class SingleRepo implements Repositories {
+    static final class SingleRepo implements Repositories {
 
         /**
          * The repository.

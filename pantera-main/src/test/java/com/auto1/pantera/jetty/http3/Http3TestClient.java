@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.eclipse.jetty.http.HttpFields;
 import org.eclipse.jetty.http.HttpURI;
 import org.eclipse.jetty.http.HttpVersion;
@@ -56,6 +57,19 @@ public final class Http3TestClient implements AutoCloseable {
      * (system property {@code http3.test.timeout}, default 60).
      */
     public static final long TIMEOUT = Long.getLong("http3.test.timeout", 60L);
+
+    /**
+     * Seconds a QUIC handshake with a server on this machine may take. It takes
+     * milliseconds; a runner that drops local UDP fails here, not after {@link #TIMEOUT}.
+     */
+    private static final long HANDSHAKE = 10L;
+
+    /**
+     * Why a handshake failed before, or null: once local UDP proved unreachable, every
+     * later connect fails at once, so a blocked runner fails in seconds, not once per
+     * test.
+     */
+    private static final AtomicReference<Throwable> UNREACHABLE = new AtomicReference<>();
 
     /**
      * Keystore of the test server.
@@ -128,11 +142,33 @@ public final class Http3TestClient implements AutoCloseable {
      * @throws Exception When the QUIC handshake fails
      */
     public static Http3TestClient connect(final int port) throws Exception {
+        return Http3TestClient.connect(port, 0L);
+    }
+
+    /**
+     * Connect to an HTTP/3 server on {@code 127.0.0.1}.
+     * @param port Server UDP port
+     * @param window Bytes the server may send on a response stream before the client
+     *  reads them; 0 keeps Jetty's default (8 MiB)
+     * @return Connected client
+     * @throws Exception When the QUIC handshake fails
+     */
+    public static Http3TestClient connect(final int port, final long window) throws Exception {
+        final Throwable unreachable = Http3TestClient.UNREACHABLE.get();
+        if (unreachable != null) {
+            throw new IllegalStateException(
+                "An earlier QUIC handshake with 127.0.0.1 failed; local UDP is unreachable",
+                unreachable
+            );
+        }
         final Path pem = Files.createTempDirectory("h3-client-pem");
         pem.toFile().deleteOnExit();
         final QuicheClientQuicConfiguration quic = HTTP3ClientQuicConfiguration.configure(
             new QuicheClientQuicConfiguration(pem)
         );
+        if (window > 0L) {
+            quic.setLocalBidirectionalStreamMaxData(window);
+        }
         final HTTP3Client client = new HTTP3Client(quic);
         client.getHTTP3Configuration().setStreamIdleTimeout(TimeUnit.SECONDS.toMillis(120L));
         client.start();
@@ -150,9 +186,15 @@ public final class Http3TestClient implements AutoCloseable {
             },
             Promise.Invocable.toPromise(connected)
         );
-        return new Http3TestClient(
-            client, connected.get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS), port, settings
-        );
+        final Session.Client session;
+        try {
+            session = connected.get(Http3TestClient.HANDSHAKE, TimeUnit.SECONDS);
+        } catch (final java.util.concurrent.TimeoutException ex) {
+            Http3TestClient.UNREACHABLE.compareAndSet(null, ex);
+            client.stop();
+            throw ex;
+        }
+        return new Http3TestClient(client, session, port, settings);
     }
 
     /**

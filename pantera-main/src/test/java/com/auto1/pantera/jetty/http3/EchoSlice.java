@@ -16,6 +16,7 @@ import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.headers.ClientBaseUrl;
 import com.auto1.pantera.http.slice.EcsLoggingSlice;
 import com.auto1.pantera.http.rq.RequestLine;
 import io.reactivex.Flowable;
@@ -27,6 +28,8 @@ import java.util.HexFormat;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicLong;
+import org.reactivestreams.Subscriber;
+import org.reactivestreams.Subscription;
 
 /**
  * Test slice that says what it received, by path.
@@ -108,10 +111,34 @@ public final class EchoSlice implements Slice {
                     .body("twice".getBytes(StandardCharsets.UTF_8))
                     .completedFuture();
                 break;
+            case "/broken":
+                res = ResponseBuilder.ok()
+                    .body(
+                        new Content.From(
+                            Flowable.<ByteBuffer>error(new IllegalStateException("broken body"))
+                        )
+                    )
+                    .completedFuture();
+                break;
+            case "/base":
+                res = ResponseBuilder.ok()
+                    .header("X-Echo-Base", new ClientBaseUrl(headers).absolute("/repo"))
+                    .completedFuture();
+                break;
             case "/hold":
                 res = CompletableFuture.runAsync(this::await)
                     .thenCompose(nothing -> body.asBytesFuture())
                     .thenApply(EchoSlice::digest);
+                break;
+            case "/read-never":
+                body.asBytesFuture().whenComplete(
+                    (bytes, error) -> this.consumed.complete(error)
+                );
+                res = new CompletableFuture<>();
+                break;
+            case "/early":
+                res = new CompletableFuture<>();
+                body.subscribe(new Early(res, this.consumed));
                 break;
             case "/consume":
                 res = new CompletableFuture<>();
@@ -218,6 +245,53 @@ public final class EchoSlice implements Slice {
     /**
      * Wait for {@link #release()}.
      */
+    /**
+     * Reads one buffer of the body, answers 200, and stays subscribed without asking
+     * for more: a slice that answers before it read the whole upload.
+     */
+    private static final class Early implements Subscriber<ByteBuffer> {
+
+        /**
+         * Response of the slice.
+         */
+        private final CompletableFuture<Response> res;
+
+        /**
+         * How the read ended: null when the body ended, else the failure.
+         */
+        private final CompletableFuture<Throwable> outcome;
+
+        /**
+         * Ctor.
+         * @param res Response of the slice
+         * @param outcome How the read ended
+         */
+        Early(final CompletableFuture<Response> res, final CompletableFuture<Throwable> outcome) {
+            this.res = res;
+            this.outcome = outcome;
+        }
+
+        @Override
+        public void onSubscribe(final Subscription sub) {
+            sub.request(1L);
+        }
+
+        @Override
+        public void onNext(final ByteBuffer item) {
+            this.res.complete(ResponseBuilder.ok().build());
+        }
+
+        @Override
+        public void onError(final Throwable error) {
+            this.outcome.complete(error);
+        }
+
+        @Override
+        public void onComplete() {
+            this.outcome.complete(null);
+        }
+    }
+
     private void await() {
         try {
             this.hold.await();

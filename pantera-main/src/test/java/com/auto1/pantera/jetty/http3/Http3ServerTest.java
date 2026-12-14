@@ -10,6 +10,7 @@
  */
 package com.auto1.pantera.jetty.http3;
 
+import com.auto1.pantera.LogCapture;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -27,6 +28,7 @@ import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -43,13 +45,15 @@ import org.junit.jupiter.params.provider.ValueSource;
  * @since 0.31
  */
 @SuppressWarnings("PMD.TooManyMethods")
+@Timeout(value = 2L, unit = TimeUnit.MINUTES)
 final class Http3ServerTest {
 
     /**
-     * Flow-control window of a request stream: what a client may send before the server
-     * reads (Jetty's default for the server).
+     * Flow-control window of a stream in these tests: what a client may send before the
+     * server reads, and what the server may send before a client reads. Shrunk from
+     * Jetty's defaults (16 MiB and 8 MiB) so that the held bodies stay small.
      */
-    private static final long WINDOW = 16L * 1024L * 1024L;
+    private static final long WINDOW = 1024L * 1024L;
 
     /**
      * Multi-MB body size.
@@ -67,6 +71,11 @@ final class Http3ServerTest {
     private Http3Server server;
 
     /**
+     * Server port.
+     */
+    private int port;
+
+    /**
      * Client.
      */
     private Http3TestClient client;
@@ -74,8 +83,10 @@ final class Http3ServerTest {
     @BeforeEach
     void init() throws Exception {
         final int port = Http3TestClient.freePort();
+        this.port = port;
         this.slice = new EchoSlice();
         this.server = new Http3Server(this.slice, port, Http3TestClient.serverTls());
+        this.server.receiveWindow(Http3ServerTest.WINDOW);
         this.server.start();
         this.client = Http3TestClient.connect(port);
     }
@@ -225,6 +236,24 @@ final class Http3ServerTest {
     }
 
     @Test
+    void failedBodyOfAHeadAnswerIsLogged() throws Exception {
+        try (LogCapture capture = LogCapture.of(Http3Exchange.LOGGER)) {
+            MatcherAssert.assertThat(
+                "status", this.client.send("HEAD", "/broken").status(), new IsEqual<>(200)
+            );
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+            while (capture.action("response_stream").isEmpty() && System.nanoTime() < deadline) {
+                Thread.sleep(50L);
+            }
+            MatcherAssert.assertThat(
+                "record",
+                String.valueOf(capture.action("response_stream")),
+                Matchers.containsString("broken body")
+            );
+        }
+    }
+
+    @Test
     void repeatedResponseHeaderIsSentOnceWithItsLastValue() throws Exception {
         final Http3TestClient.Reply reply = this.client.send("GET", "/twice");
         MatcherAssert.assertThat(
@@ -345,6 +374,19 @@ final class Http3ServerTest {
     }
 
     @Test
+    void servesMoreRequestsThanItsConcurrentStreamCapInTurn() throws Exception {
+        // At most Http3Server.STREAMS requests are open at once, and the cap is raised as
+        // they end: a long-lived connection is not cut off after that many.
+        int ok = 0;
+        for (int idx = 0; idx < Http3Server.STREAMS + 50L; idx += 1) {
+            if (this.client.send("GET", "/echo/" + idx).status() == 200) {
+                ok += 1;
+            }
+        }
+        MatcherAssert.assertThat(ok, new IsEqual<>((int) Http3Server.STREAMS + 50));
+    }
+
+    @Test
     void streamsLargeResponse() throws Exception {
         final int size = 32 * 1024 * 1024 + 5;
         final Http3TestClient.Reply reply = this.client.send("GET", "/large?size=" + size);
@@ -359,15 +401,18 @@ final class Http3ServerTest {
 
     @Test
     void slowReaderHoldsTheResponseBodyBack() throws Exception {
-        final int size = 64 * 1024 * 1024;
-        final Http3TestClient.Exchange exchange = this.client.open(
-            this.client.request("GET", "/large?size=" + size, HttpFields.EMPTY), true
-        );
-        exchange.head().get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS);
-        final long held = Http3ServerTest.settle(this.slice::produced);
-        exchange.resume();
-        final Http3TestClient.Reply reply = exchange.reply()
-            .get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS);
+        final int size = 8 * 1024 * 1024;
+        final Http3TestClient.Reply reply;
+        final long held;
+        try (Http3TestClient small = Http3TestClient.connect(this.port, Http3ServerTest.WINDOW)) {
+            final Http3TestClient.Exchange exchange = small.open(
+                small.request("GET", "/large?size=" + size, HttpFields.EMPTY), true
+            );
+            exchange.head().get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS);
+            held = Http3ServerTest.settle(this.slice::produced);
+            exchange.resume();
+            reply = exchange.reply().get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS);
+        }
         MatcherAssert.assertThat(
             "the body is produced only as the client reads it", held,
             Matchers.lessThan((long) size / 2)
@@ -377,7 +422,7 @@ final class Http3ServerTest {
 
     @Test
     void sliceThatDoesNotReadHoldsTheUploadBack() throws Exception {
-        final int size = 20 * 1024 * 1024;
+        final int size = 4 * 1024 * 1024;
         final byte[] body = EchoSlice.generate(size);
         final Http3TestClient.Exchange exchange = this.client.open(
             this.client.request(
@@ -398,6 +443,30 @@ final class Http3ServerTest {
         MatcherAssert.assertThat(
             "the whole body arrives once read", reply.header("X-Echo-Sha256"),
             new IsEqual<>(EchoSlice.sha256(body))
+        );
+    }
+
+    @Test
+    void bodyLeftUnreadWhenTheSliceAnswersFailsItsRead() throws Exception {
+        final Http3TestClient.Exchange exchange = this.client.open(
+            this.client.request(
+                "PUT", "/early", HttpFields.build().put("Content-Length", "8388608")
+            ),
+            false
+        );
+        exchange.resume();
+        exchange.upload(ByteBuffer.wrap(EchoSlice.generate(8 * 1024 * 1024)), 1024L * 1024L);
+        MatcherAssert.assertThat(
+            "answered",
+            exchange.reply().get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS).status(),
+            new IsEqual<>(200)
+        );
+        MatcherAssert.assertThat(
+            "the read ends with the refusal",
+            String.valueOf(
+                this.slice.outcome().get(5L, TimeUnit.SECONDS)
+            ),
+            new IsEqual<>("java.io.IOException: request body refused after the response")
         );
     }
 

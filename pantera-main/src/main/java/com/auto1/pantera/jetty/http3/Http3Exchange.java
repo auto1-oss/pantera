@@ -25,6 +25,7 @@ import com.auto1.pantera.http.log.LogSanitizer;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.http.trace.SpanContext;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -60,14 +61,16 @@ import org.reactivestreams.Subscription;
  * string, the header fields with {@code Host} from {@code :authority}, and the body,
  * read from the stream as the slice consumes it. The same rules apply as on HTTP/1.1 and
  * HTTP/2: {@code /.health} is answered here; a method Pantera does not serve gets 405;
- * a body over the request-size limit gets 413; a request with no body or a small
- * declared one gets 503 when the slice does not answer within the request timeout
- * ({@link Timer}); a slice that throws or fails gets 500. A request that cannot be read (its {@code :authority} and {@code Host} disagree,
+ * a body over the request-size limit gets 413; a small declared body is read whole
+ * before the slice runs; a request with no body or a small declared one gets 503 when
+ * the slice does not answer within the request timeout, counted from the moment the
+ * slice runs ({@link Timer}); a slice that throws or fails gets 500. A request that cannot be read (its {@code :authority} and {@code Host} disagree,
  * its target or {@code Content-Length} cannot be parsed, its body does not match its
  * {@code Content-Length}) gets 400.</p>
  *
  * <p>Once the response is complete, a request body the slice did not read is refused
- * with {@code STOP_SENDING} ({@code H3_NO_ERROR}), so the client stops uploading it.</p>
+ * with {@code STOP_SENDING} ({@code H3_NO_ERROR}), so the client stops uploading it,
+ * and a slice still subscribed to it gets an {@link IOException}.</p>
  *
  * @since 2.2.21
  */
@@ -215,31 +218,64 @@ final class Http3Exchange implements Stream.Server.Listener {
             this.tooLarge(declared);
             return;
         }
-        final Content content;
         if (frame.isLast()) {
-            content = Content.EMPTY;
+            this.serve(line, headers, Content.EMPTY, span, this.timer.times(true, declared));
+            return;
+        }
+        final Http3RequestBody reader = new Http3RequestBody(strm, declared);
+        this.body = reader;
+        if (Http3Exchange.expectsContinue(headers)) {
+            strm.respond(
+                new HeadersFrame(
+                    new MetaData.Response(
+                        HttpStatus.CONTINUE_100, null, HttpVersion.HTTP_3, HttpFields.EMPTY
+                    ),
+                    false
+                ),
+                Promise.Invocable.noop()
+            );
+        }
+        if (this.timer.buffers(declared)) {
+            // As the HTTP/1.1 and HTTP/2 listener does: a small declared body is read
+            // whole before the slice runs, and the request timeout starts once it is in.
+            new Content.From(declared, reader).asBytesFuture().whenComplete(
+                (bytes, error) -> {
+                    if (error == null) {
+                        this.serve(
+                            line, headers, new Content.From(bytes), span,
+                            this.timer.times(false, declared)
+                        );
+                    } else {
+                        this.failed(error, head);
+                    }
+                }
+            );
         } else {
-            final Http3RequestBody reader = new Http3RequestBody(strm, declared);
-            this.body = reader;
             final Content origin;
             if (declared >= 0L) {
                 origin = new Content.From(declared, reader);
             } else {
                 origin = new Content.From(reader);
             }
-            content = new BoundedContent(origin, this.limit.getAsLong());
-            if (Http3Exchange.expectsContinue(headers)) {
-                strm.respond(
-                    new HeadersFrame(
-                        new MetaData.Response(
-                            HttpStatus.CONTINUE_100, null, HttpVersion.HTTP_3, HttpFields.EMPTY
-                        ),
-                        false
-                    ),
-                    Promise.Invocable.noop()
-                );
-            }
+            this.serve(
+                line, headers, new BoundedContent(origin, this.limit.getAsLong()), span, false
+            );
         }
+    }
+
+    /**
+     * Hand the request to the slice and send what it answers.
+     * @param line Request line
+     * @param headers Request headers
+     * @param content Request body
+     * @param span Trace context of the request
+     * @param timed Whether the request timeout applies
+     */
+    private void serve(
+        final RequestLine line, final Headers headers, final Content content,
+        final SpanContext span, final boolean timed
+    ) {
+        final boolean head = RqMethod.HEAD.value().equals(this.method);
         CompletionStage<Response> future;
         try {
             future = this.entry.apply(this.peer, span).response(line, headers, content);
@@ -248,7 +284,7 @@ final class Http3Exchange implements Stream.Server.Listener {
         }
         final CompletableFuture<Response> pending = future.toCompletableFuture();
         final Scheduler.Task task;
-        if (this.timer.times(frame.isLast(), declared)) {
+        if (timed) {
             task = this.timer.scheduler().schedule(
                 () -> this.timedOut(pending, head),
                 this.timer.timeout().toMillis(), TimeUnit.MILLISECONDS
@@ -327,7 +363,18 @@ final class Http3Exchange implements Stream.Server.Listener {
             this.clientGone(response.status().code(), 0L);
             return;
         }
-        final Http3Connection writer = new Http3Connection(this.stream);
+        final int status = response.status().code();
+        final Http3Connection writer = new Http3Connection(
+            this.stream,
+            error -> this.record(
+                EcsLogger.warn(Http3Exchange.LOGGER)
+                    .message("Body of an answer sent without one failed while it was drained")
+                    .eventAction("response_stream")
+                    .field("event.reason", new FailureCause(error).reason())
+                    .field("http.response.status_code", status)
+                    .error(error)
+            ).log()
+        );
         this.connection = writer;
         if (this.gone != null) {
             writer.cancel(this.gone);
@@ -337,7 +384,7 @@ final class Http3Exchange implements Stream.Server.Listener {
                 if (error == null) {
                     this.refuseRest();
                 } else {
-                    this.unsent(error, response.status().code());
+                    this.unsent(error, status);
                 }
             }
         );
@@ -502,11 +549,16 @@ final class Http3Exchange implements Stream.Server.Listener {
     }
 
     /**
-     * The response is complete: stop the client sending a body nobody reads.
+     * The response is complete: stop the client sending a body nobody reads, and end
+     * the read of a slice that is still subscribed to it, as the stream will not
+     * deliver the rest.
      */
     private void refuseRest() {
         final Http3RequestBody reader = this.body;
         if (this.unread && (reader == null || !reader.complete())) {
+            if (reader != null) {
+                reader.fail(new IOException("request body refused after the response"));
+            }
             this.stream.disconnect(HTTP3ErrorCode.NO_ERROR.code(), null, Promise.Invocable.noop());
         }
     }
@@ -719,14 +771,25 @@ final class Http3Exchange implements Stream.Server.Listener {
 
     /**
      * The request timeout and the requests it applies to. As on the HTTP/1.1 and
-     * HTTP/2 listener, a request is timed when it has no body or declares a body
-     * smaller than the size that listener buffers; a larger body is streamed and
-     * the request is not timed.
+     * HTTP/2 listener, a body declared smaller than {@code buffered} is read whole
+     * before the slice runs; a request without a body, or with such a body, is timed
+     * from the moment the slice runs. A larger body, or one of undeclared size, is
+     * streamed to the slice and the request is not timed.
      * @param timeout Request timeout; zero for none
-     * @param buffered Declared body size below which a request is timed
+     * @param buffered Declared body size below which the body is read first and the
+     *  request is timed
      * @param scheduler Scheduler of the timeout
      */
     record Timer(Duration timeout, long buffered, Scheduler scheduler) {
+
+        /**
+         * Whether a body is read whole before the slice runs.
+         * @param declared Declared body size, or -1 when there is none
+         * @return True for a body declared smaller than {@code buffered}
+         */
+        boolean buffers(final long declared) {
+            return declared >= 0L && declared < this.buffered;
+        }
 
         /**
          * Whether a request is timed.
@@ -735,8 +798,7 @@ final class Http3Exchange implements Stream.Server.Listener {
          * @return True when the request timeout applies
          */
         boolean times(final boolean last, final long declared) {
-            return !this.timeout.isZero()
-                && (last || declared >= 0L && declared < this.buffered);
+            return !this.timeout.isZero() && (last || this.buffers(declared));
         }
     }
 

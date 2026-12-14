@@ -29,6 +29,7 @@ import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /**
  * HTTP/3 round trips over real QUIC through the entry chain of a repository port
@@ -38,6 +39,7 @@ import org.junit.jupiter.api.Test;
  *
  * @since 2.2.21
  */
+@Timeout(value = 2L, unit = TimeUnit.MINUTES)
 final class Http3EntryRoundTripTest {
 
     /**
@@ -65,12 +67,18 @@ final class Http3EntryRoundTripTest {
      */
     private EchoSlice echo;
 
+    /**
+     * Listener port.
+     */
+    private int port;
+
     @BeforeEach
     void init() throws Exception {
         ClientBaseUrlSettingsRegistry.install(
             () -> new ClientBaseUrlSettings(true, List.of(), "", "auto")
         );
         final int port = Http3TestClient.freePort();
+        this.port = port;
         final EchoSlice slice = new EchoSlice();
         this.echo = slice;
         final MetricsContext mctx = new MetricsContext(Yaml.createYamlMappingBuilder().build());
@@ -124,6 +132,25 @@ final class Http3EntryRoundTripTest {
                 null
             ).header("X-Echo-Client-Ip"),
             new IsEqual<>("127.0.0.1")
+        );
+    }
+
+    @Test
+    void clientBaseIsHttpsOnTheAuthorityDespiteForwardedHeaders() throws Exception {
+        // init() trusts forwarded headers, as a deployment behind a proxy does on its
+        // HTTP/1.1 listener; on HTTP/3 they are the client's own.
+        MatcherAssert.assertThat(
+            this.client.send(
+                this.client.request(
+                    "GET", "/base",
+                    HttpFields.build()
+                        .put("X-Forwarded-Proto", "http")
+                        .put("X-Forwarded-Host", "evil.example.com")
+                        .put("X-Forwarded-Prefix", "/evil")
+                ),
+                null
+            ).header("X-Echo-Base"),
+            new IsEqual<>("https://127.0.0.1:" + this.port + "/repo")
         );
     }
 
@@ -205,6 +232,45 @@ final class Http3EntryRoundTripTest {
                 new byte[10]
             ).status(),
             new IsEqual<>(503)
+        );
+    }
+
+    @Test
+    void smallUploadIsTimedFromItsLastByte() throws Exception {
+        // As on HTTP/1.1: a small declared body is read whole first, and the request
+        // timeout starts once it is in. A client slower than the timeout to send it
+        // is not answered 503 for that.
+        final Http3TestClient.Exchange exchange = this.client.open(
+            this.client.request(
+                "PUT", "/upload", HttpFields.build().put(HttpHeader.CONTENT_LENGTH, "10")
+            ),
+            false
+        );
+        Thread.sleep(Http3EntryRoundTripTest.TIMEOUT.toMillis() * 3L);
+        exchange.upload(java.nio.ByteBuffer.wrap(EchoSlice.generate(10)), 0L);
+        exchange.resume();
+        final Http3TestClient.Reply reply = exchange.reply()
+            .get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS);
+        MatcherAssert.assertThat("status", reply.status(), new IsEqual<>(200));
+        MatcherAssert.assertThat("length", reply.header("X-Echo-Length"), new IsEqual<>("10"));
+    }
+
+    @Test
+    void sliceThatReadsTheBodyAndDoesNotAnswerGets503AndItsReadEnds() throws Exception {
+        MatcherAssert.assertThat(
+            "status",
+            this.client.send(
+                this.client.request(
+                    "PUT", "/read-never", HttpFields.build().put(HttpHeader.CONTENT_LENGTH, "10")
+                ),
+                new byte[10]
+            ).status(),
+            new IsEqual<>(503)
+        );
+        MatcherAssert.assertThat(
+            "the read ended with the body",
+            this.echo.outcome().get(Http3TestClient.TIMEOUT, TimeUnit.SECONDS),
+            Matchers.nullValue()
         );
     }
 
