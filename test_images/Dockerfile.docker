@@ -4,6 +4,8 @@ FROM alpine:3.19
 RUN apk add --update --no-cache openrc docker xz curl
 RUN rc-status
 RUN touch /run/openrc/softlevel
+# The docker service needs networking, which needs an interfaces file.
+RUN mkdir -p /etc/network && printf 'auto lo\niface lo inet loopback\n' > /etc/network/interfaces
 # Insecure registry ports 52001, 52002, 52003
 RUN sed -i \
     s/DOCKER_OPTS=/"DOCKER_OPTS=\"--insecure-registry=host.testcontainers.internal:52001 --insecure-registry=host.testcontainers.internal:52002 --insecure-registry=host.testcontainers.internal:52003 \""/g  \

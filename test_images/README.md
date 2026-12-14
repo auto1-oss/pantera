@@ -19,10 +19,14 @@ mvn clean verify -Pitcase -T 1C
 `build.sh` runs on Linux and macOS. Build again after a change to the server code, or the
 `TestDeployment` tests run the old server.
 
-The images are built for the machine's architecture, except `pantera/conan-tests`, which is
-always `linux/amd64`: it takes `zlib/1.2.13` prebuilt from conancenter, which has that package
-for x86-64 only, and `ConanITCase` checks for its package id. On an arm64 machine Docker runs
-it emulated (Rosetta on Docker Desktop and OrbStack, QEMU binfmt on Linux).
+The client images whose tests check x86-64 packages are always `linux/amd64`:
+`pantera/conda-tests` (the tests upload and install `linux-64` packages),
+`pantera/deb-tests` (the fixtures are `amd64` packages), `pantera/rpm-tests-fedora` and
+`pantera/rpm-tests-ubi` (`x86_64` packages), and `pantera/conan-tests` (it takes
+`zlib/1.2.13` prebuilt from conancenter, which has that package for x86-64 only, and
+`ConanITCase` checks for its package id). The other images are built for the machine's
+architecture. On an arm64 machine Docker runs the `amd64` images emulated (Rosetta on Docker
+Desktop and OrbStack, QEMU binfmt on Linux).
 
 CI does not build these images or run the `itcase` profile: it runs the unit tests, PMD and
 the license check (`.github/workflows/ci.yml`). Run the integration tests locally.
