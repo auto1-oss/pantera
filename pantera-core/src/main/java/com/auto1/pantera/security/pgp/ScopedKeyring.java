@@ -239,9 +239,9 @@ public interface ScopedKeyring {
     boolean approve(String scope, String keyIdHex, String actor);
 
     /**
-     * Remove a key from a scope, trusted or pending, with every row that
-     * shares a key or subkey with it ({@link ScopeSnapshot#dropped}): rows a
-     * 2.3.0 pre-release stored per subkey go with their key.
+     * Remove a key from a scope, trusted or pending, with the rows a 2.3.0
+     * pre-release stored that share a key or subkey with it
+     * ({@link ScopeSnapshot#dropped}).
      *
      * @param scope Scope
      * @param keyIdHex Id of the primary key, 16 hex digits

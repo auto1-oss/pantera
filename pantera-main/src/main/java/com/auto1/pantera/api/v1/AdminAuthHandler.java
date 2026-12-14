@@ -38,6 +38,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -433,10 +434,13 @@ public final class AdminAuthHandler {
 
     /**
      * DELETE /api/v1/admin/pgp-keys/:keyId?scope=[&force=true] — drop a key,
-     * trusted or pending. 404 when the scope holds no such key; 409
-     * {@code last_trusted_key} for the last trusted key of a
-     * {@code terraform:} scope unless {@code force=true}: without a trusted
-     * key, the next key offered for the scope is pinned on first use. The
+     * trusted or pending, with the rows a 2.3.0 pre-release stored that share
+     * a key with it ({@link ScopeSnapshot#dropped}); the audit lists every
+     * row removed. 404 when the scope holds no such key; 409
+     * {@code last_trusted_key} when the rows removed would leave a
+     * {@code terraform:} scope without a trusted key, unless
+     * {@code force=true}: without a trusted key, the next key offered for
+     * the scope is pinned on first use. The
      * scope that pins nothing on first use ({@code maven}) never
      * answers it. HashiCorp's releases read the scope of its providers
      * ({@code terraform:registry.terraform.io/hashicorp}), so that scope is
@@ -456,18 +460,17 @@ public final class AdminAuthHandler {
         final boolean force = "true".equalsIgnoreCase(ctx.request().getParam("force"));
         final AdminMutation mutation = new AdminMutation(ctx);
         final String actor = mutation.actor();
+        final AtomicReference<List<String>> dropped = new AtomicReference<>(List.of());
         CompletableFuture.supplyAsync(
             () -> {
                 final List<ScopedKeyring.ScopedKey> rows = this.stored(scope.get());
-                final Optional<ScopedKeyring.ScopedKey> row = rows.stream()
-                    .filter(key -> key.keyIdHex().equals(id.get())).findFirst();
+                final List<String> gone = ScopeSnapshot.dropped(rows, id.get());
+                dropped.set(gone);
                 final KeyChange res;
-                if (row.isEmpty()) {
+                if (gone.isEmpty()) {
                     res = KeyChange.NOT_FOUND;
                 } else if (!force && scope.get().startsWith(AdminAuthHandler.FIRST_USE)
-                    && ScopeSnapshot.TRUSTED.equals(row.get().state())
-                    && rows.stream().filter(key -> ScopeSnapshot.TRUSTED.equals(key.state()))
-                        .count() == 1L) {
+                    && AdminAuthHandler.lastTrusted(rows, gone)) {
                     res = KeyChange.LAST_TRUSTED;
                 } else if (this.keyring.drop(scope.get(), id.get(), actor)) {
                     this.sync.changed(this.keyring, scope.get());
@@ -484,7 +487,11 @@ public final class AdminAuthHandler {
                     "pgp_key_drop", "PGP_KEY_DROP", id.get(),
                     "Admin dropped PGP key " + id.get() + " from scope " + scope.get()
                         + (force ? " (forced)" : ""),
-                    Map.of("scope", scope.get(), "key_id_hex", id.get(), "force", force), err
+                    Map.of(
+                        "scope", scope.get(), "key_id_hex", id.get(), "force", force,
+                        "dropped", dropped.get()
+                    ),
+                    err
                 );
             }
             if (err != null) {
@@ -603,6 +610,22 @@ public final class AdminAuthHandler {
         return this.keyring.all().stream()
             .filter(key -> key.scope().equals(scope))
             .collect(Collectors.toList());
+    }
+
+    /**
+     * Whether removing rows leaves a scope without a trusted key it had.
+     * @param rows Every stored key of the scope
+     * @param gone Ids of the rows a drop removes
+     * @return True when a trusted row goes and none stays
+     */
+    private static boolean lastTrusted(
+        final List<ScopedKeyring.ScopedKey> rows, final List<String> gone
+    ) {
+        final List<ScopedKeyring.ScopedKey> trusted = rows.stream()
+            .filter(key -> ScopeSnapshot.TRUSTED.equals(key.state()))
+            .collect(Collectors.toList());
+        return trusted.stream().anyMatch(key -> gone.contains(key.keyIdHex()))
+            && trusted.stream().allMatch(key -> gone.contains(key.keyIdHex()));
     }
 
     /**

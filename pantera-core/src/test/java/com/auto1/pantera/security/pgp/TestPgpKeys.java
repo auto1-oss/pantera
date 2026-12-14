@@ -317,6 +317,44 @@ public final class TestPgpKeys {
     }
 
     /**
+     * This key as published again with another key's signing subkey, its
+     * public part only, bound for signing by this key's primary key. Anyone
+     * can publish such a key without the other key's private keys: a binding
+     * needs no back-signature by the subkey. The other key's subkey id is
+     * then also an id of this key.
+     *
+     * @param other Key that signs with a subkey
+     * @return The key as published again; it still signs with its own key
+     */
+    public TestPgpKeys withSubkeyOf(final TestPgpKeys other) {
+        try {
+            PGPPublicKey bare = other.published.getPublicKey(other.signer.getKeyID());
+            final Iterator<PGPSignature> bindings =
+                bare.getSignaturesOfType(PGPSignature.SUBKEY_BINDING);
+            while (bindings.hasNext()) {
+                bare = PGPPublicKey.removeCertification(bare, bindings.next());
+            }
+            final PGPSignatureSubpacketGenerator hashed = new PGPSignatureSubpacketGenerator();
+            hashed.setKeyFlags(false, KeyFlags.SIGN_DATA);
+            return new TestPgpKeys(
+                PGPPublicKeyRing.insertPublicKey(
+                    this.published,
+                    PGPPublicKey.addCertification(
+                        bare,
+                        TestPgpKeys.certify(
+                            PGPSignature.SUBKEY_BINDING, this.master.getPrivateKey(),
+                            this.published.getPublicKey(), bare, hashed.generate()
+                        )
+                    )
+                ),
+                this.master, this.signer
+            );
+        } catch (final PGPException err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    /**
      * This key as published again with a revocation of its primary key.
      *
      * @return The key as published again; it signs with the same key

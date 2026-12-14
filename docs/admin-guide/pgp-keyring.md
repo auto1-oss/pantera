@@ -74,7 +74,7 @@ Do it in this order. In a `terraform:` scope, dropping the **last trusted key** 
 
 A 2.3.0 pre-release stored a Maven key once per key and once per subkey, each line holding the whole block that was uploaded, which could hold several keys. The upgrade keeps these lines as trusted keys of `maven`, so one key can show as several lines, one with a subkey's id. Each line trusts only its own key or subkey, never another key of the same block, and a subkey's line does not trust its primary key.
 
-**Drop** removes every line that trusts one of the dropped key's keys: dropping a primary key's line also drops the lines of its subkeys, and dropping a subkey's line also drops its primary key's line. Lines of another key are kept. To tidy such a key, drop it and add it again with **Add key**.
+**Drop** also removes these pre-release lines when they share a key or subkey with the dropped key: dropping a primary key's line also drops the lines of its subkeys, and dropping a subkey's line also drops its primary key's line. Two lines that each hold one key under its own id, as every line added since the upgrade does, never drop each other. In a `terraform:` scope the `last_trusted_key` check counts the trusted lines left after every line the drop removes. To tidy such a key, drop it and add it again with **Add key**.
 
 ## Pre-seeding a publisher's key
 

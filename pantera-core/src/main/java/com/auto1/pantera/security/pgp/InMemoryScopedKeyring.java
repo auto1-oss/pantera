@@ -210,6 +210,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
             gone.forEach(scoped::remove);
             if (!gone.isEmpty()) {
                 this.views.remove(name);
+                ScopeSnapshot.droppedRows(name, ScopedKeyring.keyIdHex(keyIdHex), gone);
                 res = true;
             }
         }

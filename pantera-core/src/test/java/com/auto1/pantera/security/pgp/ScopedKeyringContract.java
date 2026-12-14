@@ -701,6 +701,44 @@ public abstract class ScopedKeyringContract {
         );
     }
 
+    /**
+     * Anyone can publish a key that binds the public subkey of a trusted key
+     * under their own primary key. Dropping such a key, pending in a
+     * {@code terraform:} scope, takes nothing else with it: two rows that
+     * each hold one key under its primary key id never drop each other.
+     */
+    @Test
+    public void dropOfAKeyBindingATrustedSubkeyKeepsTheTrustedKey() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys victim = TestPgpKeys.withSigningSubkey("victim@example.com");
+        final TestPgpKeys crafted = TestPgpKeys.generate("crafted@example.com")
+            .withSubkeyOf(victim);
+        keyring.offer(ScopedKeyringContract.SCOPE, victim.armored(), ScopedKeyringContract.ASKED);
+        MatcherAssert.assertThat(
+            "the crafted key waits",
+            keyring.offer(
+                ScopedKeyringContract.SCOPE, crafted.armored(), ScopedKeyringContract.ASKED
+            ),
+            new IsEqual<>(ScopedKeyring.Trust.PENDING)
+        );
+        MatcherAssert.assertThat(
+            "the crafted key is dropped",
+            keyring.drop(ScopedKeyringContract.SCOPE, crafted.keyIdHex(), "admin"),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the trusted key keeps its row",
+            ScopedKeyringContract.ids(keyring.all()), new IsEqual<>(List.of(victim.keyIdHex()))
+        );
+        MatcherAssert.assertThat(
+            "and still verifies",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE)).verify(
+                ScopedKeyringContract.DATA, victim.sign(ScopedKeyringContract.DATA)
+            ),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+    }
+
     @Test
     public void changeShowsAtOnce() {
         final ScopedKeyring keyring = this.keyring();
@@ -1434,6 +1472,20 @@ public abstract class ScopedKeyringContract {
                 TestPgpKeys.hex(key.signingKeyId()), ScopedKeyringContract.OTHER, key.armored()
             )
         );
+    }
+
+    /**
+     * Put a stored key into an in-memory keyring as it is, without any
+     * check, for the tests of other modules: a row of a shape only the
+     * database can hold, such as one a 2.3.0 pre-release stored.
+     *
+     * @param keyring In-memory keyring
+     * @param key Stored key
+     */
+    public static void storeAsIs(
+        final InMemoryScopedKeyring keyring, final ScopedKeyring.ScopedKey key
+    ) {
+        keyring.store(key);
     }
 
     /**

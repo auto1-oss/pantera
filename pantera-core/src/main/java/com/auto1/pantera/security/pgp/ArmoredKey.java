@@ -238,6 +238,31 @@ public final class ArmoredKey {
     }
 
     /**
+     * Whether a stored row has a shape only a 2.3.0 pre-release stored: its
+     * block holds more than one key, or the row's id is not the id of the
+     * block's primary key (a row per subkey). A row 2.2.21 stores holds one
+     * key under the id of its primary key. A row that cannot be read is not
+     * taken for a pre-release row.
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @param keyIdHex Id of the row, 16 hex digits
+     * @return Whether the row is a pre-release row
+     */
+    public static boolean preRelease(final String armored, final String keyIdHex) {
+        boolean res;
+        try {
+            final long id = Long.parseUnsignedLong(keyIdHex, 16);
+            final List<PGPPublicKeyRing> rings =
+                ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8));
+            res = rings.size() > 1
+                || rings.size() == 1 && rings.get(0).getPublicKey().getKeyID() != id;
+        } catch (final IOException | PGPException | RuntimeException err) {
+            res = false;
+        }
+        return res;
+    }
+
+    /**
      * Whether stored armored keys hold a key that may verify a data
      * signature: {@link #keys(String)} is not empty.
      *

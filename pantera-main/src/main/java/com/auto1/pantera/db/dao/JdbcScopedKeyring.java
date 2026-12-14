@@ -401,7 +401,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     public boolean drop(final String scope, final String keyIdHex, final String actor) {
         final String name = ScopedKeyring.scope(scope);
         final String id = ScopedKeyring.keyIdHex(keyIdHex);
-        final boolean res = this.transaction(
+        final List<String> removed = this.transaction(
             name,
             conn -> {
                 final List<String> gone;
@@ -411,20 +411,21 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                         gone = ScopeSnapshot.dropped(JdbcScopedKeyring.keys(rows), id);
                     }
                 }
-                int count = 0;
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.DROP)) {
                     for (final String row : gone) {
                         stmt.setString(1, name);
                         stmt.setString(2, row);
-                        count += stmt.executeUpdate();
+                        stmt.executeUpdate();
                     }
                 }
-                return count;
+                return gone;
             },
             "Failed to drop a PGP key"
-        ) > 0;
+        );
+        final boolean res = !removed.isEmpty();
         if (res) {
             this.changed(name);
+            ScopeSnapshot.droppedRows(name, id, removed);
         }
         return res;
     }

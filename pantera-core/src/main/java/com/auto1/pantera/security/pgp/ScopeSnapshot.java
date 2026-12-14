@@ -329,20 +329,23 @@ public final class ScopeSnapshot {
     }
 
     /**
-     * The rows that go when a key is dropped from a scope: its own row and
-     * every row that shares a key or subkey with it
-     * ({@link ArmoredKey#ids(String, String)}), so that nothing the scope
-     * holds afterwards trusts a key of the dropped row. For a key a 2.3.0
-     * pre-release stored once per key and per subkey, dropping the primary
-     * key's row drops its subkeys' rows, and dropping a subkey's row drops
-     * the primary key's row, which trusts that subkey too. A row 2.2.21
-     * stored shares no key with another row, and goes alone. When more than
-     * one row goes, it is logged ({@code pgp_key_drop}).
+     * The rows that go when a key is dropped from a scope: its own row, and
+     * the rows a 2.3.0 pre-release stored ({@link ArmoredKey#preRelease})
+     * that share a key or subkey with it ({@link ArmoredKey#ids(String,
+     * String)}). For a key such a pre-release stored once per key and per
+     * subkey, dropping the primary key's row drops its subkeys' rows, and
+     * dropping a subkey's row drops the primary key's row, which trusts that
+     * subkey too, so nothing left trusts a key of the dropped row.
+     *
+     * <p>Two rows that each hold one key under the id of its primary key
+     * never take each other down, whatever ids they share: anyone can
+     * publish a key that binds another key's public subkey, and dropping
+     * such a key must not drop the other one.</p>
      *
      * @param rows Every stored key of the scope, trusted or pending
      * @param keyIdHex Id of the dropped key, 16 hex digits
-     * @return Ids of the rows to remove, as stored; empty when the scope
-     *  does not hold the key
+     * @return Ids of the rows to remove, as stored, in order; empty when the
+     *  scope does not hold the key
      */
     public static List<String> dropped(
         final List<ScopedKeyring.ScopedKey> rows, final String keyIdHex
@@ -352,31 +355,48 @@ public final class ScopeSnapshot {
             .findFirst();
         final List<String> res;
         if (target.isPresent()) {
-            final Set<String> gone = ArmoredKey.ids(target.get().armored(), target.get().keyIdHex());
+            final ScopedKeyring.ScopedKey named = target.get();
+            final Set<String> gone = ArmoredKey.ids(named.armored(), named.keyIdHex());
+            final boolean old = ArmoredKey.preRelease(named.armored(), named.keyIdHex());
             res = rows.stream()
                 .filter(
-                    row -> !Collections.disjoint(ArmoredKey.ids(row.armored(), row.keyIdHex()), gone)
+                    row -> row.keyIdHex().equalsIgnoreCase(named.keyIdHex())
+                        || (old || ArmoredKey.preRelease(row.armored(), row.keyIdHex()))
+                        && !Collections.disjoint(ArmoredKey.ids(row.armored(), row.keyIdHex()), gone)
                 )
                 .map(ScopedKeyring.ScopedKey::keyIdHex)
                 .sorted()
                 .collect(Collectors.toUnmodifiableList());
-            if (res.size() > 1) {
-                EcsLogger.info("com.auto1.pantera.security.pgp")
-                    .message(
-                        "Dropping a PGP key also drops the rows stored for its other keys and"
-                            + " subkeys: scope " + target.get().scope() + ", key "
-                            + target.get().keyIdHex() + ", rows " + String.join(", ", res)
-                    )
-                    .eventCategory("configuration")
-                    .eventAction("pgp_key_drop")
-                    .eventOutcome("success")
-                    .field("log.source", "application")
-                    .log();
-            }
         } else {
             res = List.of();
         }
         return res;
+    }
+
+    /**
+     * Log that dropping a key removed more rows than its own
+     * ({@link #dropped(List, String)}): {@code pgp_key_drop}.
+     *
+     * @param scope Scope, in lower case
+     * @param keyIdHex Id of the dropped key
+     * @param rows Ids of every row removed
+     */
+    public static void droppedRows(
+        final String scope, final String keyIdHex, final List<String> rows
+    ) {
+        if (rows.size() > 1) {
+            EcsLogger.info("com.auto1.pantera.security.pgp")
+                .message(
+                    "Dropping a PGP key also dropped the rows a 2.3.0 pre-release stored for its"
+                        + " keys and subkeys: scope " + scope + ", key " + keyIdHex
+                        + ", rows " + String.join(", ", rows)
+                )
+                .eventCategory("configuration")
+                .eventAction("pgp_key_drop")
+                .eventOutcome("success")
+                .field("log.source", "application")
+                .log();
+        }
     }
 
     /**
