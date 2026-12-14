@@ -115,8 +115,10 @@ public final class TrimPathSlice implements Slice {
             .status(com.auto1.pantera.http.RsStatus.INTERNAL_ERROR.code())
             .reason("route_pattern_mismatch")
             .warn("Request path was not matched to the route pattern " + this.ptn);
-        // Consume request body to prevent Vert.x request leak
-        return body.asBytesFuture().thenApply(ignored ->
+        // Drain the request body to prevent a Vert.x request leak. Drained, not
+        // buffered: the repository's credential check has not run yet, and
+        // buffering would size its buffer from the declared Content-Length.
+        return body.discard().thenApply(ignored ->
             ResponseBuilder.internalError()
                 .textBody("Request path was not routed")
                 .build()
