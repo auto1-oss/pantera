@@ -1963,7 +1963,7 @@ public final class VertxMain {
      * listener rewrites them, so on HTTP/3 they are client-written. Below the wrapper
      * the request is marked as received over HTTP/3 ({@link ClientBaseUrl#TRANSPORT}),
      * so the URLs repositories write into responses (npm tarballs, Composer, Conan,
-     * Hex, Terraform) say {@code https} and the request's {@code :authority}; the
+     * Terraform) say {@code https} and the request's {@code :authority}; the
      * wrapper drops a client-sent marker on every listener.
      * @param mctx Metrics context
      * @param slice Repository slice
