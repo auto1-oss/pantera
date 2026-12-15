@@ -295,7 +295,7 @@ public final class Http3Server {
             // behavior on the HTTP/1–2 listeners.
             final QuicheServerConnector connector; // NOPMD CloseResource - lifecycle owned by Jetty Server (this.server.addConnector(connector) below; closed on server stop)
             if (Http3Server.PROXY_PROTOCOL_ENABLED) {
-                connector = new QuicheServerConnector(
+                connector = new QuicConnector(
                     this.server, this.ssl, quic, new ProxyConnectionFactory(), http3
                 );
                 EcsLogger.info(Http3Exchange.LOGGER)
@@ -306,7 +306,7 @@ public final class Http3Server {
                     .field("log.source", "application")
                     .log();
             } else {
-                connector = new QuicheServerConnector(this.server, this.ssl, quic, http3);
+                connector = new QuicConnector(this.server, this.ssl, quic, http3);
             }
             connector.setPort(this.port);
             connector.setIdleTimeout(Http3Server.IDLE_TIMEOUT);

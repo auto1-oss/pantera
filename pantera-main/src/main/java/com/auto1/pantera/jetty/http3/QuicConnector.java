@@ -1,0 +1,157 @@
+/*
+ * Copyright (c) 2025-2026 Auto1 Group
+ * Maintainers: Auto1 DevOps Team
+ * Lead Maintainer: Ayd Asraf
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License v3.0.
+ *
+ * Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
+ */
+package com.auto1.pantera.jetty.http3;
+
+import java.io.IOException;
+import java.net.SocketAddress;
+import java.nio.ByteBuffer;
+import org.eclipse.jetty.io.Connection;
+import org.eclipse.jetty.io.EndPoint;
+import org.eclipse.jetty.quic.api.Session;
+import org.eclipse.jetty.quic.quiche.Quiche;
+import org.eclipse.jetty.quic.quiche.server.QuicheServerConnectionFactory;
+import org.eclipse.jetty.quic.quiche.server.QuicheServerConnector;
+import org.eclipse.jetty.quic.quiche.server.QuicheServerQuicConfiguration;
+import org.eclipse.jetty.quic.quiche.server.internal.ServerQuicheConnection;
+import org.eclipse.jetty.quic.quiche.server.internal.ServerQuicheSession;
+import org.eclipse.jetty.server.ConnectionFactory;
+import org.eclipse.jetty.server.Connector;
+import org.eclipse.jetty.server.Server;
+import org.eclipse.jetty.util.ssl.SslContextFactory;
+
+/**
+ * Jetty's QUIC connector, with every packet received answered at once.
+ *
+ * <p>quiche expects its user to call {@code send} after every {@code recv}: that is
+ * how acknowledgements, and anything else the received packet calls for, go out. Jetty
+ * 12.1.16 hands a received packet to quiche and sends only when a stream reads or
+ * writes, or when the quiche timer it set at its last send fires. A packet that makes
+ * no stream read or write (a retransmission of data the server already has, a
+ * {@code PING}, an acknowledgement-eliciting control frame) is therefore never
+ * acknowledged. A client that lost the server's acknowledgements (a full UDP receive
+ * buffer, a lossy network) retransmits, gets no answer, backs off exponentially and
+ * stalls until the stale timer fires, about the client's idle timeout later, or until
+ * it opens another request on the connection.</p>
+ *
+ * <p>Here every received packet is followed by a send, as quiche's own examples do.
+ * When quiche has nothing to send, the send costs one call into quiche.</p>
+ *
+ * @since 2.2.21
+ */
+final class QuicConnector extends QuicheServerConnector {
+
+    /**
+     * Ctor.
+     * @param server Jetty server
+     * @param ssl TLS of the listener
+     * @param quic QUIC configuration
+     * @param factories Factories of the protocols QUIC carries
+     */
+    QuicConnector(
+        final Server server, final SslContextFactory.Server ssl,
+        final QuicheServerQuicConfiguration quic, final ConnectionFactory... factories
+    ) {
+        super(server, ssl, quic, factories);
+    }
+
+    /**
+     * The connection of the listening socket, as Jetty's factory makes it
+     * ({@code AbstractQuicheServerConnectionFactory.newConnection} and
+     * {@code AbstractConnectionFactory.configure}), whose sessions answer every packet.
+     * @param endpoint The listening socket
+     * @return Connection
+     */
+    @Override
+    protected Connection newConnection(final EndPoint endpoint) {
+        final QuicheServerConnectionFactory factory =
+            (QuicheServerConnectionFactory) this.getDefaultConnectionFactory();
+        final ServerQuicheConnection connection = new AnsweringConnection(
+            this, factory.getSslContextFactory(), factory.getServerQuicConfiguration(),
+            endpoint, factory.getSessionListenerFactory()
+        );
+        this.getEventListeners().forEach(connection::addEventListener);
+        factory.getEventListeners().forEach(connection::addEventListener);
+        connection.setInputBufferSize(factory.getInputBufferSize());
+        return connection;
+    }
+
+    /**
+     * Connection of the listening socket whose sessions answer every packet.
+     * @since 2.2.21
+     */
+    private static final class AnsweringConnection extends ServerQuicheConnection {
+
+        /**
+         * Ctor.
+         * @param connector Connector
+         * @param ssl TLS of the listener
+         * @param quic QUIC configuration
+         * @param endpoint The listening socket
+         * @param listeners Session listener factory
+         * @checkstyle ParameterNumberCheck (5 lines)
+         */
+        AnsweringConnection(
+            final Connector connector, final SslContextFactory.Server ssl,
+            final QuicheServerQuicConfiguration quic, final EndPoint endpoint,
+            final Session.Listener.Factory listeners
+        ) {
+            super(connector, ssl, quic, endpoint, listeners);
+        }
+
+        /**
+         * A session, as Jetty's {@code ServerQuicheConnection} makes it, that answers
+         * every packet.
+         * @param quiche QUIC connection
+         * @param remote Address of the client
+         * @return Session
+         */
+        @Override
+        protected ServerQuicheSession newServerQuicheSession(
+            final Quiche quiche, final SocketAddress remote
+        ) {
+            return new AnsweringSession(
+                this, quiche,
+                Quiche.toInetSocketAddress(this.getEndPoint().getLocalSocketAddress(), false),
+                remote
+            );
+        }
+    }
+
+    /**
+     * A QUIC connection that sends what quiche has to send after every packet received.
+     * @since 2.2.21
+     */
+    private static final class AnsweringSession extends ServerQuicheSession {
+
+        /**
+         * Ctor.
+         * @param connection Connection of the listening socket
+         * @param quiche QUIC connection
+         * @param local Local address
+         * @param remote Address of the client
+         */
+        AnsweringSession(
+            final AnsweringConnection connection, final Quiche quiche,
+            final SocketAddress local, final SocketAddress remote
+        ) {
+            super(
+                connection.getConnector(), connection.getServerQuicConfiguration(), quiche,
+                connection, local, remote, connection.getSessionListenerFactory().newListener()
+            );
+        }
+
+        @Override
+        public void feed(final SocketAddress remote, final ByteBuffer cipher) throws IOException {
+            super.feed(remote, cipher);
+            this.flush();
+        }
+    }
+}
