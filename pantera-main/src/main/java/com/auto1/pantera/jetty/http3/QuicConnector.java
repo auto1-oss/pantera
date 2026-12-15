@@ -10,9 +10,12 @@
  */
 package com.auto1.pantera.jetty.http3;
 
+import com.auto1.pantera.http.log.EcsLogger;
 import java.io.IOException;
 import java.net.SocketAddress;
+import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
+import java.nio.channels.DatagramChannel;
 import org.eclipse.jetty.io.Connection;
 import org.eclipse.jetty.io.EndPoint;
 import org.eclipse.jetty.quic.api.Session;
@@ -44,22 +47,80 @@ import org.eclipse.jetty.util.ssl.SslContextFactory;
  * <p>Here every received packet is followed by a send, as quiche's own examples do.
  * When quiche has nothing to send, the send costs one call into quiche.</p>
  *
+ * <p>The listening socket also asks for a larger UDP receive buffer. One thread reads
+ * the socket; when several connections transfer at once their packets arrive in
+ * bursts, and Linux's default buffer (about 208 KiB) overflows and drops them. QUIC
+ * recovers lost packets, but a client must resend what they carried: curl built on
+ * OpenSSL's QUIC stack does not resend a lost {@code MAX_STREAM_DATA}, so the server
+ * never learns it may send more and the download stops until curl's timeout.</p>
+ *
  * @since 2.2.21
  */
 final class QuicConnector extends QuicheServerConnector {
+
+    /**
+     * UDP receive buffer to ask for, in bytes; 0 keeps the system's size.
+     */
+    private final int buffer;
 
     /**
      * Ctor.
      * @param server Jetty server
      * @param ssl TLS of the listener
      * @param quic QUIC configuration
+     * @param buffer UDP receive buffer to ask for, in bytes; 0 keeps the system's size
      * @param factories Factories of the protocols QUIC carries
+     * @checkstyle ParameterNumberCheck (5 lines)
      */
     QuicConnector(
         final Server server, final SslContextFactory.Server ssl,
-        final QuicheServerQuicConfiguration quic, final ConnectionFactory... factories
+        final QuicheServerQuicConfiguration quic, final int buffer,
+        final ConnectionFactory... factories
     ) {
         super(server, ssl, quic, factories);
+        this.buffer = buffer;
+    }
+
+    /**
+     * The listening socket, with the receive buffer asked for. Linux grants at most
+     * {@code net.core.rmem_max} and reports twice what it granted; macOS refuses a size
+     * above {@code kern.ipc.maxsockbuf}. A smaller buffer than asked for is logged.
+     * @return Bound socket
+     * @throws IOException When the socket cannot be opened or bound
+     */
+    @Override
+    protected DatagramChannel openDatagramChannel() throws IOException {
+        final DatagramChannel channel = super.openDatagramChannel();
+        if (this.buffer > 0) {
+            IOException refused = null;
+            try {
+                channel.setOption(StandardSocketOptions.SO_RCVBUF, this.buffer);
+            } catch (final IOException err) {
+                refused = err;
+            }
+            final int got = channel.getOption(StandardSocketOptions.SO_RCVBUF);
+            if (got < this.buffer) {
+                final EcsLogger log = EcsLogger.warn(Http3Exchange.LOGGER)
+                    .message(
+                        String.format(
+                            "HTTP/3 UDP receive buffer is %d bytes, below the %d asked for:"
+                                + " packets of several connections at once can be dropped,"
+                                + " and downloads of some clients then stall. On Linux raise"
+                                + " net.core.rmem_max to at least %<d",
+                            got, this.buffer
+                        )
+                    );
+                if (refused != null) {
+                    log.error(refused);
+                }
+                log.eventCategory("configuration")
+                    .eventAction("http3_receive_buffer")
+                    .field("url.port", this.getPort())
+                    .field("log.source", "application")
+                    .log();
+            }
+        }
+        return channel;
     }
 
     /**

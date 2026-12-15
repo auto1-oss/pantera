@@ -17,8 +17,11 @@ import com.auto1.pantera.http.misc.ConfigDefaults;
 import com.auto1.pantera.http.trace.SpanContext;
 import com.auto1.pantera.settings.policy.RequestLimitsSettingsLoader;
 import com.auto1.pantera.vertx.VertxSliceServer;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.net.StandardSocketOptions;
+import java.nio.channels.DatagramChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -100,6 +103,15 @@ public final class Http3Server {
      */
     private static final boolean PROXY_PROTOCOL_ENABLED = ConfigDefaults.getBoolean(
         "PANTERA_HTTP3_PROXY_PROTOCOL", false
+    );
+
+    /**
+     * UDP receive buffer the HTTP/3 listener asks for, in bytes; 0 keeps the system's
+     * size. 7 MiB, as quic-go asks for. Override via
+     * {@code PANTERA_HTTP3_UDP_RECEIVE_BUFFER}. See {@link QuicConnector}.
+     */
+    private static final int RECEIVE_BUFFER = ConfigDefaults.getInt(
+        "PANTERA_HTTP3_UDP_RECEIVE_BUFFER", 7 * 1024 * 1024
     );
 
     /**
@@ -296,7 +308,8 @@ public final class Http3Server {
             final QuicheServerConnector connector; // NOPMD CloseResource - lifecycle owned by Jetty Server (this.server.addConnector(connector) below; closed on server stop)
             if (Http3Server.PROXY_PROTOCOL_ENABLED) {
                 connector = new QuicConnector(
-                    this.server, this.ssl, quic, new ProxyConnectionFactory(), http3
+                    this.server, this.ssl, quic, Http3Server.RECEIVE_BUFFER,
+                    new ProxyConnectionFactory(), http3
                 );
                 EcsLogger.info(Http3Exchange.LOGGER)
                     .message("HTTP/3 proxy-protocol prelude parsing enabled")
@@ -306,7 +319,9 @@ public final class Http3Server {
                     .field("log.source", "application")
                     .log();
             } else {
-                connector = new QuicConnector(this.server, this.ssl, quic, http3);
+                connector = new QuicConnector(
+                    this.server, this.ssl, quic, Http3Server.RECEIVE_BUFFER, http3
+                );
             }
             connector.setPort(this.port);
             connector.setIdleTimeout(Http3Server.IDLE_TIMEOUT);
@@ -325,6 +340,17 @@ public final class Http3Server {
      */
     void receiveWindow(final long bytes) {
         this.window = bytes;
+    }
+
+    /**
+     * Size of the UDP receive buffer of the listening socket, as the system reports it.
+     * Call after {@link #start()}.
+     * @return Bytes
+     * @throws IOException When the socket cannot be read
+     */
+    int receiveBuffer() throws IOException {
+        return ((DatagramChannel) this.server.getConnectors()[0].getTransport())
+            .getOption(StandardSocketOptions.SO_RCVBUF);
     }
 
     /**
