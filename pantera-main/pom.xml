@@ -279,30 +279,6 @@ SOFTWARE.
             <version>2.26.1</version>
             <scope>runtime</scope>
         </dependency>
-        <dependency>
-            <groupId>org.eclipse.jetty.http3</groupId>
-            <artifactId>jetty-http3-server</artifactId>
-            <version>${jetty.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.eclipse.jetty.quic</groupId>
-            <artifactId>jetty-quic-quiche-jna</artifactId>
-            <version>${jetty.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.eclipse.jetty.quic</groupId>
-            <artifactId>jetty-quic-quiche-server</artifactId>
-            <version>${jetty.version}</version>
-        </dependency>
-        <!-- QUIC transport of the HTTP/3 client: the HTTP/3 tests talk to
-             Http3Server over real QUIC. The binding (jetty-quic-quiche-jna)
-             and the native library come with the server dependencies above. -->
-        <dependency>
-            <groupId>org.eclipse.jetty.quic</groupId>
-            <artifactId>jetty-quic-quiche-client</artifactId>
-            <version>${jetty.version}</version>
-            <scope>test</scope>
-        </dependency>
         <!--        adapters      -->
         <dependency>
             <groupId>com.auto1.pantera</groupId>
