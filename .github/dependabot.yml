@@ -60,9 +60,7 @@ updates:
     open-pull-requests-limit: 5
     groups:
       # One pull request for the three FROM lines: the runtime tag and the
-      # -dev tag of the build stage move together. The image copies
-      # libgcc_s.so.1 from the build stage next to the runtime's libstdc++,
-      # which assumes both come from the same gcc build.
+      # -dev tag of the build stage move together.
       eclipse-temurin:
         patterns:
           - "*eclipse-temurin*"

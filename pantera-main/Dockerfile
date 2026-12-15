@@ -57,15 +57,6 @@ RUN mkdir -p /rootfs/etc /rootfs/usr/local/bin /rootfs/opt/apm \
     install -m 0755 /tmp/jattach /rootfs/usr/local/bin/jattach && \
     rm -f /tmp/jattach.tgz /tmp/jattach
 
-# The QUIC library of HTTP/3 (libquiche, from jetty-quiche-native) needs
-# libgcc_s.so.1, which the runtime base leaves out although its libstdc++6
-# depends on it. The build stage has the same package, of the same gcc build;
-# its record goes with it, so that image scanners see it.
-RUN triplet="$(gcc -print-multiarch)" && \
-    mkdir -p "/rootfs/usr/lib/${triplet}" /rootfs/var/lib/dpkg/status.d && \
-    cp "/usr/lib/${triplet}/libgcc_s.so.1" "/rootfs/usr/lib/${triplet}/" && \
-    dpkg-query -s libgcc-s1 > /rootfs/var/lib/dpkg/status.d/libgcc-s1
-
 # The image's user and group, pantera (2021:2020), as in the earlier images.
 COPY --from=runtime-base /etc/passwd /etc/group /rootfs/etc/
 RUN echo 'pantera:x:2021:2020::/home/pantera:/sbin/nologin' >> /rootfs/etc/passwd && \
