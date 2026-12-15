@@ -196,23 +196,51 @@ final class YamlUserSignInIT {
 
     @Test
     void signInWithTheDigestIsLoggedOnceAnHourPerUser() throws Exception {
-        this.bob();
+        // A user no other test signs in with the digest: the record is
+        // de-duplicated on the node, across tests too.
+        final String digest = DigestUtils.sha256Hex("Frank-Secret-1");
+        this.user("frank", "type: sha256", "pass: " + digest);
         this.importUsers();
         final AuthFromDb auth = new AuthFromDb(YamlUserSignInIT.source);
         try (LogCapture logs = LogCapture.of(YamlUserSignInIT.AUTH)) {
-            auth.user("bob", YamlUserSignInIT.DIGEST);
-            auth.user("bob", YamlUserSignInIT.DIGEST);
+            auth.user("frank", digest);
+            auth.user("frank", digest);
             MatcherAssert.assertThat(
                 "two sign-ins with the digest log one warning naming the user",
                 logs.action("digest_sign_in").stream()
                     .map(event -> String.valueOf(event.get("user.name")))
                     .toList(),
-                new IsEqual<>(List.of("bob"))
+                new IsEqual<>(List.of("frank"))
             );
             MatcherAssert.assertThat(
                 "which does not write the digest",
                 YamlUserSignInIT.messages(logs, "digest_sign_in").get(0),
-                new IsNot<>(new StringContains(YamlUserSignInIT.DIGEST))
+                new IsNot<>(new StringContains(digest))
+            );
+        }
+    }
+
+    @Test
+    void digestInTheOldPasswordOfAPasswordChangeIsLoggedWithTheSignIns() throws Exception {
+        final String digest = DigestUtils.sha256Hex("Erin-Secret-1");
+        this.user("erin", "type: sha256", "pass: " + digest);
+        this.importUsers();
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.AUTH)) {
+            new AuthFromDb(YamlUserSignInIT.source).user("erin", digest);
+            // The REST API checks the old password of a password change
+            // through UserDao, with an AuthFromDb of its own each time.
+            MatcherAssert.assertThat(
+                "the digest is the old password",
+                new UserDao(YamlUserSignInIT.source).passwordMatches("erin", digest),
+                new IsEqual<>(true)
+            );
+            new UserDao(YamlUserSignInIT.source).passwordMatches("erin", digest);
+            MatcherAssert.assertThat(
+                "a sign-in and two old-password checks log one warning",
+                logs.action("digest_sign_in").stream()
+                    .map(event -> String.valueOf(event.get("user.name")))
+                    .toList(),
+                new IsEqual<>(List.of("erin"))
             );
         }
     }

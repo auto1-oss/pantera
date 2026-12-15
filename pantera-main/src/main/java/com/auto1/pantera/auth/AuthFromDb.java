@@ -63,14 +63,20 @@ public final class AuthFromDb implements Authentication {
     private static final Pattern DIGEST = Pattern.compile("[0-9a-f]{64}");
 
     /**
+     * Users whose sign-in with a digest was logged in the last hour on this
+     * node. Shared by every instance: the sign-in chain has one, and the
+     * old-password check of a password change ({@code UserDao}) makes its own
+     * each time.
+     */
+    private static final Cache<String, Boolean> DIGESTS = Caffeine.newBuilder()
+        .expireAfterWrite(Duration.ofHours(1))
+        .maximumSize(10_000)
+        .build();
+
+    /**
      * Database data source.
      */
     private final DataSource source;
-
-    /**
-     * Users whose sign-in with a digest was logged in the last hour.
-     */
-    private final Cache<String, Boolean> digests;
 
     /**
      * Ctor.
@@ -78,10 +84,6 @@ public final class AuthFromDb implements Authentication {
      */
     public AuthFromDb(final DataSource source) {
         this.source = source;
-        this.digests = Caffeine.newBuilder()
-            .expireAfterWrite(Duration.ofHours(1))
-            .maximumSize(10_000)
-            .build();
     }
 
     /**
@@ -221,13 +223,13 @@ public final class AuthFromDb implements Authentication {
         final boolean digest = AuthFromDb.isDigest(pass);
         final Optional<AuthUser> user;
         if (BCrypt.checkpw(digest ? pass : DigestUtils.sha256Hex(pass), hash)) {
-            if (digest && this.digests.asMap().putIfAbsent(name, Boolean.TRUE) == null) {
+            if (digest && AuthFromDb.DIGESTS.asMap().putIfAbsent(name, Boolean.TRUE) == null) {
                 EcsLogger.warn("com.auto1.pantera.auth")
                     .message(
                         "A user of security/users with type sha256 signed in with the digest "
                             + "the file holds instead of the password. Signing in with the "
                             + "digest is deprecated and will be removed in a later release: "
-                            + "sign in with the password. Logged once an hour per user"
+                            + "sign in with the password. Logged once an hour per user and node"
                     )
                     .eventCategory("authentication")
                     .eventAction("digest_sign_in")
