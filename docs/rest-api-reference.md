@@ -2564,7 +2564,9 @@ normalised to it. For a `file-proxy` it is the request path, and `version` the
 file name (2.2.21); the version `latest` a `file-proxy` block had before is
 accepted and reaches the block of the file. An unblock of a `file-proxy` file
 also releases a block under `latest`, which a 2.2.20 node writes during a
-rolling upgrade. See the per-format naming table in the
+rolling upgrade; when there is none, the unblock is written under `latest` too
+(and under the file name for a block under `latest`), so a node of either
+version finds it. See the per-format naming table in the
 [cooldown admin guide](admin-guide/cooldown.md).
 
 **Authentication:** JWT Bearer token required.

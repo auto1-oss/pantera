@@ -1274,6 +1274,84 @@ final class JdbcCooldownServiceTest {
     }
 
     @Test
+    void unblockingAFileProxyFileWritesAReleasedLatestRowForA2220Node() {
+        final String repo = "files_unblock";
+        final String path = "/tools/cli-1.0.tar.gz";
+        final CooldownInspector fresh = JdbcCooldownServiceTest.releasedAt(
+            Instant.now().minus(Duration.ofHours(1))
+        );
+        MatcherAssert.assertThat(
+            "2.2.21 blocks the file under its name",
+            this.service.evaluate(fileRequest(repo, path, "cli-1.0.tar.gz"), fresh)
+                .join().blocked(),
+            new IsEqual<>(true)
+        );
+        // As the cooldown routes do: the file, then the placeholder of 2.2.20.
+        this.service.unblock("file-proxy", repo, path, "cli-1.0.tar.gz", "alice").join();
+        this.service.unblock("file-proxy", repo, path, "latest", "alice").join();
+        MatcherAssert.assertThat(
+            "the block of the file is released",
+            this.statusOf(repo, path, "cli-1.0.tar.gz"), new IsEqual<>(Optional.of("INACTIVE"))
+        );
+        MatcherAssert.assertThat(
+            "a released latest row is written for a 2.2.20 node, which has none yet",
+            this.statusOf(repo, path, "latest"), new IsEqual<>(Optional.of("INACTIVE"))
+        );
+        MatcherAssert.assertThat(
+            "so the lookup of a 2.2.20 node (the path and latest) finds the release",
+            this.freshService().evaluate(fileRequest(repo, path, "latest"), fresh)
+                .join().blocked(),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void unblockingTheLatestBlockOfA2220NodeWritesAReleasedRowForTheFile() {
+        final String repo = "files_unblock_old";
+        final String path = "/tools/cli-2.0.tar.gz";
+        final CooldownInspector fresh = JdbcCooldownServiceTest.releasedAt(
+            Instant.now().minus(Duration.ofHours(1))
+        );
+        MatcherAssert.assertThat(
+            "a 2.2.20 node blocks the file under latest",
+            this.service.evaluate(fileRequest(repo, path, "latest"), fresh).join().blocked(),
+            new IsEqual<>(true)
+        );
+        this.service.unblock("file-proxy", repo, path, "cli-2.0.tar.gz", "alice").join();
+        this.service.unblock("file-proxy", repo, path, "latest", "alice").join();
+        MatcherAssert.assertThat(
+            "the latest block is released",
+            this.statusOf(repo, path, "latest"), new IsEqual<>(Optional.of("INACTIVE"))
+        );
+        MatcherAssert.assertThat(
+            "a released row is written for the file, which 2.2.21 asks for",
+            this.statusOf(repo, path, "cli-2.0.tar.gz"), new IsEqual<>(Optional.of("INACTIVE"))
+        );
+        MatcherAssert.assertThat(
+            "so a 2.2.21 node finds the release",
+            this.freshService().evaluate(fileRequest(repo, path, "cli-2.0.tar.gz"), fresh)
+                .join().blocked(),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void unblockingAFileProxyFileThatIsNotBlockedWritesNothing() {
+        final String repo = "files_never_blocked";
+        final String path = "/tools/cli-3.0.tar.gz";
+        this.service.unblock("file-proxy", repo, path, "cli-3.0.tar.gz", "alice").join();
+        this.service.unblock("file-proxy", repo, path, "latest", "alice").join();
+        MatcherAssert.assertThat(
+            "no row for the file",
+            this.statusOf(repo, path, "cli-3.0.tar.gz"), new IsEqual<>(Optional.empty())
+        );
+        MatcherAssert.assertThat(
+            "no row for latest",
+            this.statusOf(repo, path, "latest"), new IsEqual<>(Optional.empty())
+        );
+    }
+
+    @Test
     void freshDockerTagIsBlockedFromItsRecordedReleaseDate() {
         final com.auto1.pantera.publishdate.DbPublishDateRegistry dates =
             new com.auto1.pantera.publishdate.DbPublishDateRegistry(this.dataSource, java.util.Map.of());
@@ -1303,6 +1381,12 @@ final class JdbcCooldownServiceTest {
                 (repoType, name, version) -> CompletableFuture.completedFuture(Optional.empty())
             );
         }
+    }
+
+    private static CooldownRequest fileRequest(
+        final String repo, final String path, final String version
+    ) {
+        return new CooldownRequest("file-proxy", repo, path, version, "u", Instant.now());
     }
 
     private static CooldownRequest dockerRequest(
