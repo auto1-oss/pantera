@@ -63,7 +63,9 @@ import org.reactivestreams.Subscription;
  * together with earlier data, and the client then waits for it until its timeout. And a
  * DATA frame carries at most 64 KiB: when the library cannot take a frame at once, Jetty
  * waits until the client lets it send the whole rest of the frame, which for a frame
- * larger than the client lets the server send ahead never comes.</p>
+ * larger than the client lets the server send ahead never comes. The cap avoids that
+ * wait for a client that lets the server send more than 64 KiB ahead on a stream; one
+ * with a smaller stream window can still meet it.</p>
  *
  * @since 0.31
  */
@@ -602,11 +604,11 @@ public final class Http3Connection {
                 final ByteBuffer kept = this.held;
                 this.held = null;
                 Http3Connection.this.stream.data(new DataFrame(kept, true), promise);
-            } else if (this.head) {
-                Http3Connection.this.stream.data(
-                    new DataFrame(ByteBuffer.allocate(0), true), promise
-                );
             } else {
+                // The head goes out only with a buffer that has data, whose last part
+                // is then held (next()): without held data the head is not sent yet,
+                // and the end of the stream never goes alone in an empty DATA frame.
+                assert !this.head : "the end of the body, after its head, with no data held";
                 this.head = true;
                 Http3Connection.this.stream.respond(new HeadersFrame(this.meta(), true), promise);
             }
