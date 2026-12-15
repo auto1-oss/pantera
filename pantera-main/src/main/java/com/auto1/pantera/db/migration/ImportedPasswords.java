@@ -87,12 +87,14 @@ final class ImportedPasswords {
     /**
      * Check the users of the files against their stored passwords, give the
      * provable {@code sha256} rows the password, and name the users that do
-     * not match.
-     * @return Whether every user of the files matches, without an error
+     * not match. Without the directory nothing is checked, and nothing is
+     * proven either: a directory mounted later is checked at the next start.
+     * @return Whether every user of the files matches, without an error;
+     *  false when there is no directory
      */
     boolean check() {
         if (!Files.isDirectory(this.users)) {
-            return true;
+            return false;
         }
         final List<String> repaired = new ArrayList<>();
         final List<String> unmatched = new ArrayList<>();

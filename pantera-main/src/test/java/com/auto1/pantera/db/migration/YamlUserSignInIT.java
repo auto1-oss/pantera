@@ -407,6 +407,28 @@ final class YamlUserSignInIT {
     }
 
     @Test
+    void directoryMountedAfterAStartWithoutItIsChecked() throws Exception {
+        YamlUserSignInIT.earlierImport("alice", BCrypt.hashpw("Alice-Secret-1", BCrypt.gensalt()));
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
+            this.importUsers();
+            MatcherAssert.assertThat(
+                "a start without security/users has nothing to name",
+                YamlUserSignInIT.messages(logs, "imported_password_check"),
+                new IsEqual<>(List.of())
+            );
+        }
+        this.user("alice", "type: plain", "pass: Alice-Secret-1");
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
+            this.importUsers();
+            MatcherAssert.assertThat(
+                "the start after the directory is mounted checks it and names the user",
+                YamlUserSignInIT.messages(logs, "imported_password_check"),
+                YamlUserSignInIT.naming("alice")
+            );
+        }
+    }
+
+    @Test
     void passwordSetAgainAfterAnEarlierImportSignsIn() throws Exception {
         this.user("alice", "type: plain", "pass: Alice-Secret-1");
         YamlUserSignInIT.earlierImport("alice", BCrypt.hashpw("Alice-Secret-1", BCrypt.gensalt()));
