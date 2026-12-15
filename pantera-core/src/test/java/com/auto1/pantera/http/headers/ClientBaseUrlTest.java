@@ -268,14 +268,6 @@ final class ClientBaseUrlTest {
             new ClientBaseUrl(Headers.from("Host", "pantera:8081")).servedVaryHeaderValue(),
             new IsEqual<>("Host, X-Forwarded-Proto, X-Forwarded-Host, X-Forwarded-Prefix")
         );
-        MatcherAssert.assertThat(
-            "over HTTP/3 the served origin varies on Host only",
-            new ClientBaseUrl(
-                Headers.from("Host", "pantera:8443")
-                    .add(ClientBaseUrl.TRANSPORT, ClientBaseUrl.HTTP3)
-            ).servedVaryHeaderValue(),
-            new IsEqual<>("Host")
-        );
     }
 
     @Test
@@ -424,65 +416,5 @@ final class ClientBaseUrlTest {
             new ClientBaseUrl(Headers.from("Host", "reg.example.com")).varyHeaderValue(),
             new IsEqual<>("")
         );
-    }
-
-    @Test
-    void http3RequestIsHttpsFromItsHost() {
-        MatcherAssert.assertThat(
-            new ClientBaseUrl(ClientBaseUrlTest.http3("reg.example.com:8443"), false)
-                .derive("/npm_group/pnpm", "/pnpm"),
-            new IsEqual<>(Optional.of("https://reg.example.com:8443/npm_group"))
-        );
-    }
-
-    /**
-     * Nothing in front of a QUIC listener rewrites forwarded headers, so on
-     * HTTP/3 they are the client's own and never steer the base, even when the
-     * deployment trusts them on its HTTP/1.1 and HTTP/2 listener.
-     */
-    @Test
-    void http3RequestIgnoresForwardedHeadersEvenWhenTrusted() {
-        final Headers headers = ClientBaseUrlTest.http3("reg.example.com:8443")
-            .add("X-Forwarded-Proto", "http")
-            .add("X-Forwarded-Host", "evil.example.com")
-            .add("X-Forwarded-Prefix", "/evil");
-        MatcherAssert.assertThat(
-            new ClientBaseUrl(headers, true).derive("/npm_group/pnpm", "/pnpm"),
-            new IsEqual<>(Optional.of("https://reg.example.com:8443/npm_group"))
-        );
-    }
-
-    @Test
-    void forcedSchemeWinsOverHttp3() {
-        ClientBaseUrlSettingsRegistry.install(
-            () -> new ClientBaseUrlSettings(false, List.of(), "", "http")
-        );
-        MatcherAssert.assertThat(
-            new ClientBaseUrl(ClientBaseUrlTest.http3("reg.example.com:8443")).origin(),
-            new IsEqual<>("http://reg.example.com:8443")
-        );
-    }
-
-    @Test
-    void canonicalBaseUrlWinsOverHttp3() {
-        ClientBaseUrlSettingsRegistry.install(
-            () -> new ClientBaseUrlSettings(false, List.of(), "https://reg.example.com/artifactory")
-        );
-        MatcherAssert.assertThat(
-            new ClientBaseUrl(ClientBaseUrlTest.http3("internal:8443"))
-                .derive("/npm_group/pnpm", "/pnpm"),
-            new IsEqual<>(Optional.of("https://reg.example.com/artifactory/npm_group"))
-        );
-    }
-
-    /**
-     * Headers of a request the HTTP/3 listener stamped.
-     * @param host Host, from the request's :authority
-     * @return Headers
-     */
-    private static Headers http3(final String host) {
-        return new Headers()
-            .add("Host", host)
-            .add(ClientBaseUrl.TRANSPORT, ClientBaseUrl.HTTP3);
     }
 }

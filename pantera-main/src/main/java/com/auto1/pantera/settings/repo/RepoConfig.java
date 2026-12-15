@@ -191,11 +191,24 @@ public final class RepoConfig {
     }
 
     /**
-     * Start repo on http3 version?
+     * Whether the configuration asks for HTTP/3 ({@code http3: true}). HTTP/3
+     * is not available: the key is read only to warn that it is ignored, and
+     * {@code http3_ssl} is never read.
      * @return True if so
      */
-    public boolean startOnHttp3() {
+    public boolean http3Requested() {
         return Boolean.parseBoolean(this.repoYaml().string("http3"));
+    }
+
+    /**
+     * Whether the repository's HTTP client settings ask for HTTP/3
+     * ({@code http_client.http3: true}). HTTP/3 is not available: the key is
+     * read only to warn that it is ignored.
+     * @return True if so
+     */
+    public boolean http3ClientRequested() {
+        final YamlMapping client = this.repoYaml().yamlMapping("http_client");
+        return client != null && Boolean.parseBoolean(client.string("http3"));
     }
 
     /**

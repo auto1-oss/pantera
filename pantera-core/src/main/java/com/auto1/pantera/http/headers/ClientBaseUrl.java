@@ -66,14 +66,6 @@ import java.util.Optional;
  * to tier 3 (request-derived, subject to the allowlist above) exactly as
  * before this setting existed.</p>
  *
- * <p><b>HTTP/3.</b> A request the HTTP/3 listener received carries
- * {@link #TRANSPORT}. It always came over TLS, straight from the client:
- * nothing in front of a QUIC listener rewrites forwarded headers. Its scheme
- * is therefore {@code https}, and {@code X-Forwarded-*} are never read for
- * it, whatever {@code trust_forwarded_headers} says. A forced {@code
- * client_base_scheme} and, on the main port, the canonical base URL still
- * win, as they do on HTTP/1.1 and HTTP/2.</p>
- *
  * <p>All three settings are read dynamically on every construction via {@link
  * ClientBaseUrlSettingsRegistry#active()} — a change made through the admin
  * API applies to the very next request, no restart required. The
@@ -112,33 +104,14 @@ public final class ClientBaseUrl {
     public static final String ORIGINAL_PATH = "X-Original-Path";
 
     /**
-     * Internal header naming the transport a listener received the request
-     * over. Only the HTTP/3 listener stamps it, with {@link #HTTP3}; the
-     * client-facing entry ({@code EcsLoggingSlice}) drops a client-sent copy
-     * on every listener.
-     */
-    public static final String TRANSPORT = "X-Pantera-Ctx-Transport";
-
-    /**
-     * {@link #TRANSPORT} value of a request received over HTTP/3.
-     */
-    public static final String HTTP3 = "h3";
-
-    /**
      * Request headers.
      */
     private final Headers headers;
 
     /**
-     * Whether {@code X-Forwarded-*} headers are honoured for this instance:
-     * never for a request received over HTTP/3.
+     * Whether {@code X-Forwarded-*} headers are honoured for this instance.
      */
     private final boolean trustForwarded;
-
-    /**
-     * Whether the request was received over HTTP/3, and so over TLS.
-     */
-    private final boolean http3;
 
     /**
      * {@code Host} values permitted to be used when deriving a base for this
@@ -222,10 +195,7 @@ public final class ClientBaseUrl {
         final String canonicalBaseUrl, final String schemeSetting
     ) {
         this.headers = headers;
-        this.http3 = ClientBaseUrl.HTTP3.equals(
-            ClientBaseUrl.firstOf(headers, ClientBaseUrl.TRANSPORT).orElse("")
-        );
-        this.trustForwarded = trustForwarded && !this.http3;
+        this.trustForwarded = trustForwarded;
         this.hostAllowlist = hostAllowlist;
         this.canonicalOrigin = ClientBaseUrl.originOf(canonicalBaseUrl);
         this.canonicalPrefix = ClientBaseUrl.pathOf(canonicalBaseUrl);
@@ -267,9 +237,8 @@ public final class ClientBaseUrl {
 
     /**
      * Client-facing scheme. The {@code client_base_scheme} setting wins when
-     * it forces a value; a request received over HTTP/3 is {@code https};
-     * otherwise {@code X-Forwarded-Proto} is honoured when trusted, and
-     * failing that the scheme is {@code http}.
+     * it forces a value; otherwise {@code X-Forwarded-Proto} is honoured when
+     * trusted, and failing that the scheme is {@code http}.
      *
      * <p>A deployment behind a TLS-terminating layer-4 load balancer (an AWS
      * NLB with a TLS listener, say) receives neither TLS nor {@code
@@ -282,8 +251,6 @@ public final class ClientBaseUrl {
         final String result;
         if (!ClientBaseUrlSettings.SCHEME_AUTO.equals(this.schemeSetting)) {
             result = this.schemeSetting;
-        } else if (this.http3) {
-            result = "https";
         } else if (this.trustForwarded) {
             final Optional<String> forwarded = this.first("X-Forwarded-Proto");
             if (forwarded.isEmpty()) {
@@ -382,9 +349,7 @@ public final class ClientBaseUrl {
      * ClientBaseUrl} instance, including one built from headers unrelated to
      * the response being built. A change applied through the admin API is
      * therefore reflected in the very next response's {@code Vary} header,
-     * with no restart. The one exception is the HTTP/3 marker ({@link
-     * #TRANSPORT}): forwarded headers never shape a response to an HTTP/3
-     * request, so they are not listed for one.</p>
+     * with no restart.</p>
      *
      * @return Vary header value, or {@code ""} when nothing varies
      */
@@ -402,8 +367,7 @@ public final class ClientBaseUrl {
      * {@code Vary} response header value for a response whose body embeds
      * the base {@link #served(String)} derives, which never reads the
      * canonical base URL: {@code Host}, and the {@code X-Forwarded-*}
-     * triplet when this instance trusts forwarded headers (never for a
-     * request received over HTTP/3).
+     * triplet when this instance trusts forwarded headers.
      *
      * @return Vary header value, never empty
      */
@@ -485,12 +449,11 @@ public final class ClientBaseUrl {
      * <p>For a repository served on its own port: the canonical base names
      * the main port's origin, which does not serve that repository, so its
      * links must point at the origin the client reached. The scheme follows
-     * {@link #origin()}: a forced {@code client_base_scheme}, {@code https}
-     * for a request received over HTTP/3, a trusted {@code
-     * X-Forwarded-Proto}, else {@code http}. The authority is the {@code Host}
-     * header ({@code :authority} on HTTP/3), subject to the host allowlist,
-     * or a trusted {@code X-Forwarded-Host}; a trusted {@code
-     * X-Forwarded-Prefix} is kept.</p>
+     * {@link #origin()}: a forced {@code client_base_scheme}, a trusted
+     * {@code X-Forwarded-Proto}, else {@code http}. The authority is the
+     * {@code Host} header, subject to the host allowlist, or a trusted
+     * {@code X-Forwarded-Host}; a trusted {@code X-Forwarded-Prefix} is
+     * kept.</p>
      *
      * @param repoPath Repository base path
      * @return Absolute URL without a trailing slash
@@ -569,18 +532,7 @@ public final class ClientBaseUrl {
      * @return Header value
      */
     private Optional<String> first(final String name) {
-        return ClientBaseUrl.firstOf(this.headers, name);
-    }
-
-    /**
-     * First non-blank value of a header, taking the leftmost entry of a
-     * comma-separated forwarded chain.
-     * @param headers Headers
-     * @param name Header name
-     * @return Header value
-     */
-    private static Optional<String> firstOf(final Headers headers, final String name) {
-        final List<String> values = headers.values(name);
+        final List<String> values = this.headers.values(name);
         Optional<String> result = Optional.empty();
         if (!values.isEmpty()) {
             final String raw = values.get(0);

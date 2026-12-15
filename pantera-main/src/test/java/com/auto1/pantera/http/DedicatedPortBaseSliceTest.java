@@ -53,20 +53,6 @@ final class DedicatedPortBaseSliceTest {
     }
 
     @Test
-    void anHttp3RequestIsLinkedWithHttps() {
-        DedicatedPortBaseSliceTest.settings(true, List.of(), "auto");
-        MatcherAssert.assertThat(
-            DedicatedPortBaseSliceTest.stamped(
-                Optional.empty(),
-                Headers.from("Host", "pantera:8443")
-                    .add(ClientBaseUrl.TRANSPORT, ClientBaseUrl.HTTP3)
-                    .add("X-Forwarded-Host", "evil.example.com")
-            ),
-            new IsEqual<>(Optional.of("https://pantera:8443/my-repo"))
-        );
-    }
-
-    @Test
     void aForcedSchemeApplies() {
         DedicatedPortBaseSliceTest.settings(false, List.of(), "https");
         MatcherAssert.assertThat(
@@ -157,20 +143,6 @@ final class DedicatedPortBaseSliceTest {
             new IsEqual<>(
                 List.of("Host, X-Forwarded-Proto, X-Forwarded-Host, X-Forwarded-Prefix")
             )
-        );
-    }
-
-    @Test
-    void aDerivedBaseOverHttp3VariesOnHostOnly() {
-        DedicatedPortBaseSliceTest.settings(true, List.of(), "auto");
-        MatcherAssert.assertThat(
-            DedicatedPortBaseSliceTest.vary(
-                Optional.empty(),
-                Headers.from("Host", "pantera:8443")
-                    .add(ClientBaseUrl.TRANSPORT, ClientBaseUrl.HTTP3),
-                Headers.EMPTY
-            ),
-            new IsEqual<>(List.of("Host"))
         );
     }
 

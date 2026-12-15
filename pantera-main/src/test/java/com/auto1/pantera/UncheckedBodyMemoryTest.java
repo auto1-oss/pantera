@@ -12,13 +12,19 @@ package com.auto1.pantera;
 
 import com.amihaiemil.eoyaml.Yaml;
 import com.auto1.pantera.asto.Concatenation;
+import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.auth.JwtTokens;
 import com.auto1.pantera.cache.StoragesCache;
+import com.auto1.pantera.http.BaseSlice;
+import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.body.BoundedContent;
 import com.auto1.pantera.http.misc.ConfigDefaults;
-import com.auto1.pantera.jetty.http3.Http3Server;
-import com.auto1.pantera.jetty.http3.Http3Streams;
+import com.auto1.pantera.http.rq.RequestLine;
+import com.auto1.pantera.http.server.SecurityHeadersSlice;
+import com.auto1.pantera.http.slice.EcsLoggingSlice;
+import com.auto1.pantera.http.trace.SpanContext;
 import com.auto1.pantera.settings.MetricsContext;
 import com.auto1.pantera.settings.StorageByAlias;
 import com.auto1.pantera.settings.repo.RepoConfig;
@@ -26,28 +32,26 @@ import com.auto1.pantera.settings.repo.Repositories;
 import com.auto1.pantera.test.TestSettings;
 import com.auto1.pantera.vertx.VertxSliceServer;
 import java.lang.management.ManagementFactory;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
-import java.time.Duration;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import org.eclipse.jetty.http.HttpFields;
-import org.eclipse.jetty.http.HttpHeader;
-import org.eclipse.jetty.http.HttpURI;
-import org.eclipse.jetty.http.HttpVersion;
-import org.eclipse.jetty.http.MetaData;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.reactivestreams.Publisher;
+import org.reactivestreams.Subscription;
 
 /**
  * A repository on its own port answers or reads some requests before any credential is
@@ -58,11 +62,12 @@ import org.junit.jupiter.api.io.TempDir;
  * of a group checks credentials, and is reached unchecked without credentials where
  * {@code anonymous_read} is on. So the body a request declares must not size any
  * buffer. Each request declares 1 GiB (the audit of a proxy or a group 1 MiB, within
- * its body cap) and sends no DATA; the HTTP/3 listener reads its head on the test
- * thread, whose allocations are measured.
- * The listener's request-size limit is pinned above the declared body, and each request
- * must reach the read of its body before anything is answered: a request answered first
- * (a 413, a 401) reads nothing, so its measure would prove nothing.
+ * its body cap) and sends no byte of it; the test thread hands it to the chain the
+ * HTTP/1.1 and HTTP/2 listener of a repository port puts in front of the repository,
+ * with the body as that listener streams it, and its allocations are measured.
+ * The request-size limit of the body is pinned above the declared body, and each
+ * request must reach the read of its body before anything is answered: a request
+ * answered first (a 413, a 401) reads nothing, so its measure would prove nothing.
  *
  * @since 2.2.21
  */
@@ -87,7 +92,7 @@ final class UncheckedBodyMemoryTest {
     private static final long AUDIT_DECLARED = 1L << 20;
 
     /**
-     * Request-size limit of the listener: the default, whatever the environment sets.
+     * Request-size limit of the body: the default, whatever the environment sets.
      */
     private static final long LIMIT = 10L << 30;
 
@@ -127,7 +132,7 @@ final class UncheckedBodyMemoryTest {
 
     @Test
     void filteredPathReservesNothingForTheDeclaredBody() throws Exception {
-        final Http3Server server = this.server(
+        final Slice server = this.server(
             "my-npm",
             String.join(
                 "\n",
@@ -206,15 +211,15 @@ final class UncheckedBodyMemoryTest {
     }
 
     /**
-     * Bytes the thread that reads the head of a request that declares {@link #DECLARED}
-     * bytes, with credentials no one checked yet, allocates for it.
-     * @param server Server
+     * Bytes the thread that hands a request that declares {@link #DECLARED} bytes, with
+     * credentials no one checked yet, to the entry chain allocates for it.
+     * @param server Entry chain of the repository port
      * @param method Request method
      * @param path Request path
      * @return Allocated bytes
      */
     private static long allocated(
-        final Http3Server server, final String method, final String path
+        final Slice server, final String method, final String path
     ) {
         return UncheckedBodyMemoryTest.allocated(
             server, method, path, UncheckedBodyMemoryTest.UNCHECKED,
@@ -223,10 +228,11 @@ final class UncheckedBodyMemoryTest {
     }
 
     /**
-     * Bytes the thread that reads a request head allocates for it. The same head is read
-     * once before, so that what is measured is the request, not class loading. The
-     * request must have reached the read of its body, with nothing answered before it.
-     * @param server Server
+     * Bytes the thread that hands a request to the entry chain allocates for it. The same
+     * request is handed once before, so that what is measured is the request, not class
+     * loading. The request must have reached the read of its body, with nothing answered
+     * before it.
+     * @param server Entry chain of the repository port
      * @param method Request method
      * @param path Request path
      * @param credentials Value of the {@code Authorization} header, {@link #NONE} for none
@@ -234,7 +240,7 @@ final class UncheckedBodyMemoryTest {
      * @return Allocated bytes
      */
     private static long allocated(
-        final Http3Server server, final String method, final String path,
+        final Slice server, final String method, final String path,
         final String credentials, final long declared
     ) {
         final com.sun.management.ThreadMXBean threads =
@@ -252,12 +258,10 @@ final class UncheckedBodyMemoryTest {
                 + " streams it to the repository instead of buffering it first"
         );
         final long thread = Thread.currentThread().threadId();
-        Http3Streams.head(
-            server, UncheckedBodyMemoryTest.request(method, path, credentials, declared)
-        );
+        UncheckedBodyMemoryTest.serve(server, method, path, credentials, declared);
         final long before = threads.getThreadAllocatedBytes(thread);
-        final List<String> calls = Http3Streams.head(
-            server, UncheckedBodyMemoryTest.request(method, path, credentials, declared)
+        final List<String> calls = UncheckedBodyMemoryTest.serve(
+            server, method, path, credentials, declared
         );
         final long allocated = threads.getThreadAllocatedBytes(thread) - before;
         MatcherAssert.assertThat(
@@ -273,7 +277,7 @@ final class UncheckedBodyMemoryTest {
 
     /**
      * Whether the body was read before any answer was sent.
-     * @param calls Methods called on the stream, in order
+     * @param calls What happened to the request, in order
      * @return True when {@code read} comes before any {@code respond}
      */
     private static boolean readBeforeAnswer(final List<String> calls) {
@@ -282,41 +286,66 @@ final class UncheckedBodyMemoryTest {
     }
 
     /**
-     * A request with a body.
+     * Hand a request with a body that never sends a byte to the entry chain, on the
+     * calling thread, as the HTTP/1.1 and HTTP/2 listener does for a body it streams: a
+     * known size and the request-size limit. What happens to the request is recorded in
+     * order: {@code read} when the body is asked for bytes, {@code respond} when the
+     * answer is ready.
+     * @param server Entry chain of the repository port
      * @param method Method
      * @param path Path
      * @param credentials Value of the {@code Authorization} header, {@link #NONE} for none
      * @param declared Declared body size
-     * @return Request head
+     * @return What happened so far, in order; later events are added as they come
      */
-    private static MetaData.Request request(
-        final String method, final String path, final String credentials, final long declared
+    private static List<String> serve(
+        final Slice server, final String method, final String path,
+        final String credentials, final long declared
     ) {
-        final HttpFields.Mutable fields = HttpFields.build()
-            .put(HttpHeader.CONTENT_LENGTH, Long.toString(declared))
-            .put(HttpHeader.CONTENT_TYPE, "application/json");
+        final List<String> calls = new CopyOnWriteArrayList<>();
+        final Headers headers = new Headers()
+            .add("Host", "127.0.0.1:" + UncheckedBodyMemoryTest.PORT)
+            .add("Content-Length", Long.toString(declared))
+            .add("Content-Type", "application/json");
         if (!credentials.isEmpty()) {
-            fields.put(HttpHeader.AUTHORIZATION, credentials);
+            headers.add("Authorization", credentials);
         }
-        return new MetaData.Request(
-            method,
-            HttpURI.from("https://127.0.0.1:" + UncheckedBodyMemoryTest.PORT + path),
-            HttpVersion.HTTP_3,
-            fields
+        final Publisher<ByteBuffer> silent = subscriber -> subscriber.onSubscribe(
+            new Subscription() {
+                @Override
+                public void request(final long count) {
+                    calls.add("read");
+                }
+
+                @Override
+                public void cancel() {
+                    calls.add("cancel");
+                }
+            }
         );
+        new EcsLoggingSlice(server, "127.0.0.1", SpanContext.extract(headers), false)
+            .response(
+                new RequestLine(method, path, "HTTP/1.1"),
+                headers,
+                new BoundedContent(
+                    new Content.From(declared, silent), UncheckedBodyMemoryTest.LIMIT
+                )
+            ).whenComplete((response, error) -> calls.add("respond"));
+        return calls;
     }
 
     /**
-     * The HTTP/3 listener of a repository on its own port, wired as {@code VertxMain}
-     * wires it. The repositories known are an npm repository on the port, a member npm
-     * repository, and an npm proxy, a docker proxy and an npm group on the port; the
-     * npm proxy and group allow anonymous reads.
+     * The chain the HTTP/1.1 and HTTP/2 listener of a repository on its own port puts in
+     * front of the repository, wired as {@code VertxMain} wires it, below the access-log
+     * entry that {@link #serve} adds per request. The repositories known are an npm
+     * repository on the port, a member npm repository, and an npm proxy, a docker proxy
+     * and an npm group on the port; the npm proxy and group allow anonymous reads.
      * @param name Repository served
      * @param extra More settings of {@code my-npm}, as YAML lines
-     * @return Server, not started
+     * @return Entry chain
      * @throws Exception On error
      */
-    private Http3Server server(final String name, final String extra) throws Exception {
+    private Slice server(final String name, final String extra) throws Exception {
         final KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
         gen.initialize(2048);
         final KeyPair keys = gen.generateKeyPair();
@@ -359,17 +388,14 @@ final class UncheckedBodyMemoryTest {
             ).slice(new Key.From(name), UncheckedBodyMemoryTest.PORT)
         );
         final MetricsContext mctx = new MetricsContext(Yaml.createYamlMappingBuilder().build());
-        return new Http3Server(
-            (peer, span) -> VertxMain.http3Entry(mctx, repo, peer, span), 0, null,
-            () -> UncheckedBodyMemoryTest.LIMIT, Duration.ZERO
-        );
+        return new SecurityHeadersSlice(new BaseSlice(mctx, repo), false);
     }
 
     /**
      * Config of a repository.
      * @param name Name
      * @param type Type
-     * @param port Whether it is served on {@link #PORT} over HTTP/3
+     * @param port Whether it is served on {@link #PORT}
      * @param extra More settings, as YAML lines
      * @return Config
      * @throws Exception On error
@@ -381,8 +407,7 @@ final class UncheckedBodyMemoryTest {
             .append("repo:\n")
             .append("  type: ").append(type).append('\n');
         if (port) {
-            yaml.append("  port: ").append(UncheckedBodyMemoryTest.PORT).append('\n')
-                .append("  http3: true\n");
+            yaml.append("  port: ").append(UncheckedBodyMemoryTest.PORT).append('\n');
         }
         yaml.append("  storage:\n")
             .append("    type: fs\n")

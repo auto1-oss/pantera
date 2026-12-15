@@ -22,8 +22,7 @@ import com.auto1.pantera.http.headers.ClientBaseUrl;
  * routing layer ({@link ClientBaseUrl#HEADER}) carries all of that. A
  * dedicated port has no stamp (the header is scrubbed there) and serves the
  * repository at its root, so the base is {@code http://<Host>}, echoing the
- * address the client used; over HTTP/3, which is always TLS, it is
- * {@code https://<Host>}. The main-port origin settings (canonical base
+ * address the client used. The main-port origin settings (canonical base
  * URL, host allowlist) are deliberately not applied there: they describe the
  * main port, and Conan only sends its credentials to URLs under the remote's
  * own URL, so a URL on any other origin fails the authenticated download
@@ -46,7 +45,7 @@ final class RepoFileUrl {
         this.base = RepoFileUrl.trimmed(
             new ClientBaseUrl(headers).stamped().orElseGet(
                 () -> String.join(
-                    "", RepoFileUrl.scheme(headers), "://",
+                    "", "http://",
                     headers.find("Host").stream().findFirst()
                         .map(Header::getValue).orElse("localhost")
                 )
@@ -65,26 +64,6 @@ final class RepoFileUrl {
             start += 1;
         }
         return String.join("/", this.base, path.substring(start));
-    }
-
-    /**
-     * Scheme of a request on a dedicated port: {@code https} for one received over
-     * HTTP/3, as the HTTP/3 listener marks it (a client cannot send the mark: it is
-     * scrubbed on every listener), otherwise {@code http}.
-     * @param headers Request headers
-     * @return Scheme
-     */
-    private static String scheme(final Headers headers) {
-        final boolean http3 = headers.find(ClientBaseUrl.TRANSPORT).stream()
-            .map(Header::getValue)
-            .anyMatch(ClientBaseUrl.HTTP3::equals);
-        final String scheme;
-        if (http3) {
-            scheme = "https";
-        } else {
-            scheme = "http";
-        }
-        return scheme;
     }
 
     /**

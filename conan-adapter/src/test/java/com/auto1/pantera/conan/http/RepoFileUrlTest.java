@@ -11,35 +11,21 @@
 package com.auto1.pantera.conan.http;
 
 import com.auto1.pantera.http.Headers;
-import com.auto1.pantera.http.headers.ClientBaseUrl;
 import com.auto1.pantera.http.headers.Header;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.Test;
 
 /**
- * A repository on its own port links its files on the address the client used: over
- * HTTP/3, which is always TLS, with {@code https}.
+ * A repository on its own port links its files on the address the client used, with
+ * {@code http}: forwarded headers are not read there.
  *
  * @since 2.2.21
  */
 final class RepoFileUrlTest {
 
     @Test
-    void fileOfARequestOverHttp3IsLinkedWithHttps() {
-        MatcherAssert.assertThat(
-            new RepoFileUrl(
-                Headers.from(
-                    new Header("Host", "reg.example.com:8443"),
-                    new Header(ClientBaseUrl.TRANSPORT, ClientBaseUrl.HTTP3)
-                )
-            ).of("/zmqpp/4.2.0/_/_/0/export/conanfile.py"),
-            new IsEqual<>("https://reg.example.com:8443/zmqpp/4.2.0/_/_/0/export/conanfile.py")
-        );
-    }
-
-    @Test
-    void fileOfARequestOverHttp1IsLinkedOnItsHostAsBefore() {
+    void fileIsLinkedOnTheHostOfTheRequest() {
         MatcherAssert.assertThat(
             new RepoFileUrl(
                 Headers.from(

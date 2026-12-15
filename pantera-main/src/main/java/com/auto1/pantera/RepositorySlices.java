@@ -3290,7 +3290,6 @@ public class RepositorySlices {
         private final String jksPath;
         private final String jksPwd;
         private final boolean followRedirects;
-        private final boolean http3;
         private final long connectTimeout;
         private final long idleTimeout;
         private final long proxyTimeout;
@@ -3304,7 +3303,6 @@ public class RepositorySlices {
             final String jksPath,
             final String jksPwd,
             final boolean followRedirects,
-            final boolean http3,
             final long connectTimeout,
             final long idleTimeout,
             final long proxyTimeout,
@@ -3317,7 +3315,6 @@ public class RepositorySlices {
             this.jksPath = jksPath;
             this.jksPwd = jksPwd;
             this.followRedirects = followRedirects;
-            this.http3 = http3;
             this.connectTimeout = connectTimeout;
             this.idleTimeout = idleTimeout;
             this.proxyTimeout = proxyTimeout;
@@ -3333,7 +3330,6 @@ public class RepositorySlices {
                 settings.jksPath(),
                 settings.jksPwd(),
                 settings.followRedirects(),
-                settings.http3(),
                 settings.connectTimeout(),
                 settings.idleTimeout(),
                 settings.proxyTimeout(),
@@ -3351,7 +3347,6 @@ public class RepositorySlices {
             final HttpClientSettings copy = new HttpClientSettings()
                 .setTrustAll(this.trustAll)
                 .setFollowRedirects(this.followRedirects)
-                .setHttp3(this.http3)
                 .setConnectTimeout(this.connectTimeout)
                 .setIdleTimeout(this.idleTimeout)
                 .setProxyTimeout(this.proxyTimeout)
@@ -3388,7 +3383,6 @@ public class RepositorySlices {
             }
             return this.trustAll == other.trustAll
                 && this.followRedirects == other.followRedirects
-                && this.http3 == other.http3
                 && this.connectTimeout == other.connectTimeout
                 && this.idleTimeout == other.idleTimeout
                 && this.proxyTimeout == other.proxyTimeout
@@ -3407,7 +3401,6 @@ public class RepositorySlices {
                 this.jksPath,
                 this.jksPwd,
                 this.followRedirects,
-                this.http3,
                 this.connectTimeout,
                 this.idleTimeout,
                 this.proxyTimeout,

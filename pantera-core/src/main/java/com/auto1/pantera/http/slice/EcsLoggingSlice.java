@@ -19,7 +19,6 @@ import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.auth.AuthzSlice;
 import com.auto1.pantera.http.cache.BaseCachedProxySlice;
 import com.auto1.pantera.http.context.RequestContext;
-import com.auto1.pantera.http.headers.ClientBaseUrl;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.log.EcsMdc;
 import com.auto1.pantera.http.log.AnswerReason;
@@ -195,8 +194,7 @@ public final class EcsLoggingSlice implements Slice {
 
     /**
      * Ctor for a listener where forwarding headers may never decide the client
-     * address: a proxy-protocol listener, or one with no trusted proxy such
-     * as HTTP/3.
+     * address: a proxy-protocol listener.
      * @param origin Origin slice
      * @param remoteAddress Remote client address
      * @param span Trace context of the request
@@ -319,10 +317,7 @@ public final class EcsLoggingSlice implements Slice {
         //   as anonymous, and only AnonymousAccessSlice may set it;
         // - X-Pantera-No-Redirects tells the HTTP client not to follow a
         //   redirect; only a proxy that checks every hop sets it on its own
-        //   upstream call;
-        // - X-Pantera-Ctx-Transport says the request came over HTTP/3, which
-        //   turns client-facing URLs to https and stops forwarded headers;
-        //   only the HTTP/3 listener sets it, after this slice.
+        //   upstream call.
         // The context headers thread trace.id + client.ip forward so slices
         // and async package-processors that build ArtifactEvents can read
         // them WITHOUT relying on per-thread MDC, which is dropped on every
@@ -333,7 +328,7 @@ public final class EcsLoggingSlice implements Slice {
             BaseCachedProxySlice.CACHE_ONLY_HEADER,
             RequestReasons.SLOT_HEADER, AnswerReason.HEADER, RequestTrace.HEADER,
             AnsweringRepository.NAME_HEADER, AnsweringRepository.TYPE_HEADER,
-            AnonymousAccessSlice.GRANT, NO_REDIRECTS_HEADER, ClientBaseUrl.TRANSPORT
+            AnonymousAccessSlice.GRANT, NO_REDIRECTS_HEADER
         );
         if (span.traceId() != null && !span.traceId().isEmpty()) {
             downstreamHeaders.add(new Header(CTX_TRACE_ID_HEADER, span.traceId()));
