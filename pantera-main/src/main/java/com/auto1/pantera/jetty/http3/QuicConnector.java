@@ -35,6 +35,7 @@ import org.eclipse.jetty.server.ConnectionFactory;
 import org.eclipse.jetty.server.Connector;
 import org.eclipse.jetty.quic.util.ErrorCode;
 import org.eclipse.jetty.server.Server;
+import org.eclipse.jetty.util.Callback;
 import org.eclipse.jetty.util.Promise;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 import org.eclipse.jetty.util.thread.Invocable;
@@ -67,6 +68,11 @@ import org.eclipse.jetty.util.thread.Invocable;
  * {@link QuicInbox} and reads on: a worker per connection feeds quiche, sends, and has
  * the stream tasks produced. Handshake packets are still fed by the reader.</p>
  *
+ * <p>Jetty writes the datagrams of every connection through one queue, on the thread
+ * whose write found it idle, until it is empty; a connection's send that started it
+ * could not send again until then. A write from outside that loop now runs on the
+ * executor ({@link QuicSendLoop}).</p>
+ *
  * <p>The listening socket also asks for a larger UDP receive buffer. When several
  * connections transfer at once their packets arrive in bursts, and Linux's default
  * buffer (about 208 KiB) overflows and drops them. QUIC recovers lost packets, but a
@@ -80,11 +86,13 @@ import org.eclipse.jetty.util.thread.Invocable;
  * and {@code AbstractConnectionFactory.configure}, and
  * {@code ServerQuicheConnection.newServerQuicheSession}
  * ({@code org.eclipse.jetty.quic.quiche.server} and {@code org.eclipse.jetty.server}).
- * They, the overridden {@code ServerQuicheConnection.onFillable},
+ * They, the overridden {@code ServerQuicheConnection.onFillable} and {@code write},
  * {@code ServerQuicheSession.feed}, {@code produce} and {@code isConnectionEstablished},
- * and what the worker relies on ({@code ServerQuicheSession.process} calls {@code feed},
- * then {@code produce} for an established connection; {@code QuicheSession.dispatch}
- * produces the stream tasks on another thread) must be checked again against a new
+ * and what the worker and the writes rely on ({@code ServerQuicheSession.process} calls
+ * {@code feed}, then {@code produce} for an established connection;
+ * {@code QuicheSession.dispatch} produces the stream tasks on another thread;
+ * {@code ServerQuicheConnection.write} queues the datagram and writes the queue on the
+ * calling thread) must be checked again against a new
  * Jetty release; {@code QuicConnectorJettyVersionTest} fails until they are.</p>
  *
  * @since 2.2.21
@@ -264,6 +272,11 @@ final class QuicConnector extends QuicheServerConnector {
         private final AtomicLong held = new AtomicLong();
 
         /**
+         * Where the writes of the sessions run.
+         */
+        private final QuicSendLoop sends;
+
+        /**
          * Ctor.
          * @param connector Connector
          * @param ssl TLS of the listener
@@ -278,6 +291,23 @@ final class QuicConnector extends QuicheServerConnector {
             final Session.Listener.Factory listeners
         ) {
             super(connector, ssl, quic, endpoint, listeners);
+            this.sends = new QuicSendLoop(connector.getExecutor());
+        }
+
+        /**
+         * Write a datagram of a session. Jetty writes the queue of every session's
+         * datagrams on the thread whose write found it idle, until it is empty; a write
+         * from outside that loop runs on the executor, so that the session's send
+         * returns at once.
+         * @param callback Completes the write
+         * @param remote Address of the client
+         * @param buffers Datagram
+         */
+        @Override
+        public void write(
+            final Callback callback, final SocketAddress remote, final ByteBuffer... buffers
+        ) {
+            this.sends.write(() -> super.write(callback, remote, buffers), callback);
         }
 
         /**
