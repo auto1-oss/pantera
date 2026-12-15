@@ -19,6 +19,7 @@ import java.nio.channels.DatagramChannel;
 import java.util.Iterator;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import org.eclipse.jetty.io.Connection;
 import org.eclipse.jetty.io.EndPoint;
 import org.eclipse.jetty.quic.api.Session;
@@ -208,6 +209,40 @@ final class QuicConnector extends QuicheServerConnector {
     }
 
     /**
+     * Send for every session that received packets, then ask for more packets. A send
+     * that fails is logged and the next session is served: the socket is shared by
+     * every connection, and asking for more packets is what keeps it read.
+     * @param fed Sessions that received packets; emptied
+     * @param flush Sends what quiche has for a session
+     * @param more Asks for more packets
+     * @param <T> Session type
+     */
+    static <T> void answer(final Set<T> fed, final Consumer<T> flush, final Runnable more) {
+        try {
+            final Iterator<T> sessions = fed.iterator();
+            while (sessions.hasNext()) {
+                final T session = sessions.next();
+                sessions.remove();
+                try {
+                    flush.accept(session);
+                } catch (final RuntimeException err) {
+                    EcsLogger.warn(Http3Exchange.LOGGER)
+                        .message("HTTP/3 send for a QUIC connection failed; the listener"
+                            + " goes on reading for every connection")
+                        .error(err)
+                        .eventCategory("network")
+                        .eventAction("http3_send")
+                        .eventOutcome("failure")
+                        .field("log.source", "application")
+                        .log();
+                }
+            }
+        } finally {
+            more.run();
+        }
+    }
+
+    /**
      * Connection of the listening socket whose sessions answer every packet.
      * @since 2.2.21
      */
@@ -241,13 +276,7 @@ final class QuicConnector extends QuicheServerConnector {
          */
         @Override
         public void fillInterested() {
-            final Iterator<ServerQuicheSession> sessions = this.fed.iterator();
-            while (sessions.hasNext()) {
-                final ServerQuicheSession session = sessions.next();
-                sessions.remove();
-                session.flush();
-            }
-            super.fillInterested();
+            QuicConnector.answer(this.fed, ServerQuicheSession::flush, super::fillInterested);
         }
 
         /**
