@@ -75,20 +75,9 @@ import org.eclipse.jetty.util.ssl.SslContextFactory;
 final class QuicConnector extends QuicheServerConnector {
 
     /**
-     * Whether this system is Linux.
-     */
-    private static final boolean LINUX =
-        System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("linux");
-
-    /**
      * UDP receive buffer to ask for, in bytes; 0 keeps the system's size.
      */
     private final int buffer;
-
-    /**
-     * Whether the system reports twice the receive buffer it granted.
-     */
-    private final boolean linux;
 
     /**
      * Ctor.
@@ -104,35 +93,14 @@ final class QuicConnector extends QuicheServerConnector {
         final QuicheServerQuicConfiguration quic, final int buffer,
         final ConnectionFactory... factories
     ) {
-        this(server, ssl, quic, buffer, QuicConnector.LINUX, factories);
-    }
-
-    /**
-     * Ctor.
-     * @param server Jetty server
-     * @param ssl TLS of the listener
-     * @param quic QUIC configuration
-     * @param buffer UDP receive buffer to ask for, in bytes; 0 keeps the system's size
-     * @param linux Whether the system reports twice the receive buffer it granted
-     * @param factories Factories of the protocols QUIC carries
-     * @checkstyle ParameterNumberCheck (5 lines)
-     */
-    QuicConnector(
-        final Server server, final SslContextFactory.Server ssl,
-        final QuicheServerQuicConfiguration quic, final int buffer, final boolean linux,
-        final ConnectionFactory... factories
-    ) {
         super(server, ssl, quic, factories);
         this.buffer = buffer;
-        this.linux = linux;
     }
 
     /**
      * The listening socket, with the receive buffer asked for. Linux grants at most
-     * {@code net.core.rmem_max} and reports twice what it granted (the kernel doubles
-     * the size for its bookkeeping, see {@code socket(7)}), so on Linux the reported
-     * size is halved before it is compared with the size asked for; macOS refuses a
-     * size above {@code kern.ipc.maxsockbuf}. A smaller buffer than asked for is logged.
+     * {@code net.core.rmem_max}, macOS refuses a size above {@code kern.ipc.maxsockbuf}.
+     * A smaller buffer than asked for is logged.
      * @return Bound socket
      * @throws IOException When the socket cannot be opened or bound
      */
@@ -143,7 +111,9 @@ final class QuicConnector extends QuicheServerConnector {
 
     /**
      * Ask for the receive buffer on a bound socket, and log a smaller one than asked
-     * for: on Linux half the reported size, what the kernel really granted.
+     * for. The size Java reports is what the system granted: the Linux kernel doubles
+     * the size for its bookkeeping ({@code socket(7)}) and the JDK halves what the
+     * kernel reports, so a full grant reads as the size asked for.
      * @param channel Bound socket
      * @return The same socket
      * @throws IOException When the size cannot be read; the socket is closed then
@@ -156,9 +126,9 @@ final class QuicConnector extends QuicheServerConnector {
             } catch (final IOException err) {
                 refused = err;
             }
-            final int reported;
+            final int got;
             try {
-                reported = channel.getOption(StandardSocketOptions.SO_RCVBUF);
+                got = channel.getOption(StandardSocketOptions.SO_RCVBUF);
             } catch (final IOException | RuntimeException err) {
                 try {
                     channel.close();
@@ -166,12 +136,6 @@ final class QuicConnector extends QuicheServerConnector {
                     err.addSuppressed(closing);
                 }
                 throw err;
-            }
-            final int got;
-            if (this.linux) {
-                got = reported / 2;
-            } else {
-                got = reported;
             }
             if (got < this.buffer) {
                 final EcsLogger log = EcsLogger.warn(Http3Exchange.LOGGER)

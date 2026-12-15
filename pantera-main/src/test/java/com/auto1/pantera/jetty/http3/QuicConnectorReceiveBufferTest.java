@@ -62,27 +62,12 @@ final class QuicConnectorReceiveBufferTest {
     Path pem;
 
     @Test
-    void warnsWhenLinuxGrantsLessThanAsked() throws Exception {
-        // rmem_max of 4 MiB: Linux grants 4 MiB and reports 8 MiB, more than
-        // the 7 MiB asked for.
-        final FakeChannel channel = new FakeChannel(8 * 1024 * 1024);
+    void noWarningWhenTheSocketReportsTheSizeAsked() throws Exception {
+        // Java reports what the system granted: on Linux the JDK halves the doubled
+        // size the kernel returns, so a full 7 MiB grant reads as 7340032.
         try (LogCapture logs = LogCapture.of(Http3Exchange.LOGGER)) {
-            this.connector(QuicConnectorReceiveBufferTest.ASKED, true).sized(channel);
-            final List<Map<String, Object>> warns = logs.action(QuicConnectorReceiveBufferTest.ACTION);
-            MatcherAssert.assertThat("one WARN", warns, Matchers.hasSize(1));
-            MatcherAssert.assertThat(
-                String.valueOf(warns.get(0).get("message")),
-                Matchers.startsWith("HTTP/3 UDP receive buffer is 4194304 bytes, below the 7340032")
-            );
-        }
-        MatcherAssert.assertThat("asked for", channel.asked, Matchers.contains(7340032));
-    }
-
-    @Test
-    void noWarningWhenLinuxGrantsWhatWasAsked() throws Exception {
-        try (LogCapture logs = LogCapture.of(Http3Exchange.LOGGER)) {
-            this.connector(QuicConnectorReceiveBufferTest.ASKED, true)
-                .sized(new FakeChannel(2 * QuicConnectorReceiveBufferTest.ASKED));
+            this.connector(QuicConnectorReceiveBufferTest.ASKED)
+                .sized(new FakeChannel(QuicConnectorReceiveBufferTest.ASKED));
             MatcherAssert.assertThat(
                 logs.action(QuicConnectorReceiveBufferTest.ACTION), Matchers.empty()
             );
@@ -90,14 +75,19 @@ final class QuicConnectorReceiveBufferTest {
     }
 
     @Test
-    void warnsWhenAnotherSystemGrantsLess() throws Exception {
+    void warnsWhenLessThanAskedIsGranted() throws Exception {
+        // A stock Linux host: net.core.rmem_max 212992, which Java reports as granted.
+        final FakeChannel channel = new FakeChannel(212_992);
         try (LogCapture logs = LogCapture.of(Http3Exchange.LOGGER)) {
-            this.connector(QuicConnectorReceiveBufferTest.ASKED, false)
-                .sized(new FakeChannel(4 * 1024 * 1024));
+            this.connector(QuicConnectorReceiveBufferTest.ASKED).sized(channel);
+            final List<Map<String, Object>> warns = logs.action(QuicConnectorReceiveBufferTest.ACTION);
+            MatcherAssert.assertThat("one WARN", warns, Matchers.hasSize(1));
             MatcherAssert.assertThat(
-                logs.action(QuicConnectorReceiveBufferTest.ACTION), Matchers.hasSize(1)
+                String.valueOf(warns.get(0).get("message")),
+                Matchers.startsWith("HTTP/3 UDP receive buffer is 212992 bytes, below the 7340032")
             );
         }
+        MatcherAssert.assertThat("asked for", channel.asked, Matchers.contains(7340032));
     }
 
     @Test
@@ -105,7 +95,7 @@ final class QuicConnectorReceiveBufferTest {
         final FakeChannel channel = new FakeChannel(212_992);
         try (LogCapture logs = LogCapture.of(Http3Exchange.LOGGER)) {
             MatcherAssert.assertThat(
-                this.connector(0, true).sized(channel), Matchers.sameInstance(channel)
+                this.connector(0).sized(channel), Matchers.sameInstance(channel)
             );
             MatcherAssert.assertThat(
                 logs.action(QuicConnectorReceiveBufferTest.ACTION), Matchers.empty()
@@ -119,7 +109,7 @@ final class QuicConnectorReceiveBufferTest {
         final FakeChannel channel = new FakeChannel(212_992);
         channel.refuse = new IOException("No buffer space available");
         try (LogCapture logs = LogCapture.of(Http3Exchange.LOGGER)) {
-            this.connector(QuicConnectorReceiveBufferTest.ASKED, false).sized(channel);
+            this.connector(QuicConnectorReceiveBufferTest.ASKED).sized(channel);
             final List<Map<String, Object>> warns = logs.action(QuicConnectorReceiveBufferTest.ACTION);
             MatcherAssert.assertThat("one WARN", warns, Matchers.hasSize(1));
             MatcherAssert.assertThat(
@@ -136,7 +126,7 @@ final class QuicConnectorReceiveBufferTest {
         channel.unreadable = new IOException("Bad file descriptor");
         final IOException err = Assertions.assertThrows(
             IOException.class,
-            () -> this.connector(QuicConnectorReceiveBufferTest.ASKED, true).sized(channel)
+            () -> this.connector(QuicConnectorReceiveBufferTest.ASKED).sized(channel)
         );
         MatcherAssert.assertThat(err.getMessage(), Matchers.equalTo("Bad file descriptor"));
         MatcherAssert.assertThat("socket closed", channel.isOpen(), Matchers.is(false));
@@ -145,15 +135,14 @@ final class QuicConnectorReceiveBufferTest {
     /**
      * Connector under test.
      * @param buffer Buffer to ask for
-     * @param linux Whether the system reports twice what it grants
      * @return Connector
      * @throws IOException On a PEM directory failure
      */
-    private QuicConnector connector(final int buffer, final boolean linux) throws IOException {
+    private QuicConnector connector(final int buffer) throws IOException {
         return new QuicConnector(
             new Server(), new SslContextFactory.Server(),
             new QuicheServerQuicConfiguration(Files.createDirectories(this.pem)),
-            buffer, linux
+            buffer
         );
     }
 
