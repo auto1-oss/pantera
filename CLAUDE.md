@@ -44,8 +44,8 @@ A change is done when ALL of the following hold — do not open or update a PR b
 | Version bump | `./bump-version.sh <new-version>` (all modules + compose tags + Dockerfile in one shot — never by hand) |
 
 Local stack — `cd pantera-main/docker-compose/` first, then `docker compose up` / `docker compose down`. To run new code: rebuild the image first:
-`docker build -t pantera:<version> --build-arg JAR_FILE=pantera-main-<version>.jar -f pantera-main/Dockerfile pantera-main`, then down/up.
-HTTP/3 on the local stack is opt-in and needs a glibc image (the Alpine image cannot load quiche): build one from `pantera-main/Dockerfile-ubuntu`, then `PANTERA_VERSION=<that tag> docker compose -f docker-compose.yaml -f docker-compose.http3.yaml up -d pantera` publishes UDP 9443 and mounts `pantera/http3/` (git-ignored keystore; the overlay's header has the `keytool` line). Check with a curl whose `curl -V` lists `HTTP3` (the Debian-based `golang` image has one; Alpine's curl does not): `curl --http3-only -k https://host.docker.internal:9443/<repo>/<path>`.
+`docker login dhi.io` once (the bases are Docker Hardened Images), then `docker build -t pantera:<version> --build-arg JAR_FILE=pantera-main-<version>.jar -f pantera-main/Dockerfile pantera-main`, then down/up.
+HTTP/3 on the local stack is opt-in and runs on the usual image (Debian 13, glibc: it loads quiche): `PANTERA_VERSION=<tag> docker compose -f docker-compose.yaml -f docker-compose.http3.yaml up -d pantera` publishes UDP 9443 and mounts `pantera/http3/` (git-ignored keystore; the overlay's header has the `keytool` line). The listener asks for a 7 MiB UDP receive buffer; the host's `net.core.rmem_max` caps it (OrbStack's allows it, a stock Linux host does not, and the listener then logs a `WARN`, `http3_receive_buffer`). Check with a curl whose `curl -V` lists `HTTP3` (the Debian-based `golang` image has one; Alpine's curl does not): `curl --http3-only -k https://host.docker.internal:9443/<repo>/<path>`. Status, measurements and operator requirements: configuration reference §2.6.
 
 **Do NOT read `.env` files** — they hold local secrets that must not be inspected by tooling.
 
