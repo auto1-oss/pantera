@@ -33,10 +33,11 @@
  *     matches no file stays as it is.
  *
  * Run as pantera-health (a link to this program) it is the image's health
- * probe, since the image has no curl: GET of an http:// URL on a local
- * address (default http://127.0.0.1:8080/.health); exit 0 for a 2xx answer,
- * 1 for another answer, no answer within 10 seconds or no connection, 2 for
- * a URL it does not take.
+ * probe, since the image has no curl: GET of an http:// URL whose host is a
+ * numeric IPv4 or IPv6 address or localhost, no name lookup (default
+ * http://127.0.0.1:8080/.health); exit 0 for a 2xx answer, 1 for anything
+ * else: another answer, no answer within 10 seconds, no connection or a URL
+ * it does not take. Docker reserves the health check exit code 2.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -57,6 +58,8 @@ static const char PLACEHOLDER[] = "$JVM_ARGS";
 static const char DUMP_PATH[] = "(-XX:HeapDumpPath=[^ ]*)[.]hprof";
 static const char DEFAULT_HEALTH_URL[] = "http://127.0.0.1:8080/.health";
 static const unsigned HEALTH_TIMEOUT_SECONDS = 10;
+/* Any failure of the probe; Docker reserves the health check exit code 2. */
+static const int UNHEALTHY = 1;
 
 /* A growing list of strings. */
 struct words {
@@ -314,18 +317,18 @@ static void health_timeout(int signal) {
     static const char message[] = "pantera-health: no answer in time\n";
     ssize_t ignored = write(STDERR_FILENO, message, sizeof(message) - 1);
     (void) ignored;
-    _exit(1);
+    _exit(UNHEALTHY);
 }
 
 static int health(int argc, char **argv) {
     if (argc > 2) {
-        fputs("usage: pantera-health [http://<local address>[:<port>][/<path>]]\n", stderr);
-        return 2;
+        fputs("usage: pantera-health [http://<numeric address or localhost>[:<port>][/<path>]]\n", stderr);
+        return UNHEALTHY;
     }
     const char *url = argc == 2 ? argv[1] : DEFAULT_HEALTH_URL;
     if (strncmp(url, "http://", 7) != 0) {
         fprintf(stderr, "pantera-health: %s: only http:// URLs are probed\n", url);
-        return 2;
+        return UNHEALTHY;
     }
     const char *authority = url + 7;
     const char *path = strchr(authority, '/');
@@ -337,7 +340,7 @@ static int health(int argc, char **argv) {
         char *close = strchr(host, ']');
         if (close == NULL) {
             fprintf(stderr, "pantera-health: %s: unreadable address\n", url);
-            return 2;
+            return UNHEALTHY;
         }
         *close = '\0';
         ++host;
@@ -357,7 +360,7 @@ static int health(int argc, char **argv) {
         port = strtol(port_text, &rest, 10);
         if (*port_text == '\0' || *rest != '\0' || port < 1 || port > 65535) {
             fprintf(stderr, "pantera-health: %s: unreadable port\n", url);
-            return 2;
+            return UNHEALTHY;
         }
     }
     if (strcmp(host, "localhost") == 0) {
@@ -377,14 +380,14 @@ static int health(int argc, char **argv) {
         address_len = sizeof(*ipv6);
     } else {
         fprintf(stderr, "pantera-health: %s: give a numeric address or localhost\n", url);
-        return 2;
+        return UNHEALTHY;
     }
     signal(SIGALRM, health_timeout);
     alarm(HEALTH_TIMEOUT_SECONDS);
     int sock = socket(address.ss_family, SOCK_STREAM, 0);
     if (sock < 0 || connect(sock, (struct sockaddr *) &address, address_len) != 0) {
         fprintf(stderr, "pantera-health: %s: %s\n", url, strerror(errno));
-        return 1;
+        return UNHEALTHY;
     }
     char request[2048];
     int request_len = snprintf(
@@ -394,13 +397,13 @@ static int health(int argc, char **argv) {
     );
     if (request_len < 0 || (size_t) request_len >= sizeof(request)) {
         fprintf(stderr, "pantera-health: %s: URL too long\n", url);
-        return 2;
+        return UNHEALTHY;
     }
     for (int sent = 0; sent < request_len;) {
         ssize_t count = write(sock, request + sent, (size_t) (request_len - sent));
         if (count <= 0) {
             fprintf(stderr, "pantera-health: %s: %s\n", url, strerror(errno));
-            return 1;
+            return UNHEALTHY;
         }
         sent += (int) count;
     }
@@ -427,7 +430,7 @@ static int health(int argc, char **argv) {
         return 0;
     }
     fprintf(stderr, "pantera-health: %s: %s\n", url, got == 0 ? "no answer" : answer);
-    return 1;
+    return UNHEALTHY;
 }
 
 int main(int argc, char **argv) {

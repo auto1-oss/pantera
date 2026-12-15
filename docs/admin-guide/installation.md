@@ -251,7 +251,7 @@ The image holds Java, Pantera and two tools, `jattach` and `pantera-health`, and
 | Task | How |
 |---|---|
 | Thread dump, heap dump, `jcmd` | `docker exec pantera jattach 1 threaddump` (see [Troubleshooting](troubleshooting.md#thread-dumps)) |
-| Health check | `pantera-health` checks `http://127.0.0.1:8080/.health` and exits `0` on a `2xx`; give another URL as its argument. In compose: `test: ["CMD", "pantera-health"]` (exec form: a `CMD-SHELL` or string form needs a shell). On Kubernetes, use an `httpGet` probe on `/.health`. |
+| Health check | `pantera-health` checks `http://127.0.0.1:8080/.health` and exits `0` on a `2xx`, `1` otherwise; another URL can be given as its argument (`http://`, a numeric address or `localhost`). In compose: `test: ["CMD", "pantera-health"]` (exec form: a `CMD-SHELL` or string form needs a shell). On Kubernetes, use an `httpGet` probe on `/.health`. |
 | Read a file | `docker cp pantera:/var/pantera/<file> - \| tar -xO` |
 | Change a file of a volume | `docker run --rm -it --volumes-from pantera --user 2021:2020 busybox sh` |
 | Network checks (`curl`, `nslookup`, `nc`) | A container that shares the network of the Pantera container: `docker run --rm -it --network container:pantera nicolaka/netshoot`. On Kubernetes: `kubectl debug -it <pod> --image=nicolaka/netshoot --target=<container>`. |

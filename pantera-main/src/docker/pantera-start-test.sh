@@ -129,8 +129,9 @@ no_words_case 'JVM_ARGS unset' -u JVM_ARGS
 no_words_case 'JVM_ARGS empty' JVM_ARGS=
 no_words_case 'JVM_ARGS blanks only' JVM_ARGS=$' \t\n '
 
-# pantera-health: GET, 0 for a 2xx answer, 1 otherwise. The servers take a
-# free port and print it.
+# pantera-health: GET, 0 for a 2xx answer, 1 otherwise, a URL it does not
+# take included (Docker reserves the health check exit code 2). The servers
+# take a free port and print it.
 port_of() { # log file, pattern before the port
   local port=""
   for _ in $(seq 1 600); do
@@ -152,16 +153,25 @@ check 'health: localhost is 127.0.0.1' "0" "$?"
 "$HEALTH" "http://127.0.0.1:$port/missing" 2> "$work/err"
 check 'health: 404 is unhealthy' "1" "$?"
 check 'health: the answer is named' "1" "$(grep -c ' 404' "$work/err")"
+"$HEALTH" "http://127.0.0.1:$port/$(printf '%03000d' 0)" 2> "$work/err"
+check 'health: a URL too long' "1" "$?"
+check 'health: a URL too long is named' "1" "$(grep -c 'URL too long' "$work/err")"
 kill "$server"
 wait "$server" 2> /dev/null
 "$HEALTH" "http://127.0.0.1:$port/ok.txt" 2> /dev/null
 check 'health: no listener is unhealthy' "1" "$?"
 "$HEALTH" "https://127.0.0.1:$port/" 2> /dev/null
-check 'health: only http' "2" "$?"
-"$HEALTH" "http://example.org/" 2> /dev/null
-check 'health: only a local address' "2" "$?"
-"$HEALTH" a b 2> /dev/null
-check 'health: one URL at most' "2" "$?"
+check 'health: only http' "1" "$?"
+"$HEALTH" "http://example.org/" 2> "$work/err"
+check 'health: only a numeric address or localhost' "1" "$?"
+check 'health: a host name is named' "1" "$(grep -c 'numeric address or localhost' "$work/err")"
+"$HEALTH" "http://127.0.0.1:0/" 2> /dev/null
+check 'health: an unreadable port' "1" "$?"
+"$HEALTH" "http://[::1/" 2> /dev/null
+check 'health: an unreadable address' "1" "$?"
+"$HEALTH" a b 2> "$work/err"
+check 'health: one URL at most' "1" "$?"
+check 'health: the usage names a numeric address' "1" "$(grep -c '^usage: pantera-health \[http://<numeric address or localhost>' "$work/err")"
 
 # A listener that accepts and never answers: the probe gives up.
 cat > "$work/Silent.java" <<'JAVA'
