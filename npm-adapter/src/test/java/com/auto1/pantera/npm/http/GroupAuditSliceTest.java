@@ -23,6 +23,7 @@ import com.auto1.pantera.npm.http.audit.GroupAuditSlice;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
@@ -31,8 +32,11 @@ import org.junit.jupiter.api.Test;
 /**
  * {@link GroupAuditSlice} when members refuse the caller. A member that refuses
  * (401, 403) or finds the body too large (413) is left out of the merged report
- * with a {@code WARN} naming the group and the member; when no member answers and
- * one refuses, the group relays the refusal instead of reporting a clean audit.
+ * with a {@code WARN} naming the group and the member. Only the proxy members have
+ * advisories, so they decide: when no proxy member answers and one refuses, the
+ * group relays the refusal, and when every proxy member finds the body too large,
+ * the group answers 413, instead of reporting a clean audit; a hosted member's
+ * empty answer changes neither.
  *
  * @since 2.2.21
  */
@@ -89,12 +93,135 @@ final class GroupAuditSliceTest {
                 refused.get(0).get("http.response.status_code"), new IsEqual<>(403)
             );
             MatcherAssert.assertThat(
-                "it never carries the credentials",
-                refused.get(0).values().stream()
+                "no log line of the audit carries the credentials, in any field",
+                logs.all().stream()
+                    .flatMap(line -> line.values().stream())
                     .anyMatch(value -> String.valueOf(value).contains(GroupAuditSliceTest.SECRET)),
                 new IsEqual<>(false)
             );
         }
+    }
+
+    @Test
+    void refusalRelayedToTheCallerCarriesNoCredentials() {
+        final Response response = GroupAuditSliceTest.audit(
+            List.of("npm-proxy"),
+            List.of(
+                (line, headers, body) -> CompletableFuture.completedFuture(
+                    ResponseBuilder.forbidden()
+                        .header("X-Echo", headers.values("Authorization").toString())
+                        .textBody(headers.values("Authorization").toString())
+                        .build()
+                )
+            )
+        );
+        MatcherAssert.assertThat(
+            "the member's refusal is relayed", response.status().code(), new IsEqual<>(403)
+        );
+        MatcherAssert.assertThat(
+            "with no body", response.body().asString(), new IsEqual<>("")
+        );
+        MatcherAssert.assertThat(
+            "and no header of the member's answer",
+            response.headers().values("X-Echo"), new IsEqual<>(List.of())
+        );
+    }
+
+    @Test
+    void hostedMemberAnsweringDoesNotHideTheRefusalOfTheProxy() {
+        final Response response = GroupAuditSliceTest.audit(
+            List.of("npm-local", "npm-proxy"),
+            List.of(GroupAuditSliceTest.member(200, "{}"), GroupAuditSliceTest.member(403, "")),
+            Set.of("npm-proxy")
+        );
+        MatcherAssert.assertThat(
+            "a hosted member has no advisories: the proxy's refusal is relayed",
+            response.status().code(), new IsEqual<>(403)
+        );
+        MatcherAssert.assertThat(
+            "with no body", response.body().asString(), new IsEqual<>("")
+        );
+    }
+
+    @Test
+    void hostedMemberAnsweringDoesNotHideTheUnauthorizedProxy() {
+        final Response response = GroupAuditSliceTest.audit(
+            List.of("npm-local", "npm-proxy"),
+            List.of(
+                GroupAuditSliceTest.member(200, "{}"),
+                (line, headers, body) -> CompletableFuture.completedFuture(
+                    ResponseBuilder.unauthorized()
+                        .header("WWW-Authenticate", "Basic realm=\"pantera\"")
+                        .build()
+                )
+            ),
+            Set.of("npm-proxy")
+        );
+        MatcherAssert.assertThat(
+            "the proxy's 401 is relayed", response.status().code(), new IsEqual<>(401)
+        );
+        MatcherAssert.assertThat(
+            "with its challenge",
+            response.headers().values("WWW-Authenticate"),
+            new IsEqual<>(List.of("Basic realm=\"pantera\""))
+        );
+    }
+
+    @Test
+    void everyProxyMemberFindingTheBodyTooLargeIsRelayedAs413() {
+        final String error = "{\"error\":\"audit request body is too large\"}";
+        final Response response = GroupAuditSliceTest.audit(
+            List.of("npm-local", "npm-proxy", "npm-proxy-2"),
+            List.of(
+                GroupAuditSliceTest.member(200, "{}"),
+                GroupAuditSliceTest.member(413, error),
+                GroupAuditSliceTest.member(413, error)
+            ),
+            Set.of("npm-proxy", "npm-proxy-2")
+        );
+        MatcherAssert.assertThat(
+            "no proxy member read the body: 413, not an empty report",
+            response.status().code(), new IsEqual<>(413)
+        );
+        MatcherAssert.assertThat(
+            "with the members' reason", response.body().asString(), new IsEqual<>(error)
+        );
+    }
+
+    @Test
+    void oneProxyMemberAnsweringIsReportedWhenAnotherFindsTheBodyTooLarge() {
+        final Response response = GroupAuditSliceTest.audit(
+            List.of("npm-local", "npm-proxy", "npm-proxy-2"),
+            List.of(
+                GroupAuditSliceTest.member(200, "{}"),
+                GroupAuditSliceTest.member(413, ""),
+                GroupAuditSliceTest.member(200, GroupAuditSliceTest.ADVISORIES)
+            ),
+            Set.of("npm-proxy", "npm-proxy-2")
+        );
+        MatcherAssert.assertThat(
+            "the proxy that answered is reported", response.status().code(), new IsEqual<>(200)
+        );
+        MatcherAssert.assertThat(
+            "with its advisories",
+            response.body().asString(), new IsEqual<>(GroupAuditSliceTest.ADVISORIES)
+        );
+    }
+
+    @Test
+    void groupWithoutProxyMembersReportsItsHostedMembers() {
+        final Response response = GroupAuditSliceTest.audit(
+            List.of("npm-local", "npm-local-2"),
+            List.of(GroupAuditSliceTest.member(200, "{}"), GroupAuditSliceTest.member(403, "")),
+            Set.of()
+        );
+        MatcherAssert.assertThat(
+            "no proxy member: the hosted members' answer, as before",
+            response.status().code(), new IsEqual<>(200)
+        );
+        MatcherAssert.assertThat(
+            "an empty report", response.body().asString(), new IsEqual<>("{}")
+        );
     }
 
     @Test
@@ -199,13 +326,26 @@ final class GroupAuditSliceTest {
     }
 
     /**
-     * Audit through a group of the given members, with credentials.
+     * Audit through a group whose members are all proxies, with credentials.
      * @param names Member names
      * @param members Member slices
      * @return Response
      */
     private static Response audit(final List<String> names, final List<Slice> members) {
-        return new GroupAuditSlice(GroupAuditSliceTest.GROUP, names, members).response(
+        return GroupAuditSliceTest.audit(names, members, Set.copyOf(names));
+    }
+
+    /**
+     * Audit through a group of the given members, with credentials.
+     * @param names Member names
+     * @param members Member slices
+     * @param proxies Names of the proxy members
+     * @return Response
+     */
+    private static Response audit(
+        final List<String> names, final List<Slice> members, final Set<String> proxies
+    ) {
+        return new GroupAuditSlice(GroupAuditSliceTest.GROUP, names, members, proxies).response(
             new RequestLine(RqMethod.POST, "/-/npm/v1/security/advisories/bulk"),
             Headers.from(new Authorization.Basic("carol", GroupAuditSliceTest.SECRET)),
             new Content.From("{\"lodash\":[\"4.17.20\"]}".getBytes(StandardCharsets.UTF_8))

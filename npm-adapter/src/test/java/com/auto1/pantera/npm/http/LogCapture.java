@@ -90,6 +90,16 @@ final class LogCapture extends AbstractAppender implements AutoCloseable {
         return out;
     }
 
+    /**
+     * Every captured payload.
+     * @return Payloads
+     */
+    List<Map<String, Object>> all() {
+        synchronized (this.events) {
+            return new ArrayList<>(this.events);
+        }
+    }
+
     @Override
     public void append(final LogEvent event) {
         if (event.getMessage() instanceof MapMessage<?, ?> map) {

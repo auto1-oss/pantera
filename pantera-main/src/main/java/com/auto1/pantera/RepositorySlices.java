@@ -1485,7 +1485,8 @@ public class RepositorySlices {
                 );
                 // Create audit slice that aggregates results from ALL members
                 // This is critical for vulnerability scanning - local repos return {},
-                // but proxy repos return actual vulnerabilities from upstream
+                // but proxy repos return actual vulnerabilities from upstream, so the
+                // proxy members (and nested groups with one) decide the answer.
                 // CRITICAL: Pass member NAMES so GroupAuditSlice can rewrite paths!
                 // The same member list backs the merged keys and search routes.
                 final java.util.List<String> auditMemberNames = cfg.members();
@@ -1495,7 +1496,8 @@ public class RepositorySlices {
                     ))
                     .collect(java.util.stream.Collectors.toList());
                 final Slice npmGroupAuditSlice = new com.auto1.pantera.npm.http.audit.GroupAuditSlice(
-                    cfg.name(), auditMemberNames, auditMemberSlices
+                    cfg.name(), auditMemberNames, auditMemberSlices,
+                    proxyMembers(auditMemberNames)
                 );
                 // npm-group: audits and all other reads need read access,
                 // user management is refused.

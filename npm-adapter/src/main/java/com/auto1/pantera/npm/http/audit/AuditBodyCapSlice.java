@@ -26,6 +26,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.LongSupplier;
 import javax.json.Json;
+import javax.json.JsonObject;
 
 /**
  * Caps the request body of an {@code npm audit} on an npm proxy or group.
@@ -252,11 +253,18 @@ public final class AuditBodyCapSlice implements Slice {
             .field("log.source", "application")
             .log();
         return ResponseBuilder.payloadTooLarge()
-            .jsonBody(
-                Json.createObjectBuilder()
-                    .add("error", "audit request body is too large")
-                    .build()
-            )
+            .jsonBody(AuditBodyCapSlice.tooLargeBody())
+            .build();
+    }
+
+    /**
+     * Body of the 413 answer to an audit body over the cap, which a group also
+     * answers when every proxy member found the body too large.
+     * @return JSON body
+     */
+    static JsonObject tooLargeBody() {
+        return Json.createObjectBuilder()
+            .add("error", "audit request body is too large")
             .build();
     }
 }

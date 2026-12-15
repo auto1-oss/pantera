@@ -44,11 +44,16 @@ import javax.json.JsonValue;
  *
  * <p>Each member checks the caller's credentials as for a read of it. A member
  * that refuses the caller (401, 403) or the size of the body (413) is left out of
- * the merged report, with a {@code WARN} naming the group and the member. When no
- * member answers and at least one refused the caller, the group relays the refusal
- * (401 when any member answered 401, with its challenge, else 403) instead of an
- * empty report that would read as clean. Members that fail or do not answer in
- * time are left out; when none answers and none refused, the report is empty.
+ * the merged report, with a {@code WARN} naming the group and the member. Only a
+ * proxy member (or a nested group with one) has advisories: a hosted member always
+ * answers an empty report. So when the group has a proxy member, the proxy members
+ * decide: when none of them answers, the group relays the refusal of a member that
+ * refused the caller (401 when any member answered 401, with its challenge, else
+ * 403), or answers 413 when every proxy member found the body too large, instead of
+ * an empty report that would read as clean. A group without a proxy member answers
+ * the merged report of the members that answered, else such a refusal. Members that
+ * fail or do not answer in time are left out; when no member decides and none
+ * refused, the report is empty.
  *
  * <p><b>Trace context contract.</b> Trace context (trace.id / span.id /
  * span.parent.id) is inherited from the {@code EcsLoggingSlice} MDC scope
@@ -126,11 +131,11 @@ public final class GroupAuditSlice implements Slice {
         }
 
         /**
-         * Whether the member refused the caller.
-         * @return True for 401 or 403
+         * Whether the member found the body too large.
+         * @return True for 413
          */
-        boolean refused() {
-            return this.status == 401 || this.status == 403;
+        boolean tooLarge() {
+            return this.status == 413;
         }
     }
 
@@ -145,13 +150,20 @@ public final class GroupAuditSlice implements Slice {
     private final List<NamedMember> members;
 
     /**
+     * Names of the members that are proxies, or groups with a proxy.
+     */
+    private final java.util.Set<String> proxies;
+
+    /**
      * Constructor.
      * @param group Group repository name
      * @param memberNames List of member repository names
      * @param memberSlices List of member repository slices (same order as names)
+     * @param proxies Names of the members that are proxies or groups with a proxy
      */
     public GroupAuditSlice(
-        final String group, final List<String> memberNames, final List<Slice> memberSlices
+        final String group, final List<String> memberNames, final List<Slice> memberSlices,
+        final java.util.Set<String> proxies
     ) {
         this.group = group;
         if (memberNames.size() != memberSlices.size()) {
@@ -164,6 +176,7 @@ public final class GroupAuditSlice implements Slice {
         for (int i = 0; i < memberNames.size(); i++) {
             this.members.add(new NamedMember(memberNames.get(i), memberSlices.get(i)));
         }
+        this.proxies = java.util.Set.copyOf(proxies);
     }
 
     @Override
@@ -232,9 +245,11 @@ public final class GroupAuditSlice implements Slice {
     }
 
     /**
-     * The group's answer from its members' answers: the merged advisories of the
-     * members that answered; when none answered, the refusal of a member that
-     * refused the caller (401 before 403); else an empty report.
+     * The group's answer from its members' answers (in the order of the members):
+     * the merged advisories of the members that answered, when a member that decides
+     * answered (a proxy member, or any member of a group without one); else the
+     * refusal of a member that refused the caller (401 before 403); else 413 when
+     * every proxy member found the body too large; else an empty report.
      * @param answers Members' answers
      * @param duration Time taken, in milliseconds
      * @return Response
@@ -245,10 +260,21 @@ public final class GroupAuditSlice implements Slice {
         int emptyCount = 0;
         int nonEmptyCount = 0;
         boolean answered = false;
+        boolean proxyAnswered = false;
+        int proxyCount = 0;
+        int proxyTooLarge = 0;
         Answer unauthorized = null;
         Answer forbidden = null;
-        for (final Answer answer : answers) {
+        for (int idx = 0; idx < answers.size(); idx++) {
+            final Answer answer = answers.get(idx);
             answered |= answer.answered();
+            if (this.proxies.contains(this.members.get(idx).name)) {
+                proxyCount += 1;
+                proxyAnswered |= answer.answered();
+                if (answer.tooLarge()) {
+                    proxyTooLarge += 1;
+                }
+            }
             if (answer.status == 401 && unauthorized == null) {
                 unauthorized = answer;
             } else if (answer.status == 403 && forbidden == null) {
@@ -262,7 +288,15 @@ public final class GroupAuditSlice implements Slice {
                 answer.advisories.forEach(merged::put);
             }
         }
-        if (!answered && (unauthorized != null || forbidden != null)) {
+        // Only a proxy member has advisories: when the group has one, a hosted
+        // member's empty answer must not make the audit read as clean.
+        final boolean decided;
+        if (proxyCount > 0) {
+            decided = proxyAnswered;
+        } else {
+            decided = answered;
+        }
+        if (!decided && (unauthorized != null || forbidden != null)) {
             final Answer refusal;
             if (unauthorized != null) {
                 refusal = unauthorized;
@@ -272,9 +306,9 @@ public final class GroupAuditSlice implements Slice {
             EcsLogger.warn(GroupAuditSlice.LOGGER)
                 .message(
                     String.format(
-                        "NPM Group Audit - no member answered and a member refused the caller:"
+                        "NPM Group Audit - no %s answered and a member refused the caller:"
                             + " relaying %d",
-                        refusal.status
+                        GroupAuditSlice.deciders(proxyCount), refusal.status
                     )
                 )
                 .eventCategory("web")
@@ -292,6 +326,23 @@ public final class GroupAuditSlice implements Slice {
                 }
             }
             return builder.build();
+        }
+        if (!decided && proxyCount > 0 && proxyTooLarge == proxyCount) {
+            EcsLogger.warn(GroupAuditSlice.LOGGER)
+                .message(
+                    "NPM Group Audit - every proxy member found the body too large: relaying 413"
+                )
+                .eventCategory("web")
+                .eventAction("group_audit")
+                .eventOutcome("failure")
+                .duration(duration)
+                .field("repository.name", this.group)
+                .field("http.response.status_code", 413)
+                .field("log.source", "application")
+                .log();
+            return ResponseBuilder.payloadTooLarge()
+                .jsonBody(AuditBodyCapSlice.tooLargeBody())
+                .build();
         }
         if (merged.isEmpty()) {
             EcsLogger.info(GroupAuditSlice.LOGGER)
@@ -325,6 +376,21 @@ public final class GroupAuditSlice implements Slice {
         return ResponseBuilder.ok()
             .jsonBody(builder.build())
             .build();
+    }
+
+    /**
+     * What decides a group's audit, for the log.
+     * @param proxies Number of proxy members
+     * @return Description
+     */
+    private static String deciders(final int proxies) {
+        final String res;
+        if (proxies > 0) {
+            res = "proxy member";
+        } else {
+            res = "member";
+        }
+        return res;
     }
 
     /**

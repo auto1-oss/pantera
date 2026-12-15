@@ -75,8 +75,11 @@ import org.reactivestreams.Subscriber;
  * it. A body over the audit cap (16 MiB by default) gets 413, unread when it is
  * declared, cut off at the cap when it is streamed. In every refusal the upstream is
  * never asked. A group audit reaches each member as a read of it: a member the user
- * may not read is left out, and when every member refuses, the group relays the
- * refusal; a group's {@code anonymous_read} opens its private members to the audit.
+ * may not read is left out. Only the proxy members have advisories, so they decide:
+ * when no proxy member answers and one refuses, the group relays the refusal, and
+ * when every proxy member finds the body too large, the group answers 413; a hosted
+ * member's empty report never makes the audit read as clean. A group's
+ * {@code anonymous_read} opens its private members to the audit.
  *
  * @since 2.2.21
  */
@@ -413,6 +416,63 @@ final class NpmAuditRouteTest {
         );
     }
 
+    @Test
+    void groupOfAHostedAndAProxyRelaysTheRefusalOfTheProxy(@TempDir final Path dir)
+        throws Exception {
+        final Response response = NpmAuditRouteTest.audit(
+            this.slices(dir, Set.of()), "npm-mixed",
+            Headers.from(new Authorization.Basic("erin", NpmAuditRouteTest.PASSWORD))
+        );
+        MatcherAssert.assertThat(
+            "a reader of the group and its hosted member, not of its proxy, is refused",
+            response.status().code(), new IsEqual<>(403)
+        );
+        MatcherAssert.assertThat(
+            "not with an empty report", response.body().asString(), new IsEqual<>("")
+        );
+        MatcherAssert.assertThat(
+            "the upstream was never asked", this.asked, new IsEqual<>(List.of())
+        );
+    }
+
+    @Test
+    void groupOfAHostedAndAProxyReportsTheAdvisoriesOfTheProxy(@TempDir final Path dir)
+        throws Exception {
+        final Response response = NpmAuditRouteTest.audit(
+            this.slices(dir, Set.of()), "npm-mixed", NpmAuditRouteTest.reader()
+        );
+        MatcherAssert.assertThat(
+            "a reader of every member audits", response.status().code(), new IsEqual<>(200)
+        );
+        MatcherAssert.assertThat(
+            "with the advisories of the proxy",
+            response.body().asString(), new IsEqual<>(NpmAuditRouteTest.ADVISORIES)
+        );
+        MatcherAssert.assertThat(
+            "the proxy asked the upstream",
+            this.asked, new IsEqual<>(List.of(NpmAuditRouteTest.forwarded()))
+        );
+    }
+
+    @Test
+    void groupAnswers413WhenEveryProxyMemberFindsTheBodyTooLarge(@TempDir final Path dir)
+        throws Exception {
+        final Response response = NpmAuditRouteTest.audit(
+            this.slices(dir, Set.of()), "npm-mixed-small", NpmAuditRouteTest.reader()
+        );
+        MatcherAssert.assertThat(
+            "the body passes the content-length-max of the only proxy member",
+            response.status().code(), new IsEqual<>(413)
+        );
+        MatcherAssert.assertThat(
+            "the answer says why",
+            response.body().asString(), new IsEqual<>(NpmAuditRouteTest.TOO_LARGE)
+        );
+        MatcherAssert.assertThat(
+            "the upstream was never asked", this.asked, new IsEqual<>(List.of())
+        );
+    }
+
     /**
      * The audit cap in force for the test repositories, which set no
      * {@code content-length-max}.
@@ -513,9 +573,12 @@ final class NpmAuditRouteTest {
     /**
      * Slices over two npm proxies of the fake upstream, {@code npm-proxy} and
      * {@code npm-proxy-2}, a group {@code npm-group} of the first and a group
-     * {@code npm-group-2} of both. Alice may read them all; Bob signs in but may read
-     * none; Carol may read both groups and {@code npm-proxy-2}; Dave may read both
-     * groups but neither proxy.
+     * {@code npm-group-2} of both; a hosted {@code npm}, a group {@code npm-mixed} of it
+     * and {@code npm-proxy}, and a group {@code npm-mixed-small} of it and
+     * {@code npm-proxy-small}, a proxy whose {@code content-length-max} is below any
+     * audit body. Alice may read them all; Bob signs in but may read none; Carol may
+     * read both groups and {@code npm-proxy-2}; Dave may read both groups but neither
+     * proxy; Erin may read {@code npm-mixed} and {@code npm} only.
      * @param dir Storage dir
      * @param readable Whether every repository allows anonymous reads
      * @return Repository slices
@@ -545,6 +608,8 @@ final class NpmAuditRouteTest {
                 perms = NpmAuditRouteTest.readers("npm-group", "npm-group-2", "npm-proxy-2");
             } else if ("dave".equals(user.name())) {
                 perms = NpmAuditRouteTest.readers("npm-group", "npm-group-2");
+            } else if ("erin".equals(user.name())) {
+                perms = NpmAuditRouteTest.readers("npm-mixed", "npm");
             } else {
                 perms = EmptyPermissions.INSTANCE;
             }
@@ -557,7 +622,7 @@ final class NpmAuditRouteTest {
                 (name, password) -> {
                     final Optional<AuthUser> user;
                     if (NpmAuditRouteTest.PASSWORD.equals(password)
-                        && List.of("alice", "bob", "carol", "dave").contains(name)) {
+                        && List.of("alice", "bob", "carol", "dave", "erin").contains(name)) {
                         user = Optional.of(new AuthUser(name, "test"));
                     } else {
                         user = Optional.empty();
@@ -572,6 +637,15 @@ final class NpmAuditRouteTest {
                     NpmAuditRouteTest.group("npm-group", List.of("npm-proxy"), anonymous),
                     NpmAuditRouteTest.group(
                         "npm-group-2", List.of("npm-proxy", "npm-proxy-2"), anonymous
+                    ),
+                    NpmAuditRouteTest.hosted(dir, "npm"),
+                    NpmAuditRouteTest.repo(
+                        "npm-proxy-small",
+                        this.proxyYaml(dir, "npm-proxy-small").add("content-length-max", "10")
+                    ),
+                    NpmAuditRouteTest.group("npm-mixed", List.of("npm", "npm-proxy"), anonymous),
+                    NpmAuditRouteTest.group(
+                        "npm-mixed-small", List.of("npm", "npm-proxy-small"), anonymous
                     )
                 )
             ),
@@ -589,27 +663,55 @@ final class NpmAuditRouteTest {
     private RepoConfig proxy(final Path dir, final String name, final Set<String> anonymous) {
         return NpmAuditRouteTest.repo(
             name,
-            NpmAuditRouteTest.flag(
+            NpmAuditRouteTest.flag(this.proxyYaml(dir, name), anonymous.contains(name))
+        );
+    }
+
+    /**
+     * YAML of an npm proxy of the fake upstream.
+     * @param dir Storage dir
+     * @param name Repository name
+     * @return Builder
+     */
+    private YamlMappingBuilder proxyYaml(final Path dir, final String name) {
+        return Yaml.createYamlMappingBuilder()
+            .add("type", "npm-proxy")
+            .add(
+                "storage",
                 Yaml.createYamlMappingBuilder()
-                    .add("type", "npm-proxy")
-                    .add(
-                        "storage",
-                        Yaml.createYamlMappingBuilder()
-                            .add("type", "fs")
-                            .add("path", dir.resolve(name).toString())
-                            .build()
-                    )
-                    .add(
-                        "remotes",
-                        Yaml.createYamlSequenceBuilder().add(
-                            Yaml.createYamlMappingBuilder().add(
-                                "url",
-                                "http://127.0.0.1:" + this.upstream.getAddress().getPort()
-                            ).build()
-                        ).build()
-                    ),
-                anonymous.contains(name)
+                    .add("type", "fs")
+                    .add("path", dir.resolve(name).toString())
+                    .build()
             )
+            .add(
+                "remotes",
+                Yaml.createYamlSequenceBuilder().add(
+                    Yaml.createYamlMappingBuilder().add(
+                        "url",
+                        "http://127.0.0.1:" + this.upstream.getAddress().getPort()
+                    ).build()
+                ).build()
+            );
+    }
+
+    /**
+     * A hosted npm repository.
+     * @param dir Storage dir
+     * @param name Repository name
+     * @return Config
+     */
+    private static RepoConfig hosted(final Path dir, final String name) {
+        return NpmAuditRouteTest.repo(
+            name,
+            Yaml.createYamlMappingBuilder()
+                .add("type", "npm")
+                .add(
+                    "storage",
+                    Yaml.createYamlMappingBuilder()
+                        .add("type", "fs")
+                        .add("path", dir.resolve(name).toString())
+                        .build()
+                )
         );
     }
 
