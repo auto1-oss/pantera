@@ -59,7 +59,7 @@ final class QuicSendLoop {
      * @param callback Its callback, failed when the write cannot run
      */
     void write(final Runnable write, final Callback callback) {
-        if (QuicSendLoop.RUNNING.get() == this) {
+        if (QuicSendLoop.RUNNING.get() == this) { // NOPMD CompareObjectsWithEquals - intentional identity check (this thread runs this listener's loop)
             QuicSendLoop.run(write, callback);
         } else {
             try {
