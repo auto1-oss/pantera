@@ -19,10 +19,12 @@ import java.nio.channels.DatagramChannel;
 import java.util.Iterator;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.eclipse.jetty.io.Connection;
 import org.eclipse.jetty.io.EndPoint;
 import org.eclipse.jetty.quic.api.Session;
+import org.eclipse.jetty.quic.api.frames.ConnectionCloseFrame;
 import org.eclipse.jetty.quic.quiche.Quiche;
 import org.eclipse.jetty.quic.quiche.server.QuicheServerConnectionFactory;
 import org.eclipse.jetty.quic.quiche.server.QuicheServerConnector;
@@ -31,11 +33,15 @@ import org.eclipse.jetty.quic.quiche.server.internal.ServerQuicheConnection;
 import org.eclipse.jetty.quic.quiche.server.internal.ServerQuicheSession;
 import org.eclipse.jetty.server.ConnectionFactory;
 import org.eclipse.jetty.server.Connector;
+import org.eclipse.jetty.quic.util.ErrorCode;
 import org.eclipse.jetty.server.Server;
+import org.eclipse.jetty.util.Promise;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
+import org.eclipse.jetty.util.thread.Invocable;
 
 /**
- * Jetty's QUIC connector, with every packet received answered.
+ * Jetty's QUIC connector, with every packet received answered, and the packets of
+ * established connections handed to quiche off the thread that reads the socket.
  *
  * <p>quiche expects its user to call {@code send} after every {@code recv}: that is
  * how acknowledgements, and anything else the received packet calls for, go out. Jetty
@@ -53,12 +59,20 @@ import org.eclipse.jetty.util.ssl.SslContextFactory;
  * then send for each connection. A send after each packet would answer every data packet
  * with its own acknowledgement and made a single 4 MiB upload about half as fast.</p>
  *
- * <p>The listening socket also asks for a larger UDP receive buffer. One thread reads
- * the socket; when several connections transfer at once their packets arrive in
- * bursts, and Linux's default buffer (about 208 KiB) overflows and drops them. QUIC
- * recovers lost packets, but a client must resend what they carried: curl built on
- * OpenSSL's QUIC stack does not resend a lost {@code MAX_STREAM_DATA}, so the server
- * never learns it may send more and the download stops until curl's timeout.</p>
+ * <p>One thread reads the socket for every connection. Jetty hands each packet to quiche
+ * on that thread, under the connection's lock, and hands the reading over to another
+ * thread after each packet of an established connection; with many connections at once
+ * the reader fell behind, the socket's buffer overflowed, and uploads timed out. Here
+ * the reader puts a packet of an established connection in the connection's
+ * {@link QuicInbox} and reads on: a worker per connection feeds quiche, sends, and has
+ * the stream tasks produced. Handshake packets are still fed by the reader.</p>
+ *
+ * <p>The listening socket also asks for a larger UDP receive buffer. When several
+ * connections transfer at once their packets arrive in bursts, and Linux's default
+ * buffer (about 208 KiB) overflows and drops them. QUIC recovers lost packets, but a
+ * client must resend what they carried: curl built on OpenSSL's QUIC stack does not
+ * resend a lost {@code MAX_STREAM_DATA}, so the server never learns it may send more and
+ * the download stops until curl's timeout.</p>
  *
  * <p>{@link #newConnection(EndPoint)} and
  * {@code AnsweringConnection.newServerQuicheSession} replicate Eclipse Jetty 12.1.16
@@ -66,13 +80,22 @@ import org.eclipse.jetty.util.ssl.SslContextFactory;
  * and {@code AbstractConnectionFactory.configure}, and
  * {@code ServerQuicheConnection.newServerQuicheSession}
  * ({@code org.eclipse.jetty.quic.quiche.server} and {@code org.eclipse.jetty.server}).
- * They and the overridden {@code ServerQuicheSession.feed} must be checked again
- * against a new Jetty release; {@code QuicConnectorJettyVersionTest} fails until
- * they are.</p>
+ * They, the overridden {@code ServerQuicheConnection.onFillable},
+ * {@code ServerQuicheSession.feed}, {@code produce} and {@code isConnectionEstablished},
+ * and what the worker relies on ({@code ServerQuicheSession.process} calls {@code feed},
+ * then {@code produce} for an established connection; {@code QuicheSession.dispatch}
+ * produces the stream tasks on another thread) must be checked again against a new
+ * Jetty release; {@code QuicConnectorJettyVersionTest} fails until they are.</p>
  *
  * @since 2.2.21
  */
 final class QuicConnector extends QuicheServerConnector {
+
+    /**
+     * Most bytes of received packets a listener holds for its workers, 16 MiB; a packet
+     * over it is dropped, as a full socket buffer would drop it.
+     */
+    static final long INBOX = 16L * 1024L * 1024L;
 
     /**
      * UDP receive buffer to ask for, in bytes; 0 keeps the system's size.
@@ -200,20 +223,28 @@ final class QuicConnector extends QuicheServerConnector {
                 try {
                     flush.accept(session);
                 } catch (final RuntimeException err) {
-                    EcsLogger.warn(Http3Exchange.LOGGER)
-                        .message("HTTP/3 send for a QUIC connection failed; the listener"
-                            + " goes on reading for every connection")
-                        .error(err)
-                        .eventCategory("network")
-                        .eventAction("http3_send")
-                        .eventOutcome("failure")
-                        .field("log.source", "application")
-                        .log();
+                    QuicConnector.sendFailed(err);
                 }
             }
         } finally {
             more.run();
         }
+    }
+
+    /**
+     * Log a send for one QUIC connection that failed; the caller goes on with the others.
+     * @param err Failure
+     */
+    static void sendFailed(final RuntimeException err) {
+        EcsLogger.warn(Http3Exchange.LOGGER)
+            .message("HTTP/3 send for a QUIC connection failed; the listener"
+                + " goes on reading for every connection")
+            .error(err)
+            .eventCategory("network")
+            .eventAction("http3_send")
+            .eventOutcome("failure")
+            .field("log.source", "application")
+            .log();
     }
 
     /**
@@ -226,6 +257,11 @@ final class QuicConnector extends QuicheServerConnector {
          * Sessions that received packets since the socket last had none to read.
          */
         private final Set<ServerQuicheSession> fed = ConcurrentHashMap.newKeySet();
+
+        /**
+         * Bytes of received packets waiting in the inboxes of the sessions.
+         */
+        private final AtomicLong held = new AtomicLong();
 
         /**
          * Ctor.
@@ -254,12 +290,35 @@ final class QuicConnector extends QuicheServerConnector {
         }
 
         /**
+         * Read the socket on this thread, running the per-packet tasks here as well. The
+         * task of a packet for an established session only puts the packet in the
+         * session's inbox; read as blocking, Jetty would hand the reading over to another
+         * thread after every such packet.
+         */
+        @Override
+        public void onFillable() {
+            Invocable.invokeNonBlocking(super::onFillable);
+        }
+
+        /**
          * Remember a session that received a packet, to send for it once the socket has
          * no more packets to read.
          * @param session Session
          */
         void fed(final ServerQuicheSession session) {
             this.fed.add(session);
+        }
+
+        /**
+         * An inbox for a session.
+         * @param session Session
+         * @return Inbox
+         */
+        QuicInbox inbox(final AnsweringSession session) {
+            return new QuicInbox(
+                session.new Worker(), session.getExecutor(), this.getByteBufferPool(),
+                this.held, QuicConnector.INBOX
+            );
         }
 
         /**
@@ -283,6 +342,7 @@ final class QuicConnector extends QuicheServerConnector {
 
     /**
      * A QUIC connection that sends what quiche has to send after the packets it received.
+     * Once established, its packets go through a {@link QuicInbox}.
      * @since 2.2.21
      */
     private static final class AnsweringSession extends ServerQuicheSession {
@@ -291,6 +351,16 @@ final class QuicConnector extends QuicheServerConnector {
          * Connection of the listening socket.
          */
         private final AnsweringConnection owner;
+
+        /**
+         * Packets for the worker.
+         */
+        private final QuicInbox inbox;
+
+        /**
+         * Whether the handshake completed; it never goes back.
+         */
+        private volatile boolean established;
 
         /**
          * Ctor.
@@ -308,12 +378,85 @@ final class QuicConnector extends QuicheServerConnector {
                 connection, local, remote, connection.getSessionListenerFactory().newListener()
             );
             this.owner = connection;
+            this.inbox = connection.inbox(this);
         }
 
+        /**
+         * A packet of an established session goes to its inbox; a handshake packet is
+         * fed here, and the session sends once the socket has no more packets to read.
+         * @param remote Address of the client
+         * @param cipher Packet
+         * @throws IOException When quiche refuses a handshake packet
+         */
         @Override
         public void feed(final SocketAddress remote, final ByteBuffer cipher) throws IOException {
-            super.feed(remote, cipher);
-            this.owner.fed(this);
+            if (this.established) {
+                this.inbox.offer(remote, cipher);
+            } else {
+                super.feed(remote, cipher);
+                this.owner.fed(this);
+            }
+        }
+
+        /**
+         * Jetty runs this after a packet of an established session: the inbox's worker
+         * feeds the waiting packets, sends, and has the stream tasks produced.
+         */
+        @Override
+        public void produce() {
+            this.inbox.produce();
+        }
+
+        /**
+         * Whether the handshake completed. Jetty asks after every packet, and quiche
+         * answers under the session's lock that the worker holds while it feeds; once
+         * true, quiche is not asked again.
+         * @return Whether established
+         */
+        @Override
+        public boolean isConnectionEstablished() {
+            if (!this.established) {
+                this.established = super.isConnectionEstablished();
+            }
+            return this.established;
+        }
+
+        /**
+         * What the inbox's worker does for this session.
+         * @since 2.2.21
+         */
+        private final class Worker implements QuicInbox.Target {
+
+            @Override
+            public void feed(final SocketAddress remote, final ByteBuffer cipher)
+                throws IOException {
+                AnsweringSession.super.feed(remote, cipher);
+            }
+
+            @Override
+            public void send() {
+                AnsweringSession.this.flush();
+            }
+
+            @Override
+            public void streams() {
+                AnsweringSession.this.dispatch();
+            }
+
+            /**
+             * Close the session as Jetty does when quiche refuses a packet
+             * ({@code ServerQuicheSession.process}).
+             * @param err Refusal
+             */
+            @Override
+            public void fail(final Throwable err) {
+                AnsweringSession.this.disconnect(
+                    new ConnectionCloseFrame(
+                        ErrorCode.CONNECTION_REFUSED_ERROR.code(), "session_failure"
+                    ),
+                    err, Promise.Invocable.noop()
+                );
+            }
         }
     }
 }

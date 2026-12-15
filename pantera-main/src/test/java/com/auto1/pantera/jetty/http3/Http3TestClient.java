@@ -65,6 +65,15 @@ public final class Http3TestClient implements AutoCloseable {
     private static final long HANDSHAKE = 10L;
 
     /**
+     * UDP receive buffer of the client's socket, 7 MiB, as the server asks for. Jetty's
+     * client sends only when a stream reads or writes: a packet that makes neither (a
+     * probe, data it already has) is not acknowledged, so a packet the client's socket
+     * dropped can hold a transfer for seconds while the server backs off. A large
+     * buffer keeps the client from dropping what the server sends.
+     */
+    private static final int RECEIVE_BUFFER = 7 * 1024 * 1024;
+
+    /**
      * Keystore of the test server.
      */
     private static final String KEYSTORE = "src/test/resources/ssl/keystore.jks";
@@ -170,6 +179,7 @@ public final class Http3TestClient implements AutoCloseable {
             quic.setLocalBidirectionalStreamMaxData(window);
         }
         final HTTP3Client client = new HTTP3Client(quic);
+        client.getClientConnector().setReceiveBufferSize(Http3TestClient.RECEIVE_BUFFER);
         client.getHTTP3Configuration().setStreamIdleTimeout(TimeUnit.SECONDS.toMillis(120L));
         final CompletableFuture<Map<Long, Long>> settings = new CompletableFuture<>();
         final Session.Client session;
