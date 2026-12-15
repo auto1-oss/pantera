@@ -98,7 +98,8 @@ public class ComposerProxySlice implements Slice {
     private final ComposerBaseUrl base;
 
     /**
-     * New Composer proxy without cache.
+     * New Composer proxy without cache. The served links are rooted at the
+     * base resolved per request, as for a repository without {@code url:}.
      * @param clients HTTP clients
      * @param remote Remote URI
      * @param repo Repository
@@ -108,14 +109,13 @@ public class ComposerProxySlice implements Slice {
         final ClientSlices clients, final URI remote,
         final Repository repo, final Authenticator auth
     ) {
-        this(clients, remote, repo, auth, Cache.NOP, Optional.empty(), "composer", "php",
-            com.auto1.pantera.cooldown.impl.NoopCooldownService.INSTANCE,
-            new RegistryBackedInspector("composer", PublishDateRegistries.instance()),
-            "http://localhost:8080");
+        this(clients, remote, repo, auth, Cache.NOP);
     }
 
     /**
-     * New Composer proxy slice with cache.
+     * New Composer proxy slice with cache. The served links are rooted at
+     * the base resolved per request, as for a repository without
+     * {@code url:}.
      * @param clients HTTP clients
      * @param remote Remote URI
      * @param repository Repository
@@ -132,7 +132,7 @@ public class ComposerProxySlice implements Slice {
         this(clients, remote, repository, auth, cache, Optional.empty(), "composer", "php",
             com.auto1.pantera.cooldown.impl.NoopCooldownService.INSTANCE,
             new RegistryBackedInspector("composer", PublishDateRegistries.instance()),
-            "http://localhost:8080");
+            new ComposerBaseUrl(Optional.empty(), "composer"), remote.toString());
     }
     
     /**
