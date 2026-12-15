@@ -22,11 +22,13 @@ minio() {
   cp -fv ./prepMinio.sh "$1/"
 }
 
-# The Pantera server image TestDeployment starts, built from this source.
+# The Pantera server image TestDeployment starts, built from this source with
+# the definition of the published image. Its base images come from dhi.io:
+# run `docker login dhi.io` once before.
 (cd .. && mvn -B -q package -pl pantera-main -am -DskipTests -Pdocker-build)
 JAR_FILE="$(cd ../pantera-main/target && ls pantera-main-*.jar | grep -v -e sources -e javadoc | head -1)"
 docker build --progress=plain --build-arg JAR_FILE="$JAR_FILE" \
-  -t "pantera/pantera-tests:1.0-SNAPSHOT" ../pantera-main -f ../pantera-main/Dockerfile-tests
+  -t "pantera/pantera-tests:1.0-SNAPSHOT" ../pantera-main -f ../pantera-main/Dockerfile
 
 rm -rf ./_context
 

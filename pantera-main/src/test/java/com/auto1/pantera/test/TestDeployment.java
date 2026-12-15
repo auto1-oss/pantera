@@ -10,11 +10,11 @@
  */
 package com.auto1.pantera.test;
 
-import com.auto1.pantera.rpm.misc.UncheckedConsumer;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +41,7 @@ import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.containers.output.OutputFrame;
 import org.testcontainers.containers.output.Slf4jLogConsumer;
+import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.images.builder.ImageFromDockerfile;
 import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.lifecycle.Startable;
@@ -187,9 +188,6 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
         this.pantera.values().forEach(GenericContainer::start);
         this.client.start();
         this.client.execInContainer("sleep", "1");
-        this.pantera.values().forEach(
-            new UncheckedConsumer<>(cnt -> cnt.execInContainer("sleep", "1"))
-        );
     }
 
     @Override
@@ -423,7 +421,13 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
     public static final class PanteraContainer extends GenericContainer<PanteraContainer> {
 
         /**
-         * New default pantera container.
+         * Longest wait for Pantera to start.
+         */
+        private static final Duration STARTUP = Duration.ofMinutes(2);
+
+        /**
+         * New default pantera container: the image test_images/build.sh builds
+         * from pantera-main/Dockerfile, the definition of the published image.
          */
         public PanteraContainer() {
             this(DockerImageName.parse("pantera/pantera-tests:1.0-SNAPSHOT"));
@@ -438,6 +442,14 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
         public PanteraContainer(final DockerImageName name) {
             super(name);
             this.withEnv("JVM_ARGS", "-XX:+TieredCompilation -XX:TieredStopAtLevel=1");
+            // The image attaches the Elastic APM agent; no APM server runs here.
+            this.withEnv("ELASTIC_APM_ENABLED", "false");
+            // The image has no shell to wait in: a container has started when
+            // Pantera says so.
+            this.waitingFor(
+                Wait.forLogMessage(".*Pantera started successfully.*", 1)
+                    .withStartupTimeout(PanteraContainer.STARTUP)
+            );
             // Pantera signs its tokens with an RS256 key pair and does not
             // start without one. The container gets it as a real one does:
             // PEM files whose paths the config reads from the environment.
