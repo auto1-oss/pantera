@@ -62,8 +62,17 @@ final class Http3PacketLossTest {
 
     @AfterEach
     void stop() throws Exception {
-        this.relay.close();
-        this.server.stop();
+        // init() may have failed before the relay, or the server, was made: the
+        // server is stopped whatever happened to the relay.
+        try {
+            if (this.relay != null) {
+                this.relay.close();
+            }
+        } finally {
+            if (this.server != null) {
+                this.server.stop();
+            }
+        }
     }
 
     /**
