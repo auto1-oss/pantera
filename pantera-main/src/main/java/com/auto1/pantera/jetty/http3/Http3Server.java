@@ -108,10 +108,11 @@ public final class Http3Server {
     /**
      * UDP receive buffer the HTTP/3 listener asks for, in bytes; 0 keeps the system's
      * size. 7 MiB, as quic-go asks for. Override via
-     * {@code PANTERA_HTTP3_UDP_RECEIVE_BUFFER}. See {@link QuicConnector}.
+     * {@code PANTERA_HTTP3_UDP_RECEIVE_BUFFER} (see {@link #receiveBuffer(String)} for
+     * the accepted values). See {@link QuicConnector}.
      */
-    private static final int RECEIVE_BUFFER = ConfigDefaults.getInt(
-        "PANTERA_HTTP3_UDP_RECEIVE_BUFFER", 7 * 1024 * 1024
+    private static final int RECEIVE_BUFFER = Http3Server.receiveBuffer(
+        ConfigDefaults.get("PANTERA_HTTP3_UDP_RECEIVE_BUFFER", null)
     );
 
     /**
@@ -214,6 +215,43 @@ public final class Http3Server {
         this.limit = limit;
         this.timeout = timeout;
         this.server = new Server();
+    }
+
+    /**
+     * UDP receive buffer to ask for, from {@code PANTERA_HTTP3_UDP_RECEIVE_BUFFER}:
+     * {@code 0} (the system's size) or a number of bytes up to
+     * {@link Integer#MAX_VALUE}. Another value (not a whole number, too large,
+     * negative) is logged as a {@code WARN} and the default, 7 MiB, is asked for.
+     * @param value Configured value, or null when unset
+     * @return Bytes to ask for; 0 keeps the system's size
+     */
+    static int receiveBuffer(final String value) {
+        final int fallback = 7 * 1024 * 1024;
+        if (value == null || value.isBlank()) {
+            return fallback;
+        }
+        int res;
+        try {
+            res = Integer.parseInt(value.trim());
+        } catch (final NumberFormatException err) {
+            res = -1;
+        }
+        if (res < 0) {
+            EcsLogger.warn(Http3Exchange.LOGGER)
+                .message(
+                    String.format(
+                        "PANTERA_HTTP3_UDP_RECEIVE_BUFFER is '%s', not 0 or a number of"
+                            + " bytes up to %d: the HTTP/3 listener asks for %d",
+                        value, Integer.MAX_VALUE, fallback
+                    )
+                )
+                .eventCategory("configuration")
+                .eventAction("http3_receive_buffer")
+                .field("log.source", "application")
+                .log();
+            res = fallback;
+        }
+        return res;
     }
 
     /**
