@@ -134,10 +134,11 @@ no_words_case 'JVM_ARGS blanks only' JVM_ARGS=$' \t\n '
 
 # pantera-health: GET, 0 for a 2xx answer, 1 otherwise, a URL it does not
 # take included (Docker reserves the health check exit code 2). The servers
-# take a free port and print it.
+# take a free port and print it; a JVM starts slowly where the build emulates
+# another architecture (QEMU on a CI runner), so the wait is up to 5 minutes.
 port_of() { # log file, pattern before the port
   local port=""
-  for _ in $(seq 1 600); do
+  for _ in $(seq 1 3000); do
     port=$(sed -n -E "s#.*$2([0-9]+).*#\\1#p" "$1" | head -n 1)
     [ -n "$port" ] && break
     sleep 0.1
