@@ -25,8 +25,8 @@ import org.apache.logging.log4j.message.MapMessage;
 
 /**
  * Test appender capturing the fields one logger emits (the MapMessage
- * payload plus the thread context), so a test can assert on the ECS fields
- * of a log line.
+ * payload plus the thread context, and the level as {@code log.level}), so a
+ * test can assert on the ECS fields of a log line.
  *
  * @since 2.2.9
  */
@@ -98,6 +98,7 @@ final class LogCapture extends AbstractAppender implements AutoCloseable {
             // The ECS layout writes MDC-owned fields (trace.id, ...) from the
             // context data, which wins over a payload field of the same name.
             data.putAll(event.getContextData().toMap());
+            data.put("log.level", event.getLevel().name());
             this.events.add(data);
         }
     }

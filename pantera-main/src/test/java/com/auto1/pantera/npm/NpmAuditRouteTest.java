@@ -24,8 +24,12 @@ import com.auto1.pantera.http.headers.Authorization;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.npm.http.audit.AuditBodyCapSlice;
-import com.auto1.pantera.security.policy.PolicyByUsername;
+import com.auto1.pantera.security.perms.AdapterBasicPermission;
+import com.auto1.pantera.security.perms.EmptyPermissions;
+import com.auto1.pantera.security.perms.FreePermissions;
+import com.auto1.pantera.security.policy.Policy;
 import com.auto1.pantera.settings.StorageByAlias;
+import com.auto1.pantera.settings.policy.RequestLimitsSettingsLoader;
 import com.auto1.pantera.settings.repo.RepoConfig;
 import com.auto1.pantera.settings.repo.Repositories;
 import com.auto1.pantera.test.TestSettings;
@@ -39,11 +43,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.PermissionCollection;
+import java.security.Permissions;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -65,8 +72,11 @@ import org.reactivestreams.Subscriber;
  * the repository audits it, and the audit reaches the upstream with its body; the
  * token of a user who may not read it gets 403; credentials that do not authenticate
  * get 401; without credentials, only a repository with {@code anonymous_read} serves
- * it. A body over the audit cap (16 MiB) gets 413, unread when it is declared, cut
- * off at the cap when it is streamed. In every refusal the upstream is never asked.
+ * it. A body over the audit cap (16 MiB by default) gets 413, unread when it is
+ * declared, cut off at the cap when it is streamed. In every refusal the upstream is
+ * never asked. A group audit reaches each member as a read of it: a member the user
+ * may not read is left out, and when every member refuses, the group relays the
+ * refusal; a group's {@code anonymous_read} opens its private members to the audit.
  *
  * @since 2.2.21
  */
@@ -81,6 +91,12 @@ final class NpmAuditRouteTest {
      * Audit body, as {@code npm audit} sends it.
      */
     private static final String BODY = "{\"lodash\":[\"4.17.20\"],\"minimist\":[\"1.2.5\"]}";
+
+    /**
+     * What the fake upstream answers to an audit.
+     */
+    private static final String ADVISORIES =
+        "{\"lodash\":[{\"id\":1097,\"severity\":\"high\",\"vulnerable_versions\":\"<4.17.21\"}]}";
 
     /**
      * The answer to an audit body over the cap.
@@ -130,7 +146,8 @@ final class NpmAuditRouteTest {
                         )
                     )
                 );
-                final byte[] answer = "{}".getBytes(StandardCharsets.UTF_8);
+                final byte[] answer =
+                    NpmAuditRouteTest.ADVISORIES.getBytes(StandardCharsets.UTF_8);
                 exchange.getResponseHeaders().add("Content-Type", "application/json");
                 exchange.sendResponseHeaders(200, answer.length);
                 exchange.getResponseBody().write(answer);
@@ -260,6 +277,7 @@ final class NpmAuditRouteTest {
     @Test
     void declaredBodyOverTheCapIsRefusedUnread(@TempDir final Path dir) throws Exception {
         final RepositorySlices slices = this.slices(dir, false);
+        final long cap = NpmAuditRouteTest.cap();
         for (final String repo : List.of("npm-proxy", "npm-group")) {
             final AtomicBoolean subscribed = new AtomicBoolean();
             final Response response = NpmAuditRouteTest.audit(
@@ -267,7 +285,7 @@ final class NpmAuditRouteTest {
                 new Content() {
                     @Override
                     public Optional<Long> size() {
-                        return Optional.of(AuditBodyCapSlice.DEFAULT_MAX_BODY_BYTES + 1L);
+                        return Optional.of(cap + 1L);
                     }
 
                     @Override
@@ -300,7 +318,9 @@ final class NpmAuditRouteTest {
     @Test
     void streamedBodyOverTheCapIsCutOff(@TempDir final Path dir) throws Exception {
         final RepositorySlices slices = this.slices(dir, false);
-        final int chunks = 512;
+        final int chunk = 64 * 1024;
+        final long cap = NpmAuditRouteTest.cap();
+        final int chunks = (int) (cap / chunk) + 2;
         for (final String repo : List.of("npm-proxy", "npm-group")) {
             final AtomicInteger pulled = new AtomicInteger();
             final Response response = NpmAuditRouteTest.audit(
@@ -309,7 +329,7 @@ final class NpmAuditRouteTest {
                     Flowable.range(0, chunks).map(
                         idx -> {
                             pulled.incrementAndGet();
-                            return ByteBuffer.wrap(new byte[64 * 1024]);
+                            return ByteBuffer.wrap(new byte[chunk]);
                         }
                     )
                 )
@@ -324,12 +344,85 @@ final class NpmAuditRouteTest {
             );
             MatcherAssert.assertThat(
                 String.format("%s: the body is cancelled at the cap, not read to its end", repo),
-                pulled.get(), new IsEqual<>(257)
+                pulled.get(), new IsEqual<>((int) (cap / chunk) + 1)
             );
         }
         MatcherAssert.assertThat(
             "the upstream was never asked", this.asked, new IsEqual<>(List.of())
         );
+    }
+
+    @Test
+    void groupLeavesOutAMemberTheUserMayNotRead(@TempDir final Path dir) throws Exception {
+        final Response response = NpmAuditRouteTest.audit(
+            this.slices(dir, Set.of()), "npm-group-2",
+            Headers.from(new Authorization.Basic("carol", NpmAuditRouteTest.PASSWORD))
+        );
+        MatcherAssert.assertThat(
+            "a reader of the group and one of its members audits",
+            response.status().code(), new IsEqual<>(200)
+        );
+        MatcherAssert.assertThat(
+            "with the advisories of the member she may read",
+            response.body().asString(), new IsEqual<>(NpmAuditRouteTest.ADVISORIES)
+        );
+        MatcherAssert.assertThat(
+            "only that member asked the upstream",
+            this.asked, new IsEqual<>(List.of(NpmAuditRouteTest.forwarded()))
+        );
+    }
+
+    @Test
+    void groupRelaysTheRefusalOfEveryMember(@TempDir final Path dir) throws Exception {
+        final RepositorySlices slices = this.slices(dir, Set.of());
+        for (final String repo : List.of("npm-group", "npm-group-2")) {
+            MatcherAssert.assertThat(
+                String.format("%s: a reader of the group but of none of its members", repo),
+                NpmAuditRouteTest.audit(
+                    slices, repo,
+                    Headers.from(new Authorization.Basic("dave", NpmAuditRouteTest.PASSWORD))
+                ).status().code(),
+                new IsEqual<>(403)
+            );
+        }
+        MatcherAssert.assertThat(
+            "the upstream was never asked", this.asked, new IsEqual<>(List.of())
+        );
+    }
+
+    @Test
+    void anonymousGroupAuditReachesItsPrivateMember(@TempDir final Path dir) throws Exception {
+        final RepositorySlices slices = this.slices(dir, Set.of("npm-group"));
+        final Response response = NpmAuditRouteTest.audit(slices, "npm-group", Headers.EMPTY.copy());
+        MatcherAssert.assertThat(
+            "the group's anonymous_read serves the audit",
+            response.status().code(), new IsEqual<>(200)
+        );
+        MatcherAssert.assertThat(
+            "with the advisories of its private member",
+            response.body().asString(), new IsEqual<>(NpmAuditRouteTest.ADVISORIES)
+        );
+        MatcherAssert.assertThat(
+            "the private member itself still refuses an anonymous audit",
+            NpmAuditRouteTest.audit(slices, "npm-proxy", Headers.EMPTY.copy()).status().code(),
+            new IsEqual<>(401)
+        );
+        MatcherAssert.assertThat(
+            "the upstream was asked through the group's member",
+            this.asked, new IsEqual<>(List.of(NpmAuditRouteTest.forwarded()))
+        );
+    }
+
+    /**
+     * The audit cap in force for the test repositories, which set no
+     * {@code content-length-max}.
+     * @return Cap, in bytes
+     */
+    private static long cap() {
+        return AuditBodyCapSlice.cap(
+            AuditBodyCapSlice.configured(), Optional.empty(),
+            RequestLimitsSettingsLoader.maxRequestBodyBytes()
+        ).getAsLong();
     }
 
     /**
@@ -418,21 +511,53 @@ final class NpmAuditRouteTest {
     }
 
     /**
-     * Slices over an npm proxy of the fake upstream and an npm group of it. Alice may
-     * read them; Bob signs in but may not.
+     * Slices over two npm proxies of the fake upstream, {@code npm-proxy} and
+     * {@code npm-proxy-2}, a group {@code npm-group} of the first and a group
+     * {@code npm-group-2} of both. Alice may read them all; Bob signs in but may read
+     * none; Carol may read both groups and {@code npm-proxy-2}; Dave may read both
+     * groups but neither proxy.
      * @param dir Storage dir
-     * @param readable Whether both repositories allow anonymous reads
+     * @param readable Whether every repository allows anonymous reads
      * @return Repository slices
      */
     private RepositorySlices slices(final Path dir, final boolean readable) {
+        final Set<String> anonymous;
+        if (readable) {
+            anonymous = Set.of("npm-proxy", "npm-proxy-2", "npm-group", "npm-group-2");
+        } else {
+            anonymous = Set.of();
+        }
+        return this.slices(dir, anonymous);
+    }
+
+    /**
+     * Slices as {@link #slices(Path, boolean)} describes.
+     * @param dir Storage dir
+     * @param anonymous Repositories that allow anonymous reads
+     * @return Repository slices
+     */
+    private RepositorySlices slices(final Path dir, final Set<String> anonymous) {
+        final Policy<PermissionCollection> policy = user -> {
+            final PermissionCollection perms;
+            if ("alice".equals(user.name())) {
+                perms = new FreePermissions();
+            } else if ("carol".equals(user.name())) {
+                perms = NpmAuditRouteTest.readers("npm-group", "npm-group-2", "npm-proxy-2");
+            } else if ("dave".equals(user.name())) {
+                perms = NpmAuditRouteTest.readers("npm-group", "npm-group-2");
+            } else {
+                perms = EmptyPermissions.INSTANCE;
+            }
+            return perms;
+        };
         return new RepositorySlices(
             new TestSettings(
                 new InMemoryStorage(), Yaml.createYamlMappingBuilder().build(),
-                new PolicyByUsername("alice"),
+                policy,
                 (name, password) -> {
                     final Optional<AuthUser> user;
                     if (NpmAuditRouteTest.PASSWORD.equals(password)
-                        && List.of("alice", "bob").contains(name)) {
+                        && List.of("alice", "bob", "carol", "dave").contains(name)) {
                         user = Optional.of(new AuthUser(name, "test"));
                     } else {
                         user = Optional.empty();
@@ -442,47 +567,88 @@ final class NpmAuditRouteTest {
             ),
             new Repos(
                 List.of(
-                    NpmAuditRouteTest.repo(
-                        "npm-proxy",
-                        NpmAuditRouteTest.flag(
-                            Yaml.createYamlMappingBuilder()
-                                .add("type", "npm-proxy")
-                                .add(
-                                    "storage",
-                                    Yaml.createYamlMappingBuilder()
-                                        .add("type", "fs")
-                                        .add("path", dir.resolve("proxy").toString())
-                                        .build()
-                                )
-                                .add(
-                                    "remotes",
-                                    Yaml.createYamlSequenceBuilder().add(
-                                        Yaml.createYamlMappingBuilder().add(
-                                            "url",
-                                            "http://127.0.0.1:"
-                                                + this.upstream.getAddress().getPort()
-                                        ).build()
-                                    ).build()
-                                ),
-                            readable
-                        )
-                    ),
-                    NpmAuditRouteTest.repo(
-                        "npm-group",
-                        NpmAuditRouteTest.flag(
-                            Yaml.createYamlMappingBuilder()
-                                .add("type", "npm-group")
-                                .add(
-                                    "members",
-                                    Yaml.createYamlSequenceBuilder().add("npm-proxy").build()
-                                ),
-                            readable
-                        )
+                    this.proxy(dir, "npm-proxy", anonymous),
+                    this.proxy(dir, "npm-proxy-2", anonymous),
+                    NpmAuditRouteTest.group("npm-group", List.of("npm-proxy"), anonymous),
+                    NpmAuditRouteTest.group(
+                        "npm-group-2", List.of("npm-proxy", "npm-proxy-2"), anonymous
                     )
                 )
             ),
             this.tokens
         );
+    }
+
+    /**
+     * An npm proxy of the fake upstream.
+     * @param dir Storage dir
+     * @param name Repository name
+     * @param anonymous Repositories that allow anonymous reads
+     * @return Config
+     */
+    private RepoConfig proxy(final Path dir, final String name, final Set<String> anonymous) {
+        return NpmAuditRouteTest.repo(
+            name,
+            NpmAuditRouteTest.flag(
+                Yaml.createYamlMappingBuilder()
+                    .add("type", "npm-proxy")
+                    .add(
+                        "storage",
+                        Yaml.createYamlMappingBuilder()
+                            .add("type", "fs")
+                            .add("path", dir.resolve(name).toString())
+                            .build()
+                    )
+                    .add(
+                        "remotes",
+                        Yaml.createYamlSequenceBuilder().add(
+                            Yaml.createYamlMappingBuilder().add(
+                                "url",
+                                "http://127.0.0.1:" + this.upstream.getAddress().getPort()
+                            ).build()
+                        ).build()
+                    ),
+                anonymous.contains(name)
+            )
+        );
+    }
+
+    /**
+     * An npm group.
+     * @param name Repository name
+     * @param members Member names
+     * @param anonymous Repositories that allow anonymous reads
+     * @return Config
+     */
+    private static RepoConfig group(
+        final String name, final List<String> members, final Set<String> anonymous
+    ) {
+        var seq = Yaml.createYamlSequenceBuilder();
+        for (final String member : members) {
+            seq = seq.add(member);
+        }
+        return NpmAuditRouteTest.repo(
+            name,
+            NpmAuditRouteTest.flag(
+                Yaml.createYamlMappingBuilder()
+                    .add("type", "npm-group")
+                    .add("members", seq.build()),
+                anonymous.contains(name)
+            )
+        );
+    }
+
+    /**
+     * Read permission on repositories.
+     * @param repos Repository names
+     * @return Permissions
+     */
+    private static PermissionCollection readers(final String... repos) {
+        final Permissions perms = new Permissions();
+        for (final String repo : repos) {
+            perms.add(new AdapterBasicPermission(repo, "read"));
+        }
+        return perms;
     }
 
     /**

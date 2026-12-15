@@ -1495,7 +1495,7 @@ public class RepositorySlices {
                     ))
                     .collect(java.util.stream.Collectors.toList());
                 final Slice npmGroupAuditSlice = new com.auto1.pantera.npm.http.audit.GroupAuditSlice(
-                    auditMemberNames, auditMemberSlices
+                    cfg.name(), auditMemberNames, auditMemberSlices
                 );
                 // npm-group: audits and all other reads need read access,
                 // user management is refused.
