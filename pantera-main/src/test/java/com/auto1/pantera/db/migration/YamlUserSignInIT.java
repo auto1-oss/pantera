@@ -251,10 +251,20 @@ final class YamlUserSignInIT {
         this.user("bob", "type: sha256", "pass: " + upper);
         try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
             this.importUsers();
+            final List<String> warned = YamlUserSignInIT.messages(
+                logs, "imported_password_check"
+            );
             MatcherAssert.assertThat(
-                "the import names the user",
-                YamlUserSignInIT.messages(logs, "imported_password_check"),
-                YamlUserSignInIT.naming("bob")
+                "the import names the user", warned, YamlUserSignInIT.naming("bob")
+            );
+            MatcherAssert.assertThat(
+                "it advises what helps after the import, which does not read the file again",
+                warned.get(0),
+                new AllOf<>(
+                    new StringContains("may keep signing in with it"),
+                    new StringContains("set the password in the UI or the API"),
+                    new IsNot<>(new StringContains("in the file, or"))
+                )
             );
         }
         MatcherAssert.assertThat(
@@ -391,6 +401,17 @@ final class YamlUserSignInIT {
                     new AllOf<>(
                         new IsNot<>(new StringContains("Alice-Secret-1")),
                         new IsNot<>(new StringContains(before))
+                    )
+                );
+                MatcherAssert.assertThat(
+                    "start " + start + " advises the UI, the API or deleting the user;"
+                        + " a changed file changes no password",
+                    warned.get(0),
+                    new AllOf<>(
+                        new StringContains("POST /api/v1/users/<name>/password"),
+                        new StringContains("delete the user"),
+                        new StringContains("changing the file changes no password"),
+                        new IsNot<>(new StringContains("correct it"))
                     )
                 );
                 MatcherAssert.assertThat(

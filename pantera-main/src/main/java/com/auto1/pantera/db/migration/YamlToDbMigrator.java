@@ -380,8 +380,9 @@ public final class YamlToDbMigrator {
                         "%d users of security/users have type sha256 but no SHA-256 digest "
                             + "(64 lower-case hex characters) in pass: %s. What the file "
                             + "holds is stored as Pantera 2.2.0 to 2.2.20 stored it, and "
-                            + "signs in instead of a password. Put the digest of the "
-                            + "password in the file, or set the password in the UI or the API",
+                            + "signs in instead of a password: these users may keep signing "
+                            + "in with it. The import does not read the file again, so to "
+                            + "give them a password, set the password in the UI or the API",
                         odd.size(), String.join(", ", odd)
                     )
                 )

@@ -24,7 +24,7 @@ This page covers the process for upgrading Pantera to a new version, including p
     -d '{"new_pass": "<new password>"}'
   ```
 
-  The new password must meet the password policy. With a database the file of a user is read only by the import and this check: once the password is set, remove the file from `security/users`, or correct it, to leave the user out of the warning.
+  The new password must meet the password policy. A user who is no longer needed can be deleted instead. With a database the file of a user is read only by the import, which does not run again, and by this check, so changing the file changes no password: once the password is set, remove the file from `security/users` to leave the user out of the warning. A `sha256` user named because the file holds no digest may keep signing in with what the file holds, as before.
 
   **If no administrator can sign in**, for example when the only one is `security/users/admin.yaml` with a `plain` password: a start creates the bootstrap administrator only when no user is named `admin` and no user holds the `admin` role. Delete each administrator who cannot sign in from the database (their role assignments go with them), then restart one node:
 

@@ -174,13 +174,16 @@ final class ImportedPasswords {
                             + "their file: %s. An import of Pantera 2.2.0 to 2.2.20 stored a "
                             + "plain password so that no password signs in, a file of type "
                             + "sha256 holds no SHA-256 digest (64 lower-case hex characters), "
-                            + "or the password was set again since. A user who cannot sign in "
-                            + "needs an administrator to set the password again: Reset password "
-                            + "on the user's page in the UI, or "
-                            + "POST /api/v1/users/<name>/password. With a database the file of "
-                            + "a user is read only by the import and this check: once the "
-                            + "password is set, remove the file or correct it. The check runs "
-                            + "at every start until every user of the files matches",
+                            + "or the password was set again since. A sha256 user whose file "
+                            + "holds no digest may keep signing in with what the file holds. A "
+                            + "user who cannot sign in needs an administrator to set the "
+                            + "password again (Reset password on the user's page in the UI, or "
+                            + "POST /api/v1/users/<name>/password) or to delete the user. With "
+                            + "a database the file of a user is read only by the import, which "
+                            + "does not run again, and by this check, so changing the file "
+                            + "changes no password: once the password is set, remove the file "
+                            + "to leave the user out of this warning. The check runs at every "
+                            + "start until every user of the files matches",
                         unmatched.size(), String.join(", ", unmatched)
                     )
                 )
