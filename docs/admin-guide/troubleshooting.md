@@ -204,7 +204,7 @@ docker logs pantera 2>&1 | jq 'select(.message | contains("timeout"))'
 | Proxy timeout too short | Increase `proxy_timeout` in `meta.http_client` (default: 120s) |
 | Connection pool exhausted | Increase `max_connections_per_destination` or `connection_acquire_timeout` |
 | Corporate firewall blocking | Configure HTTP proxy or whitelist upstream domains |
-| SSL/TLS certificate issues | Ensure upstream certificates are trusted by the JVM |
+| SSL/TLS certificate issues (`PKIX path building failed` in the log) | The upstream's certificate authority is not in the JVM's trust store. For your own authority, give the JVM a store that holds the image's authorities and yours: see [Trusting Your Own Certificate Authorities](installation.md#trusting-your-own-certificate-authorities) |
 
 ---
 

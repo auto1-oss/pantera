@@ -258,6 +258,36 @@ The image holds Java, Pantera and two tools, `jattach` and `pantera-health`, and
 
 To override the command, keep the argument `"$JVM_ARGS"` in it (see [Dockerfile Default Command](../configuration-reference.md#dockerfile-default-command)); a `command: ["sh", "-c", ...]` no longer works.
 
+### Trusting Your Own Certificate Authorities
+
+Pantera checks the TLS certificate of an upstream against the trust store of its JVM, which holds the certificate authorities of the image's JDK. An upstream whose certificate comes from your own certificate authority (an internal registry, a proxy that inspects TLS) needs that authority added. A trust store you give the JVM replaces the JDK's set instead of adding to it, so it must hold both: the image's certificate authorities and yours. A store with only your authority makes every public upstream (Maven Central, npmjs, PyPI) fail with `PKIX path building failed`, which Pantera answers with `502`.
+
+Build the store with the image's own `keytool`, starting from the image's own set, in a directory that holds your certificate (`corp-root.crt`, PEM or DER):
+
+```bash
+# 1. The certificate authorities of the image
+docker create --name pantera-ca ghcr.io/auto1-oss/pantera:<version>
+docker cp pantera-ca:/usr/lib/jvm/temurin-21/lib/security/cacerts ./truststore.p12
+docker rm -v pantera-ca
+
+# 2. Your certificate authority; repeat with another alias for each one
+docker run --rm -v "$PWD:/tls" --user "$(id -u):$(id -g)" --entrypoint keytool \
+  ghcr.io/auto1-oss/pantera:<version> -importcert -noprompt \
+  -keystore /tls/truststore.p12 -storepass changeit \
+  -alias corp-root -file /tls/corp-root.crt
+```
+
+Mount the store read-only and name it in `JAVA_TOOL_OPTIONS`, as the Temurin start script of the images before 2.2.21 did. The JVM reads that variable in addition to its command line, so `JVM_ARGS` keeps its defaults:
+
+```bash
+docker run -d --name pantera \
+  -v "$PWD/truststore.p12:/etc/pantera/truststore.p12:ro" \
+  -e JAVA_TOOL_OPTIONS="-Djavax.net.ssl.trustStore=/etc/pantera/truststore.p12 -Djavax.net.ssl.trustStorePassword=changeit" \
+  ... ghcr.io/auto1-oss/pantera:<version>
+```
+
+The JVM logs `Picked up JAVA_TOOL_OPTIONS: ...` when it starts. On Kubernetes, put the store in a Secret, mount it with `subPath` and set the same variable. The two flags can go into `JVM_ARGS` instead only together with its defaults (the `JVM_ARGS` that `docker image inspect` shows): a `JVM_ARGS` of your own replaces them, G1, the heap dump path and the GC log included. Build the store again from each new image, since a JDK release can add or remove certificate authorities.
+
 ### Building the Image
 
 The base images come from Docker Hardened Images, which needs a login with a Docker account:
