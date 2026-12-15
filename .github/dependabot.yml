@@ -58,6 +58,14 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
+    groups:
+      # One pull request for the three FROM lines: the runtime tag and the
+      # -dev tag of the build stage move together. The image copies
+      # libgcc_s.so.1 from the build stage next to the runtime's libstdc++,
+      # which assumes both come from the same gcc build.
+      eclipse-temurin:
+        patterns:
+          - "*eclipse-temurin*"
 
 # NOTE: pantera-main/docker-compose/pantera/artifacts/** are deliberately
 # NOT covered — those are local-testing fixture projects whose pinned,
