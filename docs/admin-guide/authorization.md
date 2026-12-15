@@ -339,7 +339,7 @@ Permission lookups are cached to reduce database and file I/O overhead. The cach
 ```yaml
 meta:
   policy:
-    type: pantera
+    type: local
     eviction_millis: 180000    # 3 minutes
     storage:
       type: fs

@@ -68,7 +68,7 @@ An ordered array of authentication providers. Pantera evaluates them top-to-bott
 meta:
   credentials:
     - type: env                # PANTERA_USER_NAME / PANTERA_USER_PASS
-    - type: pantera            # Native users
+    - type: local              # Native users (skipped with a database)
     - type: keycloak           # Keycloak OIDC
       url: "http://keycloak:8080"
       realm: pantera
@@ -88,12 +88,12 @@ For detailed configuration of each provider, see [Authentication](authentication
 
 ## meta.policy
 
-RBAC authorization policy. The `pantera` type uses YAML files for role and permission definitions.
+RBAC authorization policy. The `local` type, the only one, uses YAML files for role and permission definitions; without a database another type stops the start. With a database, roles and permissions are read from the database and `type` is not read.
 
 ```yaml
 meta:
   policy:
-    type: pantera
+    type: local
     eviction_millis: 180000    # Policy cache TTL (default: 3 min)
     storage:
       type: fs
@@ -353,10 +353,10 @@ meta:
       client-password: ${KEYCLOAK_CLIENT_SECRET}
     - type: jwt-password
     - type: env
-    - type: pantera
+    - type: local
 
   policy:
-    type: pantera
+    type: local
     eviction_millis: 180000
     storage:
       type: fs

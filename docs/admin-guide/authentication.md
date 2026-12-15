@@ -63,7 +63,7 @@ meta:
     - type: jwt-password   # Checked second
     - type: okta           # Checked third
     - type: env            # Checked fourth
-    - type: pantera        # Checked last
+    - type: local          # Checked last
 ```
 
 Recommended ordering for production:
@@ -71,7 +71,7 @@ Recommended ordering for production:
 1. **SSO providers** (keycloak, okta) -- Handle interactive users first.
 2. **jwt-password** -- Handle programmatic clients using JWT tokens as passwords.
 3. **env** -- Static admin credential for emergency or DB-less access.
-4. **pantera** -- Native user database fallback.
+4. **local** -- The user files, without a database. With a database, its users are checked before this list and a `local` entry is skipped.
 
 ### API keys are checked apart from passwords
 
@@ -137,14 +137,16 @@ The env provider creates a virtual user with full admin permissions. It has no a
 
 ---
 
-## Pantera Native Users (type: pantera)
+## Pantera Native Users (type: local)
 
 Native user management stored in YAML files under the policy storage path, or in the PostgreSQL database when configured.
 
 ```yaml
 credentials:
-  - type: pantera
+  - type: local
 ```
+
+With a database, the users of the database sign in whatever this list says, and a `local` entry is skipped: the files under `users/` are imported into the database once. A type that no provider registers, such as `pantera`, is not loaded: an `ERROR` (`event.action: auth_init`) names it at the start.
 
 Users are managed via:
 

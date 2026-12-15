@@ -92,7 +92,7 @@ the first provider that recognizes the credentials authenticates the request.
 | Index | `type` value | Description |
 |-------|-------------|-------------|
 | -- | `env` | Reads username/password from `PANTERA_USER_NAME` / `PANTERA_USER_PASS` environment variables |
-| -- | `pantera` | Native file-based users stored in `_credentials.yaml` or individual user YAML files under the policy storage |
+| -- | `local` | Native file-based users: the user YAML files under `users/` of the policy storage. Skipped with a database, whose users sign in first |
 | -- | `keycloak` | OpenID Connect via Keycloak |
 | -- | `okta` | OpenID Connect via Okta |
 | -- | `jwt-password` | Accepts a signed JWT token as the password field in HTTP Basic auth |
@@ -111,14 +111,16 @@ credentials:
 | `PANTERA_USER_NAME` | Username for env-based auth |
 | `PANTERA_USER_PASS` | Password for env-based auth |
 
-#### Provider: `pantera`
+#### Provider: `local`
 
-Uses user YAML files stored in the policy storage path (see [Section 5](#5-user-files)).
+Uses the user YAML files under `users/` of the policy storage (see [Section 5](#5-user-files)): the `storage` of this entry, else that of `meta.policy` when its `type` is `local`.
 
 ```yaml
 credentials:
-  - type: pantera
+  - type: local
 ```
+
+With a database (`artifacts_database`), the users of the database sign in before the providers of this list, and a `local` entry is skipped: the user files are imported into the database once (see [Upgrade Procedures](admin-guide/upgrade-procedures.md)). A type that no provider registers, such as `pantera`, is not loaded: an `ERROR` (`event.action: auth_init`) names it at the start, and the logins that rely on it fail.
 
 #### Provider: `keycloak`
 
@@ -206,7 +208,7 @@ meta:
         - pantera_readers: "reader"
         - pantera_admins: "admin"
     - type: env
-    - type: pantera
+    - type: local
 ```
 
 ---
@@ -217,14 +219,14 @@ Defines the authorization policy engine that maps users to permissions.
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `type` | string | Yes | -- | Policy engine type: `pantera` |
+| `type` | string | Yes | -- | Policy engine type: `local`. Without a database, another value stops the start. With a database the policy is read from the database and `type` is not read |
 | `eviction_millis` | int | No | `180000` (3 min) | Cache eviction interval for permission data (ms) |
 | `storage` | map | Yes | -- | Storage backend for role/permission YAML files |
 
 ```yaml
 meta:
   policy:
-    type: pantera
+    type: local
     eviction_millis: 180000
     storage:
       type: fs
@@ -744,10 +746,10 @@ meta:
         - pantera_readers: "reader"
         - pantera_admins: "admin"
     - type: env
-    - type: pantera
+    - type: local
 
   policy:
-    type: pantera
+    type: local
     eviction_millis: 180000
     storage:
       type: fs
