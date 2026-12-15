@@ -27,7 +27,7 @@ On a database-backed start where no `admin` user and no holder of the `admin` ro
 - **Not** equal to the username
 - **Not** in the well-known weak-password list (`password`, `admin`, `changeme`, ...)
 
-When `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` is set (non-blank) that value is used. Otherwise Pantera generates a random password and writes it to an owner-only file `<pantera.home>/bootstrap-admin-password` (default `/var/pantera/bootstrap-admin-password`, mode 0600); the startup log records only that file's path, at WARN level — never the password. Read it, sign in, change the password, then delete the file. With the bundled docker-compose stack: `docker exec pantera cat /var/pantera/bootstrap-admin-password`.
+When `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` is set (non-blank) that value is used. Otherwise Pantera generates a random password and writes it to an owner-only file `<pantera.home>/bootstrap-admin-password` (default `/var/pantera/bootstrap-admin-password`, mode 0600); the startup log records only that file's path, at WARN level — never the password. Read it, sign in, change the password, then delete the file. With the bundled docker-compose stack: `docker cp pantera:/var/pantera/bootstrap-admin-password - | tar -xO` (the image has no shell or `cat`).
 
 The same rules apply to every local password: self-service changes, an admin resetting a user's password, and the initial password in the **Create User** dialog. The UI shows the checklist while you type and displays the server's rejection message if a password (or a role you are not allowed to grant) is refused.
 

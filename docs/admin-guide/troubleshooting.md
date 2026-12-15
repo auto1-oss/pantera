@@ -41,12 +41,14 @@ curl http://localhost:8080/.version
 
 ### Thread Dumps
 
+The image has no shell and no JDK tools; `jattach` stands in for `jstack`, `jmap` and `jcmd`, and Java is process 1.
+
 ```bash
 # Using jattach (installed in the Docker image)
-docker exec pantera jattach 1 threaddump
+docker exec pantera jattach 1 threaddump > threaddump.txt
 
-# Using jstack (if JDK is available)
-docker exec pantera jstack 1 > /tmp/threaddump.txt
+# On Kubernetes
+kubectl exec <pod> -- jattach 1 threaddump > threaddump.txt
 ```
 
 ### Heap Dumps
@@ -179,11 +181,15 @@ curl -X POST http://localhost:8086/api/v1/auth/token \
 # Causes of recent 5xx answers, most frequent first
 docker logs pantera 2>&1 | jq -r 'select(.["event.outcome"] == "failure" and (.["http.response.status_code"] // 0) >= 500 and .["log.logger"] != "http.access") | .["event.reason"]' | sort | uniq -c | sort -rn
 
-# Test upstream connectivity from inside the container
-docker exec pantera curl -I https://repo1.maven.org/maven2
+# Test upstream connectivity from the container's network (the image has no
+# curl: run one in a container that shares the network of the Pantera container)
+docker run --rm --network container:pantera curlimages/curl -I https://repo1.maven.org/maven2
 
 # Check DNS resolution
-docker exec pantera nslookup repo1.maven.org
+docker run --rm --network container:pantera busybox nslookup repo1.maven.org
+
+# On Kubernetes: a debug container in the pod
+kubectl debug -it <pod> --image=nicolaka/netshoot --target=<container> -- curl -I https://repo1.maven.org/maven2
 
 # Check proxy timeout settings
 docker logs pantera 2>&1 | jq 'select(.message | contains("timeout"))'
@@ -345,8 +351,8 @@ To prevent future issues, consider reducing `minimum_allowed_age` or disabling c
 **Diagnosis:**
 
 ```bash
-# Verify Valkey is reachable
-docker exec pantera nc -z valkey 6379
+# Verify Valkey is reachable from the network of the Pantera container
+docker run --rm --network container:pantera nicolaka/netshoot nc -z valkey 6379
 
 # Check Valkey status
 docker exec valkey valkey-cli ping

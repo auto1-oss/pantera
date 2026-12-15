@@ -409,7 +409,7 @@ meta:
 The following features are supported but configured primarily via the repository YAML. See the [Configuration Reference](../configuration-reference.md) for the full key list.
 
 - **Scheduled scripts (crontab).** Run Groovy or Python 2 scripts on a Quartz schedule from `meta.crontab`. See [Configuration Reference §1.13](../configuration-reference.md#113-metacrontab).
-- **HTTP/3 (not yet fully supported).** Serve a repository over HTTP/3 with its own `port`, `http3: true` and `http3_ssl.jks`, and open that port for UDP. HTTP/3 needs a glibc-based image: on the published Alpine-based image a repository with `http3: true` refuses to start, with an `ERROR` that names the cause. Requests to upstream registries never use HTTP/3. See [Configuration Reference §2.6](../configuration-reference.md#26-http3-protocol-support), including a known Jetty 12.1.15 limitation.
+- **HTTP/3 (not yet fully supported).** Serve a repository over HTTP/3 with its own `port`, `http3: true` and `http3_ssl.jks`, and open that port for UDP. The published image serves it on amd64 and arm64 from 2.2.21. It is not yet fully supported because a request on an HTTP/3 connection now and then stalls until the client's timeout, far more often when several connections transfer at once (Jetty 12.1.16). Requests to upstream registries never use HTTP/3. See [Configuration Reference §2.6](../configuration-reference.md#26-http3-protocol-support) for the measurements.
 - **Repository filters.** Include/exclude artifacts by glob or regexp patterns under the repo's `filters` block. See [Configuration Reference §2.7](../configuration-reference.md#27-repository-filters).
 
 ---

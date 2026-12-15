@@ -1386,7 +1386,7 @@ The cap in force is the lowest of this setting, the repository's `content-length
 
 A repository can be served over HTTP/3 (QUIC, through Jetty and the quiche library). HTTP/3 requests go through the same chain as HTTP/1.1 and HTTP/2: authentication and permissions, anonymous access, the request-size limit, the request timeout, the access log and every repository type.
 
-**Status: not yet fully supported.** HTTP/3 needs a glibc-based image: the published image is Alpine-based, and on it a repository with `http3: true` refuses to start (see **Image** below). With Jetty 12.1.15, the first request on a new QUIC connection is now and then lost (see **Known limitation** below).
+**Status: not yet fully supported.** The published image serves HTTP/3 on amd64 and arm64 (from 2.2.21, see **Image** below). With Jetty 12.1.16 a request on an HTTP/3 connection now and then stalls, far more often when several connections transfer at once (see **Known limitation** below).
 
 **Server-side (per-repository):**
 
@@ -1421,7 +1421,7 @@ repo:
    curl --http3-only -u <user>:<password> https://<host>:5647/<repository>/<path>
    ```
 
-**Image.** The QUIC library (quiche, loaded through Jetty's JNA binding) is built for glibc. The published image is based on Alpine (musl) and cannot run the HTTP/3 listener: a repository with `http3: true` does not start there, and the log says why (`ERROR`, `event.action: repo_start`, `HTTP/3 cannot start: the QUIC library (quiche) cannot be loaded: <cause>`). Run HTTP/3 on a glibc-based image, such as one built from `pantera-main/Dockerfile-ubuntu`. Do not add glibc compatibility packages (`gcompat`, `libstdc++`) to the Alpine image: the library then loads, but when a QUIC connection closes, Jetty 12.1.15's binding reads memory it has just freed, which crashes the JVM on musl.
+**Image.** The QUIC library (quiche 0.30.1, loaded through Jetty's JNA binding) is built for glibc and needs `libstdc++.so.6` and `libgcc_s.so.1`. The published image (Debian 13, from 2.2.21) has them, on amd64 and arm64. Where the library cannot load, a repository with `http3: true` does not start, and the log says why (`ERROR`, `event.action: repo_start`, `HTTP/3 cannot start: the QUIC library (quiche) cannot be loaded: <cause>`): on a musl image such as Alpine, or on a glibc image that lacks one of those libraries. Do not run HTTP/3 on Alpine with glibc compatibility packages (`gcompat`, `libstdc++`): the library then loads, but when a QUIC connection closes, Jetty's binding reads memory it has just freed, which crashes the JVM on musl.
 
 **Request bodies.** As on HTTP/1.1 and HTTP/2, a body whose declared `Content-Length` is smaller than `PANTERA_BODY_BUFFER_THRESHOLD` (1 MiB by default) is read whole before the repository runs. A larger upload, or one without `Content-Length`, is streamed to the repository as it arrives, with flow control, and is never held in memory whole. The request-size limit is the same as on HTTP/1.1 and HTTP/2: the `max_request_body_bytes` setting (fallback `PANTERA_MAX_REQUEST_BODY_BYTES`, default 10 GiB). A declared `Content-Length` above it is answered `413` before a byte is read; a body without `Content-Length` is counted as it arrives and answered `413` when it passes the limit. The repository's own `content-length-max` applies as well. `Expect: 100-continue` gets an interim `100`. Trailers are ignored. A body that does not match its `Content-Length` is answered `400`. When the repository answers before it has read the whole upload, the rest is refused (`STOP_SENDING`) and the repository's read of it ends with an error.
 
@@ -1448,7 +1448,15 @@ repo:
 | A request head that cannot be read | `400` | `400`. A header block that Jetty's QPACK decoder rejects (a non-numeric `Content-Length`, for one) closes the whole QUIC connection instead (RFC 9204). |
 | An upload the repository has not started reading | The client is paused by TCP flow control | The client is paused by QUIC flow control. While it waits, Jetty reads nothing else on that QUIC connection, so other requests on the same connection wait until the repository reads the body or answers. After an answer, the rest of the body is refused with `STOP_SENDING` (`H3_NO_ERROR`), and a repository still reading it gets an error. |
 
-**Known limitation (Jetty 12.1.15).** Now and then the first request on a new QUIC connection gets no answer: Pantera logs no record of it, and the client waits until its own timeout. Later requests on the same connection and new connections work. In local tests with curl (a 4 MiB upload as the first request) this hit 2 connections out of 70. A client that retries is delayed, not failed.
+**Known limitation (Jetty 12.1.16).** Now and then a request on an HTTP/3 connection stalls: its upload stops part-way, or its answer does not come, and the client waits until its own timeout. Pantera logs such a request, if at all, only when the client gives up (`WARN`, `event.reason: client_disconnected`). Other requests on the same connection and new connections keep working. It is not tied to the first request of a connection, and it happens far more often when several connections transfer at once. Measured with curl 8.14 (nghttp3 1.8) and 8.19 against the published image on arm64, each connection a 4 MiB upload, its download, a `HEAD` and a missing file, every request with a 20 s timeout:
+
+| Load | Connections with a request not finished within 20 s |
+|---|---|
+| 70 connections one after another, three runs | 0, 2 and 1 of 70 (an upload, a download, a `HEAD`) |
+| 70 connections at once, four runs | 64, 66, 65 and 66 of 70 (the upload) |
+| 10 uploads of 100 KiB at once, eight runs | 0 to 4 of 10; one upload given 100 s finished after 30 s |
+
+Jetty 12.1.15 stalls as often under the same load at once (3 of 70 connections complete). HTTP/1.1 does not stall (20 uploads of 4 MiB at once: all 20 answered).
 
 **Outbound requests.** HTTP/3 is a listener feature only: requests to upstream registries do not use it. The `http_client.http3` key is read but has no effect.
 
@@ -2086,18 +2094,33 @@ available:
 
 ### Dockerfile Default Command
 
-Before starting Java, the command adds the start time and host name to a
-`-XX:HeapDumpPath` in `JVM_ARGS` that ends in `.hprof`
-(`heapdump.hprof` becomes `heapdump-20261028-090100-<host>.hprof`), because the
-JVM never overwrites an existing dump.
+The image has no shell. Its entrypoint, `/usr/local/bin/pantera-start`, does
+what the shell command of the images before 2.2.21 did, then runs the command
+in its place, so Java is process 1:
+
+- It raises the open-file and process limits to `ULIMIT_NOFILE` and
+  `ULIMIT_NPROC`, or to the hard limits when they are lower, and prints them
+  (`Ulimits - nofile: <n> nproc: <n>`).
+- It adds the start time and host name to a `-XX:HeapDumpPath` in `JVM_ARGS`
+  that ends in `.hprof` (`heapdump.hprof` becomes
+  `heapdump-20261028-090100-<host>.hprof`), because the JVM never overwrites an
+  existing dump.
+- It replaces the argument `$JVM_ARGS` of the command with the words of
+  `JVM_ARGS`, split at spaces, tabs and newlines and expanded as `sh` expands
+  an unquoted `$JVM_ARGS`: quotes do not group words.
+
+To override the command (the image's `CMD`), keep `"$JVM_ARGS"` as an argument
+of its own where the JVM options go. The command is in exec form, so nothing
+else expands it.
 
 The image runs a JDK that carries the fix for CVE-2026-114938 (the Base64
 decoder of OpenJDK 17.0.6 and later on x86-64 with AVX-512 VBMI), so the
 command no longer passes `-XX:-UseBASE64Intrinsics`.
 
-`-Dorg.bouncycastle.native.cpu_variant=java` selects BouncyCastle's Java
-implementation: its native libraries are built for glibc and cannot be loaded
-on the Alpine image. Leave it out on a glibc system to use the native code.
+`-Dorg.bouncycastle.native.cpu_variant=java` keeps BouncyCastle on its Java
+implementation, as in every earlier image: its native libraries, built for
+glibc, could not load on the Alpine base those images had. The image keeps the
+flag; using the native code is a change of its own.
 
 ```
 java \

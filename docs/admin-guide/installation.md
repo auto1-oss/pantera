@@ -145,7 +145,7 @@ The [JAR File](#jar-file) section below covers CLI options, the recommended dire
 
 ## Docker Standalone
 
-The Docker image is based on `eclipse-temurin:21.0.13.1_2-jre-alpine` (a pinned JDK release, raised with every JDK security release) and runs as user `2021:2020` (pantera:pantera).
+The Docker image is based on `dhi.io/eclipse-temurin:21.0.13.1-debian13`, the Eclipse Temurin JRE 21 on Debian 13 from Docker Hardened Images (a pinned JDK release, by tag and digest, raised with every JDK security release; Alpine before 2.2.21). It runs as user `2021:2020` (pantera:pantera) and has no shell: see [No Shell in the Container](#no-shell-in-the-container).
 
 ### Basic Run Command
 
@@ -194,7 +194,7 @@ On a database-backed first start Pantera creates the `admin` user automatically:
 |---|---|
 | `admin` | From `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` if set, else a random password written to `<pantera.home>/bootstrap-admin-password` (default `/var/pantera/bootstrap-admin-password`, mode 0600). |
 
-The startup log records only that file's path, never the password — retrieve it (e.g. `docker exec pantera cat /var/pantera/bootstrap-admin-password`), sign in, then delete the file. The `must_change_password` flag is set, so the very first login goes to a forced password-change screen. The new password must meet these rules (server-side `PasswordPolicy.java`):
+The startup log records only that file's path, never the password — retrieve it (e.g. `docker cp pantera:/var/pantera/bootstrap-admin-password - | tar -xO`), sign in, then delete the file (e.g. `docker run --rm --volumes-from pantera --user 2021:2020 busybox rm /var/pantera/bootstrap-admin-password`). The `must_change_password` flag is set, so the very first login goes to a forced password-change screen. The new password must meet these rules (server-side `PasswordPolicy.java`):
 
 - Minimum 12 characters
 - Uppercase + lowercase + digit + special character
@@ -242,6 +242,32 @@ The container runs as `2021:2020` (pantera:pantera). All mounted volumes must be
 
 ```bash
 sudo chown -R 2021:2020 /path/to/data
+```
+
+### No Shell in the Container
+
+The image holds Java, Pantera and two tools, `jattach` and `pantera-health`, and no shell, `curl`, `cat` or package manager: `docker exec pantera sh` fails, and so does a command or health check that needs one.
+
+| Task | How |
+|---|---|
+| Thread dump, heap dump, `jcmd` | `docker exec pantera jattach 1 threaddump` (see [Troubleshooting](troubleshooting.md#thread-dumps)) |
+| Health check | `pantera-health` checks `http://127.0.0.1:8080/.health` and exits `0` on a `2xx`; give another URL as its argument. In compose: `test: ["CMD", "pantera-health"]` (exec form: a `CMD-SHELL` or string form needs a shell). On Kubernetes, use an `httpGet` probe on `/.health`. |
+| Read a file | `docker cp pantera:/var/pantera/<file> - \| tar -xO` |
+| Change a file of a volume | `docker run --rm -it --volumes-from pantera --user 2021:2020 busybox sh` |
+| Network checks (`curl`, `nslookup`, `nc`) | A container that shares the network of the Pantera container: `docker run --rm -it --network container:pantera nicolaka/netshoot`. On Kubernetes: `kubectl debug -it <pod> --image=nicolaka/netshoot --target=<container>`. |
+
+To override the command, keep the argument `"$JVM_ARGS"` in it (see [Dockerfile Default Command](../configuration-reference.md#dockerfile-default-command)); a `command: ["sh", "-c", ...]` no longer works.
+
+### Building the Image
+
+The base images come from Docker Hardened Images, which needs a login with a Docker account:
+
+```bash
+docker login dhi.io
+cd pantera
+mvn clean package -DskipTests
+docker build -t pantera:<version> --build-arg JAR_FILE=pantera-main-<version>.jar \
+  -f pantera-main/Dockerfile pantera-main
 ```
 
 ---
@@ -360,10 +386,10 @@ Run Pantera directly from the JAR without Docker. This requires JDK 21+ installe
 ```bash
 git clone https://github.com/auto1-oss/pantera.git
 cd pantera
-mvn clean install -DskipTests
+mvn clean install -DskipTests -Dexec.skip=true
 ```
 
-The resulting JAR and dependencies are placed under `pantera-main/target/`.
+The resulting JAR and dependencies are placed under `pantera-main/target/`. Without `-Dexec.skip=true`, `install` also builds the Docker image when Docker runs on the machine, which needs `docker login dhi.io` (see [Building the Image](#building-the-image)).
 
 ### Run Command
 

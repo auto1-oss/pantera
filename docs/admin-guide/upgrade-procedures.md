@@ -43,6 +43,12 @@ This page covers the process for upgrading Pantera to a new version, including p
 - **Do not start 2.2.20 and 2.2.21 nodes at the same time on an empty database.** Both import `security/users`, and for each user the last write wins: a `plain` user that a 2.2.20 node writes last cannot sign in. If that node also writes the end of the import last, 2.2.21 names the user at each start; if a 2.2.21 node writes it last, nothing names the user. Start a new installation with 2.2.21 nodes only, or with one node first.
 - **Migration `V158` reads the whole cooldown history once.** It renames the cooldown records of `file-proxy` repositories from the version `latest` to the file name. The live blocks are few, but the history table (`artifact_cooldowns_history`) has no index on the repository type, so the first node to start 2.2.21 scans it once, and holds the migration lock while it does. On a large history, plan the first start for a quiet time; the other nodes wait for the lock and then skip the migration.
 - **During a rolling upgrade, 2.2.20 nodes still block `file-proxy` files under `latest`.** Such a block, written after `V158` ran, keeps the version `latest` in the admin cooldown list. An unblock of a `file-proxy` file, by its file name or by `latest`, releases both the block of the file and the `latest` one, so it holds on every node.
+- **The image runs on Debian 13 and has no shell.** The base moves from Alpine (`eclipse-temurin:21.0.13.1_2-jre-alpine`) to `dhi.io/eclipse-temurin:21.0.13.1-debian13`, Eclipse Temurin JRE 21 from Docker Hardened Images, the same JDK release. Unchanged: the user and group (`2021:2020`, pantera:pantera), so volumes need no `chown`; the volumes, the ports, `JVM_ARGS`, `ULIMIT_NOFILE`, `ULIMIT_NPROC` and the heap dump name; Java is process 1. Check before the upgrade:
+  - Anything that runs a shell or a shell tool in the container fails: `docker exec pantera sh`, `docker exec pantera cat ...`, `curl` in a health check, a `command: ["sh", "-c", ...]` override, an init or sidecar script that runs inside the Pantera container. Use `["CMD", "pantera-health"]` as the Docker health check and an `httpGet` probe on Kubernetes; `jattach` stays for thread dumps, heap dumps and `jcmd`; read files with `docker cp`, and run other tools in a debug container (`docker run --network container:pantera ...`, `kubectl debug`). See [No Shell in the Container](installation.md#no-shell-in-the-container).
+  - A command override keeps the argument `"$JVM_ARGS"`, which the entrypoint replaces with the words of `JVM_ARGS` (see [Dockerfile Default Command](../configuration-reference.md#dockerfile-default-command)). An entrypoint override skips the limits and the heap dump name.
+  - The Temurin start script is gone: `USE_SYSTEM_CA_CERTS` and certificates mounted on `/certificates` no longer reach the trust store. Mount a trust store and name it in `JVM_ARGS` (`-Djavax.net.ssl.trustStore=<path> -Djavax.net.ssl.trustStorePassword=<password>`).
+  - `JAVA_HOME` is `/usr/lib/jvm/temurin-21` (was `/opt/java/openjdk`); `jattach` is 2.2 (was 2.1).
+  - Building the image from source needs `docker login dhi.io` with a Docker account.
 
 ### Upgrading to 2.2.16
 
@@ -153,7 +159,7 @@ curl http://localhost:8080/.version
 docker pull pantera:2.0.0
 ```
 
-Or build from source:
+Or build from source (from 2.2.21 the base images come from Docker Hardened Images: `docker login dhi.io` once, with a Docker account):
 
 ```bash
 cd pantera
