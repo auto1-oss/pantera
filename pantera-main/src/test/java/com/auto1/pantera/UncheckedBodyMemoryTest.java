@@ -16,6 +16,7 @@ import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.auth.JwtTokens;
 import com.auto1.pantera.cache.StoragesCache;
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.misc.ConfigDefaults;
 import com.auto1.pantera.jetty.http3.Http3Server;
 import com.auto1.pantera.jetty.http3.Http3Streams;
 import com.auto1.pantera.settings.MetricsContext;
@@ -23,6 +24,7 @@ import com.auto1.pantera.settings.StorageByAlias;
 import com.auto1.pantera.settings.repo.RepoConfig;
 import com.auto1.pantera.settings.repo.Repositories;
 import com.auto1.pantera.test.TestSettings;
+import com.auto1.pantera.vertx.VertxSliceServer;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Path;
 import java.security.KeyPair;
@@ -78,8 +80,9 @@ final class UncheckedBodyMemoryTest {
 
     /**
      * Declared body of the audit of a proxy or a group: streamed (not below the
-     * buffering threshold), within any audit body cap and any request-size limit, and
-     * still at least 1 MiB, so that a buffer sized from it takes 1 MiB.
+     * default buffering threshold; a test assumes the threshold in force is not
+     * above it), within any audit body cap and any request-size limit, and still at
+     * least 1 MiB, so that a buffer sized from it takes 1 MiB.
      */
     private static final long AUDIT_DECLARED = 1L << 20;
 
@@ -240,6 +243,13 @@ final class UncheckedBodyMemoryTest {
             threads.isThreadAllocatedMemorySupported()
                 && threads.isThreadAllocatedMemoryEnabled(),
             "the JVM measures what a thread allocates"
+        );
+        Assumptions.assumeTrue(
+            ConfigDefaults.getLong(
+                "PANTERA_BODY_BUFFER_THRESHOLD", VertxSliceServer.DEFAULT_BODY_BUFFER_THRESHOLD
+            ) <= declared,
+            "the declared body is not below PANTERA_BODY_BUFFER_THRESHOLD, so the listener"
+                + " streams it to the repository instead of buffering it first"
         );
         final long thread = Thread.currentThread().threadId();
         Http3Streams.head(
