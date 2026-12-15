@@ -60,6 +60,16 @@ import org.eclipse.jetty.util.ssl.SslContextFactory;
  * OpenSSL's QUIC stack does not resend a lost {@code MAX_STREAM_DATA}, so the server
  * never learns it may send more and the download stops until curl's timeout.</p>
  *
+ * <p>{@link #newConnection(EndPoint)} and
+ * {@code AnsweringConnection.newServerQuicheSession} replicate Eclipse Jetty 12.1.16
+ * code (EPL-2.0 OR Apache-2.0): {@code AbstractQuicheServerConnectionFactory.newConnection}
+ * and {@code AbstractConnectionFactory.configure}, and
+ * {@code ServerQuicheConnection.newServerQuicheSession}
+ * ({@code org.eclipse.jetty.quic.quiche.server} and {@code org.eclipse.jetty.server}).
+ * They and the overridden {@code ServerQuicheSession.feed} must be checked again
+ * against a new Jetty release; {@code QuicConnectorJettyVersionTest} fails until
+ * they are.</p>
+ *
  * @since 2.2.21
  */
 final class QuicConnector extends QuicheServerConnector {
