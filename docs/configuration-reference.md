@@ -1457,7 +1457,7 @@ repo:
 | Load | Without the fixes | With them | With them, receive buffer of a stock host (425984 bytes) |
 |---|---|---|---|
 | 70 connections one after another, three runs | 2, 3 and 1 of 70 | 0, 0 and 0 of 70 | 0, 0 and 0 of 70 |
-| 70 connections at once, three runs | 63, 66 and 65 of 70 | 23, 23 and 29 of 70, all of them uploads still going: with a 120 s timeout all 70 finished, the slowest upload after 22 to 27 s | 30, 39 and 37 of 70: uploads still going, and 5 downloads that stopped part-way (curl's lost window updates) |
+| 70 connections at once, three runs | 63, 66 and 65 of 70 | 23, 23 and 29 of 70, all of them uploads still going: with a 120 s timeout all 70 finished, the slowest upload after 22 to 27 s | 32, 41 and 39 of 70: 101 uploads still going, 5 downloads that stopped part-way (curl's lost window updates), and 6 uploads (2 a run) that curl broke off with an internal TLS error (`curl: (56)`) |
 | 10 uploads of 100 KiB at once, eight runs | 0 of 10 each time | 0 of 10 each time | 0 of 10 each time |
 | 5, 10 and 20 connections at once, three runs each | 4, 2, 4 of 5; 8, 9, 8 of 10; 17, 19, 17 of 20 | none | none |
 
