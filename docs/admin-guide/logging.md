@@ -311,30 +311,17 @@ Besides `event.reason` on the access record, a 5xx has a cause record with the d
 
 **Levels.** Upstream and transient causes are `WARN`; unexpected internal failures are `ERROR`. Two per-request causes are `DEBUG`, because their state transitions are logged on their own: `circuit_open` (the breaker logs `circuit_breaker_trip` / `circuit_breaker_probe` / `circuit_breaker_close` at `WARN`/`INFO`) and `bulkhead_full` (the bulkhead logs `bulkhead_overflow` at `WARN`, at most once in 10 s per repository, with the number of requests refused since its previous record; each one is counted by `pantera_bulkhead_overflow_total`). Enable `DEBUG` on the adapter logger to see each refused request. Group-level records that name `circuit_open` (`group_sibling_pin_failed`, `group_all_members_circuit_open`) stay at `WARN`.
 
-**A download that ends early leaves one record.** When a response body does not reach the client in full, the server writes exactly one `response_stream` record (logger `com.auto1.pantera.vertx`; `com.auto1.pantera.jetty.http3` on HTTP/3) under the request's own `trace.id`, with `http.request.method`, `url.path`, `http.response.status_code` (the status already sent), `http.response.body.bytes` (bytes written) and the declared length in `message`:
+**A download that ends early leaves one record.** When a response body does not reach the client in full, the server writes exactly one `response_stream` record (logger `com.auto1.pantera.vertx`) under the request's own `trace.id`, with `http.request.method`, `url.path`, `http.response.status_code` (the status already sent), `http.response.body.bytes` (bytes written) and the declared length in `message`:
 
 | Level | `event.reason` | Meaning |
 |---|---|---|
-| `WARN` | `client_disconnected` | The client closed the connection (HTTP/1.x) or reset the stream (HTTP/2, HTTP/3) before the body was complete: an aborted download, a client-side timeout, a cancelled build. Nothing failed in Pantera. |
-| `ERROR` | `io_error`, `connection_closed`, ... (the cause tokens above) | The body failed on the server side — storage or the upstream broke off mid-body. The connection is closed (HTTP/2 and HTTP/3: the stream is reset) so the client does not take the truncated body for a complete one. |
+| `WARN` | `client_disconnected` | The client closed the connection (HTTP/1.x) or reset the stream (HTTP/2) before the body was complete: an aborted download, a client-side timeout, a cancelled build. Nothing failed in Pantera. |
+| `ERROR` | `io_error`, `connection_closed`, ... (the cause tokens above) | The body failed on the server side — storage or the upstream broke off mid-body. The connection is closed (HTTP/2: the stream is reset) so the client does not take the truncated body for a complete one. |
 
 ```
 # clients that give up on downloads, by path
 event.action:"response_stream" AND event.reason:"client_disconnected"
 ```
-
-**HTTP/3 listener records.** An HTTP/3 request leaves the same access record (`http.access`) as on HTTP/1.1 and HTTP/2. The HTTP/3 listener writes its own records under logger `com.auto1.pantera.jetty.http3`, with `network.protocol.version: 3`:
-
-| Level | `event.action` | `event.reason` | Meaning |
-|---|---|---|---|
-| `INFO` | `http_request` | `bad_request` | A request the listener cannot read, answered `400`; `message` says why (two `Host` headers, `:authority` and `Host` disagree, a bad `Content-Length`, a body that does not match it, a head Jetty could not parse). |
-| `INFO` | `http_request` | `method_not_allowed` | A method Pantera does not serve, answered `405` with `Allow`. |
-| `WARN` | `http_request` | `idle_timeout` | A stream with no traffic for 60 seconds, reset. |
-| `WARN` | `request_timeout` | `request_timeout` | The repository did not answer within `request_timeout`; answered `503`. |
-| `WARN` | `request_body_limit` | -- | A body over the request-size limit, answered `413` (`http.request.body.bytes` is the declared length, `-1` when the limit tripped on the bytes read). |
-| `ERROR` | `request_serve` | the cause token | The repository failed or threw; answered `500`. |
-| `WARN` | `response_stream` | the cause token | The body of an answer sent without one (`HEAD`, `204`, `304`) failed while it was dropped; the client got its answer. |
-| `WARN` | `repo_start` (logger `com.auto1.pantera`) | `http3_port_taken` | A repository names a UDP port whose HTTP/3 listener already serves another repository; it is not served. |
 
 **Credentials withheld from an untrusted host.** Upstream credentials are sent only to the upstream host and to hosts in `upstream_credential_allow_hosts`. When a bearer-token realm (`event.action: bearer_realm_untrusted`, logger `com.auto1.pantera.http.client.auth`) or a PyPI file mirror (`event.action: mirror_credentials_withheld`, logger `com.auto1.pantera.pypi`) is on another host, the request goes out anonymously and one `WARN` is written for the first occurrence per upstream host and untrusted host (`destination.address`), then at most once an hour with the number of occurrences in between. The message names the setting to change. For Docker Hub the realm host is `auth.docker.io`: list it for authenticated pulls. A public mirror such as `files.pythonhosted.org` needs nothing.
 
@@ -355,6 +342,24 @@ trace.id: "4bf92f3577b34da6a3ce929d0e0e4736" and not log.logger: "http.access"
 To rank causes across all 5xx: aggregate `event.reason` over `event.outcome: "failure" and http.response.status_code >= 500 and not log.logger: "http.access"`.
 
 The cause is logged only. Response bodies carry fixed generic text (`Upstream temporarily unavailable`, `Internal server error`) and never exception messages, stack traces, internal host names or paths. The `X-Pantera-Circuit-Open` marker and `Retry-After` headers are unchanged.
+
+---
+
+## HTTP/3 Settings
+
+HTTP/3 is not available in 2.2.x. A setting that turns it on is ignored and logged as a `WARN` under logger `com.auto1.pantera`, with `event.action: http3_unavailable`, `event.category: configuration` and `event.outcome: failure`:
+
+| Setting | When | `repository.name` | `message` |
+|---|---|---|---|
+| `http3: true` of a repository | At every start of the repository: server start, and each time it is added or changed at runtime | The repository | `HTTP/3 is not available in this version; repository <name> is served over HTTP/1.1 and HTTP/2 only` |
+| `http_client.http3: true` of a repository | At every start of the repository | The repository | `HTTP/3 is not available in this version; outbound requests use HTTP/1.1 and HTTP/2` |
+| `meta.http_client.http3: true` of `pantera.yml` | Once, at server start | -- | `HTTP/3 is not available in this version; outbound requests use HTTP/1.1 and HTTP/2` |
+
+The repository is served over HTTP/1.1 and HTTP/2 on its port. Remove the setting to stop the `WARN`; see [HTTP/3 Protocol Support](../configuration-reference.md#26-http3-protocol-support).
+
+```
+event.action:"http3_unavailable"
+```
 
 ---
 

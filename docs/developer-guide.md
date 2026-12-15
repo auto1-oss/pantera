@@ -608,14 +608,13 @@ Blocked thread detection: `BlockedThreadDiagnostics` is initialized at startup. 
 
 | Phase | Action | Why |
 |-------|--------|-----|
-| 1 | Stop HTTP/3 servers (Jetty) | Stop accepting new connections. |
-| 2 | Stop HTTP/1.1+2 servers (Vert.x) | Drain in-flight HTTP requests. |
-| 3 | Stop QuartzService | Halt scheduled jobs; prevent new job execution. |
-| 4 | Close ConfigWatchService | Stop filesystem watchers. |
-| 5 | Shutdown BlockedThreadDiagnostics | Clean up diagnostic monitoring threads. |
-| 6 | Close Settings | Releases storage resources (S3AsyncClient connections, file handles). |
-| 7 | Shutdown StorageExecutors | Graceful shutdown of READ/WRITE/LIST pools with 5s timeout; `shutdownNow()` on timeout. |
-| 8 | Close Vert.x instance (**last**) | Closes event loops and worker threads. Must be last because other components may still use event bus. |
+| 1 | Stop HTTP/1.1+2 servers (Vert.x) | Drain in-flight HTTP requests. |
+| 2 | Stop QuartzService | Halt scheduled jobs; prevent new job execution. |
+| 3 | Close ConfigWatchService | Stop filesystem watchers. |
+| 4 | Shutdown BlockedThreadDiagnostics | Clean up diagnostic monitoring threads. |
+| 5 | Close Settings | Releases storage resources (S3AsyncClient connections, file handles). |
+| 6 | Shutdown StorageExecutors | Graceful shutdown of READ/WRITE/LIST pools with 5s timeout; `shutdownNow()` on timeout. |
+| 7 | Close Vert.x instance (**last**) | Closes event loops and worker threads. Must be last because other components may still use event bus. |
 
 A JVM shutdown hook (`pantera-shutdown-hook` thread) triggers `stop()` on `SIGTERM`/`SIGINT`.
 

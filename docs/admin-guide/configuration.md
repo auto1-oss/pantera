@@ -409,7 +409,6 @@ meta:
 The following features are supported but configured primarily via the repository YAML. See the [Configuration Reference](../configuration-reference.md) for the full key list.
 
 - **Scheduled scripts (crontab).** Run Groovy or Python 2 scripts on a Quartz schedule from `meta.crontab`. See [Configuration Reference §1.13](../configuration-reference.md#113-metacrontab).
-- **HTTP/3.** Serve a repository over HTTP/3 with its own `port`, `http3: true` and `http3_ssl.jks`, and open that port for UDP. The published image serves it on amd64 and arm64 from 2.2.21. It is supported where the host allows the listener a 7 MiB UDP receive buffer: raise `net.core.rmem_max` on the host or node (a `WARN` with `event.action: http3_receive_buffer` says when it is too low). On a host that does not, some clients now and then leave a request unfinished when many connections transfer at once: curl with OpenSSL's QUIC a download that stalls or a connection it breaks off, Jetty's HTTP/3 client an upload that does not finish in time. Many transfers at once are slower than on HTTP/1.1. Requests to upstream registries never use HTTP/3. See [Configuration Reference §2.6](../configuration-reference.md#26-http3-protocol-support) for the measurements.
 - **Repository filters.** Include/exclude artifacts by glob or regexp patterns under the repo's `filters` block. See [Configuration Reference §2.7](../configuration-reference.md#27-repository-filters).
 
 ---
