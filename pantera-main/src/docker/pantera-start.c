@@ -269,10 +269,14 @@ static char *renamed_dumps(const char *args) {
     return result;
 }
 
+static int usage(void) {
+    fputs("usage: pantera-start <program> [<argument>...]\n", stderr);
+    return 2;
+}
+
 static int start(int argc, char **argv) {
     if (argc < 2) {
-        fputs("usage: pantera-start <program> [<argument>...]\n", stderr);
-        return 2;
+        return usage();
     }
     raise_limit(RLIMIT_NOFILE, "ULIMIT_NOFILE");
     raise_limit(RLIMIT_NPROC, "ULIMIT_NPROC");
@@ -295,6 +299,10 @@ static int start(int argc, char **argv) {
         }
     }
     fflush(stdout);
+    if (command.len == 0) {
+        /* Every argument was "$JVM_ARGS", and JVM_ARGS has no words. */
+        return usage();
+    }
     execvp(command.items[0], command.items);
     int failure = errno;
     fprintf(stderr, "pantera-start: cannot run %s: %s\n", command.items[0], strerror(failure));

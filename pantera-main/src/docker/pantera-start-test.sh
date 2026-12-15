@@ -117,6 +117,17 @@ check 'a missing program exits 127' "127" "$?"
 check 'a missing program is named' "1" "$(grep -c 'no-such-program' "$work/err")"
 "$START" > /dev/null 2> "$work/err"
 check 'no program exits 2' "2" "$?"
+# A command that is only $JVM_ARGS, with no words in JVM_ARGS: nothing to run.
+no_words_case() { # name, then env assignments
+  local name=$1
+  shift
+  env "$@" "$START" '$JVM_ARGS' '$JVM_ARGS' > /dev/null 2> "$work/err"
+  check "no words exits 2: $name" "2" "$?"
+  check "no words prints the usage: $name" "1" "$(grep -c '^usage: pantera-start' "$work/err")"
+}
+no_words_case 'JVM_ARGS unset' -u JVM_ARGS
+no_words_case 'JVM_ARGS empty' JVM_ARGS=
+no_words_case 'JVM_ARGS blanks only' JVM_ARGS=$' \t\n '
 
 # pantera-health: GET, 0 for a 2xx answer, 1 otherwise. The servers take a
 # free port and print it.
