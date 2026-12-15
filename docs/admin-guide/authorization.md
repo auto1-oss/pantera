@@ -13,7 +13,7 @@ Pantera permissions are scoped into two categories:
 - **API permissions** -- Control access to management API operations (repository CRUD, user management, role management, cooldown management, search, storage alias management).
 - **Adapter permissions** -- Control per-repository artifact operations (read, write, delete).
 
-A user's effective permissions are the union of all permissions from their assigned roles plus any inline permissions defined directly on the user.
+A user's effective permissions are the union of all permissions from their assigned roles. Without a database, the inline permissions of a user file (`permissions:`) are added to them. With a database, a user gets permissions through roles only: the import of `security/users` takes the `roles` of a file and leaves its `permissions` out, so give such a user a role instead.
 
 ---
 
@@ -277,7 +277,7 @@ permissions:
 | `email` | string | No | -- | User email address |
 | `roles` | list | No | `[]` | Assigned role names |
 | `enabled` | boolean | No | `true` | Whether the account is active |
-| `permissions` | map | No | -- | Inline permissions (merged with role permissions) |
+| `permissions` | map | No | -- | Inline permissions, merged with role permissions. Without a database only: the import into a database takes `roles` and leaves `permissions` out |
 
 ### Managing Users via REST API
 

@@ -1752,7 +1752,7 @@ User files are YAML files stored under the policy storage path, typically inside
 | `email` | string | No | -- | User email address |
 | `roles` | list | No | `[]` | List of role names assigned to this user |
 | `enabled` | boolean | No | `true` | Whether the user account is active |
-| `permissions` | map | No | -- | Inline permissions (alternative to roles) |
+| `permissions` | map | No | -- | Inline permissions (alternative to roles). Without a database only: the import into a database takes `roles` and leaves `permissions` out |
 
 ### Inline Permission Types
 
