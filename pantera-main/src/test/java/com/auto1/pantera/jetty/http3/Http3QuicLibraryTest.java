@@ -51,6 +51,47 @@ final class Http3QuicLibraryTest {
     }
 
     @Test
+    void refusalNamesTheClassOfTheFailure() {
+        MatcherAssert.assertThat(
+            Assertions.assertThrows(
+                PanteraException.class,
+                () -> Http3Server.requireQuic(Http3QuicLibraryTest.Unloadable.class.getName())
+            ).getMessage(),
+            Matchers.containsString(
+                "java.lang.IllegalStateException: no quiche binding implementation found"
+            )
+        );
+    }
+
+    @Test
+    void refusalOfAMissingClassNamesIt() {
+        MatcherAssert.assertThat(
+            Assertions.assertThrows(
+                PanteraException.class,
+                () -> Http3Server.requireQuic("org.example.NoSuchQuiche")
+            ).getMessage(),
+            Matchers.containsString("java.lang.ClassNotFoundException: org.example.NoSuchQuiche")
+        );
+    }
+
+    @Test
+    void refusalGivesTheLibrariesQuicheNeedsWithoutBlamingMusl() {
+        final String msg = Assertions.assertThrows(
+            PanteraException.class,
+            () -> Http3Server.requireQuic(Http3QuicLibraryTest.Unloadable.class.getName())
+        ).getMessage();
+        MatcherAssert.assertThat(
+            msg,
+            Matchers.allOf(
+                Matchers.containsString("glibc"),
+                Matchers.containsString("libstdc++"),
+                Matchers.containsString("libgcc_s"),
+                Matchers.not(Matchers.containsString("musl image such as Alpine cannot load it"))
+            )
+        );
+    }
+
+    @Test
     void loadsTheQuicLibraryOfThisPlatform() {
         Assertions.assertDoesNotThrow(() -> Http3Server.requireQuic(Http3Server.QUICHE));
     }

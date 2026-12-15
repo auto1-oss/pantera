@@ -222,7 +222,8 @@ public final class Http3Server {
      * <p>Jetty resolves its quiche binding when the class is initialised. When the
      * native library cannot be loaded, a listener started anyway fails on every packet
      * and only Jetty's {@code WARN} tells why; refusing to start makes the repository
-     * start fail with this cause instead.</p>
+     * start fail with this cause instead. The message names the failure (class and
+     * message, see {@link #why(Throwable)}) and the libraries quiche needs.</p>
      * @param name Class whose initialisation loads the library
      * @throws PanteraException When it cannot be loaded
      */
@@ -233,8 +234,7 @@ public final class Http3Server {
             throw new PanteraException(
                 String.format(
                     "HTTP/3 cannot start: the QUIC library (quiche) cannot be loaded: %s."
-                        + " The library is built for glibc; a musl image such as Alpine"
-                        + " cannot load it",
+                        + " Its native library needs glibc, libstdc++ and libgcc_s",
                     Http3Server.why(err)
                 ),
                 err
