@@ -45,7 +45,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  * V158 names the cooldown records a file-proxy left before 2.2.21 by the
  * file, as 2.2.21 asks for them: the path with the file name as the version
  * instead of {@code latest}. A block still blocks and a manual unblock
- * still holds; records of other repository types are left alone.
+ * still holds; records of other repository types are left alone. A manual
+ * unblock is copied, not renamed, so it also holds on a 2.2.20 node, which
+ * asks for {@code latest} (rolling upgrade, rollback). Running the migration
+ * again changes nothing.
  *
  * @since 2.2.21
  */
@@ -113,16 +116,29 @@ final class FileProxyCooldownVersionIT {
             );
             stmt.execute(FileProxyCooldownVersionIT.migration());
         }
+        final List<String> live = List.of(
+            "files /tools/blocked-1.0.tar.gz blocked-1.0.tar.gz ACTIVE",
+            "files /tools/released-1.0.tar.gz latest INACTIVE",
+            "files /tools/released-1.0.tar.gz released-1.0.tar.gz INACTIVE",
+            "npm lodash latest ACTIVE"
+        );
         MatcherAssert.assertThat(
-            "the live records of the file-proxy are named by the file, others are not",
-            FileProxyCooldownVersionIT.names("artifact_cooldowns"),
-            new IsEqual<>(
-                List.of(
-                    "files /tools/blocked-1.0.tar.gz blocked-1.0.tar.gz",
-                    "files /tools/released-1.0.tar.gz released-1.0.tar.gz",
-                    "npm lodash latest"
-                )
-            )
+            "the block of the file-proxy is named by the file, its unblock is named both ways,"
+                + " others are left alone",
+            FileProxyCooldownVersionIT.rows(), new IsEqual<>(live)
+        );
+        MatcherAssert.assertThat(
+            "the copy keeps who released the block, when, and until when",
+            FileProxyCooldownVersionIT.released("released-1.0.tar.gz"),
+            new IsEqual<>(FileProxyCooldownVersionIT.released("latest"))
+        );
+        try (Connection conn = FileProxyCooldownVersionIT.source.getConnection();
+            Statement stmt = conn.createStatement()) {
+            stmt.execute(FileProxyCooldownVersionIT.migration());
+        }
+        MatcherAssert.assertThat(
+            "running the migration again changes nothing",
+            FileProxyCooldownVersionIT.rows(), new IsEqual<>(live)
         );
         MatcherAssert.assertThat(
             "and so is its history",
@@ -151,6 +167,17 @@ final class FileProxyCooldownVersionIT {
                 ).join().blocked(),
                 new IsEqual<>(false)
             );
+            MatcherAssert.assertThat(
+                "also for a 2.2.20 node, which asks for latest",
+                service.evaluate(
+                    new CooldownRequest(
+                        "file-proxy", "files", "/tools/released-1.0.tar.gz", "latest",
+                        "anonymous", Instant.now()
+                    ),
+                    FileProxyCooldownVersionIT.fresh()
+                ).join().blocked(),
+                new IsEqual<>(false)
+            );
         } finally {
             executor.shutdownNow();
         }
@@ -169,6 +196,57 @@ final class FileProxyCooldownVersionIT {
             ).readAllBytes(),
             StandardCharsets.UTF_8
         );
+    }
+
+    /**
+     * Repository, artifact, version and status of the live cooldown rows.
+     *
+     * @return One line per row, sorted
+     * @throws SQLException On a database error
+     */
+    private static List<String> rows() throws SQLException {
+        final List<String> res = new ArrayList<>();
+        try (Connection conn = FileProxyCooldownVersionIT.source.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(
+                "SELECT repo_name, artifact, version, status FROM artifact_cooldowns"
+                    + " ORDER BY repo_name, artifact, version"
+            );
+            ResultSet rows = stmt.executeQuery()) {
+            while (rows.next()) {
+                res.add(
+                    String.join(
+                        " ", rows.getString(1), rows.getString(2), rows.getString(3),
+                        rows.getString(4)
+                    )
+                );
+            }
+        }
+        return res;
+    }
+
+    /**
+     * What a row of the released file says about its release.
+     *
+     * @param version Version of the row
+     * @return Reason, blocker, block start and end, release time and actor
+     * @throws SQLException On a database error
+     */
+    private static String released(final String version) throws SQLException {
+        try (Connection conn = FileProxyCooldownVersionIT.source.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(
+                "SELECT reason, blocked_by, blocked_at, blocked_until, unblocked_at,"
+                    + " unblocked_by FROM artifact_cooldowns WHERE repo_name = 'files'"
+                    + " AND artifact = '/tools/released-1.0.tar.gz' AND version = ?"
+            )) {
+            stmt.setString(1, version);
+            try (ResultSet rows = stmt.executeQuery()) {
+                rows.next();
+                return String.join(
+                    " ", rows.getString(1), rows.getString(2), rows.getString(3),
+                    rows.getString(4), rows.getString(5), rows.getString(6)
+                );
+            }
+        }
     }
 
     /**
