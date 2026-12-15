@@ -3,16 +3,19 @@
 # build (pantera-main/Dockerfile) as root and as the image's user.
 #
 # pantera-start replaces the `sh -c` command of the earlier images, so most
-# cases compare it with that command's own shell code, run here by sh: the
-# limits it sets, the line it prints, the words $JVM_ARGS becomes and the
-# JVM_ARGS the JVM inherits must be the same. A heap dump name carries the
+# cases compare it with that command's own shell code: the limits it sets, the
+# line it prints, the words $JVM_ARGS becomes and the JVM_ARGS the JVM
+# inherits must be the same. That code ran in busybox ash (Alpine); here bash
+# runs it, which gives the same results in every case (checked side by side),
+# and never sh: where sh is dash, `ulimit -u` is not an option and
+# `ulimit -n 4096 8192` is an error, so the oracle itself would be wrong. A heap dump name carries the
 # start time, which differs between the two runs, so it is compared as
 # -<yyyymmdd>-<HHMMSS>-.
 #
 # Usage: pantera-start-test.sh <path of pantera-start>
 # Needs bash, sed, mktemp, timeout and jwebserver (a JDK) on the PATH.
 set -u
-# The build image has no locale but C; sh would warn on every start.
+# The build image has no locale but C; bash would warn on every start.
 export LC_ALL=C
 
 START=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -51,8 +54,8 @@ limits_case() { # name, then env assignments
   local name=$1
   shift
   local old new
-  old=$(env "$@" sh -c "$OLD_LIMITS && $SHOW_LIMITS" 2>&1 | tail -n 2)
-  new=$(env "$@" "$START" sh -c "$SHOW_LIMITS" 2>&1 | tail -n 2)
+  old=$(env "$@" bash -c "$OLD_LIMITS && $SHOW_LIMITS" 2>&1 | tail -n 2)
+  new=$(env "$@" "$START" bash -c "$SHOW_LIMITS" 2>&1 | tail -n 2)
   check "limits: $name" "$old" "$new"
 }
 
@@ -75,10 +78,10 @@ args_case() { # name, then env assignments
   local name=$1
   shift
   local old new
-  old=$(cd "$work/cwd" && env "$@" sh -c "$OLD_ARGS"' && printf "<%s>\n" before $JVM_ARGS after' | stamp)
+  old=$(cd "$work/cwd" && env "$@" bash -c "$OLD_ARGS"' && printf "<%s>\n" before $JVM_ARGS after' | stamp)
   new=$(cd "$work/cwd" && env "$@" "$START" printf '<%s>\n' before '$JVM_ARGS' after | tail -n +2 | stamp)
   check "args: $name" "$old" "$new"
-  old=$(cd "$work/cwd" && env "$@" sh -c "$OLD_ARGS"' && exec env' | grep '^JVM_ARGS=' | stamp)
+  old=$(cd "$work/cwd" && env "$@" bash -c "$OLD_ARGS"' && exec env' | grep '^JVM_ARGS=' | stamp)
   new=$(cd "$work/cwd" && env "$@" "$START" env | grep '^JVM_ARGS=' | stamp)
   check "exported JVM_ARGS: $name" "$old" "$new"
 }
