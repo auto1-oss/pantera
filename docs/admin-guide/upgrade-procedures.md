@@ -10,9 +10,10 @@ This page covers the process for upgrading Pantera to a new version, including p
 
 ### Upgrading to 2.2.21
 
-- **Users of `security/users` that 2.2.0 to 2.2.20 imported into the database.** On a server with a database, those versions stored the password of a `type: plain` user file as a bcrypt hash of its own bcrypt hash, so the user could not sign in, and a `type: sha256` user so that the digest in the file signed in instead of the password. 2.2.21 imports them right, but the import runs once per database, and a `plain` password the earlier import stored cannot be recovered. So at every start 2.2.21 checks the users of `security/users` against what that import stored:
-  - A `sha256` user whose stored hash is the one that import made of the digest in the file signs in with the password from then on: the hash is kept and marked `{sha256-bcrypt}`. One `WARN` (`event.action: imported_password_repair`) names these users, at the start that marks them. The digest no longer signs in, so a client that sent it needs the password. During a rolling upgrade such a user signs in only on 2.2.21 nodes.
-  - No password is reset. One `WARN` per start (`event.action: imported_password_check`) names the users whose stored password does not match their file: a `plain` user of the earlier import, or a user whose password was set again since.
+- **Users of `security/users` that 2.2.0 to 2.2.20 imported into the database.** On a server with a database, those versions stored the password of a `type: plain` user file as a bcrypt hash of its own bcrypt hash, so the user could not sign in, and a `type: sha256` user so that the digest in the file signed in instead of the password. 2.2.21 imports both right, but the import runs once per database. So at each start 2.2.21 checks the users of `security/users` against what that import stored, until a check finds every user matching:
+  - A `sha256` user whose file holds a digest (64 lower-case hex characters) that the stored hash matches signs in with the password from then on, and with the digest as before. The stored hash is not changed, so 2.2.20 nodes still accept the digest; migration `V159` adds the column `users.digest_hash`, which 2.2.20 does not read. One `WARN` (`event.action: imported_password_repair`) names these users, at the start that marks them.
+  - Signing in with the digest is deprecated and will be removed in a later release. Each such sign-in logs a `WARN` (`event.action: digest_sign_in`, with `user.name`), at most once an hour per user and node: move these clients to the password.
+  - No password is reset. One `WARN` per start (`event.action: imported_password_check`) names the users whose stored password does not match their file: a `plain` user of the earlier import, a `sha256` file whose `pass` is not 64 lower-case hex characters (what it holds keeps signing in, as before), or a user whose password was set again since.
 
   For each user it names who cannot sign in, an administrator sets the password again: **Reset password** on the user's page in the UI, or:
 
@@ -23,12 +24,23 @@ This page covers the process for upgrading Pantera to a new version, including p
     -d '{"new_pass": "<new password>"}'
   ```
 
-  The new password must meet the password policy. With a database the file of a user is read only by the import and this check: once the password is set, remove the file from `security/users` to leave the user out of the warning.
+  The new password must meet the password policy. With a database the file of a user is read only by the import and this check: once the password is set, remove the file from `security/users`, or correct it, to leave the user out of the warning.
+
+  **If no administrator can sign in**, for example when the only one is `security/users/admin.yaml` with a `plain` password: a start creates the bootstrap administrator only when no user is named `admin` and no user holds the `admin` role. Delete each administrator who cannot sign in from the database (their role assignments go with them), then restart one node:
+
+  ```sql
+  DELETE FROM users WHERE username = 'admin';
+  ```
+
+  That start creates `admin` with the password from `PANTERA_BOOTSTRAP_ADMIN_PASSWORD`, or a generated one in `<pantera.home>/bootstrap-admin-password` (see [Authentication](authentication.md)), to be changed at the first sign-in. Then set the other passwords again, and create the deleted users again in the UI or the API: the import does not run again. An administrator who signs in through SSO can set the passwords too.
 - **A user file with `enabled: false` was imported as an enabled user.** 2.2.21 imports it disabled, and an import never enables a user the database has disabled, but on a database an earlier version imported the users keep their state. List those files and disable the users in the UI or with `POST /api/v1/users/<name>/disable`:
 
   ```bash
   grep -il 'enabled: *false' /var/pantera/security/users/*.y*ml
   ```
+- **A database that 2.0 or 2.1 imported is imported again once.** Its stored import version is lower than that of 2.2, so the first 2.2 start imports `security/users` again. 2.2.21 adds the users of new files and keeps the password and the enabled state of the users it finds, where 2.2.0 to 2.2.20 overwrote them. The email, the provider and the roles a file gives are still written to a user it finds.
+- **Rolling back to 2.2.20.** Nothing that 2.2.21 stores stops a user from signing in on 2.2.20: a `plain` password is one bcrypt hash, which 2.2.20 reads, and a `sha256` user keeps the hash 2.2.20 reads, so the digest signs in there and the password does not, as before. 2.2.20 ignores `users.digest_hash`, and its Flyway skips `V158` and `V159`, which it does not know. A password that 2.2.20 sets for a `sha256` user ends signing in with the digest on 2.2.21, which then checks that password. During a rolling upgrade the same holds per node: a `sha256` user signs in with the password only on 2.2.21 nodes.
+- **Do not start 2.2.20 and 2.2.21 nodes at the same time on an empty database.** Both import `security/users`, and for each user the last write wins: a `plain` user that a 2.2.20 node writes last cannot sign in. If that node also writes the end of the import last, 2.2.21 names the user at each start; if a 2.2.21 node writes it last, nothing names the user. Start a new installation with 2.2.21 nodes only, or with one node first.
 - **Migration `V158` reads the whole cooldown history once.** It renames the cooldown records of `file-proxy` repositories from the version `latest` to the file name. The live blocks are few, but the history table (`artifact_cooldowns_history`) has no index on the repository type, so the first node to start 2.2.21 scans it once, and holds the migration lock while it does. On a large history, plan the first start for a quiet time; the other nodes wait for the lock and then skip the migration.
 - **During a rolling upgrade, 2.2.20 nodes still block `file-proxy` files under `latest`.** Such a block, written after `V158` ran, keeps the version `latest` in the admin cooldown list. An unblock of a `file-proxy` file, by its file name or by `latest`, releases both the block of the file and the `latest` one, so it holds on every node.
 

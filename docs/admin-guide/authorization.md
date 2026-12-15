@@ -272,7 +272,7 @@ permissions:
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `type` | string | Yes | -- | Password encoding: `plain`, or `sha256` when `pass` holds the hex SHA-256 digest of the password |
+| `type` | string | Yes | -- | Password encoding: `plain`, or `sha256` when `pass` holds the SHA-256 digest of the password as 64 lower-case hex characters (`printf '%s' '<password>' \| sha256sum`). With a database such a user signs in with the password; signing in with the digest still works but is deprecated |
 | `pass` | string | Yes | -- | User password, or its digest for `sha256` |
 | `email` | string | No | -- | User email address |
 | `roles` | list | No | `[]` | Assigned role names |

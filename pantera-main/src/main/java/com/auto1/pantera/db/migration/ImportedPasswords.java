@@ -13,7 +13,6 @@ package com.auto1.pantera.db.migration;
 import com.amihaiemil.eoyaml.Yaml;
 import com.amihaiemil.eoyaml.YamlMapping;
 import com.auto1.pantera.auth.AuthFromDb;
-import com.auto1.pantera.auth.Sha256Bcrypt;
 import com.auto1.pantera.http.log.EcsLogger;
 import java.io.IOException;
 import java.nio.file.DirectoryStream;
@@ -31,8 +30,8 @@ import org.mindrot.jbcrypt.BCrypt;
 
 /**
  * The passwords an import of 2.2.0 to 2.2.20 stored for the users of
- * {@code security/users}, checked at every start of a server whose import
- * such a version made.
+ * {@code security/users}, checked at the start of a server whose import
+ * such a version made, until a check finds every user matching.
  *
  * <p>Those versions stored a {@code plain} password as a bcrypt hash of its
  * own bcrypt hash, with a random salt inside: no password matches it, and
@@ -43,12 +42,18 @@ import org.mindrot.jbcrypt.BCrypt;
  * again.</p>
  *
  * <p>Those versions stored a {@code sha256} digest as a bcrypt hash of the
- * digest, which the digest matched instead of the password. A row whose
- * hash the digest of the file matches was written by that import: the
- * password policy refuses a hex digest (it has no upper-case letter and no
- * special character), so no password set through the UI or the API is one.
- * Its hash is kept and marked as a {@link Sha256Bcrypt}, so the password
- * signs in; one {@code WARN} names those users.</p>
+ * digest, which the digest matched instead of the password, so the clients
+ * of these users send the digest. When the file holds a digest (64
+ * lower-case hex characters) that the stored hash matches, the hash is kept
+ * as it is, which 2.2.20 still reads, and copied to {@code digest_hash}: the
+ * password signs in as well as the digest ({@link AuthFromDb}). The import
+ * is not the only writer such a hash can have: 2.2.0 to 2.2.8 stored any
+ * password sent to {@code PUT /api/v1/users/<name>} without the password
+ * policy, so it may have been set to that very digest. The digest keeps
+ * signing in either way, and the password it was made of, which the author
+ * of the file knows, signs in as well. One {@code WARN} names these users.
+ * A {@code sha256} file without a digest gets no such password: its user is
+ * named with the users that do not match.</p>
  *
  * @since 2.2.21
  */
@@ -80,16 +85,20 @@ final class ImportedPasswords {
     }
 
     /**
-     * Check the users of the files against their stored passwords, mark the
-     * provable {@code sha256} rows and name the users that do not match.
+     * Check the users of the files against their stored passwords, give the
+     * provable {@code sha256} rows the password, and name the users that do
+     * not match.
+     * @return Whether every user of the files matches, without an error
      */
-    void check() {
+    boolean check() {
         if (!Files.isDirectory(this.users)) {
-            return;
+            return true;
         }
         final List<String> repaired = new ArrayList<>();
         final List<String> unmatched = new ArrayList<>();
-        for (final Path file : this.files()) {
+        boolean failed = false;
+        final Optional<List<Path>> files = this.files();
+        for (final Path file : files.orElse(List.of())) {
             final String name = file.getFileName().toString().replaceAll("\\.(yaml|yml)$", "");
             try {
                 final YamlMapping yaml = Yaml.createYamlInput(Files.readString(file))
@@ -99,19 +108,24 @@ final class ImportedPasswords {
                 if (pass == null || !"plain".equals(type) && !"sha256".equals(type)) {
                     continue;
                 }
-                final Optional<String> stored = this.stored(name);
+                final Optional<Row> stored = this.stored(name);
                 if (stored.isEmpty()) {
                     continue;
                 }
-                final String hash = stored.get();
+                final Row row = stored.get();
                 if ("plain".equals(type)) {
-                    if (!AuthFromDb.accepts(hash, pass)) {
+                    if (!AuthFromDb.accepts(row.hash(), pass)) {
                         unmatched.add(name);
                     }
-                } else if (Sha256Bcrypt.holds(hash, pass) || hash.equals(pass)) {
+                } else if (!AuthFromDb.isDigest(pass)) {
+                    unmatched.add(name);
+                } else if (row.hash().equals(row.digest()) || row.hash().equals(pass)) {
+                    // The password signs in already: the hash of the digest
+                    // with its copy, or the bare digest an import before
+                    // 2.2.0 stored.
                     continue;
-                } else if (hash.startsWith("$2") && BCrypt.checkpw(pass, hash)) {
-                    if (this.mark(name, hash)) {
+                } else if (row.hash().startsWith("$2") && BCrypt.checkpw(pass, row.hash())) {
+                    if (this.copy(name, row.hash())) {
                         repaired.add(name);
                     }
                 } else {
@@ -120,6 +134,7 @@ final class ImportedPasswords {
             } catch (final Exception ex) {
                 // A file that cannot be read, a malformed stored hash or a
                 // database error: this user is not checked, the others are.
+                failed = true;
                 EcsLogger.warn(ImportedPasswords.LOGGER)
                     .message("Cannot check the stored password of a user of security/users")
                     .eventCategory("authentication")
@@ -136,10 +151,10 @@ final class ImportedPasswords {
                 .message(
                     String.format(
                         "%d users of security/users with type sha256 sign in with their "
-                            + "password again: %s. An import of Pantera 2.2.0 to 2.2.20 stored "
-                            + "their password so that the digest in the file signed in instead "
-                            + "of the password; the stored hash is kept and now checks the "
-                            + "password",
+                            + "password from now on, as well as with the digest in the file: "
+                            + "%s. An import of Pantera 2.2.0 to 2.2.20 stored them so that "
+                            + "only the digest signed in. Signing in with the digest is "
+                            + "deprecated and will be removed in a later release",
                         repaired.size(), String.join(", ", repaired)
                     )
                 )
@@ -154,14 +169,16 @@ final class ImportedPasswords {
                 .message(
                     String.format(
                         "The stored password of %d users of security/users does not match "
-                            + "their file: %s. Either an import of Pantera 2.2.0 to 2.2.20 "
-                            + "stored a plain password so that no password signs in, or the "
-                            + "password was set again since. A user who cannot sign in needs "
-                            + "an administrator to set the password again: Reset password on "
-                            + "the user's page in the UI, or POST /api/v1/users/<name>/password. "
-                            + "With a database the file of a user is "
-                            + "read only by the import and this check: once the password is "
-                            + "set, remove the file to leave the user out of this warning",
+                            + "their file: %s. An import of Pantera 2.2.0 to 2.2.20 stored a "
+                            + "plain password so that no password signs in, a file of type "
+                            + "sha256 holds no SHA-256 digest (64 lower-case hex characters), "
+                            + "or the password was set again since. A user who cannot sign in "
+                            + "needs an administrator to set the password again: Reset password "
+                            + "on the user's page in the UI, or "
+                            + "POST /api/v1/users/<name>/password. With a database the file of "
+                            + "a user is read only by the import and this check: once the "
+                            + "password is set, remove the file or correct it. The check runs "
+                            + "at every start until every user of the files matches",
                         unmatched.size(), String.join(", ", unmatched)
                     )
                 )
@@ -171,18 +188,41 @@ final class ImportedPasswords {
                 .field("log.source", "application")
                 .log();
         }
+        return files.isPresent() && !failed && unmatched.isEmpty();
+    }
+
+    /**
+     * Copy a stored bcrypt hash of a digest to {@code digest_hash}, unless
+     * the row changed since it was read.
+     * @param name User name
+     * @param hash Stored hash, as read
+     * @return Whether the row was changed
+     * @throws SQLException On a database error
+     */
+    boolean copy(final String name, final String hash) throws SQLException {
+        try (Connection conn = this.source.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(
+                "UPDATE users SET digest_hash = password_hash "
+                    + "WHERE username = ? AND password_hash = ?"
+            )) {
+            stmt.setString(1, name);
+            stmt.setString(2, hash);
+            return stmt.executeUpdate() == 1;
+        }
     }
 
     /**
      * The user files, by name.
-     * @return Files
+     * @return Files, empty when the directory cannot be listed
      */
-    private List<Path> files() {
+    private Optional<List<Path>> files() {
         final List<Path> files = new ArrayList<>();
+        Optional<List<Path>> listed = Optional.of(files);
         try (DirectoryStream<Path> stream =
             Files.newDirectoryStream(this.users, "*.{yaml,yml}")) {
             stream.forEach(files::add);
         } catch (final IOException ex) {
+            listed = Optional.empty();
             EcsLogger.warn(ImportedPasswords.LOGGER)
                 .message("Cannot list security/users to check the imported passwords")
                 .eventCategory("authentication")
@@ -193,7 +233,7 @@ final class ImportedPasswords {
                 .log();
         }
         files.sort(null);
-        return files;
+        return listed;
     }
 
     /**
@@ -203,40 +243,32 @@ final class ImportedPasswords {
      * @return Stored password, empty for no such user or none stored
      * @throws SQLException On a database error
      */
-    private Optional<String> stored(final String name) throws SQLException {
+    private Optional<Row> stored(final String name) throws SQLException {
         try (Connection conn = this.source.getConnection();
             PreparedStatement stmt = conn.prepareStatement(
-                "SELECT password_hash FROM users WHERE username = ? AND auth_provider = 'local'"
+                "SELECT password_hash, digest_hash FROM users "
+                    + "WHERE username = ? AND auth_provider = 'local'"
             )) {
             stmt.setString(1, name);
             try (ResultSet rows = stmt.executeQuery()) {
-                Optional<String> hash = Optional.empty();
+                Optional<Row> row = Optional.empty();
                 if (rows.next()) {
-                    hash = Optional.ofNullable(rows.getString(1)).filter(val -> !val.isEmpty());
+                    final String hash = rows.getString(1);
+                    if (hash != null && !hash.isEmpty()) {
+                        row = Optional.of(new Row(hash, rows.getString(2)));
+                    }
                 }
-                return hash;
+                return row;
             }
         }
     }
 
     /**
-     * Mark a stored bcrypt hash of a digest, unless the row changed since
-     * it was read.
-     * @param name User name
+     * A stored password.
      * @param hash Stored hash
-     * @return Whether the row was marked
-     * @throws SQLException On a database error
+     * @param digest Its copy when the password signs in by its digest, or
+     *  {@code null}
      */
-    private boolean mark(final String name, final String hash) throws SQLException {
-        try (Connection conn = this.source.getConnection();
-            PreparedStatement stmt = conn.prepareStatement(
-                "UPDATE users SET password_hash = ?, updated_at = NOW() "
-                    + "WHERE username = ? AND password_hash = ?"
-            )) {
-            stmt.setString(1, Sha256Bcrypt.marked(hash));
-            stmt.setString(2, name);
-            stmt.setString(3, hash);
-            return stmt.executeUpdate() == 1;
-        }
+    private record Row(String hash, String digest) {
     }
 }

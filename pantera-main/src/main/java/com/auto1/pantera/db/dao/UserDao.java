@@ -186,7 +186,7 @@ public final class UserDao implements CrudUsers {
      */
     @Override
     public void addOrUpdate(final JsonObject info, final String uname) {
-        this.write(info, uname, UserDao.bcrypt(info), null);
+        this.write(info, uname, new Write(UserDao.bcrypt(info), null, null, false));
     }
 
     /**
@@ -200,15 +200,24 @@ public final class UserDao implements CrudUsers {
      *
      * @param info Other user fields
      * @param uname Username
-     * @param stored Stored form of the password, or {@code null} to keep it
-     * @param enabled Whether the file lets the user sign in
+     * @param imported Password and state the file gives the user
+     * @param again Whether an earlier version imported the files already:
+     *  a stored user then keeps its password and its state
      */
     public void addOrUpdateImported(final JsonObject info, final String uname,
-        final String stored, final boolean enabled) {
+        final Imported imported, final boolean again) {
         final JsonObjectBuilder rest = Json.createObjectBuilder(info);
         rest.remove("pass");
         rest.remove("password");
-        this.write(rest.build(), uname, stored, enabled);
+        final String digest;
+        if (imported.digest()) {
+            digest = imported.hash();
+        } else {
+            digest = null;
+        }
+        this.write(
+            rest.build(), uname, new Write(imported.hash(), digest, imported.enabled(), again)
+        );
     }
 
     /**
@@ -216,16 +225,13 @@ public final class UserDao implements CrudUsers {
      *
      * @param info User fields
      * @param uname Username
-     * @param stored Stored form of the password, or {@code null} to keep it
-     * @param enabled {@code false} to disable the user, else {@code null}
-     *  or {@code true} to leave a stored user as it is
+     * @param write What the upsert writes besides the user fields
      */
-    private void write(final JsonObject info, final String uname, final String stored,
-        final Boolean enabled) {
+    private void write(final JsonObject info, final String uname, final Write write) {
         try (Connection conn = this.source.getConnection()) {
             conn.setAutoCommit(false);
             try {
-                UserDao.upsert(conn, info, uname, stored, enabled);
+                UserDao.upsert(conn, info, uname, write);
                 conn.commit();
             } catch (final Exception ex) {
                 conn.rollback();
@@ -264,9 +270,9 @@ public final class UserDao implements CrudUsers {
         try (Connection conn = this.source.getConnection()) {
             conn.setAutoCommit(false);
             try {
-                UserDao.upsert(conn, rest.build(), uname, null, null);
+                UserDao.upsert(conn, rest.build(), uname, new Write(null, null, null, false));
                 try (PreparedStatement ps = conn.prepareStatement(
-                    "UPDATE users SET password_hash = ?, must_change_password = FALSE, "
+                    "UPDATE users SET password_hash = ?, digest_hash = NULL, must_change_password = FALSE, "
                         + "updated_at = NOW() WHERE username = ?"
                 )) {
                     ps.setString(1, hashed);
@@ -323,20 +329,19 @@ public final class UserDao implements CrudUsers {
      * @param conn Connection with auto-commit off
      * @param info User fields; a password in them is not read
      * @param uname Username
-     * @param pass Stored form of the password, or {@code null} to keep it
-     * @param enabled {@code false} to disable the user, else {@code null}
-     *  or {@code true}: a new user is enabled, a stored one keeps its state
+     * @param write What it writes besides the user fields
      * @throws Exception On a database error
-     * @checkstyle ParameterNumberCheck (5 lines)
      */
     private static void upsert(final Connection conn, final JsonObject info, final String uname,
-        final String pass, final Boolean enabled) throws Exception {
+        final Write write) throws Exception {
         final String sql = String.join(" ",
             "INSERT INTO users (username, password_hash, email, auth_provider, sso_subject,",
-            "enabled)",
-            "VALUES (?, ?, ?, ?, ?, COALESCE(?, TRUE))",
+            "enabled, digest_hash)",
+            "VALUES (?, ?, ?, ?, ?, COALESCE(?, TRUE), ?)",
             "ON CONFLICT (username) DO UPDATE SET",
             "password_hash = COALESCE(?, users.password_hash),",
+            // The copy goes with the hash: written with it, kept without it.
+            "digest_hash = CASE WHEN ?::text IS NULL THEN users.digest_hash ELSE ? END,",
             "email = COALESCE(?, users.email),",
             "auth_provider = COALESCE(?, users.auth_provider),",
             "sso_subject = COALESCE(?, users.sso_subject),",
@@ -355,22 +360,34 @@ public final class UserDao implements CrudUsers {
         // this; it is never cleared by a later upsert without it.
         final String ssoSubject = info.containsKey("sso_subject")
             ? info.getString("sso_subject") : null;
+        final String hash;
+        final Boolean enabled;
+        if (write.keep()) {
+            hash = null;
+            enabled = null;
+        } else {
+            hash = write.hash();
+            enabled = write.enabled();
+        }
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, uname);
-            ps.setString(2, pass);
+            ps.setString(2, write.hash());
             ps.setString(3, email);
             ps.setString(4, provider);
             ps.setString(5, ssoSubject);
-            ps.setObject(6, enabled, java.sql.Types.BOOLEAN);
-            ps.setString(7, pass);
-            ps.setString(8, email);
+            ps.setObject(6, write.enabled(), java.sql.Types.BOOLEAN);
+            ps.setString(7, write.digest());
+            ps.setString(8, hash);
+            ps.setString(9, hash);
+            ps.setString(10, write.digest());
+            ps.setString(11, email);
             // An update without an explicit type (e.g. a roles-only
             // edit from the UI) keeps the stored provider: turning an
             // SSO user into "local" made the 2.2.9 SSO identity
             // binding reject that user's next login.
-            ps.setString(9, info.containsKey("type") ? provider : null);
-            ps.setString(10, ssoSubject);
-            ps.setObject(11, enabled, java.sql.Types.BOOLEAN);
+            ps.setString(12, info.containsKey("type") ? provider : null);
+            ps.setString(13, ssoSubject);
+            ps.setObject(14, enabled, java.sql.Types.BOOLEAN);
             ps.executeUpdate();
         }
         // Update role assignments if roles are provided
@@ -420,7 +437,7 @@ public final class UserDao implements CrudUsers {
         final String hashed = BCrypt.hashpw(newPass, BCrypt.gensalt());
         try (Connection conn = this.source.getConnection();
              PreparedStatement ps = conn.prepareStatement(
-                 "UPDATE users SET password_hash = ?, must_change_password = FALSE, "
+                 "UPDATE users SET password_hash = ?, digest_hash = NULL, must_change_password = FALSE, "
                      + "updated_at = NOW() WHERE username = ?"
              )) {
             ps.setString(1, hashed);
@@ -607,5 +624,32 @@ public final class UserDao implements CrudUsers {
                 Json.createReader(new StringReader(rolesJson)).readArray());
         }
         return bld.build();
+    }
+
+    /**
+     * The password and the state the import gives a user of a
+     * {@code security/users} file.
+     *
+     * @param hash Stored form of the password, or {@code null} for none
+     * @param digest Whether the hash is a bcrypt hash of the SHA-256 digest
+     *  of the password, from a file of type {@code sha256}: the password
+     *  then signs in as well as the digest
+     * @param enabled Whether the file lets the user sign in
+     */
+    public record Imported(String hash, boolean digest, boolean enabled) {
+    }
+
+    /**
+     * What an upsert writes besides the user fields.
+     *
+     * @param hash Stored form of the password, or {@code null} to keep it
+     * @param digest The hash again when it is a bcrypt hash of the digest of
+     *  the password ({@link Imported#digest()}), else {@code null}; written
+     *  with the hash
+     * @param enabled {@code false} to disable the user, else {@code null} or
+     *  {@code true}: a new user is enabled, a stored one keeps its state
+     * @param keep Whether a stored user keeps its password and its state
+     */
+    private record Write(String hash, String digest, Boolean enabled, boolean keep) {
     }
 }

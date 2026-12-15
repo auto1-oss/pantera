@@ -12,6 +12,7 @@ package com.auto1.pantera.db.migration;
 
 import com.amihaiemil.eoyaml.Yaml;
 import com.auto1.pantera.LogCapture;
+import com.auto1.pantera.auth.AuthFromDb;
 import com.auto1.pantera.db.DbManager;
 import com.auto1.pantera.db.PostgreSQLTestConfig;
 import com.auto1.pantera.db.dao.SettingsDao;
@@ -31,6 +32,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import javax.json.Json;
 import javax.json.JsonObjectBuilder;
@@ -73,6 +75,21 @@ final class YamlUserSignInIT {
      * Logger of the start-up check of imported passwords.
      */
     private static final String LOGGER = "com.auto1.pantera.db.migration";
+
+    /**
+     * Logger of the sign-in from the database.
+     */
+    private static final String AUTH = "com.auto1.pantera.auth";
+
+    /**
+     * Password of the {@code sha256} user bob.
+     */
+    private static final String BOB = "Bob-Secret-1";
+
+    /**
+     * The digest the file of bob holds.
+     */
+    private static final String DIGEST = DigestUtils.sha256Hex(YamlUserSignInIT.BOB);
 
     /**
      * Where the logins come from: the token endpoint of the REST API.
@@ -149,16 +166,100 @@ final class YamlUserSignInIT {
 
     @Test
     void sha256UserSignsInWithThePasswordAfterTheImport() throws Exception {
-        final String digest = DigestUtils.sha256Hex("Bob-Secret-1");
-        this.user("bob", "type: sha256", "pass: " + digest);
+        this.bob();
         this.importUsers();
         MatcherAssert.assertThat(
-            "the password whose digest the file holds signs in",
-            this.signsIn("bob", "Bob-Secret-1"), new IsEqual<>(true)
+            this.signsIn("bob", YamlUserSignInIT.BOB), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void sha256UserStillSignsInWithTheDigestAfterTheImport() throws Exception {
+        this.bob();
+        this.importUsers();
+        MatcherAssert.assertThat(
+            this.signsIn("bob", YamlUserSignInIT.DIGEST), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void sha256UserIsStoredAsAnEarlierVersionReadsIt() throws Exception {
+        this.bob();
+        this.importUsers();
+        final String stored = YamlUserSignInIT.stored("bob");
+        // How 2.2.20 checks a stored password against what a client sends.
+        MatcherAssert.assertThat(
+            stored.startsWith("$2") && BCrypt.checkpw(YamlUserSignInIT.DIGEST, stored),
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void signInWithTheDigestIsLoggedOnceAnHourPerUser() throws Exception {
+        this.bob();
+        this.importUsers();
+        final AuthFromDb auth = new AuthFromDb(YamlUserSignInIT.source);
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.AUTH)) {
+            auth.user("bob", YamlUserSignInIT.DIGEST);
+            auth.user("bob", YamlUserSignInIT.DIGEST);
+            MatcherAssert.assertThat(
+                "two sign-ins with the digest log one warning naming the user",
+                logs.action("digest_sign_in").stream()
+                    .map(event -> String.valueOf(event.get("user.name")))
+                    .toList(),
+                new IsEqual<>(List.of("bob"))
+            );
+            MatcherAssert.assertThat(
+                "which does not write the digest",
+                YamlUserSignInIT.messages(logs, "digest_sign_in").get(0),
+                new IsNot<>(new StringContains(YamlUserSignInIT.DIGEST))
+            );
+        }
+    }
+
+    @Test
+    void passwordSetAgainEndsSignInWithTheDigest() throws Exception {
+        this.bob();
+        this.importUsers();
+        new UserDao(YamlUserSignInIT.source).alterPassword(
+            "bob", Json.createObjectBuilder().add("new_pass", "Bob-Set-Again-1!").build()
         );
         MatcherAssert.assertThat(
-            "the digest itself is no password",
-            this.signsIn("bob", digest), new IsEqual<>(false)
+            "the digest no longer signs in",
+            this.signsIn("bob", YamlUserSignInIT.DIGEST), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "the password set again does",
+            this.signsIn("bob", "Bob-Set-Again-1!"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void passwordAnEarlierVersionSetSignsIn() throws Exception {
+        this.bob();
+        this.importUsers();
+        // A 2.2.20 node sets a password: it writes only password_hash.
+        YamlUserSignInIT.setStored("bob", BCrypt.hashpw("Bob-Set-On-2-2-20!", BCrypt.gensalt()));
+        MatcherAssert.assertThat(
+            this.signsIn("bob", "Bob-Set-On-2-2-20!"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void sha256FileWithoutALowerCaseDigestIsNamedAtTheImport() throws Exception {
+        final String upper = YamlUserSignInIT.DIGEST.toUpperCase(Locale.ROOT);
+        this.user("bob", "type: sha256", "pass: " + upper);
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
+            this.importUsers();
+            MatcherAssert.assertThat(
+                "the import names the user",
+                YamlUserSignInIT.messages(logs, "imported_password_check"),
+                YamlUserSignInIT.naming("bob")
+            );
+        }
+        MatcherAssert.assertThat(
+            "the value in the file signs in, as with 2.2.0 to 2.2.20",
+            this.signsIn("bob", upper), new IsEqual<>(true)
         );
     }
 
@@ -196,9 +297,9 @@ final class YamlUserSignInIT {
 
     @Test
     void sha256UserOfAnEarlierImportSignsInWithThePassword() throws Exception {
-        final String digest = DigestUtils.sha256Hex("Bob-Secret-1");
-        this.user("bob", "type: sha256", "pass: " + digest);
-        YamlUserSignInIT.earlierImport("bob", digest);
+        this.bob();
+        YamlUserSignInIT.earlierImport("bob", YamlUserSignInIT.DIGEST);
+        final String before = YamlUserSignInIT.stored("bob");
         try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
             this.importUsers();
             MatcherAssert.assertThat(
@@ -209,19 +310,37 @@ final class YamlUserSignInIT {
         }
         MatcherAssert.assertThat(
             "the password whose digest the file holds signs in",
-            this.signsIn("bob", "Bob-Secret-1"), new IsEqual<>(true)
+            this.signsIn("bob", YamlUserSignInIT.BOB), new IsEqual<>(true)
         );
         MatcherAssert.assertThat(
-            "the digest itself no longer does",
-            this.signsIn("bob", digest), new IsEqual<>(false)
+            "the digest still does",
+            this.signsIn("bob", YamlUserSignInIT.DIGEST), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the stored hash is the one an earlier version reads",
+            YamlUserSignInIT.stored("bob"), new IsEqual<>(before)
         );
     }
 
     @Test
+    void sha256FileWithThePasswordInsteadOfTheDigestIsNamedAndKept() throws Exception {
+        this.user("bob", "type: sha256", "pass: " + YamlUserSignInIT.BOB);
+        YamlUserSignInIT.earlierImport("bob", YamlUserSignInIT.BOB);
+        this.namedAndKept(YamlUserSignInIT.BOB);
+    }
+
+    @Test
+    void sha256FileWithAnUpperCaseDigestIsNamedAndKept() throws Exception {
+        final String upper = YamlUserSignInIT.DIGEST.toUpperCase(Locale.ROOT);
+        this.user("bob", "type: sha256", "pass: " + upper);
+        YamlUserSignInIT.earlierImport("bob", upper);
+        this.namedAndKept(upper);
+    }
+
+    @Test
     void sha256UserWhosePasswordWasSetAgainKeepsIt() throws Exception {
-        final String digest = DigestUtils.sha256Hex("Bob-Secret-1");
-        this.user("bob", "type: sha256", "pass: " + digest);
-        YamlUserSignInIT.earlierImport("bob", digest);
+        this.bob();
+        YamlUserSignInIT.earlierImport("bob", YamlUserSignInIT.DIGEST);
         new UserDao(YamlUserSignInIT.source).alterPassword(
             "bob", Json.createObjectBuilder().add("new_pass", "Bob-Set-Again-1!").build()
         );
@@ -309,14 +428,13 @@ final class YamlUserSignInIT {
     @Test
     void usersMatchingTheirFileAreNotNamed() throws Exception {
         this.user("alice", "type: plain", "pass: Alice-Secret-1");
-        final String digest = DigestUtils.sha256Hex("Bob-Secret-1");
-        this.user("bob", "type: sha256", "pass: " + digest);
+        this.bob();
         YamlUserSignInIT.earlierImport("alice", null);
         YamlUserSignInIT.earlierImport("bob", null);
         // Stored as an import before 2.2.0 stored them, which a 2.2 start
         // did not import again because the files were not there then.
         YamlUserSignInIT.setStored("alice", BCrypt.hashpw("Alice-Secret-1", BCrypt.gensalt()));
-        YamlUserSignInIT.setStored("bob", digest);
+        YamlUserSignInIT.setStored("bob", YamlUserSignInIT.DIGEST);
         try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
             this.importUsers();
             MatcherAssert.assertThat(
@@ -340,6 +458,165 @@ final class YamlUserSignInIT {
                 new IsEqual<>(List.of())
             );
         }
+    }
+
+    @Test
+    void startAfterTheAdminWhoCannotSignInIsDeletedCreatesTheBootstrapAdmin()
+        throws Exception {
+        this.user("admin", "type: plain", "pass: Admin-Secret-1");
+        YamlUserSignInIT.earlierImport("admin", BCrypt.hashpw("Admin-Secret-1", BCrypt.gensalt()));
+        // The recovery the upgrade notes give.
+        try (Connection conn = YamlUserSignInIT.source.getConnection();
+            Statement stmt = conn.createStatement()) {
+            stmt.execute("DELETE FROM users WHERE username = 'admin'");
+        }
+        final String home = System.getProperty("pantera.home");
+        System.setProperty("pantera.home", this.dir.toString());
+        try {
+            this.importUsers();
+        } finally {
+            if (home == null) {
+                System.clearProperty("pantera.home");
+            } else {
+                System.setProperty("pantera.home", home);
+            }
+        }
+        MatcherAssert.assertThat(
+            this.signsIn(
+                "admin",
+                Files.readString(this.dir.resolve("bootstrap-admin-password")).strip()
+            ),
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void copyLosesToAPasswordSetMeanwhile() throws Exception {
+        this.bob();
+        YamlUserSignInIT.earlierImport("bob", YamlUserSignInIT.DIGEST);
+        final String read = YamlUserSignInIT.stored("bob");
+        // The password is set again between the check's read and its copy.
+        new UserDao(YamlUserSignInIT.source).alterPassword(
+            "bob", Json.createObjectBuilder().add("new_pass", "Bob-Set-Again-1!").build()
+        );
+        MatcherAssert.assertThat(
+            "the copy of the hash as read changes nothing",
+            new ImportedPasswords(
+                YamlUserSignInIT.source, this.dir.resolve("security").resolve("users")
+            ).copy("bob", read),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "the password set meanwhile signs in",
+            this.signsIn("bob", "Bob-Set-Again-1!"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void checkThatFindsEveryUserMatchingIsNotRunAgain() throws Exception {
+        this.user("alice", "type: plain", "pass: Alice-Secret-1");
+        YamlUserSignInIT.earlierImport("alice", null);
+        YamlUserSignInIT.setStored("alice", BCrypt.hashpw("Alice-Secret-1", BCrypt.gensalt()));
+        this.importUsers();
+        YamlUserSignInIT.setStored(
+            "alice",
+            BCrypt.hashpw(BCrypt.hashpw("Alice-Secret-1", BCrypt.gensalt()), BCrypt.gensalt())
+        );
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
+            this.importUsers();
+            MatcherAssert.assertThat(
+                YamlUserSignInIT.messages(logs, "imported_password_check"),
+                new IsEqual<>(List.of())
+            );
+        }
+    }
+
+    @Test
+    void importAgainKeepsAPasswordSetSince() throws Exception {
+        this.user("alice", "type: plain", "pass: Alice-Secret-1");
+        new UserDao(YamlUserSignInIT.source).addOrUpdate(
+            Json.createObjectBuilder().add("type", "local").add("pass", "Alice-Set-In-Ui-1!")
+                .build(),
+            "alice"
+        );
+        YamlUserSignInIT.importedBy(4);
+        this.importUsers();
+        MatcherAssert.assertThat(
+            this.signsIn("alice", "Alice-Set-In-Ui-1!"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void importAgainKeepsTheStateOfAUser() throws Exception {
+        this.user("alice", "type: plain", "pass: Alice-Secret-1", "enabled: false");
+        new UserDao(YamlUserSignInIT.source).addOrUpdate(
+            Json.createObjectBuilder().add("type", "local").add("pass", "Alice-Secret-1").build(),
+            "alice"
+        );
+        YamlUserSignInIT.importedBy(4);
+        this.importUsers();
+        MatcherAssert.assertThat(
+            this.signsIn("alice", "Alice-Secret-1"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void importAgainAddsTheUserOfANewFile() throws Exception {
+        this.user("carol", "type: plain", "pass: Carol-Secret-1");
+        YamlUserSignInIT.importedBy(4);
+        this.importUsers();
+        MatcherAssert.assertThat(
+            this.signsIn("carol", "Carol-Secret-1"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void sha256UserOfAnImportBefore22SignsInWithThePassword() throws Exception {
+        this.bob();
+        new UserDao(YamlUserSignInIT.source).addOrUpdate(
+            Json.createObjectBuilder().add("type", "local").build(), "bob"
+        );
+        // 2.0 and 2.1 stored the digest of a sha256 file as it is.
+        YamlUserSignInIT.setStored("bob", YamlUserSignInIT.DIGEST);
+        YamlUserSignInIT.importedBy(4);
+        this.importUsers();
+        MatcherAssert.assertThat(
+            this.signsIn("bob", YamlUserSignInIT.BOB), new IsEqual<>(true)
+        );
+    }
+
+    /**
+     * Check that a start names bob, marks nothing, and leaves him signing in
+     * with what the file holds, as before.
+     * @param value What the file of bob holds
+     * @throws Exception On an error
+     */
+    private void namedAndKept(final String value) throws Exception {
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
+            this.importUsers();
+            MatcherAssert.assertThat(
+                "the start names the user",
+                YamlUserSignInIT.messages(logs, "imported_password_check"),
+                YamlUserSignInIT.naming("bob")
+            );
+            MatcherAssert.assertThat(
+                "and gives him no password",
+                YamlUserSignInIT.messages(logs, "imported_password_repair"),
+                new IsEqual<>(List.of())
+            );
+        }
+        MatcherAssert.assertThat(
+            "what the file holds signs in, as before",
+            this.signsIn("bob", value), new IsEqual<>(true)
+        );
+    }
+
+    /**
+     * Write the file of bob: type sha256 with the digest of his password.
+     * @throws IOException On a write error
+     */
+    private void bob() throws IOException {
+        this.user("bob", "type: sha256", "pass: " + YamlUserSignInIT.DIGEST);
     }
 
     /**
@@ -409,11 +686,19 @@ final class YamlUserSignInIT {
             info.add("pass", pass);
         }
         new UserDao(YamlUserSignInIT.source).addOrUpdate(info.build(), name);
+        YamlUserSignInIT.importedBy(6);
+    }
+
+    /**
+     * Store the end of an import the way an earlier version did.
+     * @param version Import version: 4 and 5 for 2.0 and 2.1, 6 for 2.2.0 to 2.2.20
+     */
+    private static void importedBy(final int version) {
         new SettingsDao(YamlUserSignInIT.source).put(
             "migration_completed",
             Json.createObjectBuilder()
                 .add("completed", true)
-                .add("version", 6)
+                .add("version", version)
                 .add("timestamp", System.currentTimeMillis())
                 .build(),
             "system"
