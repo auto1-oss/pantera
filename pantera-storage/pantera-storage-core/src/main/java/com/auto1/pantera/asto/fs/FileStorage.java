@@ -43,7 +43,6 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
@@ -57,12 +56,6 @@ import org.cqfn.rio.file.File;
  * @since 0.1
  */
 public final class FileStorage implements Storage {
-
-    /**
-     * Attempts to create an upload's temp file while deletes prune the
-     * empty temp directory.
-     */
-    private static final int RESERVE_ATTEMPTS = 10;
 
     /**
      * Where we keep the data.
@@ -277,7 +270,7 @@ public final class FileStorage implements Storage {
                 // Using parent directory could still exceed 255-byte limit if parent path is long
                 final Path tmp;
                 try {
-                    tmp = FileStorage.reserveTmp(this.dir.resolve(".tmp"));
+                    tmp = new TmpFile(this.dir.resolve(".tmp")).create();
                 } catch (final IOException iex) {
                     throw new PanteraIOException(iex);
                 }
@@ -530,36 +523,6 @@ public final class FileStorage implements Storage {
      * @param dest Destination path.
      * @return Completion of moving file.
      */
-    /**
-     * Create a fresh, empty temp file under {@code tmpDir}. A delete removes
-     * {@code tmpDir} when it is empty ({@link EmptyDirs#pruneUp}); once the
-     * file exists the directory is not empty, so a delete running at the same
-     * time cannot remove it under the upload. The short window between
-     * creating the directory and the file is retried. A delete in that window
-     * shows up as a file-system error: a missing directory on Linux, an
-     * invalid argument on macOS, or, from {@link Files#createDirectories},
-     * a directory that exists and then does not.
-     * @param tmpDir Temp directory
-     * @return The temp file
-     * @throws IOException On a file-system error
-     */
-    private static Path reserveTmp(final Path tmpDir) throws IOException {
-        final Path tmp = tmpDir.resolve(UUID.randomUUID().toString());
-        int attempt = 0;
-        while (true) {
-            try {
-                Files.createDirectories(tmpDir);
-                Files.createFile(tmp);
-                return tmp;
-            } catch (final FileSystemException raced) {
-                attempt += 1;
-                if (attempt >= FileStorage.RESERVE_ATTEMPTS) {
-                    throw raced;
-                }
-            }
-        }
-    }
-
     private static CompletableFuture<Void> move(final Path source, final Path dest) {
         return CompletableFuture.supplyAsync(
             () -> {
