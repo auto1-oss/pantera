@@ -55,6 +55,16 @@ import org.reactivestreams.Subscription;
  * <p>A body that fails after the head was sent is broken off with a stream reset, never
  * ended as if it were complete.</p>
  *
+ * <p>Two faults of the QUIC library under Jetty 12.1.16 stall a response for good, and
+ * the DATA frames are shaped so that neither can happen. The end of the stream rides on
+ * the last bytes of the body: the last part of each buffer, up to 64 KiB, is copied and
+ * kept until the next buffer or the end of the body comes. An end of the stream sent
+ * alone, in a STREAM frame without data, is not sent again when its packet is lost
+ * together with earlier data, and the client then waits for it until its timeout. And a
+ * DATA frame carries at most 64 KiB: when the library cannot take a frame at once, Jetty
+ * waits until the client lets it send the whole rest of the frame, which for a frame
+ * larger than the client lets the server send ahead never comes.</p>
+ *
  * @since 0.31
  */
 public final class Http3Connection {
@@ -65,6 +75,11 @@ public final class Http3Connection {
     private static final Set<String> FORBIDDEN = Set.of(
         "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"
     );
+
+    /**
+     * Largest DATA frame written, in bytes.
+     */
+    private static final int FRAME = 64 * 1024;
 
     /**
      * HTTP/3 server stream.
@@ -332,9 +347,11 @@ public final class Http3Connection {
     }
 
     /**
-     * Writes the body one buffer at a time. Every signal (a buffer, the end, a failure,
-     * a written frame) runs one serialised loop, so frames never overlap and a publisher
-     * that answers a request at once does not recurse.
+     * Writes the body one buffer at a time, in DATA frames of at most 64 KiB, and keeps a
+     * copy of the last frame of each buffer until the next buffer or the end of the body
+     * comes, so the end of the stream goes out with bytes. Every signal (a buffer, the
+     * end, a failure, a written frame) runs one serialised loop, so frames never overlap
+     * and a publisher that answers a request at once does not recurse.
      */
     private final class Writer implements Subscriber<ByteBuffer> {
 
@@ -359,7 +376,7 @@ public final class Http3Connection {
         private final CompletableFuture<Void> done;
 
         /**
-         * Body bytes handed to DATA frames.
+         * Body bytes received from the body.
          */
         private final AtomicLong sent;
 
@@ -379,9 +396,15 @@ public final class Http3Connection {
         private volatile Subscription subscription;
 
         /**
-         * Buffer received and not written yet.
+         * Buffer received and not written in full yet.
          */
         private volatile ByteBuffer pending;
+
+        /**
+         * Copy of the last frame of the latest buffer, written when the next buffer or
+         * the end of the body comes, or null (loop only).
+         */
+        private ByteBuffer held;
 
         /**
          * Whether a frame is being written.
@@ -442,7 +465,17 @@ public final class Http3Connection {
 
         @Override
         public void onNext(final ByteBuffer item) {
-            this.pending = item;
+            final long total = this.sent.addAndGet(item.remaining());
+            if (this.declared >= 0L && total > this.declared) {
+                this.error = new IOException(
+                    String.format(
+                        "Response body is longer than its Content-Length of %d bytes",
+                        this.declared
+                    )
+                );
+            } else {
+                this.pending = item;
+            }
             this.drain();
         }
 
@@ -516,28 +549,31 @@ public final class Http3Connection {
         }
 
         /**
-         * Write the pending buffer, after the head when it is not sent yet.
+         * Take the next step with the pending buffer: send the head when it is not sent
+         * yet, then the frame kept from the buffer before, then frames of at most 64 KiB;
+         * the last frame of the buffer is copied and kept, and the next buffer may be
+         * requested.
          */
         private void next() {
-            if (this.head) {
-                final ByteBuffer item = this.pending;
+            final ByteBuffer item = this.pending;
+            if (!item.hasRemaining()) {
                 this.pending = null;
-                final long total = this.sent.addAndGet(item.remaining());
-                if (this.declared >= 0L && total > this.declared) {
-                    this.error = new IOException(
-                        String.format(
-                            "Response body is longer than its Content-Length of %d bytes",
-                            this.declared
-                        )
-                    );
-                } else if (item.hasRemaining()) {
-                    this.write(new DataFrame(item, false), true);
-                } else {
-                    this.ready = true;
-                }
-            } else {
+                this.ready = true;
+            } else if (!this.head) {
                 this.head = true;
-                this.write(new HeadersFrame(this.meta(), false), false);
+                this.write(new HeadersFrame(this.meta(), false));
+            } else if (this.held != null) {
+                final ByteBuffer kept = this.held;
+                this.held = null;
+                this.write(new DataFrame(kept, false));
+            } else if (item.remaining() > Http3Connection.FRAME) {
+                final ByteBuffer frame = item.slice(item.position(), Http3Connection.FRAME);
+                item.position(item.position() + Http3Connection.FRAME);
+                this.write(new DataFrame(frame, false));
+            } else {
+                final ByteBuffer kept = ByteBuffer.allocate(item.remaining());
+                kept.put(item).flip();
+                this.held = kept;
             }
         }
 
@@ -562,7 +598,11 @@ public final class Http3Connection {
                     new Failed(failure, true, this.status, total)
                 )
             );
-            if (this.head) {
+            if (this.held != null) {
+                final ByteBuffer kept = this.held;
+                this.held = null;
+                Http3Connection.this.stream.data(new DataFrame(kept, true), promise);
+            } else if (this.head) {
                 Http3Connection.this.stream.data(
                     new DataFrame(ByteBuffer.allocate(0), true), promise
                 );
@@ -575,16 +615,12 @@ public final class Http3Connection {
         /**
          * Write a frame; the loop goes on when it is written.
          * @param frame HEADERS or DATA frame
-         * @param again Whether the next buffer may be requested once it is written
          */
-        private void write(final Frame frame, final boolean again) {
+        private void write(final Frame frame) {
             this.writing = true;
             final Promise.Invocable<Stream> promise = Http3Connection.promise(
                 () -> {
                     this.writing = false;
-                    if (again) {
-                        this.ready = true;
-                    }
                     this.drain();
                 },
                 failure -> {
@@ -637,6 +673,7 @@ public final class Http3Connection {
         private void stop() {
             this.finished.set(true);
             this.pending = null;
+            this.held = null;
             final Subscription sub = this.subscription;
             if (sub != null) {
                 sub.cancel();
