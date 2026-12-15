@@ -1386,7 +1386,7 @@ The cap in force is the lowest of this setting, the repository's `content-length
 
 A repository can be served over HTTP/3 (QUIC, through Jetty and the quiche library). HTTP/3 requests go through the same chain as HTTP/1.1 and HTTP/2: authentication and permissions, anonymous access, the request-size limit, the request timeout, the access log and every repository type.
 
-**Status: not yet fully supported.** The published image serves HTTP/3 on amd64 and arm64 (from 2.2.21, see **Image** below). With Jetty 12.1.16 a request on an HTTP/3 connection now and then stalls, far more often when several connections transfer at once (see **Known limitation** below).
+**Status: not yet fully supported.** The published image serves HTTP/3 on amd64 and arm64 (from 2.2.21, see **Image** below). Requests no longer stall where the host lets the listener have a UDP receive buffer of 7 MiB (see **UDP receive buffer** and **Measurements** below). Two limits remain: on a host that allows less, downloads by curl with OpenSSL's QUIC now and then stall when many connections transfer at once, and many uploads at once are far slower than on HTTP/1.1 (70 uploads of 4 MiB at once took up to 27 s, against under 1 s on HTTP/1.1).
 
 **Server-side (per-repository):**
 
@@ -1433,6 +1433,8 @@ repo:
 
 **Concurrent requests.** A QUIC connection may have 100 requests open at once, as an HTTP/2 connection may. The limit is raised as requests end, so a connection serves any number of requests in turn.
 
+**UDP receive buffer.** All connections of an HTTP/3 listener share one UDP socket. The listener asks for a receive buffer of 7 MiB, as quic-go does (`PANTERA_HTTP3_UDP_RECEIVE_BUFFER`, in bytes; `0` keeps the system's). Linux grants at most `net.core.rmem_max`, doubled, and that limit belongs to the host or Kubernetes node: a container cannot raise it, and a pod cannot set it. With the common default of 212992 the socket gets 425984 bytes. When the socket gets less than it asked for, the listener logs a `WARN` at start (`event.action: http3_receive_buffer`). With a small buffer, packets of several connections at once overflow it and are dropped. QUIC sends lost data again, but curl with OpenSSL's QUIC (the curl of Debian 13, 8.14) does not send a lost update of its receive window again, so the server may not send more and the download waits until curl's timeout. Raise the limit on every host or node that runs the listener, for example `sysctl -w net.core.rmem_max=7340032`, and keep it in `/etc/sysctl.d/`.
+
 **Load balancers.** QUIC carries its own TLS, so a load balancer in front of the listener forwards UDP datagrams to `port` and leaves TLS to Pantera (an NLB UDP listener, not a TLS listener). A QUIC connection lives on one node: the load balancer must send all datagrams of a client's flow to the same node, which an NLB does by hashing the flow. See [Deployment behind an NLB](admin-guide/deployment-nlb.md).
 
 **Differences from HTTP/1.1 and HTTP/2.**
@@ -1448,15 +1450,16 @@ repo:
 | A request head that cannot be read | `400` | `400`. A header block that Jetty's QPACK decoder rejects (a non-numeric `Content-Length`, for one) closes the whole QUIC connection instead (RFC 9204). |
 | An upload the repository has not started reading | The client is paused by TCP flow control | The client is paused by QUIC flow control. While it waits, Jetty reads nothing else on that QUIC connection, so other requests on the same connection wait until the repository reads the body or answers. After an answer, the rest of the body is refused with `STOP_SENDING` (`H3_NO_ERROR`), and a repository still reading it gets an error. |
 
-**Known limitation (Jetty 12.1.16).** Now and then a request on an HTTP/3 connection stalls: its upload stops part-way, or its answer does not come, and the client waits until its own timeout. Pantera logs such a request, if at all, only when the client gives up (`WARN`, `event.reason: client_disconnected`). Other requests on the same connection and new connections keep working. It is not tied to the first request of a connection, and it happens far more often when several connections transfer at once. Measured with curl 8.14 (nghttp3 1.8) and 8.19 against a local arm64 build of `pantera-main/Dockerfile`, each connection a 4 MiB upload, its download, a `HEAD` and a missing file, every request with a 20 s timeout:
+**Measurements.** Four causes made a request on an HTTP/3 connection stall now and then until the client's timeout, far more often when several connections transferred at once, and 2.2.21 works around each of them. Jetty 12.1.16 never acknowledged a packet that made no stream read or write (a resent packet, a probe), so the client backed off until its idle timeout. The small default UDP receive buffer dropped packets of connections that transferred at once, which curl with OpenSSL's QUIC does not recover from (see **UDP receive buffer** above). quiche 0.30.1 never sent again an end of stream that went alone in a lost packet. And when quiche could not take a response buffer at once, Jetty waited until the client's receive window could take all of it, which for a buffer larger than that window never came. The listener now sends once it has read all waiting packets, asks for a 7 MiB buffer, and sends the body in DATA frames of at most 64 KiB, the last of which carries the end of the stream. Measured with curl 8.14.1 (OpenSSL 3.5 QUIC, nghttp3 1.8) against a local arm64 build of `pantera-main/Dockerfile`, each connection a 4 MiB upload, its download, a `HEAD` and a missing file, every request with a 20 s timeout. The table counts connections with a request not finished in time:
 
-| Load | Connections with a request not finished within 20 s |
-|---|---|
-| 70 connections one after another, three runs | 0, 2 and 1 of 70 (an upload, a download, a `HEAD`) |
-| 70 connections at once, four runs | 64, 66, 65 and 66 of 70 (the upload) |
-| 10 uploads of 100 KiB at once, eight runs | 0 to 4 of 10; one upload given 100 s finished after 30 s |
+| Load | Without the fixes | With them | With them, receive buffer of a stock host (425984 bytes) |
+|---|---|---|---|
+| 70 connections one after another, three runs | 2, 3 and 1 of 70 | 0, 0 and 0 of 70 | 0, 0 and 0 of 70 |
+| 70 connections at once, three runs | 63, 66 and 65 of 70 | 23, 23 and 29 of 70, all of them uploads still going: with a 120 s timeout all 70 finished, the slowest upload after 22 to 27 s | 30, 39 and 37 of 70: uploads still going, and 5 downloads that stopped part-way (curl's lost window updates) |
+| 10 uploads of 100 KiB at once, eight runs | 0 of 10 each time | 0 of 10 each time | 0 of 10 each time |
+| 5, 10 and 20 connections at once, three runs each | 4, 2, 4 of 5; 8, 9, 8 of 10; 17, 19, 17 of 20 | none | none |
 
-Jetty 12.1.15 stalls as often under the same load at once (3 of 70 connections complete). HTTP/1.1 does not stall (20 uploads of 4 MiB at once: all 20 answered).
+One connection at a time, a 4 MiB upload took 0.21 s and its download 0.15 s (medians of 20; before the fixes 0.19 s and 0.13 s). HTTP/1.1 on the same build answered 70 uploads of 4 MiB at once within 0.94 s each.
 
 **Outbound requests.** HTTP/3 is a listener feature only: requests to upstream registries do not use it. The `http_client.http3` key is read but has no effect.
 

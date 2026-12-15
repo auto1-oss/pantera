@@ -29,7 +29,7 @@ Leave `PANTERA_HTTP3_PROXY_PROTOCOL` unset (default `false`) unless something in
 1. NLB target-group protocol is TCP (Layer 4). Termination of TLS happens inside Pantera, not the LB.
 2. NLB is configured to send PROXY v2 on every target connection (target-group attribute `proxy_protocol_v2.enabled=true` on AWS NLB).
 3. For HTTP/1 + HTTP/2: set `meta.http_server.use-proxy-protocol: true` in `pantera.yml`.
-4. For HTTP/3: a UDP listener and UDP target group on the repository's `port`, with client IP preservation on; PROXY protocol is TCP-only, so leave `PANTERA_HTTP3_PROXY_PROTOCOL` off.
+4. For HTTP/3: a UDP listener and UDP target group on the repository's `port`, with client IP preservation on; PROXY protocol is TCP-only, so leave `PANTERA_HTTP3_PROXY_PROTOCOL` off. Raise `net.core.rmem_max` to at least `7340032` on the targets (the hosts or nodes, not the container), or downloads by some clients stall when several connections transfer at once (see [UDP receive buffer](../configuration-reference.md#26-http3-protocol-support)).
 5. Verify access logs now show real client IPs (`client.ip` in the ECS JSON line), not the LB's IP.
 
 ---
