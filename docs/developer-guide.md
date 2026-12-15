@@ -1071,6 +1071,28 @@ mvn install -DskipTests
 
 Some format adapters also ship a `test.sh` fixture under `pantera-main/docker-compose/pantera/artifacts/<format>/` -- a script that drives the real client (not a mock) against a running local stack, covering client-level behavior the Maven test suite doesn't reach (CLI retry/backoff, `.npmrc`-style auth file formats, and similar). These run manually, on demand, and are not part of any CI job. `pantera-main/docker-compose/pantera/artifacts/npm/test.sh` exercises the npm, yarn, pnpm, and corepack client surface.
 
+### HTTP/3 Load Test
+
+`scripts/http3-load-test.sh` checks the HTTP/3 listener of an image under many QUIC connections at once. It needs only docker. It starts a Pantera container from the image on a network of its own, with an HTTP/3 file repository and an HTTP/1.1 one for comparison, generates the keystore, the JWT keys and a user for the run, runs the scenarios with curl, prints one row per run, and removes every container, network and volume it created (images are kept).
+
+Each connection is one curl process that uploads a file, downloads it, asks for it with `HEAD` and asks for a missing file, all on one QUIC connection. A connection completes when the four answers are `201`, `200`, `200` and `404`, each within the per-request limit (`--timeout`, 20 s by default); a request that hits the limit counts as a stall. The scenarios: `sequential` (70 connections one after another, 3 runs), `burst` (70 at once), `small` (10 uploads of 100 KiB at once, 8 runs), `large` (5, 10 and 20 connections of 4 MiB at once, 3 runs each) and `http1` (70 at once over HTTP/1.1). Each row shows the connections that completed, the stalls, other curl errors, the wall time, the median and slowest upload, the slowest download, and the UDP packets the server's socket dropped (`RcvbufErrors`). Under a row come the curl errors by code and the answers of up to five connections that did not complete. The script exits `1` when a connection did not complete.
+
+```bash
+# Build the image (see Running Locally), then:
+scripts/http3-load-test.sh --image pantera:local
+
+# The receive buffer of a stock Linux host (net.core.rmem_max 212992)
+scripts/http3-load-test.sh --image pantera:local --receive-buffer 212992
+
+# Another QUIC stack: this machine's curl (for example one built on ngtcp2)
+scripts/http3-load-test.sh --image pantera:local --client host --curl /opt/homebrew/opt/curl/bin/curl
+
+# The server on amd64 under emulation (the client runs natively), a few scenarios
+scripts/http3-load-test.sh --image pantera:local-amd64 --platform linux/amd64 --scenarios sequential,large
+```
+
+The default client image, `buildpack-deps:trixie-curl`, is Debian 13: curl 8.14 on OpenSSL's QUIC. `--client-image` takes any image with a POSIX `sh`, `openssl` and a curl built with HTTP/3. With `--client host` the server's ports are published on `127.0.0.1` only. The UDP receive buffer is a kernel setting of the machine docker runs on (`net.core.rmem_max`), so `--receive-buffer` can lower it but not raise it above that limit.
+
 ---
 
 ## 16. Debugging
