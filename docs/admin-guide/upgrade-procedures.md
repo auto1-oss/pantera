@@ -16,7 +16,7 @@ This page covers the process for upgrading Pantera to a new version, including p
   SELECT username FROM users WHERE must_change_password;
   ```
 
-  A script or integration that uses one of them on the API stops working until the password is changed: sign in to the UI as that user, or call the change with the current password:
+  A script or integration that uses one of them on the API stops working until the password is changed: sign in to the UI as that user, or call the change with the current password. With a database, an `env` user (`PANTERA_USER_NAME`) named like a flagged database user, `admin` for one, is that user and is refused too; its change takes the database user's current password as `old_pass`, not `PANTERA_USER_PASS`:
 
   ```bash
   curl -X POST http://pantera-host:8086/api/v1/users/admin/password \
