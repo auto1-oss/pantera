@@ -47,6 +47,8 @@ pantera-main/docker-compose/pantera/artifacts/npm/package-lock.json
 pantera-main/docker-compose/pantera/artifacts/php/composer.lock
 /pantera-main/docker-compose/pantera/security
 pantera-main/docker-compose/pantera/keys/
+# Local keystores left from the removed HTTP/3 compose overlay: never commit them.
+pantera-main/docker-compose/pantera/http3/
 logs/.analysis/
 # Working / transient analysis + audit directories — never committed.
 # These hold model deliverables, scratch findings, internal RCA notes,
