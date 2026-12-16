@@ -10,6 +10,22 @@ This page covers the process for upgrading Pantera to a new version, including p
 
 ### Upgrading to 2.2.21
 
+- **A user who must change the password is refused on the API, API tokens included.** Before 2.2.21 only the UI enforced the change; from 2.2.21 the server refuses every `/api/v1/*` request of such a user with `403 PASSWORD_CHANGE_REQUIRED`, except `GET /api/v1/auth/me`, `POST /api/v1/auth/refresh` and the change of the own password (see [Authentication](authentication.md#what-the-api-answers-until-the-password-is-changed)). Repository requests are not affected. Before the upgrade, find these users:
+
+  ```sql
+  SELECT username FROM users WHERE must_change_password;
+  ```
+
+  A script or integration that uses one of them on the API stops working until the password is changed: sign in to the UI as that user, or call the change with the current password:
+
+  ```bash
+  curl -X POST http://pantera-host:8086/api/v1/users/admin/password \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"old_pass": "<current password>", "new_pass": "<new password>"}'
+  ```
+
+  The change revokes the user's tokens, as every password change does: give the script a new API token made after it. Each refused request logs an `INFO` record with `event.reason: password_change_required` and the user's name (see [Logging](logging.md#management-api-refusals-for-a-password-change)).
 - **Users of `security/users` that 2.2.0 to 2.2.20 imported into the database.** On a server with a database, those versions stored the password of a `type: plain` user file as a bcrypt hash of its own bcrypt hash, so the user could not sign in, and a `type: sha256` user so that the digest in the file signed in instead of the password. 2.2.21 imports both right, but the import runs once per database. So at each start 2.2.21 checks the users of `security/users` against what that import stored, until a check finds every user matching:
   - A `sha256` user whose file holds a digest (64 lower-case hex characters) that the stored hash matches signs in with the password from then on, and with the digest as before. The stored hash is not changed, so 2.2.20 nodes still accept the digest; migration `V159` adds the column `users.digest_hash`, which 2.2.20 does not read. One `WARN` (`event.action: imported_password_repair`) names these users, at the start that marks them.
   - Signing in with the digest is deprecated and will be removed in a later release. Each such sign-in logs a `WARN` (`event.action: digest_sign_in`, with `user.name`), at most once an hour per user and node: move these clients to the password.

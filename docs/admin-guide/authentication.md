@@ -17,7 +17,7 @@ On a database-backed start where no `admin` user and no holder of the `admin` ro
 | **Role** | `admin` (all permissions) |
 | **Must change password** | `true` |
 
-**On first login the server refuses every other API call** and the UI redirects to a forced-password-change page until you pick a compliant password. The complexity rules (enforced server-side in `PasswordPolicy.java` and mirrored in the UI) are:
+**Until the password is changed the server refuses every other API call** ([what it answers](#what-the-api-answers-until-the-password-is-changed)) and the UI redirects to a forced-password-change page. The complexity rules (enforced server-side in `PasswordPolicy.java` and mirrored in the UI) are:
 
 - At least **12 characters**
 - At least one **uppercase** letter
@@ -32,6 +32,28 @@ When `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` is set (non-blank) that value is used. O
 The same rules apply to every local password: self-service changes, an admin resetting a user's password, and the initial password in the **Create User** dialog. The UI shows the checklist while you type and displays the server's rejection message if a password (or a role you are not allowed to grant) is refused.
 
 ⚠ **Change this password immediately.** The bootstrap only runs when no `admin` user and no other holder of the `admin` role exists, so it will not overwrite an existing admin account.
+
+### What the API answers until the password is changed
+
+While the `must_change_password` flag of a user is set (the bootstrap administrator until its first change; an operator can set it in the `users` table), the server refuses every `/api/v1/*` request made with a token of that user, a UI session and an API token alike (v2.2.21+):
+
+```json
+{"error": "PASSWORD_CHANGE_REQUIRED", "message": "Change your password before using the API", "status": 403}
+```
+
+Only these pass:
+
+| Request | Why |
+|---|---|
+| `GET /api/v1/auth/me` | The UI learns that the password must be changed (`must_change_password: true`). |
+| `POST /api/v1/auth/refresh` | The session lasts while the user picks a password. |
+| `POST /api/v1/users/<own name>/password` | The change itself, with the current password. The password of another user stays refused. |
+
+The routes that take no token (sign-in, the provider list, SSO, `GET /api/v1/health`, the signed artifact download) are not affected, and neither are repository requests: the flag gates the management API only.
+
+The change clears the flag and, as every password change does, revokes every token of the user: sign in again with the new password and make new API tokens. On the node that made the change the next request passes at once; the other nodes of a cluster drop the flag when the Valkey invalidation reaches them, and read it again at least every 10 seconds anyway. A flag set in the database by hand is in force within the same 10 seconds.
+
+When the flag cannot be read (the database fails), the request is let through and a `WARN` record (`event.action: password_change_check`) names the user; a user the server already read as flagged stays refused. A server without a database has no flag and refuses nothing for it. Users of the `env` provider without a row in the database are never flagged, and SSO sign-in creates users without the flag. See [Logging](logging.md#management-api-refusals-for-a-password-change) for the records.
 
 ---
 

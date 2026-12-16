@@ -277,6 +277,20 @@ event.action:"http_request" AND http.response.status_code:404 AND event.reason:"
 event.action:"http_request" AND http.response.status_code>=400 AND NOT event.reason:upstream_status_4*
 ```
 
+### Management API refusals for a password change
+
+The management API (`/api/v1/*`) writes no access record. A request it refuses because its user must change the password first (`403 PASSWORD_CHANGE_REQUIRED`, v2.2.21+; see [Authentication](authentication.md#what-the-api-answers-until-the-password-is-changed)) leaves one `INFO` record of its own: logger `com.auto1.pantera.api.v1`, `event.action: api_request`, `event.category: authentication`, `event.outcome: failure`, `event.reason: password_change_required`, with `user.name`, `http.request.method`, `url.path`, `http.response.status_code: 403`, `trace.id` and `client.ip`.
+
+When the flag cannot be read because the database fails, the request is let through, and a `WARN` record names the user: `event.action: password_change_check`, `event.outcome: failure`, with `error.*` (logger `com.auto1.pantera.api.v1`). A user read as flagged before stays refused; the failed read that keeps the flag is a `WARN` of the same action (logger `com.auto1.pantera.auth`).
+
+```text
+# scripts and sessions of users who must change the password
+event.action:"api_request" AND event.reason:"password_change_required"
+
+# flags that could not be read
+event.action:"password_change_check"
+```
+
 ### The cause record of a 5xx
 
 Besides `event.reason` on the access record, a 5xx has a cause record with the detail. The access record's `message` names the status: `Bad gateway` (502), `Service unavailable` (503), `Gateway timeout` (504), `Not implemented` (501), `Internal server error` (500 and any other 5xx). The cause is on a separate application record with the same `trace.id`, written where the 5xx was decided. Every 5xx Pantera answers has at least one such record; a group's 502 has one per failed member.
