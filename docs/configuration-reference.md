@@ -1402,6 +1402,7 @@ What to do:
 1. Remove `http3` and `http3_ssl` from repository configurations and `http3` from `http_client` settings. The `WARN` stops.
 2. A repository that had `http3: true` was served on its `port` over UDP only. It is now served on the same port over TCP, in cleartext HTTP/1.1 and HTTP/2 like every repository port: publish and allow the port for TCP, and terminate TLS in front of it (a load balancer TLS listener or a reverse proxy), as for the main port. Point clients at the address that the TLS terminator serves.
 3. The UDP port mapping, firewall rule, security group rule or load-balancer UDP listener opened for HTTP/3 can be removed.
+4. A repository with `http3: true` whose `port` is also the main port, the API port, the metrics port or the `port` of another repository is not started on that port: up to 2.2.20 the shared number was a UDP port beside a TCP one, and now both would be TCP. Pantera logs an `ERROR` (`event.action: repo_start`, `event.outcome: failure`, `event.reason: http3_port_shared`) that names the port and what else uses it, and starts everything else. Give the repository a port of its own.
 
 ---
 

@@ -102,6 +102,12 @@ public final class VertxMain {
         "HTTP/3 is not available in this version; outbound requests use HTTP/1.1 and HTTP/2";
 
     /**
+     * {@code event.reason} of a repository asking for HTTP/3 that is not
+     * started because something else claims its port.
+     */
+    private static final String HTTP3_PORT_SHARED = "http3_port_shared";
+
+    /**
      * Config file path.
      */
     private final Path config;
@@ -895,6 +901,9 @@ public final class VertxMain {
                 sharedDs.get(), BackendRegistries.getDefaultNow()
             );
         }
+        // Ports a repository that asks for HTTP/3 must not take.
+        final java.util.Map<String, Integer> listeners =
+            VertxMain.ownListeners(this.port, apiPort, settings.metrics());
         // Listen for repository change events to refresh runtime without restart
         this.vertx.getDelegate().eventBus().consumer(
             RepositoryEvents.ADDRESS,
@@ -926,8 +935,15 @@ public final class VertxMain {
                                                 cfg -> {
                                                     VertxMain.warnHttp3(name, cfg);
                                                     cfg.port().ifPresent(
-                                                        prt -> this.startRepoListener(
-                                                            name, prt, slices, settings
+                                                        prt -> VertxMain.http3PortSharedWith(
+                                                            name, cfg, listeners, repos.configs()
+                                                        ).ifPresentOrElse(
+                                                            other -> VertxMain.logHttp3PortShared(
+                                                                name, prt, other
+                                                            ),
+                                                            () -> this.startRepoListener(
+                                                                name, prt, slices, settings
+                                                            )
                                                         )
                                                     );
                                                 }
@@ -1048,7 +1064,7 @@ public final class VertxMain {
             .field("url.port", main)
             .field("log.source", "application")
             .log();
-        this.startRepos(this.vertx, settings, repos, this.port, slices);
+        this.startRepos(this.vertx, settings, repos, this.port, slices, listeners);
         
         // Deploy AsyncApiVerticle with multiple instances for CPU scaling
         // Use 2x CPU cores to handle concurrent API requests efficiently
@@ -1592,17 +1608,29 @@ public final class VertxMain {
      * @param settings Settings.
      * @param port Pantera service main port
      * @param slices Slices cache
+     * @param listeners The server's own listeners, see {@link #ownListeners}
      */
     private void startRepos(
         final Vertx vertx,
         final Settings settings,
         final Repositories repos,
         final int port,
-        final RepositorySlices slices
+        final RepositorySlices slices,
+        final java.util.Map<String, Integer> listeners
     ) {
-        for (final RepoConfig repo : repos.configs()) {
+        final java.util.Collection<RepoConfig> all = repos.configs();
+        for (final RepoConfig repo : all) {
             try {
                 VertxMain.warnHttp3(new ConfigFile(repo.name()).name(), repo);
+                final Optional<String> shared = VertxMain.http3PortSharedWith(
+                    new ConfigFile(repo.name()).name(), repo, listeners, all
+                );
+                if (shared.isPresent()) {
+                    VertxMain.logHttp3PortShared(
+                        new ConfigFile(repo.name()).name(), repo.port().getAsInt(), shared.get()
+                    );
+                    continue;
+                }
                 repo.port().ifPresentOrElse(
                     prt -> {
                         final String name = new ConfigFile(repo.name()).name();
@@ -1661,6 +1689,16 @@ public final class VertxMain {
                     .log();
             }
         }
+    }
+
+    /**
+     * Event bus of the started server, where repository events
+     * ({@link RepositoryEvents#ADDRESS}) are delivered.
+     *
+     * @return Event bus
+     */
+    io.vertx.core.eventbus.EventBus eventBus() {
+        return this.vertx.getDelegate().eventBus();
     }
 
     /**
@@ -1884,6 +1922,113 @@ public final class VertxMain {
                 .field("log.source", "application")
                 .log();
         }
+    }
+
+    /**
+     * The server's own listeners whose port a repository must not take, by
+     * what they are: the main port, the API port and, when metrics are
+     * served, the metrics port.
+     *
+     * @param main Main port
+     * @param api API port
+     * @param metrics Metrics settings
+     * @return Ports by listener, in that order
+     */
+    static java.util.Map<String, Integer> ownListeners(
+        final int main, final int api, final MetricsContext metrics
+    ) {
+        final java.util.Map<String, Integer> res = new java.util.LinkedHashMap<>();
+        res.put("the main port", main);
+        res.put("the API port", api);
+        metrics.endpointAndPort().ifPresent(
+            endpoint -> res.putIfAbsent("the metrics port", endpoint.getValue())
+        );
+        return res;
+    }
+
+    /**
+     * What else claims the port of a repository that asks for HTTP/3. Up to
+     * 2.2.20 that port was a UDP port, so its number could also be the port
+     * of a TCP listener; HTTP/3 is not available now and the repository
+     * would bind TCP on it. It never takes a port that anything else also
+     * claims: one of the server's own listeners or another repository,
+     * whether or not that one asks for HTTP/3 too.
+     *
+     * @param name Repository name
+     * @param cfg Repository configuration
+     * @param listeners The server's own listeners, see {@link #ownListeners}
+     * @param repos Every repository configuration
+     * @return What else claims the port: empty when nothing does, the
+     *  repository has no port of its own or does not ask for HTTP/3
+     */
+    static Optional<String> http3PortSharedWith(
+        final String name,
+        final RepoConfig cfg,
+        final java.util.Map<String, Integer> listeners,
+        final java.util.Collection<RepoConfig> repos
+    ) {
+        Optional<String> res = Optional.empty();
+        if (cfg.http3Requested()) {
+            final java.util.OptionalInt port = VertxMain.portOf(cfg);
+            if (port.isPresent()) {
+                final int prt = port.getAsInt();
+                res = listeners.entrySet().stream()
+                    .filter(listener -> listener.getValue() == prt)
+                    .map(java.util.Map.Entry::getKey)
+                    .findFirst()
+                    .or(
+                        () -> repos.stream()
+                            .filter(other -> !name.equals(new ConfigFile(other.name()).name()))
+                            .filter(other -> VertxMain.portOf(other).equals(port))
+                            .map(other -> "repository " + new ConfigFile(other.name()).name())
+                            .findFirst()
+                    );
+            }
+        }
+        return res;
+    }
+
+    /**
+     * Logs that a repository asking for HTTP/3 is not started because
+     * something else claims its port.
+     *
+     * @param name Repository name
+     * @param prt Its port
+     * @param other What else claims the port
+     */
+    static void logHttp3PortShared(final String name, final int prt, final String other) {
+        EcsLogger.error("com.auto1.pantera")
+            .message(
+                String.format(
+                    "Repository %s is not started: it asks for HTTP/3, which is not available"
+                        + " in this version, and its port %d is also used by %s",
+                    name, prt, other
+                )
+            )
+            .eventCategory("web")
+            .eventAction("repo_start")
+            .eventOutcome("failure")
+            .field("event.reason", VertxMain.HTTP3_PORT_SHARED)
+            .field("repository.name", name)
+            .field("destination.port", prt)
+            .field("log.source", "application")
+            .log();
+    }
+
+    /**
+     * Port of a repository, empty when it has none or it cannot be read.
+     *
+     * @param cfg Repository configuration
+     * @return Port
+     */
+    private static java.util.OptionalInt portOf(final RepoConfig cfg) {
+        java.util.OptionalInt res;
+        try {
+            res = cfg.port();
+        } catch (final RuntimeException err) {
+            res = java.util.OptionalInt.empty();
+        }
+        return res;
     }
 
     /**

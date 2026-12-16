@@ -357,8 +357,10 @@ HTTP/3 is not available in 2.2.x. A setting that turns it on is ignored and logg
 
 The repository is served over HTTP/1.1 and HTTP/2 on its port. Remove the setting to stop the `WARN`; see [HTTP/3 Protocol Support](../configuration-reference.md#26-http3-protocol-support).
 
+A repository with `http3: true` whose `port` is also the main port, the API port, the metrics port or the `port` of another repository is not started. It is logged as an `ERROR` under logger `com.auto1.pantera`, with `event.action: repo_start`, `event.outcome: failure`, `event.reason: http3_port_shared`, `repository.name`, `destination.port`, and a `message` that names what else uses the port (`the main port`, `the API port`, `the metrics port` or `repository <name>`), at every start of the repository. Everything else starts.
+
 ```
-event.action:"http3_unavailable"
+event.action:"http3_unavailable" OR event.reason:"http3_port_shared"
 ```
 
 ---

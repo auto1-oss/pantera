@@ -271,12 +271,16 @@ public class TestVertxMainBuilder {
      * @throws IOException If failed
      */
     public TestVertxMain build(int port) throws IOException {
+        return build(port, freePort());
+    }
+
+    public TestVertxMain build(int port, int api) throws IOException {
         Path cfg = new MetaBuilder()
                 .withRepoDir(this.repos)
                 .withSecurityDir(this.security)
                 .build(this.base);
         VertxMain server = new VertxMain(cfg, port);
-        Assertions.assertEquals(port, server.start(freePort()));
+        Assertions.assertEquals(port, server.start(api));
 
         return new TestVertxMain(port, server);
     }
