@@ -177,7 +177,21 @@ meta:
     path: /var/pantera/repo
   credentials:
     - type: env
+  policy:
+    type: local
+    storage:
+      type: fs
+      path: /var/pantera/security
 ```
+
+Without a database, the policy files decide what the `env` user (`PANTERA_USER_NAME` / `PANTERA_USER_PASS`) may do: it has no permissions of its own. To give it every permission, create `/path/to/data/security/roles/default/env.yaml` on the host:
+
+```yaml
+permissions:
+  all_permission: {}
+```
+
+Without a `policy` section every request is denied. See [Environment Variables Provider](authentication.md#environment-variables-provider-type-env).
 
 ### Verify the Instance
 
@@ -203,7 +217,7 @@ The startup log records only that file's path, never the password — retrieve i
 
 **Set `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` (or retrieve the generated one) and change it on first sign-in.** Any non-compliant password is rejected with HTTP 400 `WEAK_PASSWORD`.
 
-The bootstrap only runs when no `admin` user and no holder of the `admin` role exists, so an existing install is never overwritten. (A DB-less deployment has no bootstrap admin; sign in with the `env` provider credentials `PANTERA_USER_NAME` / `PANTERA_USER_PASS` you set.)
+The bootstrap only runs when no `admin` user and no holder of the `admin` role exists, so an existing install is never overwritten. (A DB-less deployment has no bootstrap admin; sign in with the `env` provider credentials `PANTERA_USER_NAME` / `PANTERA_USER_PASS` you set, which have the permissions the policy files give them: see [Minimal Configuration](#minimal-configuration). With a database the `env` user has no permissions unless a database user of the same name gives it roles: see [Environment Variables Provider](authentication.md#environment-variables-provider-type-env).)
 
 ### Ports
 
@@ -394,7 +408,7 @@ The `.env` file configures all stack services. Key variables to set before first
 |----------|---------|-------------|
 | `PANTERA_VERSION` | `2.2.9` | Docker image tag |
 | `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` | (set one, or read the generated file) | Initial password for the auto-created `admin` user on the first DB-backed start. If unset, a random one is written to `/var/pantera/bootstrap-admin-password` (mode 0600); the log records only that path. |
-| `PANTERA_USER_NAME` | `admin` | Username for the optional `env` auth provider (not the database bootstrap admin) |
+| `PANTERA_USER_NAME` | `env-admin` | Username for the optional `env` auth provider (not the database bootstrap admin). With a database it has no permissions until a database user of that name, without a password, gives it roles; not `admin`, whose password would refuse it: see [Environment Variables Provider](authentication.md#environment-variables-provider-type-env) |
 | `PANTERA_USER_PASS` | (set one) | Password for the `env` auth provider |
 | `JWT_PRIVATE_KEY_PATH` | `/etc/pantera/jwt-private.pem` | Path to the RSA private key used to sign tokens (RS256). Generate with `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out jwt-private.pem`. |
 | `JWT_PUBLIC_KEY_PATH` | `/etc/pantera/jwt-public.pem` | Path to the matching RSA public key for verification. Generate with `openssl rsa -in jwt-private.pem -pubout -out jwt-public.pem`. |

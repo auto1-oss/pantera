@@ -70,7 +70,7 @@ Recommended ordering for production:
 
 1. **SSO providers** (keycloak, okta) -- Handle interactive users first.
 2. **jwt-password** -- Handle programmatic clients using JWT tokens as passwords.
-3. **env** -- Static admin credential for emergency or DB-less access.
+3. **env** -- One user name and password from the environment. It grants no permissions itself: see [Environment Variables Provider](#environment-variables-provider-type-env).
 4. **local** -- The user files, without a database. With a database, its users are checked before this list and a `local` entry is skipped.
 
 ### API keys are checked apart from passwords
@@ -121,7 +121,7 @@ What to expect:
 
 ## Environment Variables Provider (type: env)
 
-The simplest provider. Reads a single admin credential (`PANTERA_USER_NAME` / `PANTERA_USER_PASS`) from environment variables — a static admin login for emergency or development access, and for DB-less deployments. It is separate from the database bootstrap administrator (user `admin`, whose initial password comes from `PANTERA_BOOTSTRAP_ADMIN_PASSWORD`).
+The simplest provider. Reads one user name and password from environment variables (`PANTERA_USER_NAME` / `PANTERA_USER_PASS`). It only signs that user in, with the auth context `env`: it grants no permissions of its own. What the user may do comes from the policy, as for any other user, and that depends on whether Pantera has a database. It is separate from the database bootstrap administrator (user `admin`, whose initial password comes from `PANTERA_BOOTSTRAP_ADMIN_PASSWORD`).
 
 ```yaml
 credentials:
@@ -130,10 +130,41 @@ credentials:
 
 | Environment Variable | Description |
 |---------------------|-------------|
-| `PANTERA_USER_NAME` | Admin username |
-| `PANTERA_USER_PASS` | Admin password |
+| `PANTERA_USER_NAME` | User name |
+| `PANTERA_USER_PASS` | Password |
 
-The env provider creates a virtual user with full admin permissions. It has no additional configuration keys.
+It has no additional configuration keys.
+
+### The env user with a database
+
+With `artifacts_database` set, the database is the policy, whatever `meta.policy` says:
+
+- **No user of that name in the database** (the default): the user signs in but has no permissions. Repository requests are answered `403`. The sign-in form and `POST /api/v1/auth/token` issue a token, but every API call with it is answered `401`, so the UI cannot be used. The log shows `event.action: user_lookup` ("User not found in DB for policy lookup") and `token_validate` ("Token rejected: user is disabled").
+- **To give it permissions**, create a database user of the same name **without a password** and give it roles. The UI's **Create User** dialog asks for a password, so an administrator uses the API:
+
+  ```bash
+  curl -X PUT http://pantera-host:8086/api/v1/users/<PANTERA_USER_NAME> \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"type": "plain", "roles": ["admin"]}'
+  ```
+
+  The env user then has the roles of that user, on repositories, in the API and in the UI. Disabling that user stops the env sign-in.
+- **Do not give that user a password**, and do not set `PANTERA_USER_NAME` to the name of a user who has one (the bootstrap user `admin`, for one). A database user with a password owns its name: the env password is then refused (`event.action: provider_reject_authoritative`), and only the database password signs in.
+
+### The env user without a database
+
+Without a database, `meta.policy` decides:
+
+- **`policy: type: local`**: the user has what its file `users/<PANTERA_USER_NAME>.yaml` in the policy storage grants (`permissions` and `roles`), plus the role `default/env` (the file `roles/default/env.yaml`), which every sign-in through this provider gets. The user file needs no password for this provider. With neither file the user has no permissions (`403` on repositories and in the API), and Pantera logs an `ERROR` for each missing file. To give it every permission:
+
+  ```yaml
+  # roles/default/env.yaml in the policy storage
+  permissions:
+    all_permission: {}
+  ```
+
+- **No `meta.policy` section**: every request is denied, also those of this user.
 
 ---
 

@@ -1,5 +1,5 @@
 # Pantera Server Configuration
-# For complete documentation, see: docs/SETTINGS_MASTER_INDEX.md
+# For complete documentation, see: docs/configuration-reference.md
 
 meta:
   # Repository layout: 'flat' (default) or 'org' (multi-tenant)
@@ -22,10 +22,14 @@ meta:
       type: fs
       path: /var/pantera/cfg/security
   
-  # Cooldown service (prevents repeated upstream failures)
+  # Cooldown (supply-chain quarantine): a proxy repository blocks a version
+  # that its upstream published less than minimum_allowed_age ago, until the
+  # version is that old. Needs artifacts_database: without one, cooldown is
+  # off. Settings saved in the UI or the API take precedence over these.
+  # See docs/admin-guide/cooldown.md
   cooldown:
     enabled: true
-    minimum_allowed_age: 72h  # 3 days before retrying failed upstream
+    minimum_allowed_age: 72h  # The default (3 days); formats: 15m, 3h, 4d
   
   # Artifact metadata database (PostgreSQL)
   artifacts_database:
@@ -53,8 +57,10 @@ meta:
     port: 8087
     types: [jvm, storage, http]
 
-# Global cache profiles for all proxy repository types
-# See: docs/MAVEN_SETTINGS_COMPLETE.md (applicable to all proxy types)
+# Cache profiles at the top level of this file are not read by Pantera.
+# Set the metadata and negative cache of a proxy in its own repo/<name>.yaml
+# (cache.*): see "Per-repository cache keys" in
+# docs/admin-guide/cache-configuration.md
 cache:
   profiles:
     # Default profile
