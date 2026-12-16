@@ -10,13 +10,15 @@ This page covers the process for upgrading Pantera to a new version, including p
 
 ### Upgrading to 2.3.0
 
-2.3.0 contains everything shipped up to 2.2.14. The upgrade path depends on the release you run:
+2.3.0 contains everything shipped up to 2.2.21. At start Flyway runs every migration the database has not run yet: 2.2.10 ends at `V146`, 2.2.11 to 2.2.13 at `V147`, 2.2.14 at `V148`, 2.2.15 to 2.2.20 at `V153`, and 2.2.21 at `V159`. The notes to read depend on the release you run:
 
-- **Coming from 2.2.14:** no database action. The notes below (migration `V148`, repository delete answering `202`) are already in effect.
-- **Coming from 2.2.10 to 2.2.13:** read [Upgrading to 2.2.14](#upgrading-to-2214) first: migrations `V147` and `V148` run at start, and its notes on repository rename and delete apply.
+- **Coming from 2.2.21:** no database action. The 2.2.x notes below are already in effect.
+- **Coming from 2.2.16 to 2.2.20:** read [Upgrading to 2.2.21](#upgrading-to-2221) first: migrations `V154` to `V159` run at start, and its notes apply.
+- **Coming from 2.2.14 or 2.2.15:** read [Upgrading to 2.2.16](#upgrading-to-2216) and [Upgrading to 2.2.21](#upgrading-to-2221) first: migrations `V149` (from 2.2.14) or `V154` (from 2.2.15) to `V159` run at start.
+- **Coming from 2.2.10 to 2.2.13:** read [Upgrading to 2.2.14](#upgrading-to-2214) first: its migrations (`V147` from 2.2.10, then `V148`) run at start, and its notes on repository rename and delete apply. Then follow the bullet for 2.2.14 or 2.2.15.
 - **Coming from 2.2.9 or earlier:** read [Upgrading to 2.2.10](#upgrading-to-2210) first — every note there applies to an upgrade straight to 2.3.0, including the `V116` checksum fix for a database that first ran `V116` under 2.2.9 (run the `UPDATE` before starting 2.3.0) and the `immutable` default for YAML-only deployments. Coming from 2.2.8 or earlier, skip 2.2.9.
 
-**No database migration of its own.** 2.3.0 adds no Flyway migration beyond 2.2.14's `V148` (the highest version is `V148`), and an existing `pantera.yml`, repository YAMLs and environment load unchanged. The storage and download features are opt-in per storage/repository:
+**No database migration of its own.** 2.3.0 adds no Flyway migration beyond 2.2.21's `V159` (the highest version is `V159`), and an existing `pantera.yml`, repository YAMLs and environment load unchanged. The storage and download features are opt-in per storage/repository:
 
 - **Index-accelerated S3 cache** (`cache.mode: index`) — serves cache hits from an in-memory index with async durable write-back and byte-bounded LRU/LFU eviction. Default is unchanged (`mode: disk`, the prior disk cache). See [Index Cache Mode](storage-backends.md#index-cache-mode-cachemode-index).
 - **S3-API-compatible backends** — the S3 backend also targets MinIO, Cloudflare R2, Backblaze B2, Wasabi, Ceph/RADOS Gateway, or GCS's S3-interop endpoint via `endpoint`/`region`/`path-style`/`credentials`; `storage-class` selects the object storage class. See [S3-API-Compatible Object Stores](storage-backends.md#s3-api-compatible-object-stores).
