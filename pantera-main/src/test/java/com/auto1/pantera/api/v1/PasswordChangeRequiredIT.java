@@ -93,9 +93,10 @@ final class PasswordChangeRequiredIT {
     private static final String CAROL_PASS = "Carol-Secret-2026!";
 
     /**
-     * The longest the server may keep a flag set in the database unseen:
-     * ten seconds of cache, with a wide margin for a loaded build machine.
-     * A bound for the poll, not a latency assertion.
+     * How long the poll waits for a flag set in the database: the cache reads
+     * it again on a request made ten seconds after the last read, and the
+     * poll keeps making requests; the rest is margin for a loaded build
+     * machine. A bound for the poll, not a latency assertion.
      */
     private static final Duration FLAG_SEEN = Duration.ofSeconds(60L);
 
@@ -256,6 +257,21 @@ final class PasswordChangeRequiredIT {
             "nor read the repositories",
             PasswordChangeRequiredIT.code(this.call("GET", "/api/v1/repositories", token, null)),
             new IsEqual<>(PasswordChangeRequiredIT.REFUSED)
+        );
+        // Dot segments are sent as they are (java.net.http does not resolve
+        // them) and resolved by the router: the filter judges the route the
+        // router serves, not the text of the request line.
+        MatcherAssert.assertThat(
+            "nor reach them through a dot segment after an allowed route",
+            PasswordChangeRequiredIT.code(
+                this.call("GET", "/api/v1/auth/me/../../repositories", token, null)
+            ),
+            new IsEqual<>(PasswordChangeRequiredIT.REFUSED)
+        );
+        MatcherAssert.assertThat(
+            "a dot segment that leads to an allowed route reaches it",
+            this.call("GET", "/api/v1/repositories/../auth/me", token, null).statusCode(),
+            new IsEqual<>(200)
         );
         final HttpResponse<String> own = this.call("GET", "/api/v1/auth/me", token, null);
         MatcherAssert.assertThat(
