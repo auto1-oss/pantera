@@ -242,8 +242,8 @@ Runtime tuning environment variables use the `PANTERA_` prefix:
 
 | Variable               | Purpose                                    |
 |------------------------|--------------------------------------------|
-| `PANTERA_USER_NAME`    | Default admin username                     |
-| `PANTERA_USER_PASS`    | Default admin password                     |
+| `PANTERA_USER_NAME`    | User name of the `env` auth provider       |
+| `PANTERA_USER_PASS`    | Password of the `env` auth provider        |
 | `PANTERA_CONFIG`       | Path to configuration file                 |
 | `PANTERA_VERSION`      | Application version string                 |
 | `JVM_ARGS`             | JVM flags passed to the runtime            |
