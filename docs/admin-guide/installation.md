@@ -161,10 +161,12 @@ docker run -d \
   -v /path/to/jwt-public.pem:/etc/pantera/jwt-public.pem:ro \
   -e JWT_PRIVATE_KEY_PATH=/etc/pantera/jwt-private.pem \
   -e JWT_PUBLIC_KEY_PATH=/etc/pantera/jwt-public.pem \
-  -e PANTERA_USER_NAME=admin \
+  -e PANTERA_USER_NAME=env-admin \
   -e PANTERA_USER_PASS=<choose-a-strong-password> \
   pantera:2.2.9
 ```
+
+This runs without a database (the configuration below). Keep the `env` user's name apart from `admin`, the bootstrap administrator of a database-backed start: see [Environment Variables Provider](authentication.md#environment-variables-provider-type-env).
 
 ### Minimal Configuration
 
@@ -208,7 +210,7 @@ On a database-backed first start Pantera creates the `admin` user automatically:
 |---|---|
 | `admin` | From `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` if set, else a random password written to `<pantera.home>/bootstrap-admin-password` (default `/var/pantera/bootstrap-admin-password`, mode 0600). |
 
-The startup log records only that file's path, never the password — retrieve it (e.g. `docker cp pantera:/var/pantera/bootstrap-admin-password - | tar -xO`), sign in, then delete the file (e.g. `docker run --rm --volumes-from pantera --user 2021:2020 busybox rm /var/pantera/bootstrap-admin-password`). The `must_change_password` flag is set, so the very first login goes to a forced password-change screen. The new password must meet these rules (server-side `PasswordPolicy.java`):
+The startup log records only that file's path, never the password — retrieve it (e.g. `docker cp pantera:/var/pantera/bootstrap-admin-password - | tar -xO`), sign in, then delete the file (e.g. `docker run --rm --volumes-from pantera --user 2021:2020 busybox rm /var/pantera/bootstrap-admin-password`). The `must_change_password` flag is set, so the very first login goes to a forced password-change screen, and until the password is changed the API refuses every other call made with a token of `admin`, API tokens included (`403 PASSWORD_CHANGE_REQUIRED`, see [Authentication](authentication.md#what-the-api-answers-until-the-password-is-changed)). The new password must meet these rules (server-side `PasswordPolicy.java`):
 
 - Minimum 12 characters
 - Uppercase + lowercase + digit + special character
@@ -632,10 +634,16 @@ curl http://localhost:8086/api/v1/health
 # Version check
 curl http://localhost:8080/.version
 
-# Obtain a token (if env auth is configured)
+# Obtain a token without a database: the env user of the run command above
 curl -X POST http://localhost:8086/api/v1/auth/token \
   -H "Content-Type: application/json" \
-  -d '{"name":"admin","pass":"changeme"}'
+  -d '{"name":"env-admin","pass":"<PANTERA_USER_PASS>"}'
+
+# With a database: the bootstrap administrator, once its first password
+# change is done (see First Login above; until then the API refuses its token)
+curl -X POST http://localhost:8086/api/v1/auth/token \
+  -H "Content-Type: application/json" \
+  -d '{"name":"admin","pass":"<the new admin password>"}'
 ```
 
 ---
