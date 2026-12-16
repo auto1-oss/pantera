@@ -777,14 +777,25 @@ final class ReleasesSliceTest {
         MatcherAssert.assertThat(
             "and the upstream is not asked", fix.hosts.count(url), new IsEqual<>(1L)
         );
+        final CompletableFuture<Void> gate = new CompletableFuture<>();
+        fix.hold.set(gate);
         clock.advance(Duration.ofHours(3));
         MatcherAssert.assertThat(
-            "a stale copy is served at once",
+            "a stale copy is served while the upstream is held back",
             fix.askPath(slice, path).text(), new IsEqual<>("{\"v\":1}")
         );
+        Fixture.await(() -> fix.hosts.count(url) == 2L);
+        MatcherAssert.assertThat(
+            "the refresh reached the upstream", fix.hosts.count(url), new IsEqual<>(2L)
+        );
+        MatcherAssert.assertThat(
+            "and nothing was stored while it waited",
+            fix.storedKey("releases/terraform/index.json"), new IsEqual<>(Optional.of("{\"v\":1}"))
+        );
+        gate.complete(null);
         fix.awaitStored("releases/terraform/index.json", "{\"v\":2}");
         MatcherAssert.assertThat(
-            "and refreshed in the background", fix.hosts.count(url), new IsEqual<>(2L)
+            "and exactly one refresh was made", fix.hosts.count(url), new IsEqual<>(2L)
         );
         MatcherAssert.assertThat(
             "no cooldown on metadata", fix.cooldown.evaluated(), new IsEqual<>(List.of())
@@ -960,6 +971,11 @@ final class ReleasesSliceTest {
          * The index.json releases.hashicorp.com serves at every level.
          */
         final AtomicReference<String> index = new AtomicReference<>("{\"name\":\"terraform\"}");
+
+        /**
+         * While set, the answer to an index.json is held back until it completes.
+         */
+        final AtomicReference<CompletableFuture<Void>> hold = new AtomicReference<>();
 
         /**
          * Last-Modified of the sums.
@@ -1243,6 +1259,12 @@ final class ReleasesSliceTest {
             if (this.paths.containsKey(path)) {
                 res = this.paths.get(path).get();
             } else if (path.endsWith("/index.json")) {
+                final CompletableFuture<Void> gate = this.hold.get();
+                if (gate != null) {
+                    return gate.thenApply(
+                        none -> ResponseBuilder.ok().textBody(this.index.get()).build()
+                    );
+                }
                 res = ResponseBuilder.ok().textBody(this.index.get()).build();
             } else if (path.equals(dir + SUMS)) {
                 final ResponseBuilder ok = ResponseBuilder.ok().body(sums);
