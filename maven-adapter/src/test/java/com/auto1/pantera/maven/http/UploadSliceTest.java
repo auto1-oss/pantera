@@ -57,6 +57,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
@@ -966,6 +968,48 @@ class UploadSliceTest {
             "the primary is published",
             this.asto.exists(new Key.From("com/example/sub/1.0/sub-1.0.jar")).join(),
             Matchers.is(true)
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("A trusted maven key that binds another key's signing subkey without that "
+        + "subkey's back-signature (none, or one copied from the other key) does not make "
+        + "the subkey's signature verify: the upload is refused and nothing is published")
+    void verifyPgpRefusesASubkeyBoundWithoutItsBackSignature(final boolean copied) {
+        final TestPgpKeys victim = TestPgpKeys.withSigningSubkey("victim@example.com");
+        final TestPgpKeys crafted = TestPgpKeys.generate("crafted@example.com")
+            .withSubkeyOf(victim, copied);
+        final ScopedKeyring keyring = new InMemoryScopedKeyring();
+        keyring.add(ScopedKeyring.MAVEN, crafted.armored(), null, "admin");
+        ScopedKeyrings.install(keyring);
+        final Slice slice = new UploadSlice(
+            this.asto, Optional.empty(), "crafted", com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
+            new MavenHostedPolicy(true, false)
+        );
+        final byte[] jar = "signed-by-the-victim-subkey".getBytes(StandardCharsets.UTF_8);
+        put(slice, "/com/example/crafted/1.0/crafted-1.0.jar", jar);
+        MatcherAssert.assertThat(
+            "the signature of the subkey the crafted key binds is refused",
+            put(slice, "/com/example/crafted/1.0/crafted-1.0.jar.asc", victim.sign(jar)).status(),
+            Matchers.is(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "the primary is not published",
+            this.asto.exists(new Key.From("com/example/crafted/1.0/crafted-1.0.jar")).join(),
+            Matchers.is(false)
+        );
+        MatcherAssert.assertThat(
+            "the signature is not stored",
+            this.asto.exists(new Key.From("com/example/crafted/1.0/crafted-1.0.jar.asc")).join(),
+            Matchers.is(false)
+        );
+        final byte[] own = "signed-by-the-crafted-primary".getBytes(StandardCharsets.UTF_8);
+        put(slice, "/com/example/crafted/2.0/crafted-2.0.jar", own);
+        MatcherAssert.assertThat(
+            "the crafted key's own primary key still verifies on the same path",
+            put(slice, "/com/example/crafted/2.0/crafted-2.0.jar.asc", crafted.sign(own)).status(),
+            Matchers.is(RsStatus.CREATED)
         );
     }
 
