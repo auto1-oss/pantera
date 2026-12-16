@@ -99,7 +99,7 @@ public final class VertxMain {
      * Message of the warning that HTTP client settings ask for HTTP/3.
      */
     private static final String HTTP3_CLIENT_UNAVAILABLE =
-        "HTTP/3 is not available in this version; outbound requests use HTTP/1.1 and HTTP/2";
+        "HTTP/3 is not available in this version; outbound requests use HTTP/1.1";
 
     /**
      * {@code event.reason} of a repository asking for HTTP/3 that is not
@@ -1870,8 +1870,8 @@ public final class VertxMain {
      * Warns, at every start of a repository (the first start and each runtime
      * add or reload), when its configuration asks for HTTP/3: its own
      * {@code http3: true}, served over HTTP/1.1 and HTTP/2 instead, and
-     * {@code http_client.http3: true}, whose upstream requests use HTTP/1.1
-     * and HTTP/2. Neither key changes anything else.
+     * {@code http_client.http3: true}, whose upstream requests use HTTP/1.1.
+     * Neither key changes anything else.
      *
      * @param name Repository name
      * @param cfg Repository configuration
@@ -1908,7 +1908,7 @@ public final class VertxMain {
     /**
      * Warns once, at start, when the HTTP client settings of {@code pantera.yml}
      * ask for HTTP/3 ({@code meta.http_client.http3: true}): upstream requests
-     * use HTTP/1.1 and HTTP/2.
+     * use HTTP/1.1.
      *
      * @param settings HTTP client settings
      */

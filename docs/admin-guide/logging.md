@@ -352,8 +352,8 @@ HTTP/3 is not available in 2.2.x. A setting that turns it on is ignored and logg
 | Setting | When | `repository.name` | `message` |
 |---|---|---|---|
 | `http3: true` of a repository | At every start of the repository: server start, and each time it is added or changed at runtime | The repository | `HTTP/3 is not available in this version; repository <name> is served over HTTP/1.1 and HTTP/2 only` |
-| `http_client.http3: true` of a repository | At every start of the repository | The repository | `HTTP/3 is not available in this version; outbound requests use HTTP/1.1 and HTTP/2` |
-| `meta.http_client.http3: true` of `pantera.yml` | Once, at server start | -- | `HTTP/3 is not available in this version; outbound requests use HTTP/1.1 and HTTP/2` |
+| `http_client.http3: true` of a repository | At every start of the repository | The repository | `HTTP/3 is not available in this version; outbound requests use HTTP/1.1` |
+| `meta.http_client.http3: true` of `pantera.yml` | Once, at server start | -- | `HTTP/3 is not available in this version; outbound requests use HTTP/1.1` |
 
 The repository is served over HTTP/1.1 and HTTP/2 on its port. Remove the setting to stop the `WARN`; see [HTTP/3 Protocol Support](../configuration-reference.md#26-http3-protocol-support).
 

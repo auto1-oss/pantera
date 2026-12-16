@@ -1386,16 +1386,16 @@ The cap in force is the lowest of this setting, the repository's `content-length
 
 ### 2.6 HTTP/3 Protocol Support
 
-HTTP/3 is not available in 2.2.x. Repositories are served over HTTP/1.1 and HTTP/2, and requests to upstream registries use HTTP/1.1 and HTTP/2. The HTTP/3 settings are ignored, with a `WARN` for each one that turns HTTP/3 on:
+HTTP/3 is not available in 2.2.x. Repositories are served over HTTP/1.1 and HTTP/2, and requests to upstream registries use HTTP/1.1. The HTTP/3 settings are ignored, with a `WARN` for each one that turns HTTP/3 on:
 
 | Setting | Where | What Pantera does |
 |---------|-------|-------------------|
 | `http3: true` | Repository configuration | The repository starts on its `port` over HTTP/1.1 and HTTP/2 (TCP), as a repository without the key does. One `WARN` at every start of the repository: at server start and each time it is added or changed at runtime. |
 | `http3_ssl` | Repository configuration | Never read. |
-| `http_client.http3: true` | Repository configuration | Upstream requests of the repository use HTTP/1.1 and HTTP/2. One `WARN` at every start of the repository. |
-| `meta.http_client.http3: true` | `pantera.yml` | Upstream requests use HTTP/1.1 and HTTP/2. One `WARN` at server start. |
+| `http_client.http3: true` | Repository configuration | Upstream requests of the repository use HTTP/1.1. One `WARN` at every start of the repository. |
+| `meta.http_client.http3: true` | `pantera.yml` | Upstream requests use HTTP/1.1. One `WARN` at server start. |
 
-The `WARN` has `event.action: http3_unavailable`, `event.category: configuration` and `event.outcome: failure`. For a repository it carries `repository.name` and says `HTTP/3 is not available in this version; repository <name> is served over HTTP/1.1 and HTTP/2 only`, or, for its `http_client`, `HTTP/3 is not available in this version; outbound requests use HTTP/1.1 and HTTP/2`.
+The `WARN` has `event.action: http3_unavailable`, `event.category: configuration` and `event.outcome: failure`. For a repository it carries `repository.name` and says `HTTP/3 is not available in this version; repository <name> is served over HTTP/1.1 and HTTP/2 only`, or, for its `http_client`, `HTTP/3 is not available in this version; outbound requests use HTTP/1.1`.
 
 What to do:
 

@@ -52,7 +52,7 @@ final class VertxMainHttp3UnavailableTest {
      * Warning about the HTTP client settings.
      */
     private static final String CLIENT =
-        "HTTP/3 is not available in this version; outbound requests use HTTP/1.1 and HTTP/2";
+        "HTTP/3 is not available in this version; outbound requests use HTTP/1.1";
 
     @TempDir
     private Path temp;
