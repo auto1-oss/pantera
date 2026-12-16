@@ -43,6 +43,8 @@ import org.bouncycastle.openpgp.PGPPublicKeyRing;
 import org.bouncycastle.openpgp.PGPUtil;
 import org.bouncycastle.openpgp.bc.BcPGPPublicKeyRingCollection;
 import org.hamcrest.MatcherAssert;
+import org.hamcrest.core.StringContains;
+import org.hamcrest.Matchers;
 import org.hamcrest.core.IsIterableContaining;
 import org.hamcrest.core.IsEqual;
 import org.hamcrest.core.IsNot;
@@ -785,6 +787,258 @@ public abstract class ScopedKeyringContract {
         MatcherAssert.assertThat(
             "which removes nothing", last.removed(), new IsEqual<>(List.of())
         );
+    }
+
+    /**
+     * A signing subkey verifies only when its binding carries the subkey's
+     * back-signature (RFC 4880 5.2.1, 5.2.3.26). Anyone can publish a key
+     * that binds another key's public signing subkey: without the other
+     * key's private subkey its binding carries no back-signature, or one the
+     * subkey made for the other primary key. Such a key, pinned on first use
+     * or added by an admin, gives the subkey nothing; its own primary key
+     * still verifies.
+     */
+    @Test
+    public void subkeyBoundWithoutItsBackSignatureVerifiesNothing() {
+        final TestPgpKeys victim = TestPgpKeys.withSigningSubkey("victim@example.com");
+        final TestPgpKeys bare = TestPgpKeys.generate("crafted@example.com")
+            .withSubkeyOf(victim);
+        final TestPgpKeys copied = TestPgpKeys.generate("copied@example.com")
+            .withSubkeyOf(victim, true);
+        MatcherAssert.assertThat(
+            "one binding carries no back-signature, the other the copied one",
+            List.of(
+                bare.backSigned(victim.signingKeyId()), copied.backSigned(victim.signingKeyId())
+            ),
+            new IsEqual<>(List.of(false, true))
+        );
+        final ScopedKeyring pinned = this.keyring();
+        MatcherAssert.assertThat(
+            "the crafted key is pinned on first use: its primary key signs",
+            pinned.offer(ScopedKeyringContract.SCOPE, bare.armored(), ScopedKeyringContract.ASKED),
+            new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+        );
+        ScopedKeyringContract.subkeyOfAnotherKey(pinned, bare, victim, "a binding without one");
+        final ScopedKeyring added = this.keyring();
+        added.add(ScopedKeyringContract.SCOPE, copied.armored(), null, "admin");
+        ScopedKeyringContract.subkeyOfAnotherKey(
+            added, copied, victim, "a back-signature copied from the other key"
+        );
+    }
+
+    /**
+     * A key whose signing subkey carries its back-signature, as GnuPG
+     * writes it, verifies through the subkey and is not logged.
+     */
+    @Test
+    public void subkeyWithItsBackSignatureVerifies() {
+        final ScopedKeyring keyring = this.keyring();
+        MatcherAssert.assertThat(
+            "the subkey of the test key carries its back-signature",
+            subkeyed.backSigned(), new IsEqual<>(true)
+        );
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            keyring.offer(
+                ScopedKeyringContract.SCOPE, subkeyed.armored(), ScopedKeyringContract.ASKED
+            );
+            MatcherAssert.assertThat(
+                "the subkey is trusted",
+                keyring.trust(ScopedKeyringContract.SCOPE, subkeyed.signingKeyId()),
+                new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+            );
+            MatcherAssert.assertThat(
+                "its signature verifies",
+                new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE))
+                    .verify(ScopedKeyringContract.DATA, subkeyed.sign(ScopedKeyringContract.DATA)),
+                new IsEqual<>(PgpVerifier.Result.VERIFIED)
+            );
+            MatcherAssert.assertThat(
+                "and no subkey is left out",
+                logs.reasons(), new IsEqual<>(List.of())
+            );
+        }
+    }
+
+    /**
+     * A subkey for encryption only needs no back-signature, as GnuPG writes
+     * none for it: the key is pinned, its primary key verifies, and nothing
+     * is logged about the subkey.
+     */
+    @Test
+    public void encryptionSubkeyNeedsNoBackSignature() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys plain =
+            TestPgpKeys.withSubkey("plain@example.com", TestPgpKeys.Subkey.ENCRYPTION);
+        MatcherAssert.assertThat(
+            "the encryption subkey carries no back-signature",
+            plain.backSigned(), new IsEqual<>(false)
+        );
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            MatcherAssert.assertThat(
+                "the key is pinned",
+                keyring.offer(
+                    ScopedKeyringContract.SCOPE, plain.armored(), ScopedKeyringContract.ASKED
+                ),
+                new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+            );
+            MatcherAssert.assertThat(
+                "its primary key verifies",
+                new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE)).verify(
+                    ScopedKeyringContract.DATA, plain.signWithPrimary(ScopedKeyringContract.DATA)
+                ),
+                new IsEqual<>(PgpVerifier.Result.VERIFIED)
+            );
+            MatcherAssert.assertThat(
+                "and nothing is logged about the subkey",
+                logs.reasons(), new IsEqual<>(List.of())
+            );
+        }
+    }
+
+    /**
+     * An old key may bind an encryption subkey with no key flags. A subkey
+     * whose algorithm cannot sign needs no back-signature and is not
+     * reported.
+     */
+    @Test
+    public void encryptionSubkeyWithoutKeyFlagsIsNotReported() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys key = TestPgpKeys.generate("old@example.com").withFlaglessSubkey(true);
+        this.store(keyring, ScopedKeyringContract.trustedRow(key));
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            MatcherAssert.assertThat(
+                "the primary key stays trusted",
+                keyring.trust(ScopedKeyringContract.SCOPE, key.keyId()),
+                new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+            );
+            MatcherAssert.assertThat(
+                "no back-signature is asked of a subkey that cannot sign",
+                logs.reasons(), Matchers.not(Matchers.hasItem("subkey_not_cross_certified"))
+            );
+        }
+    }
+
+    /**
+     * A subkey bound with no key flags may sign when its algorithm can: it
+     * needs its back-signature like any signing subkey.
+     */
+    @Test
+    public void signingCapableSubkeyWithoutKeyFlagsNeedsItsBackSignature() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys key = TestPgpKeys.generate("rsa@example.com").withFlaglessSubkey(false);
+        this.store(keyring, ScopedKeyringContract.trustedRow(key));
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            keyring.trust(ScopedKeyringContract.SCOPE, key.keyId());
+            MatcherAssert.assertThat(
+                "the RSA subkey without its back-signature is reported",
+                logs.reasons(), Matchers.hasItem("subkey_not_cross_certified")
+            );
+        }
+    }
+
+    /**
+     * A scope is read again after each change and, on a cluster node, every
+     * cache period: the same key is reported once per process, with the
+     * remedy, not on every read.
+     */
+    @Test
+    public void subkeyWithoutBackSignatureIsLoggedOncePerProcess() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys victim = TestPgpKeys.withSigningSubkey("victim@example.com");
+        final TestPgpKeys crafted = TestPgpKeys.generate("crafted@example.com")
+            .withSubkeyOf(victim);
+        this.store(keyring, ScopedKeyringContract.trustedRow(crafted));
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            keyring.trust(ScopedKeyringContract.SCOPE, crafted.keyId());
+            this.store(
+                keyring,
+                ScopedKeyringContract.trustedRow(TestPgpKeys.generate("other@example.com"))
+            );
+            MatcherAssert.assertThat(
+                "the scope is read again",
+                keyring.trust(ScopedKeyringContract.SCOPE, victim.signingKeyId()),
+                new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
+            );
+            final List<Capture.Record> warned = logs.records().stream()
+                .filter(rec -> "subkey_not_cross_certified".equals(rec.reason()))
+                .collect(Collectors.toList());
+            MatcherAssert.assertThat("one record in this process", warned.size(), new IsEqual<>(1));
+            MatcherAssert.assertThat(
+                "the remedy: the subkey's owner cross-certifies it",
+                warned.get(0).message(), new StringContains("cross-certify")
+            );
+        }
+    }
+
+    /**
+     * A trusted row of a key in the test scope.
+     *
+     * @param key Key
+     * @return Row
+     */
+    private static ScopedKeyring.ScopedKey trustedRow(final TestPgpKeys key) {
+        return new ScopedKeyring.ScopedKey(
+            ScopedKeyringContract.SCOPE, key.keyIdHex(), key.fingerprint(),
+            new String(key.armored(), StandardCharsets.US_ASCII), "trusted",
+            ScopedKeyringContract.ASKED, "first-use", Instant.now(), null
+        );
+    }
+
+    /**
+     * A stored key, pinned or added before back-signatures were required,
+     * keeps its primary key; its signing subkey without a back-signature is
+     * left out with a {@code WARN} on the load of its scope, naming the
+     * scope, the key and the subkey.
+     */
+    @Test
+    public void subkeyWithoutBackSignatureIsLoggedOncePerLoad() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys victim = TestPgpKeys.withSigningSubkey("victim@example.com");
+        final TestPgpKeys crafted = TestPgpKeys.generate("crafted@example.com")
+            .withSubkeyOf(victim);
+        final String subkey = TestPgpKeys.hex(victim.signingKeyId());
+        this.store(
+            keyring,
+            new ScopedKeyring.ScopedKey(
+                ScopedKeyringContract.SCOPE, crafted.keyIdHex(), crafted.fingerprint(),
+                new String(crafted.armored(), StandardCharsets.US_ASCII), "trusted",
+                ScopedKeyringContract.ASKED, "first-use", Instant.now(), null
+            )
+        );
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            MatcherAssert.assertThat(
+                "the primary key stays trusted",
+                keyring.trust(ScopedKeyringContract.SCOPE, crafted.keyId()),
+                new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+            );
+            MatcherAssert.assertThat(
+                "the subkey is left out",
+                keyring.trust(ScopedKeyringContract.SCOPE, victim.signingKeyId()),
+                new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
+            );
+            final List<Capture.Record> warned = logs.records().stream()
+                .filter(rec -> "subkey_not_cross_certified".equals(rec.reason()))
+                .collect(Collectors.toList());
+            MatcherAssert.assertThat(
+                "one record for the load of the scope", warned.size(), new IsEqual<>(1)
+            );
+            MatcherAssert.assertThat(
+                "at WARN", warned.get(0).level(), new IsEqual<>(Level.WARN)
+            );
+            MatcherAssert.assertThat(
+                "as a read of the stored key", warned.get(0).action(),
+                new IsEqual<>("pgp_key_read")
+            );
+            MatcherAssert.assertThat(
+                "naming the scope, the key and the subkey",
+                List.of(
+                    warned.get(0).message().contains(ScopedKeyringContract.SCOPE),
+                    warned.get(0).message().contains(crafted.keyIdHex()),
+                    warned.get(0).message().contains(subkey)
+                ),
+                new IsEqual<>(List.of(true, true, true))
+            );
+        }
     }
 
     /**
@@ -1819,14 +2073,46 @@ public abstract class ScopedKeyringContract {
     }
 
     /**
-     * Appender keeping the {@code event.action} of the records of a logger.
+     * A key that binds another key's signing subkey without a back-signature
+     * the subkey made for it: the subkey and its signatures are not trusted,
+     * the key's own primary key is.
+     *
+     * @param keyring Keyring that trusts the key
+     * @param key Key that binds the subkey
+     * @param other Key whose subkey it is
+     * @param how What the binding carries
+     */
+    private static void subkeyOfAnotherKey(
+        final ScopedKeyring keyring, final TestPgpKeys key, final TestPgpKeys other,
+        final String how
+    ) {
+        MatcherAssert.assertThat(
+            how + ": the subkey is not trusted",
+            keyring.trust(ScopedKeyringContract.SCOPE, other.signingKeyId()),
+            new IsEqual<>(ScopedKeyring.Trust.UNKNOWN)
+        );
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE));
+        MatcherAssert.assertThat(
+            how + ": a signature of the subkey is not verified",
+            verifier.verify(ScopedKeyringContract.DATA, other.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        MatcherAssert.assertThat(
+            how + ": the key's own primary key verifies",
+            verifier.verify(ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+    }
+
+    /**
+     * Appender keeping the records of a logger.
      */
     private static final class Capture extends AbstractAppender implements AutoCloseable {
 
         /**
-         * Actions of the records.
+         * Records seen.
          */
-        private final List<String> seen = Collections.synchronizedList(new ArrayList<>());
+        private final List<Record> seen = Collections.synchronizedList(new ArrayList<>());
 
         /**
          * Logger.
@@ -1863,6 +2149,25 @@ public abstract class ScopedKeyringContract {
          * @return Actions
          */
         List<String> actions() {
+            return this.records().stream().map(Record::action).collect(Collectors.toList());
+        }
+
+        /**
+         * Reasons logged so far, of the records that state one.
+         *
+         * @return Reasons
+         */
+        List<String> reasons() {
+            return this.records().stream().map(Record::reason)
+                .filter(reason -> !"null".equals(reason)).collect(Collectors.toList());
+        }
+
+        /**
+         * Records logged so far.
+         *
+         * @return Records
+         */
+        List<Record> records() {
             synchronized (this.seen) {
                 return new ArrayList<>(this.seen);
             }
@@ -1871,8 +2176,26 @@ public abstract class ScopedKeyringContract {
         @Override
         public void append(final LogEvent event) {
             if (event.getMessage() instanceof MapMessage<?, ?> map) {
-                this.seen.add(String.valueOf(map.getData().get("event.action")));
+                this.seen.add(
+                    new Record(
+                        event.getLevel(),
+                        String.valueOf(map.getData().get("event.action")),
+                        String.valueOf(map.getData().get("event.reason")),
+                        String.valueOf(map.getData().get("message"))
+                    )
+                );
             }
+        }
+
+        /**
+         * One record.
+         *
+         * @param level Level
+         * @param action Its {@code event.action}
+         * @param reason Its {@code event.reason}, {@code "null"} when none
+         * @param message Its message
+         */
+        record Record(Level level, String action, String reason, String message) {
         }
 
         @Override

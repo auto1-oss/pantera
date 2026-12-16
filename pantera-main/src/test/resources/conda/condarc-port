@@ -1,2 +1,2 @@
 channels:
-  - http://pantera:8081/my-conda-port
+  - http://alice:123@pantera:8081

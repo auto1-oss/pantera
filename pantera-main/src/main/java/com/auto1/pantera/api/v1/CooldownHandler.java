@@ -997,8 +997,8 @@ public final class CooldownHandler {
             return;
         }
         final String requested = body.getString("artifact", "").trim();
-        final String version = body.getString("version", "").trim();
-        if (requested.isEmpty() || version.isEmpty()) {
+        final String asked = body.getString("version", "").trim();
+        if (requested.isEmpty() || asked.isEmpty()) {
             ApiResponse.sendError(ctx, 400, "BAD_REQUEST", "artifact and version are required");
             return;
         }
@@ -1016,12 +1016,22 @@ public final class CooldownHandler {
         // The documented maven/gradle "groupId:artifactId" form must reach
         // the dotted key the block is stored under.
         final String artifact = new UnblockArtifactName(repoType, requested).value();
+        // A file-proxy block named "latest" before 2.2.21 is named by its file;
+        // a 2.2.20 node still running may write "latest", which is released too.
+        final java.util.List<String> versions =
+            new UnblockVersion(repoType, artifact, asked).values();
+        final String version = versions.get(0);
         final String actor = ctx.user().principal().getString(AuthTokenRest.SUB);
         final String unblockIp = CooldownHandler.clientIp(ctx);
         // DB write completes first, then synchronous cache invalidation, then response
-        this.unblockOne(
-            name, repoType, artifact, version, actor, new ApiAuditContext(ctx).value()
-        )
+        final AuditContext correlation = new ApiAuditContext(ctx).value();
+        CompletableFuture<Void> released = CompletableFuture.completedFuture(null);
+        for (final String each : versions) {
+            released = released.thenCompose(
+                ignored -> this.unblockOne(name, repoType, artifact, each, actor, correlation)
+            );
+        }
+        released
             .thenRun(() -> CooldownHandler.recordAdminMetric("unblock"))
             .whenComplete((ignored, error) -> {
                 if (error == null) {

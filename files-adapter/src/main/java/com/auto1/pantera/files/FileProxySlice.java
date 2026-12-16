@@ -330,7 +330,10 @@ public final class FileProxySlice implements Slice {
     public CompletableFuture<Response> response(
         RequestLine line, Headers rqheaders, Content pub
     ) {
-        if (FileProxySlice.listing(line.uri().getPath())) {
+        // A listing shows the cache. Without storage there is no cache to
+        // show: the listing is the upstream's, passed through and stored
+        // nowhere, as in 2.2.20.
+        if (this.storage.isPresent() && FileProxySlice.listing(line.uri().getPath())) {
             return this.listing(line, rqheaders, pub);
         }
         final AtomicReference<Headers> rshdr = new AtomicReference<>();
@@ -370,10 +373,7 @@ public final class FileProxySlice implements Slice {
     private CompletableFuture<Response> listing(
         final RequestLine line, final Headers headers, final Content body
     ) {
-        if (this.storage.isEmpty()) {
-            return CompletableFuture.completedFuture(ResponseBuilder.notFound().build());
-        }
-        return new PlainDirectorySlice(this.storage.get()).response(line, headers, body);
+        return new PlainDirectorySlice(this.storage.orElseThrow()).response(line, headers, body);
     }
 
     /**
@@ -529,6 +529,26 @@ public final class FileProxySlice implements Slice {
     }
 
     /**
+     * The version a file of a file-proxy is known by to cooldown: its file
+     * name, the last segment of the path. Its block is stored, listed,
+     * refused and audited as the path with this version. Before 2.2.21 it
+     * was the placeholder {@code latest}.
+     *
+     * @param path Path of the file as requested, with its leading slash
+     * @return File name, or the path when it has none
+     */
+    public static String cooldownVersion(final String path) {
+        final String name = path.substring(path.lastIndexOf('/') + 1);
+        final String res;
+        if (name.isEmpty()) {
+            res = path;
+        } else {
+            res = name;
+        }
+        return res;
+    }
+
+    /**
      * Evaluate cooldown (if applicable) then fetch from upstream.
      * Only called when cache miss - requires network access.
      *
@@ -551,7 +571,7 @@ public final class FileProxySlice implements Slice {
             this.rtype,
             this.rname,
             artifact,
-            "latest",
+            FileProxySlice.cooldownVersion(artifact),
             user,
             java.time.Instant.now()
         );

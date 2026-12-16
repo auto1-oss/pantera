@@ -1,8 +1,19 @@
 meta:
+  jwt:
+    private-key-path: ${JWT_PRIVATE_KEY_PATH}
+    public-key-path: ${JWT_PUBLIC_KEY_PATH}
   storage:
     type: fs
     path: /var/pantera/repo
   base_url: http://pantera:8080/
+  credentials:
+    - type: local
+      storage:
+        type: fs
+        path: /var/pantera/security
+  policy:
+    type: local
+    storage:
+      type: fs
+      path: /var/pantera/security
   repo_configs: my_configs
-  artifacts_database:
-    sqlite_data_file_path: /var/pantera/artifacts.db

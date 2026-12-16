@@ -12,27 +12,15 @@ The Vert.x-served HTTP/1 + HTTP/2 listeners already honor the `meta.http_server.
 
 ---
 
-## HTTP/3
-
-HTTP/3 runs over QUIC (UDP). PROXY protocol is TCP-only: a UDP load balancer, including an AWS NLB, passes datagrams untouched and sends no PROXY prelude. To see real client addresses on HTTP/3, enable **client IP preservation** on the NLB's UDP target group, so the QUIC peer Pantera sees is the client.
-
-HTTP/3 always records the QUIC connection's address. `X-Forwarded-For` and `X-Real-IP` are never read on HTTP/3, even with `trust_forwarded_headers` on. Without client IP preservation every HTTP/3 request shows the load balancer's address.
-
-Leave `PANTERA_HTTP3_PROXY_PROTOCOL` unset (default `false`) unless something in front of the listener actually sends a PROXY prelude. When `true`, Pantera prepends Jetty's `ProxyConnectionFactory` and logs `event.action=http3_proxy_protocol_enabled`; behind a UDP load balancer that sends no prelude, every HTTP/3 connection then fails at the prelude parse. There is no YAML equivalent.
-
----
-
 ## Checklist for NLB deployments
 
-1. NLB target-group protocol is TCP (Layer 4). Termination of TLS happens inside Pantera, not the LB.
+1. NLB target-group protocol is TCP (Layer 4). Pantera's repository listeners (the main port and every repository `port`) serve cleartext HTTP/1.1 and HTTP/2 and terminate no TLS: terminate it on the NLB, with a TLS listener forwarding to the TCP target group, and set `client_base_scheme` to `https` so the links Pantera writes say `https` (see [Client-facing base URL settings](../configuration-reference.md#client-facing-base-url-settings-auth_settings-table)).
 2. NLB is configured to send PROXY v2 on every target connection (target-group attribute `proxy_protocol_v2.enabled=true` on AWS NLB).
 3. For HTTP/1 + HTTP/2: set `meta.http_server.use-proxy-protocol: true` in `pantera.yml`.
-4. For HTTP/3: enable client IP preservation on the UDP target group; PROXY protocol is TCP-only, so leave `PANTERA_HTTP3_PROXY_PROTOCOL` off.
-5. Verify access logs now show real client IPs (`client.ip` in the ECS JSON line), not the LB's IP.
+4. Verify access logs now show real client IPs (`client.ip` in the ECS JSON line), not the LB's IP.
 
 ---
 
 ## Related Pages
 
 - [High Availability](high-availability.md) -- Multi-node cluster layout.
-- [Environment Variables](environment-variables.md#http-3) -- `PANTERA_HTTP3_*` reference.

@@ -13,6 +13,7 @@ package com.auto1.pantera.files;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
+import com.auto1.pantera.asto.cache.Cache;
 import com.auto1.pantera.asto.cache.FromStorageCache;
 import com.auto1.pantera.asto.fs.FileStorage;
 import com.auto1.pantera.cooldown.impl.NoopCooldownService;
@@ -199,6 +200,34 @@ final class FileProxySliceStoreRulesTest {
         for (int idx = 0; idx < 400 && !storage.exists(key).join(); idx += 1) {
             TimeUnit.MILLISECONDS.sleep(25L);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/consul/", "/"})
+    void withoutStorageListingIsAskedOfTheUpstream(final String path) throws Exception {
+        // A file proxy without storage has no cache to list: as in 2.2.20 the
+        // listing is the upstream's, passed through and stored nowhere.
+        final AtomicInteger calls = new AtomicInteger();
+        final Slice proxy = new FileProxySlice(
+            (line, headers, body) -> {
+                calls.incrementAndGet();
+                return CompletableFuture.completedFuture(
+                    ResponseBuilder.ok()
+                        .body(("upstream " + line.uri().getPath()).getBytes(StandardCharsets.UTF_8))
+                        .build()
+                );
+            },
+            Cache.NOP, Optional.empty(), "files_proxy", "file-proxy",
+            NoopCooldownService.INSTANCE, "http://upstream.example.com/", Optional.empty()
+        );
+        final Response rsp = FileProxySliceStoreRulesTest.get(proxy, path, Headers.EMPTY);
+        MatcherAssert.assertThat("status", rsp.status(), new IsEqual<>(RsStatus.OK));
+        MatcherAssert.assertThat(
+            "the upstream's listing",
+            new String(rsp.body().asBytes(), StandardCharsets.UTF_8),
+            new IsEqual<>("upstream " + path)
+        );
+        MatcherAssert.assertThat("upstream asked once", calls.get(), new IsEqual<>(1));
     }
 
     private static Slice proxy(

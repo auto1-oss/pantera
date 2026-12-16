@@ -27,7 +27,7 @@ On a database-backed start where no `admin` user and no holder of the `admin` ro
 - **Not** equal to the username
 - **Not** in the well-known weak-password list (`password`, `admin`, `changeme`, ...)
 
-When `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` is set (non-blank) that value is used. Otherwise Pantera generates a random password and writes it to an owner-only file `<pantera.home>/bootstrap-admin-password` (default `/var/pantera/bootstrap-admin-password`, mode 0600); the startup log records only that file's path, at WARN level — never the password. Read it, sign in, change the password, then delete the file. With the bundled docker-compose stack: `docker exec pantera cat /var/pantera/bootstrap-admin-password`.
+When `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` is set (non-blank) that value is used. Otherwise Pantera generates a random password and writes it to an owner-only file `<pantera.home>/bootstrap-admin-password` (default `/var/pantera/bootstrap-admin-password`, mode 0600); the startup log records only that file's path, at WARN level — never the password. Read it, sign in, change the password, then delete the file. With the bundled docker-compose stack: `docker cp pantera:/var/pantera/bootstrap-admin-password - | tar -xO` (the image has no shell or `cat`).
 
 The same rules apply to every local password: self-service changes, an admin resetting a user's password, and the initial password in the **Create User** dialog. The UI shows the checklist while you type and displays the server's rejection message if a password (or a role you are not allowed to grant) is refused.
 
@@ -63,7 +63,7 @@ meta:
     - type: jwt-password   # Checked second
     - type: okta           # Checked third
     - type: env            # Checked fourth
-    - type: pantera        # Checked last
+    - type: local          # Checked last
 ```
 
 Recommended ordering for production:
@@ -71,7 +71,7 @@ Recommended ordering for production:
 1. **SSO providers** (keycloak, okta) -- Handle interactive users first.
 2. **jwt-password** -- Handle programmatic clients using JWT tokens as passwords.
 3. **env** -- Static admin credential for emergency or DB-less access.
-4. **pantera** -- Native user database fallback.
+4. **local** -- The user files, without a database. With a database, its users are checked before this list and a `local` entry is skipped.
 
 ### API keys are checked apart from passwords
 
@@ -137,14 +137,16 @@ The env provider creates a virtual user with full admin permissions. It has no a
 
 ---
 
-## Pantera Native Users (type: pantera)
+## Pantera Native Users (type: local)
 
 Native user management stored in YAML files under the policy storage path, or in the PostgreSQL database when configured.
 
 ```yaml
 credentials:
-  - type: pantera
+  - type: local
 ```
+
+With a database, the users of the database sign in whatever this list says, and a `local` entry is skipped: the files under `users/` are imported into the database once. A type that no provider registers, such as `pantera`, is not loaded: an `ERROR` (`event.action: auth_init`) names it at the start.
 
 Users are managed via:
 

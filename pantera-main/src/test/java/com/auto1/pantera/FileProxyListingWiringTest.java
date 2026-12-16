@@ -48,6 +48,7 @@ import org.hamcrest.core.StringStartsWith;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -113,7 +114,10 @@ final class FileProxyListingWiringTest {
             "/",
             exchange -> {
                 this.asked.incrementAndGet();
-                exchange.sendResponseHeaders(500, -1);
+                final byte[] answer = ("upstream " + exchange.getRequestURI().getPath())
+                    .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, answer.length);
+                exchange.getResponseBody().write(answer);
                 exchange.close();
             }
         );
@@ -163,18 +167,52 @@ final class FileProxyListingWiringTest {
         MatcherAssert.assertThat("upstream not asked", this.asked.get(), new IsEqual<>(0));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"/my-proxy/consul/1.6.2/c.zip", "/my-proxy/consul/", "/my-proxy/"})
+    void withoutStorageLoadsAndServesTheUpstream(final String path) throws Exception {
+        // A file-proxy without storage is valid (it caches nothing): it loads,
+        // and a file or a listing is the upstream's answer, as in 2.2.20.
+        final Response rsp = this.get(path, null, false);
+        MatcherAssert.assertThat("status", rsp.status(), new IsEqual<>(RsStatus.OK));
+        MatcherAssert.assertThat(
+            "the upstream's answer",
+            new String(rsp.body().asBytesFuture().get(30, TimeUnit.SECONDS), StandardCharsets.UTF_8),
+            new StringStartsWith("upstream /")
+        );
+        MatcherAssert.assertThat("upstream asked", this.asked.get(), new IsEqual<>(1));
+    }
+
+    @Test
+    void withoutStorageBrowserListingIsTheUpstreams() throws Exception {
+        final Response rsp = this.get("/my-proxy/consul/", FileProxyListingWiringTest.BROWSER, false);
+        MatcherAssert.assertThat("status", rsp.status(), new IsEqual<>(RsStatus.OK));
+        MatcherAssert.assertThat(
+            "the upstream's listing, not an index of a cache",
+            new String(rsp.body().asBytesFuture().get(30, TimeUnit.SECONDS), StandardCharsets.UTF_8),
+            new IsEqual<>("upstream /consul/")
+        );
+    }
+
     private Response get(final String path, final String accept) throws Exception {
+        return this.get(path, accept, true);
+    }
+
+    private Response get(final String path, final String accept, final boolean storage)
+        throws Exception {
         final Headers headers = Headers.from(new Authorization.Bearer(this.jwt));
         if (accept != null) {
             headers.add("Accept", accept);
         }
-        final YamlMappingBuilder repo = Yaml.createYamlMappingBuilder()
-            .add("type", "file-proxy")
-            .add(
+        YamlMappingBuilder repo = Yaml.createYamlMappingBuilder()
+            .add("type", "file-proxy");
+        if (storage) {
+            repo = repo.add(
                 "storage",
                 Yaml.createYamlMappingBuilder()
                     .add("type", "fs").add("path", this.tmp.toString()).build()
-            )
+            );
+        }
+        repo = repo
             .add(
                 "remotes",
                 Yaml.createYamlSequenceBuilder().add(

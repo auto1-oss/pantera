@@ -88,6 +88,16 @@ Authenticate with username and password. Returns an RS256-signed access token an
 
 > **Breaking change from v2.0:** The response previously returned only `{"token": "..."}`. Clients that stored the token for long-lived use must now use API tokens (`POST /api/v1/auth/token/generate`) or refresh the access token via `POST /api/v1/auth/refresh`.
 
+**Response (400):** the request has no body, or `name` or `pass` is missing, empty or not a string (a body that sends `password` instead of `pass`, say). It is not a failed login: no provider is asked and nothing is counted towards a delay or lock (2.2.21).
+
+```json
+{
+  "error": "BAD_REQUEST",
+  "message": "Fields 'name' and 'pass' are required",
+  "status": 400
+}
+```
+
 **Response (401):**
 
 ```json
@@ -2550,7 +2560,13 @@ active block is a no-op that still returns `204`.
 `artifact` is the name the block is listed under in `GET /api/v1/cooldown/blocked`
 (`package_name`). For a `maven`/`gradle` repository that is the dotted
 `groupId.artifactId`; the `groupId:artifactId` form used below is accepted and
-normalised to it. See the per-format naming table in the
+normalised to it. For a `file-proxy` it is the request path, and `version` the
+file name (2.2.21); the version `latest` a `file-proxy` block had before is
+accepted and reaches the block of the file. An unblock of a `file-proxy` file
+also releases a block under `latest`, which a 2.2.20 node writes during a
+rolling upgrade; when there is none, the unblock is written under `latest` too
+(and under the file name for a block under `latest`), so a node of either
+version finds it. See the per-format naming table in the
 [cooldown admin guide](admin-guide/cooldown.md).
 
 **Authentication:** JWT Bearer token required.
@@ -3287,9 +3303,9 @@ Retrieve the current client-facing base URL derivation settings — governs how 
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `client_base_url` | string (absolute URL) | Canonical origin (+ optional path prefix), e.g. `https://reg.example.com/artifactory`. Empty string is unset (the default). When non-empty it is ENFORCED for every repository without an explicit `url:` — `trust_forwarded_headers` and `client_base_host_allowlist` below stop being consulted for those repositories. Takes precedence over both fields below; a repository's own `url:` still wins over this setting. |
-| `trust_forwarded_headers` | string (`"true"`/`"false"`) | Whether `X-Forwarded-Proto`/`-Host`/`-Prefix` are honoured. Default `"false"`. Ignored while `client_base_url` is set. |
-| `client_base_host_allowlist` | string (comma-separated) | `Host` header values permitted for base-URL derivation. Empty string is PERMISSIVE — any `Host` is honoured (the default). Ignored while `client_base_url` is set. |
+| `client_base_url` | string (absolute URL) | Canonical origin (+ optional path prefix), e.g. `https://reg.example.com/artifactory`. Empty string is unset (the default). When non-empty it is ENFORCED for every repository on the main port without an explicit `url:` — `trust_forwarded_headers` and `client_base_host_allowlist` below stop being consulted for those repositories. A repository on its own `port` links to the origin it is served on, so both fields below, and `client_base_scheme`, still apply to it. Takes precedence over both fields below; a repository's own `url:` still wins over this setting. |
+| `trust_forwarded_headers` | string (`"true"`/`"false"`) | Whether `X-Forwarded-Proto`/`-Host`/`-Prefix` are honoured. Default `"false"`. While `client_base_url` is set it is ignored on the main port, but still applies to a repository on its own `port`. |
+| `client_base_host_allowlist` | string (comma-separated) | `Host` header values permitted for base-URL derivation. Empty string is PERMISSIVE — any `Host` is honoured (the default). While `client_base_url` is set it is ignored on the main port, but still applies to a repository on its own `port`: list each such port's client-facing `host:port`. |
 
 **curl example:**
 
@@ -4021,11 +4037,11 @@ Partial updates are accepted. `sign_in_report_enabled` is `true` or `false`; `si
 
 Trusted OpenPGP public keys, kept per scope (2.2.21). A scope is either `maven` or `terraform:<registry host>/<namespace>`. The `maven` scope holds the keys that Maven and Gradle repositories with `verifyPgp: true` verify `.asc`/`.sig` signatures against (2.3.0); nothing is pinned in it on first use. A `terraform:` scope is a Terraform registry namespace, e.g. `terraform:registry.terraform.io/hashicorp`. HashiCorp's releases under `/releases/` of a `terraform-proxy` are checked against `terraform:registry.terraform.io/hashicorp`, the scope of its providers (a release never offers or pins a key there). Scope names are case-insensitive: every route takes a scope in any spelling and answers it in lower case; a blank scope answers `400`.
 
-A key reaches a scope in two ways: an admin adds it (`POST /api/v1/admin/pgp-keys`), or it is offered when a package signed with it is fetched. An offered key is pinned on first use (state `trusted`, `uploaded_by: first-use`) when the scope has no trusted key; a different key offered later is stored `pending` until an admin approves or drops it. A key that verifies nothing (its primary key is revoked, or neither the primary key nor any subkey may sign data) is never pinned: it is stored `pending` and logged (`event.action: pgp_key_unusable`).
+A key reaches a scope in two ways: an admin adds it (`POST /api/v1/admin/pgp-keys`), or it is offered when a package signed with it is fetched. An offered key is pinned on first use (state `trusted`, `uploaded_by: first-use`) when the scope has no trusted key; a different key offered later is stored `pending` until an admin approves or drops it. A key that verifies nothing (its primary key is revoked, or neither the primary key nor any subkey with its back-signature may sign data) is never pinned: it is stored `pending` and logged (`event.action: pgp_key_unusable`).
 
 Only what a key's primary key verifiably signed is stored: its revocations and direct-key signatures, its user ids with its own certifications of them, and the subkeys it bound or revoked, with those bindings and revocations. Certifications made by other keys, user attributes, user ids and subkeys the primary key did not certify, and every signature that does not verify are dropped. A key takes at most 64 KiB (65536 bytes) as given and as stored. A key offered or added again with the fingerprint of a stored key keeps its state and takes what the new copy adds that its primary key signed: a later expiry, a new signing subkey, a new user id or a revocation. An offered copy that would make the stored key larger than 64 KiB is not joined; the stored copy is kept and the offer is logged (`event.action: pgp_key_too_large`). A stored copy that cannot be read is never replaced by an offer (`event.action: pgp_key_refresh`, failure) nor by an admin (`400`).
 
-A key verifies a data signature only when its own signatures allow it: a primary key that has a verified self-signature, unless the newest one states key flags without signing; a subkey when its newest binding by the primary key verifies and allows signing and the primary key did not revoke it. A key whose primary key has no verified self-signature verifies nothing. Whether a key had expired is read from that same verified self-signature or binding, at the time the data signature was made. All of this is decided once, when the keys of a scope are read, not on each check.
+A key verifies a data signature only when its own signatures allow it: a primary key that has a verified self-signature, unless the newest one states key flags without signing; a subkey when its newest binding by the primary key verifies and allows signing, carries the subkey's back-signature (an embedded primary key binding signature made by the subkey, RFC 4880 §5.2.1) that verifies, and the primary key did not revoke it. A subkey for encryption only needs no back-signature. A signing subkey without one is left out and logged once each time its scope is read (`event.action: pgp_key_read`, `event.reason: subkey_not_cross_certified`); the key's other keys still verify. A key whose primary key has no verified self-signature verifies nothing. Whether a key had expired is read from that same verified self-signature or binding, at the time the data signature was made. All of this is decided once, when the keys of a scope are read, not on each check.
 
 A scope may carry a mark: `unsigned_waiting` once a package without a signature was asked for, `unsigned_allowed` once an admin allows packages without a signature.
 
@@ -4136,7 +4152,7 @@ Trust one OpenPGP v4 public key in a scope, keeping only what its primary key si
 ```json
 {
   "error": "pgp_key_unusable",
-  "message": "The key has no key that may sign (revoked, or no signing key) and is not added",
+  "message": "The key has no key that may sign (revoked, no signing key, or signing subkeys without their back-signature) and is not added",
   "status": 409
 }
 ```
@@ -4177,7 +4193,7 @@ Trust a pending key.
 ```json
 {
   "error": "pgp_key_unusable",
-  "message": "Key DEADBEEF12345678 has no key that may sign (revoked, or no signing key) and is not approved",
+  "message": "Key DEADBEEF12345678 has no key that may sign (revoked, no signing key, or signing subkeys without their back-signature) and is not approved",
   "status": 409
 }
 ```

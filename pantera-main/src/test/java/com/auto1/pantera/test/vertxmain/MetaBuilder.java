@@ -12,6 +12,7 @@ package com.auto1.pantera.test.vertxmain;
 
 import com.amihaiemil.eoyaml.Yaml;
 import com.amihaiemil.eoyaml.YamlMappingBuilder;
+import com.auto1.pantera.test.TestJwtKeys;
 import org.apache.hc.core5.net.URIBuilder;
 
 import java.io.IOException;
@@ -85,6 +86,14 @@ public class MetaBuilder {
                 Yaml.createYamlMappingBuilder()
                         .add("type", "local")
                         .add("storage", TestVertxMainBuilder.fileStorageCfg(this.security))
+                        .build());
+        // Pantera signs its tokens with an RS256 key pair and does not start
+        // without one: the config names its PEM files.
+        final TestJwtKeys keys = TestJwtKeys.instance();
+        meta = meta.add("jwt",
+                Yaml.createYamlMappingBuilder()
+                        .add("private-key-path", keys.privateKey().toString())
+                        .add("public-key-path", keys.publicKey().toString())
                         .build());
         String data = Yaml.createYamlMappingBuilder()
                 .add("meta", meta.build())

@@ -23,6 +23,7 @@ import com.auto1.pantera.cooldown.config.CooldownCircuitBreaker;
 import com.auto1.pantera.cooldown.config.CooldownSettings;
 import com.auto1.pantera.cooldown.metadata.FilteredMetadataCache;
 import com.auto1.pantera.cooldown.metrics.CooldownMetrics;
+import com.auto1.pantera.files.FileProxySlice;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.resilience.SingleFlight;
 import com.auto1.pantera.publishdate.PublishDateRegistries;
@@ -150,6 +151,11 @@ final class JdbcCooldownService implements CooldownService {
     private static final String CHANNEL_ENVELOPE = "cooldown-envelope";
 
     private static final String SYSTEM_ACTOR = "system";
+
+    /**
+     * Version a 2.2.20 node names every file of a file-proxy by.
+     */
+    private static final String FILE_PROXY_PLACEHOLDER = "latest";
 
     /**
      * Blocks read and changed per round of {@link #alignBlocks(String)}.
@@ -886,8 +892,13 @@ final class JdbcCooldownService implements CooldownService {
             () -> {
                 final Optional<DbBlockRecord> released =
                     this.unblockSingle(repoType, repoName, artifact, version, actor);
-                // Decrement active blocks metric (O(1), no DB query)
-                this.decrementActiveBlocksMetric(repoType, repoName);
+                // Decrement active blocks metric (O(1), no DB query), only for a
+                // block this call released: an unblock of a version with no
+                // active block (a file-proxy unblock asks for "latest" too)
+                // leaves the gauge alone.
+                if (released.isPresent()) {
+                    this.decrementActiveBlocksMetric(repoType, repoName);
+                }
                 // Unmark all-blocked status and decrement metric
                 this.unmarkAllBlockedPackage(repoType, repoName, artifact);
                 return released;
@@ -903,18 +914,21 @@ final class JdbcCooldownService implements CooldownService {
     /**
      * Release the versions linked to a just-released block (see
      * {@link CooldownLinkedVersions}; for docker: the digests reachable from a
-     * released tag). A linked version with an ACTIVE row is released like the
-     * named one; one with no row yet (a child manifest never pulled while the
-     * tag was blocked) gets a row that is released on creation, so its first
-     * pull is allowed instead of opening a fresh block; one already released
-     * is left alone. Failures are logged — the named version is released
-     * regardless.
+     * released tag; for a file-proxy: the other name of the file, see
+     * {@link #otherFileProxyName(DbBlockRecord)}). A linked version with an
+     * ACTIVE row is released like the named one; one with no row yet (a child
+     * manifest never pulled while the tag was blocked, a file a node of the
+     * other version has not asked for yet) gets a row that is released on
+     * creation, so its first request is allowed instead of opening a fresh
+     * block; one already released is left alone. Failures are logged — the
+     * named version is released regardless.
      *
      * @param source Released block
      * @param actor Unblocking user
      * @return Completion
      */
     private CompletableFuture<Void> releaseLinked(final DbBlockRecord source, final String actor) {
+        final List<String> other = JdbcCooldownService.otherFileProxyName(source);
         final CompletableFuture<List<String>> linked;
         try {
             linked = this.linked.forRepo(source.repoName()).linked(source.artifact(), source.version());
@@ -924,7 +938,7 @@ final class JdbcCooldownService implements CooldownService {
         }
         return linked
             .thenAcceptAsync(
-                versions -> versions.stream()
+                versions -> java.util.stream.Stream.concat(versions.stream(), other.stream())
                     .filter(v -> !v.equals(source.version()))
                     .distinct()
                     .forEach(v -> this.releaseLinkedVersion(source, v, actor)),
@@ -934,6 +948,34 @@ final class JdbcCooldownService implements CooldownService {
                 this.warnLinkedFailure(source, err);
                 return null;
             });
+    }
+
+    /**
+     * The other name cooldown knows a file of a file-proxy by. 2.2.21 names it
+     * by its file name ({@link FileProxySlice#cooldownVersion(String)}), 2.2.20
+     * by the placeholder {@code latest}. A node of each version may run on the
+     * same database (rolling upgrade, rollback), and each looks up only its own
+     * name: a released block of one name has to be released under the other
+     * as well, or the other node blocks the file again on its next cache miss.
+     *
+     * @param source Released block
+     * @return The other name, or nothing for another repository type
+     */
+    private static List<String> otherFileProxyName(final DbBlockRecord source) {
+        final List<String> res;
+        if ("file-proxy".equals(source.repoType())) {
+            final String file = FileProxySlice.cooldownVersion(source.artifact());
+            if (file.equals(source.version())) {
+                res = List.of(JdbcCooldownService.FILE_PROXY_PLACEHOLDER);
+            } else if (JdbcCooldownService.FILE_PROXY_PLACEHOLDER.equals(source.version())) {
+                res = List.of(file);
+            } else {
+                res = List.of();
+            }
+        } else {
+            res = List.of();
+        }
+        return res;
     }
 
     /**

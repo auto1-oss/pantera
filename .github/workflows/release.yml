@@ -290,6 +290,15 @@ jobs:
       - name: Log in to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
+      # The base images come from Docker Hardened Images (dhi.io), which
+      # needs a login. The token reaches the script through the environment,
+      # never through the script text.
+      - name: Log in to dhi.io
+        env:
+          DHI_USERNAME: ${{ vars.DHI_USERNAME }}
+          DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
+        run: printf '%s' "$DHI_TOKEN" | docker login dhi.io -u "$DHI_USERNAME" --password-stdin
+
       - name: Build and push (amd64 + arm64)
         id: push
         run: |

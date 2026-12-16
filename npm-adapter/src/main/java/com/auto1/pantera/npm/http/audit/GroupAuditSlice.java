@@ -14,7 +14,9 @@ import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
+import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.rq.RequestLine;
 import java.io.StringReader;
@@ -40,6 +42,19 @@ import javax.json.JsonValue;
  * <p>It queries all members in parallel, waits for their responses, and merges
  * the vulnerability data from all sources.
  *
+ * <p>Each member checks the caller's credentials as for a read of it. A member
+ * that refuses the caller (401, 403) or the size of the body (413) is left out of
+ * the merged report, with a {@code WARN} naming the group and the member. Only a
+ * proxy member (or a nested group with one) has advisories: a hosted member always
+ * answers an empty report. So when the group has a proxy member, the proxy members
+ * decide: when none of them answers, the group relays the refusal of a member that
+ * refused the caller (401 when any member answered 401, with its challenge, else
+ * 403), or answers 413 when every proxy member found the body too large, instead of
+ * an empty report that would read as clean. A group without a proxy member answers
+ * the merged report of the members that answered, else such a refusal. Members that
+ * fail or do not answer in time are left out; when no member decides and none
+ * refused, the report is empty.
+ *
  * <p><b>Trace context contract.</b> Trace context (trace.id / span.id /
  * span.parent.id) is inherited from the {@code EcsLoggingSlice} MDC scope
  * set at request entry. Any async hop introduced in this slice MUST use
@@ -59,6 +74,11 @@ public final class GroupAuditSlice implements Slice {
     private static final long AUDIT_TIMEOUT_SECONDS = 30;
 
     /**
+     * Logger name.
+     */
+    private static final String LOGGER = "com.auto1.pantera.npm";
+
+    /**
      * Named member with its slice.
      */
     private static final class NamedMember {
@@ -72,16 +92,80 @@ public final class GroupAuditSlice implements Slice {
     }
 
     /**
+     * What one member answered.
+     */
+    private static final class Answer {
+
+        /**
+         * No answer: the member failed or did not answer in time.
+         */
+        static final Answer NONE = new Answer(0, Json.createObjectBuilder().build(), Headers.EMPTY);
+
+        /**
+         * Status of the member's answer; 0 when it did not answer.
+         */
+        private final int status;
+
+        /**
+         * Advisories of a successful answer, else empty.
+         */
+        private final JsonObject advisories;
+
+        /**
+         * Headers of the answer.
+         */
+        private final Headers headers;
+
+        Answer(final int status, final JsonObject advisories, final Headers headers) {
+            this.status = status;
+            this.advisories = advisories;
+            this.headers = headers;
+        }
+
+        /**
+         * Whether the member answered the audit.
+         * @return True for a 2xx answer
+         */
+        boolean answered() {
+            return this.status >= 200 && this.status < 300;
+        }
+
+        /**
+         * Whether the member found the body too large.
+         * @return True for 413
+         */
+        boolean tooLarge() {
+            return this.status == 413;
+        }
+    }
+
+    /**
+     * Group repository name.
+     */
+    private final String group;
+
+    /**
      * Member repository slices with their names (local + proxy repos).
      */
     private final List<NamedMember> members;
 
     /**
+     * Names of the members that are proxies, or groups with a proxy.
+     */
+    private final java.util.Set<String> proxies;
+
+    /**
      * Constructor.
+     * @param group Group repository name
      * @param memberNames List of member repository names
      * @param memberSlices List of member repository slices (same order as names)
+     * @param proxies Names of the members that are proxies or groups with a proxy
      */
-    public GroupAuditSlice(final List<String> memberNames, final List<Slice> memberSlices) {
+    public GroupAuditSlice(
+        final String group, final List<String> memberNames, final List<Slice> memberSlices,
+        final java.util.Set<String> proxies
+    ) {
+        this.group = group;
         if (memberNames.size() != memberSlices.size()) {
             throw new IllegalArgumentException(
                 "Member names and slices must have same size: " +
@@ -92,6 +176,7 @@ public final class GroupAuditSlice implements Slice {
         for (int i = 0; i < memberNames.size(); i++) {
             this.members.add(new NamedMember(memberNames.get(i), memberSlices.get(i)));
         }
+        this.proxies = java.util.Set.copyOf(proxies);
     }
 
     @Override
@@ -108,18 +193,21 @@ public final class GroupAuditSlice implements Slice {
             .reduce((a, b) -> a + ", " + b)
             .orElse("(none)");
 
-        EcsLogger.info("com.auto1.pantera.npm")
+        EcsLogger.info(GroupAuditSlice.LOGGER)
             .message(String.format("NPM Group Audit - START - querying %d members: [%s]", this.members.size(), memberList))
             .eventCategory("web")
             .eventAction("group_audit_start")
+            .field("repository.name", this.group)
             .field("url.path", line.uri().getPath())
             .field("log.source", "application")
             .log();
 
-        // Read the body once (it will be reused for all members)
-        return body.asBytesFuture().thenCompose(bodyBytes -> {
+        // Read the body once (it will be reused for all members). The buffer
+        // grows with the bytes received: the declared Content-Length is not
+        // passed on. AuditBodyCapSlice, in front of this slice, bounds the body.
+        return new Content.From(body).asBytesFuture().thenCompose(bodyBytes -> {
             // Query all members in parallel so vulnerabilities from proxy members are included
-            final List<CompletableFuture<JsonObject>> auditResults = new java.util.ArrayList<>();
+            final List<CompletableFuture<Answer>> auditResults = new java.util.ArrayList<>();
             for (final NamedMember member : this.members) {
                 // Rewrite path to include member prefix.
                 // Member slices are wrapped in TrimPathSlice which expects /member-name/path
@@ -127,79 +215,182 @@ public final class GroupAuditSlice implements Slice {
                 auditResults.add(this.queryMember(member, rewritten, headers, bodyBytes));
             }
 
-            // Wait for ALL members to respond (not just the first success!)
-            // Use thenComposeAsync to avoid blocking Vert.x event loop thread
+            // Wait for ALL members to respond (not just the first success!), at most
+            // AUDIT_TIMEOUT_SECONDS: a member that has not answered by then is left out.
+            // Use handleAsync to avoid blocking Vert.x event loop thread
             return CompletableFuture.allOf(auditResults.toArray(new CompletableFuture[0]))
                 .orTimeout(AUDIT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                .thenApplyAsync(v -> {
-                    // Merge all vulnerability results using a Map to deduplicate
-                    // This runs on ForkJoinPool.commonPool(), not Vert.x event loop
-                    final Map<String, JsonValue> merged = new HashMap<>();
-                    int emptyCount = 0;
-                    int nonEmptyCount = 0;
-
-                    for (CompletableFuture<JsonObject> future : auditResults) {
-                        // Safe: allOf() guarantees all futures are complete
-                        // getNow() is non-blocking when future is complete
-                        final JsonObject result = future.getNow(Json.createObjectBuilder().build());
-                        if (result.isEmpty()) {
-                            emptyCount++;
-                        } else {
-                            nonEmptyCount++;
-                            // Merge entries - later entries with same key overwrite
-                            result.forEach(merged::put);
-                        }
-                    }
-
-                    final long duration = System.currentTimeMillis() - startTime;
-                    if (merged.isEmpty()) {
-                        EcsLogger.info("com.auto1.pantera.npm")
-                            .message(String.format("NPM Group Audit - no vulnerabilities found: %d empty, %d non-empty members", emptyCount, nonEmptyCount))
+                .handleAsync((v, err) -> {
+                    if (err != null) {
+                        EcsLogger.error(GroupAuditSlice.LOGGER)
+                            .message("NPM Group Audit: not every member answered in time")
                             .eventCategory("web")
                             .eventAction("group_audit")
-                            .eventOutcome("success")
-                            .duration(duration)
+                            .eventOutcome("failure")
+                            .duration(System.currentTimeMillis() - startTime)
+                            .error(err)
+                            .field("repository.name", this.group)
                             .field("log.source", "application")
                             .log();
-                        return ResponseBuilder.ok()
-                            .jsonBody(Json.createObjectBuilder().build())
-                            .build();
                     }
-
-                    EcsLogger.info("com.auto1.pantera.npm")
-                        .message(String.format("NPM Group Audit - found %d vulnerabilities: %d empty, %d non-empty members", merged.size(), emptyCount, nonEmptyCount))
-                        .eventCategory("web")
-                        .eventAction("group_audit")
-                        .eventOutcome("success")
-                        .duration(duration)
-                        .field("log.source", "application")
-                        .log();
-
-                    // Build merged response
-                    final var builder = Json.createObjectBuilder();
-                    merged.forEach(builder::add);
-
-                    return ResponseBuilder.ok()
-                        .jsonBody(builder.build())
-                        .build();
-                })
-                .exceptionally(err -> {
-                    final long duration = System.currentTimeMillis() - startTime;
-                    EcsLogger.error("com.auto1.pantera.npm")
-                        .message("NPM Group Audit failed")
-                        .eventCategory("web")
-                        .eventAction("group_audit")
-                        .eventOutcome("failure")
-                        .duration(duration)
-                        .error(err)
-                        .field("log.source", "application")
-                        .log();
-                    // On timeout/error, return empty (no vulnerabilities) rather than fail
-                    return ResponseBuilder.ok()
-                        .jsonBody(Json.createObjectBuilder().build())
-                        .build();
+                    // This runs on ForkJoinPool.commonPool(), not Vert.x event loop
+                    final List<Answer> answers = new java.util.ArrayList<>(auditResults.size());
+                    for (final CompletableFuture<Answer> future : auditResults) {
+                        // getNow() is non-blocking; a member still pending did not answer
+                        answers.add(future.getNow(Answer.NONE));
+                    }
+                    return this.merged(answers, System.currentTimeMillis() - startTime);
                 });
         });
+    }
+
+    /**
+     * The group's answer from its members' answers (in the order of the members):
+     * the merged advisories of the members that answered, when a member that decides
+     * answered (a proxy member, or any member of a group without one); else the
+     * refusal of a member that refused the caller (401 before 403); else 413 when
+     * every proxy member found the body too large; else an empty report.
+     * @param answers Members' answers
+     * @param duration Time taken, in milliseconds
+     * @return Response
+     */
+    private Response merged(final List<Answer> answers, final long duration) {
+        // Merge all vulnerability results using a Map to deduplicate
+        final Map<String, JsonValue> merged = new HashMap<>();
+        int emptyCount = 0;
+        int nonEmptyCount = 0;
+        boolean answered = false;
+        boolean proxyAnswered = false;
+        int proxyCount = 0;
+        int proxyTooLarge = 0;
+        Answer unauthorized = null;
+        Answer forbidden = null;
+        for (int idx = 0; idx < answers.size(); idx++) {
+            final Answer answer = answers.get(idx);
+            answered |= answer.answered();
+            if (this.proxies.contains(this.members.get(idx).name)) {
+                proxyCount += 1;
+                proxyAnswered |= answer.answered();
+                if (answer.tooLarge()) {
+                    proxyTooLarge += 1;
+                }
+            }
+            if (answer.status == 401 && unauthorized == null) {
+                unauthorized = answer;
+            } else if (answer.status == 403 && forbidden == null) {
+                forbidden = answer;
+            }
+            if (answer.advisories.isEmpty()) {
+                emptyCount++;
+            } else {
+                nonEmptyCount++;
+                // Merge entries - later entries with same key overwrite
+                answer.advisories.forEach(merged::put);
+            }
+        }
+        // Only a proxy member has advisories: when the group has one, a hosted
+        // member's empty answer must not make the audit read as clean.
+        final boolean decided;
+        if (proxyCount > 0) {
+            decided = proxyAnswered;
+        } else {
+            decided = answered;
+        }
+        if (!decided && (unauthorized != null || forbidden != null)) {
+            final Answer refusal;
+            if (unauthorized != null) {
+                refusal = unauthorized;
+            } else {
+                refusal = forbidden;
+            }
+            EcsLogger.warn(GroupAuditSlice.LOGGER)
+                .message(
+                    String.format(
+                        "NPM Group Audit - no %s answered and a member refused the caller:"
+                            + " relaying %d",
+                        GroupAuditSlice.deciders(proxyCount), refusal.status
+                    )
+                )
+                .eventCategory("web")
+                .eventAction("group_audit")
+                .eventOutcome("failure")
+                .duration(duration)
+                .field("repository.name", this.group)
+                .field("http.response.status_code", refusal.status)
+                .field("log.source", "application")
+                .log();
+            final ResponseBuilder builder = ResponseBuilder.from(RsStatus.byCode(refusal.status));
+            if (refusal.status == 401) {
+                for (final String challenge : refusal.headers.values("WWW-Authenticate")) {
+                    builder.header(new Header("WWW-Authenticate", challenge));
+                }
+            }
+            return builder.build();
+        }
+        if (!decided && proxyCount > 0 && proxyTooLarge == proxyCount) {
+            EcsLogger.warn(GroupAuditSlice.LOGGER)
+                .message(
+                    "NPM Group Audit - every proxy member found the body too large: relaying 413"
+                )
+                .eventCategory("web")
+                .eventAction("group_audit")
+                .eventOutcome("failure")
+                .duration(duration)
+                .field("repository.name", this.group)
+                .field("http.response.status_code", 413)
+                .field("log.source", "application")
+                .log();
+            return ResponseBuilder.payloadTooLarge()
+                .jsonBody(AuditBodyCapSlice.tooLargeBody())
+                .build();
+        }
+        if (merged.isEmpty()) {
+            EcsLogger.info(GroupAuditSlice.LOGGER)
+                .message(String.format("NPM Group Audit - no vulnerabilities found: %d empty, %d non-empty members", emptyCount, nonEmptyCount))
+                .eventCategory("web")
+                .eventAction("group_audit")
+                .eventOutcome("success")
+                .duration(duration)
+                .field("repository.name", this.group)
+                .field("log.source", "application")
+                .log();
+            return ResponseBuilder.ok()
+                .jsonBody(Json.createObjectBuilder().build())
+                .build();
+        }
+
+        EcsLogger.info(GroupAuditSlice.LOGGER)
+            .message(String.format("NPM Group Audit - found %d vulnerabilities: %d empty, %d non-empty members", merged.size(), emptyCount, nonEmptyCount))
+            .eventCategory("web")
+            .eventAction("group_audit")
+            .eventOutcome("success")
+            .duration(duration)
+            .field("repository.name", this.group)
+            .field("log.source", "application")
+            .log();
+
+        // Build merged response
+        final var builder = Json.createObjectBuilder();
+        merged.forEach(builder::add);
+
+        return ResponseBuilder.ok()
+            .jsonBody(builder.build())
+            .build();
+    }
+
+    /**
+     * What decides a group's audit, for the log.
+     * @param proxies Number of proxy members
+     * @return Description
+     */
+    private static String deciders(final int proxies) {
+        final String res;
+        if (proxies > 0) {
+            res = "proxy member";
+        } else {
+            res = "member";
+        }
+        return res;
     }
 
     /**
@@ -208,15 +399,15 @@ public final class GroupAuditSlice implements Slice {
      * @param line Request line (already rewritten with member prefix)
      * @param headers Request headers
      * @param bodyBytes Request body bytes
-     * @return Future with audit results (never fails - returns empty on error)
+     * @return Future with the member's answer (never fails - no answer on error)
      */
-    private CompletableFuture<JsonObject> queryMember(
+    private CompletableFuture<Answer> queryMember(
         final NamedMember member,
         final RequestLine line,
         final Headers headers,
         final byte[] bodyBytes
     ) {
-        EcsLogger.debug("com.auto1.pantera.npm")
+        EcsLogger.debug(GroupAuditSlice.LOGGER)
             .message("Querying member for audit: " + member.name)
             .eventCategory("web")
             .eventAction("group_audit")
@@ -229,62 +420,95 @@ public final class GroupAuditSlice implements Slice {
             dropFullPathHeader(headers),
             new Content.From(bodyBytes)
         ).thenCompose(response -> {
+            final int status = response.status().code();
             // Check status - only parse successful responses
             if (!response.status().success()) {
-                EcsLogger.debug("com.auto1.pantera.npm")
-                    .message("Member audit returned non-success status: " + member.name)
-                    .eventCategory("web")
-                    .eventAction("group_audit")
-                    .field("http.response.status_code", response.status().code())
-                    .field("log.source", "http")
-                    .log();
-                // Drain body and return empty
-                return response.body().asBytesFuture()
-                    .thenApply(ignored -> Json.createObjectBuilder().build());
+                if (status == 401 || status == 403 || status == 413) {
+                    // The member refused the caller or the body: left out of the
+                    // report, which would otherwise read as clean for its packages.
+                    EcsLogger.warn(GroupAuditSlice.LOGGER)
+                        .message(
+                            String.format(
+                                "NPM Group Audit - member '%s' of group '%s' refused the audit"
+                                    + " (%d): its advisories are left out",
+                                member.name, this.group, status
+                            )
+                        )
+                        .eventCategory("web")
+                        .eventAction("group_audit_member_refused")
+                        .eventOutcome("failure")
+                        .field("repository.name", this.group)
+                        .field("member.name", member.name)
+                        .field("http.response.status_code", status)
+                        .field("log.source", "application")
+                        .log();
+                } else {
+                    EcsLogger.debug(GroupAuditSlice.LOGGER)
+                        .message("Member audit returned non-success status: " + member.name)
+                        .eventCategory("web")
+                        .eventAction("group_audit")
+                        .field("repository.name", this.group)
+                        .field("member.name", member.name)
+                        .field("http.response.status_code", status)
+                        .field("log.source", "http")
+                        .log();
+                }
+                // Drain body
+                return response.body().asBytesFuture().thenApply(
+                    ignored -> new Answer(
+                        status, Json.createObjectBuilder().build(), response.headers()
+                    )
+                );
             }
             return response.body().asBytesFuture()
                 .thenApply(bytes -> {
                     try {
                         final String json = new String(bytes, StandardCharsets.UTF_8);
                         if (json.isBlank() || "{}".equals(json)) {
-                            EcsLogger.debug("com.auto1.pantera.npm")
+                            EcsLogger.debug(GroupAuditSlice.LOGGER)
                                 .message("Member returned empty audit response: " + member.name)
                                 .eventCategory("web")
                                 .eventAction("group_audit")
                                 .field("log.source", "application")
                                 .log();
-                            return Json.createObjectBuilder().build();
+                            return new Answer(
+                                status, Json.createObjectBuilder().build(), response.headers()
+                            );
                         }
                         try (JsonReader reader = Json.createReader(new StringReader(json))) {
                             final JsonObject result = reader.readObject();
-                            EcsLogger.debug("com.auto1.pantera.npm")
+                            EcsLogger.debug(GroupAuditSlice.LOGGER)
                                 .message(String.format("Member '%s' returned audit data with %d entries", member.name, result.size()))
                                 .eventCategory("web")
                                 .eventAction("group_audit")
                                 .field("log.source", "application")
                                 .log();
-                            return result;
+                            return new Answer(status, result, response.headers());
                         }
                     } catch (Exception e) {
-                        EcsLogger.warn("com.auto1.pantera.npm")
+                        EcsLogger.warn(GroupAuditSlice.LOGGER)
                             .message("Failed to parse audit response from member: " + member.name)
                             .eventCategory("web")
                             .eventAction("group_audit")
                             .error(e)
                             .field("log.source", "application")
                             .log();
-                        return Json.createObjectBuilder().build();
+                        return new Answer(
+                            status, Json.createObjectBuilder().build(), response.headers()
+                        );
                     }
                 });
         }).exceptionally(err -> {
-            EcsLogger.warn("com.auto1.pantera.npm")
+            EcsLogger.warn(GroupAuditSlice.LOGGER)
                 .message("Member audit query failed: " + member.name)
                 .eventCategory("web")
                 .eventAction("group_audit")
                 .error(err)
+                .field("repository.name", this.group)
+                .field("member.name", member.name)
                 .field("log.source", "application")
                 .log();
-            return Json.createObjectBuilder().build();
+            return Answer.NONE;
         });
     }
 

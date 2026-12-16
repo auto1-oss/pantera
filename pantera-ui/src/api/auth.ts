@@ -262,9 +262,11 @@ export async function updateEgressSettings(settings: Partial<EgressSettings>): P
  * behaviour so upgrading never breaks a deployment). `client_base_url` is
  * the canonical origin (+ optional path prefix, e.g.
  * `https://reg.example.com/artifactory`); when non-empty it is ENFORCED for
- * every repository without an explicit `url:` — `trust_forwarded_headers`
- * and `client_base_host_allowlist` stop being consulted for those repos
- * entirely. Empty string (the default) means unset. `client_base_scheme` is
+ * every repository on the main port without an explicit `url:` —
+ * `trust_forwarded_headers` and `client_base_host_allowlist` stop being
+ * consulted for those repos. A repository on its own port links to the
+ * origin it is served on, so all three other settings still apply to it.
+ * Empty string (the default) means unset. `client_base_scheme` is
  * `auto` (the default: derived from the request), `http` or `https`.
  */
 export interface ClientBaseUrlSettings {

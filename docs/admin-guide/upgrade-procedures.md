@@ -28,6 +28,55 @@ Leave these keys unset to upgrade with no functional change. Behavior that chang
 - **Docker manifest `GET`/`HEAD` honour the client's `Accept` header** and answer `406` when the stored manifest's media type is not acceptable; an absent `Accept` or `*/*` is unaffected. Registry API deletes (shipped in 2.2.10) also maintain the OCI 1.1 referrers index: deleting a referrer manifest by digest removes it from `GET .../referrers/<digest>`.
 - **`go-proxy` proxies the Go checksum database** (`/sumdb/...`) to its upstream, so clients can keep `GOSUMDB` at its default; `go` and `go-group` repositories answer `404` for `/sumdb/`.
 - **Per-node event draining.** Each node drains its own artifact-events queue and proxy package processors on a local scheduler instead of the cluster-shared Quartz job store; a Quartz firing that lands on a node without the job's dependencies is skipped and logged (`event.action=job_skip_unresolved`) rather than deleting the job. No operator action is required.
+
+### Upgrading to 2.2.21
+
+- **Users of `security/users` that 2.2.0 to 2.2.20 imported into the database.** On a server with a database, those versions stored the password of a `type: plain` user file as a bcrypt hash of its own bcrypt hash, so the user could not sign in, and a `type: sha256` user so that the digest in the file signed in instead of the password. 2.2.21 imports both right, but the import runs once per database. So at each start 2.2.21 checks the users of `security/users` against what that import stored, until a check finds every user matching:
+  - A `sha256` user whose file holds a digest (64 lower-case hex characters) that the stored hash matches signs in with the password from then on, and with the digest as before. The stored hash is not changed, so 2.2.20 nodes still accept the digest; migration `V159` adds the column `users.digest_hash`, which 2.2.20 does not read. One `WARN` (`event.action: imported_password_repair`) names these users, at the start that marks them.
+  - Signing in with the digest is deprecated and will be removed in a later release. Each such sign-in logs a `WARN` (`event.action: digest_sign_in`, with `user.name`), at most once an hour per user and node: move these clients to the password.
+  - No password is reset. One `WARN` per start (`event.action: imported_password_check`) names the users whose stored password does not match their file: a `plain` user of the earlier import, a `sha256` file whose `pass` is not 64 lower-case hex characters (what it holds keeps signing in, as before), or a user whose password was set again since.
+
+  For each user it names who cannot sign in, an administrator sets the password again: **Reset password** on the user's page in the UI, or:
+
+  ```bash
+  curl -X POST http://pantera-host:8086/api/v1/users/alice/password \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"new_pass": "<new password>"}'
+  ```
+
+  The new password must meet the password policy. A user who is no longer needed can be deleted instead. With a database the file of a user is read only by the import, which does not run again, and by this check, so changing the file changes no password: once the password is set, remove the file from `security/users` to leave the user out of the warning. A `sha256` user named because the file holds no digest may keep signing in with what the file holds, as before.
+
+  **If no administrator can sign in**, for example when the only one is `security/users/admin.yaml` with a `plain` password: a start creates the bootstrap administrator only when no user is named `admin` and no user holds the `admin` role. Delete each administrator who cannot sign in from the database (their role assignments go with them), then restart one node:
+
+  ```sql
+  DELETE FROM users WHERE username = 'admin';
+  ```
+
+  That start creates `admin` with the password from `PANTERA_BOOTSTRAP_ADMIN_PASSWORD`, or a generated one in `<pantera.home>/bootstrap-admin-password` (see [Authentication](authentication.md)), to be changed at the first sign-in. Then set the other passwords again, and create the deleted users again in the UI or the API: the import does not run again. An administrator who signs in through SSO can set the passwords too.
+- **A user file with `enabled: false` was imported as an enabled user.** 2.2.21 imports it disabled, and an import never enables a user the database has disabled, but on a database an earlier version imported the users keep their state. List those files and disable the users in the UI or with `POST /api/v1/users/<name>/disable`:
+
+  ```bash
+  grep -il 'enabled: *false' /var/pantera/security/users/*.y*ml
+  ```
+- **A database that 2.0 or 2.1 imported is imported again once.** Its stored import version is lower than that of 2.2, so the first 2.2 start imports `security/users` again. 2.2.21 adds the users of new files and keeps the password and the enabled state of the users it finds, where 2.2.0 to 2.2.20 overwrote them. The email, the provider and the roles a file gives are still written to a user it finds.
+- **Rolling back to 2.2.20.** Nothing that 2.2.21 stores stops a user from signing in on 2.2.20: a `plain` password is one bcrypt hash, which 2.2.20 reads, and a `sha256` user keeps the hash 2.2.20 reads, so the digest signs in there and the password does not, as before. 2.2.20 ignores `users.digest_hash`, and its Flyway skips `V158` and `V159`, which it does not know. A password that 2.2.20 sets for a `sha256` user ends signing in with the digest on 2.2.21, which then checks that password. During a rolling upgrade the same holds per node: a `sha256` user signs in with the password only on 2.2.21 nodes.
+- **Cooldown of `file-proxy` files after a rollback to 2.2.20.** 2.2.20 looks a file up under `latest` only. An unblock holds: one made before the upgrade is kept under `latest` by `V158`, and one made on 2.2.21 is written under `latest` as well. A block that 2.2.21 wrote, under the file name, is not seen by 2.2.20: on its next cache miss of that file, 2.2.20 checks the file again from its release date and blocks it under `latest` while it is still inside the cooldown window, as for any file it has no row for. The admin cooldown list and history of 2.2.20 show the file name as the version of the rows 2.2.21 wrote or `V158` renamed.
+- **Do not start 2.2.20 and 2.2.21 nodes at the same time on an empty database.** Both import `security/users`, and for each user the last write wins: a `plain` user that a 2.2.20 node writes last cannot sign in. If that node also writes the end of the import last, 2.2.21 names the user at each start; if a 2.2.21 node writes it last, nothing names the user. Start a new installation with 2.2.21 nodes only, or with one node first.
+- **Migration `V158` reads the whole cooldown history once.** It renames the cooldown blocks and history of `file-proxy` repositories from the version `latest` to the file name, and copies their manual unblocks under the file name, keeping them under `latest` as well. The live blocks are few, but the history table (`artifact_cooldowns_history`) has no index on the repository type, so the first node to start 2.2.21 scans it once, and holds the migration lock while it does. On a large history, plan the first start for a quiet time; the other nodes wait for the lock and then skip the migration.
+- **During a rolling upgrade, 2.2.20 nodes still block `file-proxy` files under `latest`.** Each node looks a file up under its own name only: 2.2.21 under the file name, 2.2.20 under `latest`, so a file can be blocked twice, once per version, and such a block written by a 2.2.20 node shows the version `latest` in the admin cooldown list. Unblock on a 2.2.21 node: an unblock there, by the file name or by `latest`, releases both blocks, and writes the unblock under the name that has no row yet, so it holds on every node, and after a rollback. An unblock on a 2.2.20 node releases only the `latest` block: 2.2.21 nodes keep refusing the file until it is unblocked again on a 2.2.21 node.
+- **HTTP/3 is removed.** HTTP/3 is not available in 2.2.x: 2.2.21 has neither the HTTP/3 listener of a repository nor the HTTP/3 option of the outbound HTTP client. The settings are ignored: a repository's `http3: true` and its `http_client.http3: true` log a `WARN` (`event.action: http3_unavailable`, with `repository.name`) at every start of the repository, and `meta.http_client.http3: true` of `pantera.yml` logs one at server start; `http3_ssl` is not read. Before or after the upgrade:
+  - Find the repositories that set it, for example `grep -lE '^\s*http3:' /var/pantera/repo/*.y*ml` on a server without a database, or the repository configurations in the admin UI, and remove `http3`, `http3_ssl` and `http_client.http3`. Remove `http3` from `meta.http_client` of `pantera.yml`.
+  - A repository that had `http3: true` was served on its `port` over UDP only. From 2.2.21 it is served on the same port over TCP, in cleartext HTTP/1.1 and HTTP/2, as every repository port: publish and allow that port for TCP, terminate TLS in front of it (a load balancer TLS listener or a reverse proxy), and point clients at that address.
+  - A repository with `http3: true` whose `port` is also the main port, the API port, the metrics port or the `port` of another repository is not started on that port: the number was a UDP port beside a TCP one, and now both would be TCP. Pantera logs an `ERROR` (`event.action: repo_start`, `event.reason: http3_port_shared`) that names the other user of the port, and starts everything else. Give the repository a port of its own before the upgrade.
+  - The UDP port mapping, firewall or security group rule, and load-balancer UDP listener opened for HTTP/3 can be removed, and so can a raised `net.core.rmem_max` that was there only for HTTP/3. See [HTTP/3 Protocol Support](../configuration-reference.md#26-http3-protocol-support).
+- **The image runs on Debian 13 and has no shell.** The base moves from Alpine (`eclipse-temurin:21.0.13.1_2-jre-alpine`) to `dhi.io/eclipse-temurin:21.0.13.1-debian13`, Eclipse Temurin JRE 21 from Docker Hardened Images, the same JDK release. Unchanged: the user and group (`2021:2020`, pantera:pantera), so volumes need no `chown`; the volumes, the ports, `JVM_ARGS`, `ULIMIT_NOFILE`, `ULIMIT_NPROC` and the heap dump name; Java is process 1. Check before the upgrade:
+  - Anything that runs a shell or a shell tool in the container fails: `docker exec pantera sh`, `docker exec pantera cat ...`, `curl` in a health check, a `command: ["sh", "-c", ...]` override, an init or sidecar script that runs inside the Pantera container. Use `["CMD", "pantera-health"]` as the Docker health check and an `httpGet` probe on Kubernetes; `jattach` stays for thread dumps, heap dumps and `jcmd`; read files with `docker cp`, and run other tools in a debug container (`docker run --network container:pantera ...`, `kubectl debug`). See [No Shell in the Container](installation.md#no-shell-in-the-container).
+  - A command override keeps the argument `"$JVM_ARGS"`, which the entrypoint replaces with the words of `JVM_ARGS` (see [Dockerfile Default Command](../configuration-reference.md#dockerfile-default-command)). An entrypoint override skips the limits and the heap dump name.
+  - The Temurin start script is gone: `USE_SYSTEM_CA_CERTS` and certificates mounted on `/certificates` no longer reach the trust store, so an upstream signed by your own certificate authority fails with `PKIX path building failed` (`502`). Build a trust store from the image's certificate authorities plus yours, mount it, and name it in `JAVA_TOOL_OPTIONS`, as the start script did: see [Trusting Your Own Certificate Authorities](installation.md#trusting-your-own-certificate-authorities). The store replaces the JDK's set: one with your authority alone breaks every public upstream. Flags put in `JVM_ARGS` replace its defaults unless you repeat them.
+  - `JAVA_HOME` is `/usr/lib/jvm/temurin-21` (was `/opt/java/openjdk`); `jattach` is 2.2 (was 2.1).
+  - Building the image from source needs `docker login dhi.io` with a Docker account.
+
 ### Upgrading to 2.2.16
 
 - **Role grants left by earlier renames and deletes stay as they are.** On 2.2.14 and 2.2.15 a rename, delete or restore of a repository did not change role grants. The upgrade does not rewrite them: a role can still grant on the old name of a renamed repository, which a repository created later under that name inherits, and on a deleted repository. This query lists the grants to check; move or remove them in the role editor:
@@ -137,7 +186,7 @@ curl http://localhost:8080/.version
 docker pull pantera:2.0.0
 ```
 
-Or build from source:
+Or build from source (from 2.2.21 the base images come from Docker Hardened Images: `docker login dhi.io` once, with a Docker account):
 
 ```bash
 cd pantera

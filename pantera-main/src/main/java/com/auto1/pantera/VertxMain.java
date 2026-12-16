@@ -24,10 +24,6 @@ import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.misc.ConfigDefaults;
 import com.auto1.pantera.http.misc.RepoNameMeterFilter;
 import com.auto1.pantera.http.misc.StorageExecutors;
-import com.auto1.pantera.http.slice.EcsLoggingSlice;
-import com.auto1.pantera.http.slice.LoggingSlice;
-import com.auto1.pantera.jetty.http3.Http3Server;
-import com.auto1.pantera.jetty.http3.SslFactoryFromYaml;
 import com.auto1.pantera.scheduling.QuartzService;
 import com.auto1.pantera.scheduling.ScriptScheduler;
 import com.auto1.pantera.settings.ConfigFile;
@@ -66,9 +62,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Vertx server entry point.
@@ -97,6 +91,23 @@ public final class VertxMain {
     private static final String DEF_API_PORT = "8086";
 
     /**
+     * {@code event.action} of the warning that a configuration asks for HTTP/3.
+     */
+    private static final String HTTP3_UNAVAILABLE = "http3_unavailable";
+
+    /**
+     * Message of the warning that HTTP client settings ask for HTTP/3.
+     */
+    private static final String HTTP3_CLIENT_UNAVAILABLE =
+        "HTTP/3 is not available in this version; outbound requests use HTTP/1.1";
+
+    /**
+     * {@code event.reason} of a repository asking for HTTP/3 that is not
+     * started because something else claims its port.
+     */
+    private static final String HTTP3_PORT_SHARED = "http3_port_shared";
+
+    /**
      * Config file path.
      */
     private final Path config;
@@ -116,11 +127,6 @@ public final class VertxMain {
      * Settings instance - must be closed on shutdown.
      */
     private Settings settings;
-
-    /**
-     * Port and http3 server.
-     */
-    private final Map<Integer, Http3Server> http3;
 
     /**
      * Config watch service for hot reload.
@@ -159,7 +165,6 @@ public final class VertxMain {
         this.config = config;
         this.port = port;
         this.servers = java.util.Collections.synchronizedList(new ArrayList<>(0));
-        this.http3 = new ConcurrentHashMap<>(0);
     }
 
     /**
@@ -279,6 +284,7 @@ public final class VertxMain {
                 .field("log.source", "application")
                 .log();
         }
+        VertxMain.warnHttp3Client(this.settings.httpClientSettings());
 
 
 
@@ -945,6 +951,9 @@ public final class VertxMain {
                 sharedDs.get(), BackendRegistries.getDefaultNow()
             );
         }
+        // Ports a repository that asks for HTTP/3 must not take.
+        final java.util.Map<String, Integer> listeners =
+            VertxMain.ownListeners(this.port, apiPort, settings.metrics());
         // Listen for repository change events to refresh runtime without restart
         this.vertx.getDelegate().eventBus().consumer(
             RepositoryEvents.ADDRESS,
@@ -972,11 +981,23 @@ public final class VertxMain {
                                     VertxMain.this.vertx.getDelegate().runOnContext(
                                         nothing -> {
                                             slices.invalidateRepo(name);
-                                            repos.config(name).ifPresent(cfg -> cfg.port().ifPresent(
-                                                prt -> this.startRepoListener(
-                                                    name, cfg, prt, slices, settings
-                                                )
-                                            ));
+                                            repos.config(name).ifPresent(
+                                                cfg -> {
+                                                    VertxMain.warnHttp3(name, cfg);
+                                                    cfg.port().ifPresent(
+                                                        prt -> VertxMain.http3PortSharedWith(
+                                                            name, cfg, listeners, repos.configs()
+                                                        ).ifPresentOrElse(
+                                                            other -> VertxMain.logHttp3PortShared(
+                                                                name, prt, other
+                                                            ),
+                                                            () -> this.startRepoListener(
+                                                                name, prt, slices, settings
+                                                            )
+                                                        )
+                                                    );
+                                                }
+                                            );
                                         }
                                     );
                                 }
@@ -1093,7 +1114,7 @@ public final class VertxMain {
             .field("url.port", main)
             .field("log.source", "application")
             .log();
-        this.startRepos(this.vertx, settings, repos, this.port, slices);
+        this.startRepos(this.vertx, settings, repos, this.port, slices, listeners);
         
         // Deploy AsyncApiVerticle with multiple instances for CPU scaling
         // Use 2x CPU cores to handle concurrent API requests efficiently
@@ -1292,31 +1313,7 @@ public final class VertxMain {
             .eventOutcome("success")
             .field("log.source", "application")
             .log();
-        // 1. Stop HTTP/3 servers
-        this.http3.forEach((port, server) -> {
-            try {
-                server.stop();
-                EcsLogger.info("com.auto1.pantera")
-                    .message("HTTP/3 server on port stopped")
-                    .eventCategory("web")
-                    .eventAction("http3_stop")
-                    .eventOutcome("success")
-                    .field("destination.port", port)
-                    .field("log.source", "application")
-                    .log();
-            } catch (final Exception e) {
-                EcsLogger.error("com.auto1.pantera")
-                    .message("Failed to stop HTTP/3 server")
-                    .eventCategory("web")
-                    .eventAction("http3_stop")
-                    .eventOutcome("failure")
-                    .field("destination.port", port)
-                    .error(e)
-                    .field("log.source", "application")
-                    .log();
-            }
-        });
-        // 2. Stop HTTP/1.1+2 servers
+        // 1. Stop HTTP/1.1+2 servers
         this.servers.forEach(s -> {
             try {
                 s.stop();
@@ -1339,7 +1336,7 @@ public final class VertxMain {
                     .log();
             }
         });
-        // 3. Stop QuartzService
+        // 2. Stop QuartzService
         if (quartz != null) {
             try {
                 quartz.stop();
@@ -1354,7 +1351,7 @@ public final class VertxMain {
                     .log();
             }
         }
-        // 3'. Stop the repository job runner and give back the job in
+        // 2'. Stop the repository job runner and give back the job in
         //     progress, while the database is still there.
         com.auto1.pantera.repojob.RepoJobRunner.shared().ifPresent(
             runner -> {
@@ -1379,13 +1376,13 @@ public final class VertxMain {
                 }
             }
         );
-        // 3a. Clear any cache-write callback the registry is still holding.
+        // 2a. Clear any cache-write callback the registry is still holding.
         //     The prefetch subsystem that owned this slot was deleted in M2;
         //     keeping the clear() so a future callback (Phase 4c, 2.3.0
         //     observed-coordinate prewarming) can install one without us
         //     leaking it across restarts.
         com.auto1.pantera.http.cache.CacheWriteCallbackRegistry.instance().clear();
-        // 3b. Stop RuntimeSettingsCache (releases LISTEN connection + poller).
+        // 2b. Stop RuntimeSettingsCache (releases LISTEN connection + poller).
         //     Must run before settings.close() / DataSource shutdown so the
         //     listener thread can return its connection to the pool cleanly.
         if (this.settingsCache != null) {
@@ -1409,7 +1406,7 @@ public final class VertxMain {
                     .log();
             }
         }
-        // 4. Stop ConfigWatchService
+        // 3. Stop ConfigWatchService
         if (this.configWatch != null) {
             try {
                 this.configWatch.close();
@@ -1424,7 +1421,7 @@ public final class VertxMain {
                     .log();
             }
         }
-        // 5. Shutdown BlockedThreadDiagnostics
+        // 4. Shutdown BlockedThreadDiagnostics
         try {
             BlockedThreadDiagnostics.shutdownInstance();
             EcsLogger.info("com.auto1.pantera")
@@ -1444,7 +1441,7 @@ public final class VertxMain {
                 .field("log.source", "application")
                 .log();
         }
-        // 6. Close settings (releases storage resources, S3AsyncClient, etc.)
+        // 5. Close settings (releases storage resources, S3AsyncClient, etc.)
         if (this.settings != null) {
             try {
                 this.settings.close();
@@ -1466,27 +1463,11 @@ public final class VertxMain {
                     .log();
             }
         }
-        // 7. Shutdown storage executor pools
-        try {
-            com.auto1.pantera.http.misc.StorageExecutors.shutdown();
-            EcsLogger.info("com.auto1.pantera")
-                .message("Storage executor pools shut down")
-                .eventCategory("web")
-                .eventAction("executor_shutdown")
-                .eventOutcome("success")
-                .field("log.source", "application")
-                .log();
-        } catch (final Exception e) {
-            EcsLogger.error("com.auto1.pantera")
-                .message("Failed to shutdown storage executor pools")
-                .eventCategory("web")
-                .eventAction("executor_shutdown")
-                .eventOutcome("failure")
-                .error(e)
-                .field("log.source", "application")
-                .log();
-        }
-        // 7b. Cancel cooldown cleanup fallback timers (must run before
+        // 6. The storage executor pools belong to the process, not to this
+        //    server: main()'s shutdown hook drains them after stop(). A
+        //    server stopped and another started in one JVM (tests, embedding)
+        //    keeps working.
+        // 6b. Cancel cooldown cleanup fallback timers (must run before
         //     Vert.x close so the timer ids can still be cancelled).
         if (this.cooldownCleanupFallback != null) {
             try {
@@ -1509,7 +1490,7 @@ public final class VertxMain {
                     .log();
             }
         }
-        // 8. Close Vert.x instance (LAST - closes event loops and worker threads)
+        // 7. Close Vert.x instance (LAST - closes event loops and worker threads)
         if (this.vertx != null) {
             try {
                 this.vertx.close();
@@ -1538,6 +1519,42 @@ public final class VertxMain {
             .eventOutcome("success")
             .field("log.source", "application")
             .log();
+    }
+
+    /**
+     * The entry of a repository on its dedicated port, for HTTP/1.1 and
+     * HTTP/2 alike.
+     *
+     * @param repo Slice of the repository
+     * @return Slice the port's listener serves
+     */
+    static Slice dedicatedPort(final Slice repo) {
+        return new InternalHeaderScrubSlice(repo);
+    }
+
+    /**
+     * Drains the storage executor pools of the process, at its exit.
+     */
+    private static void shutdownStoragePools() {
+        try {
+            com.auto1.pantera.http.misc.StorageExecutors.shutdown();
+            EcsLogger.info("com.auto1.pantera")
+                .message("Storage executor pools shut down")
+                .eventCategory("web")
+                .eventAction("executor_shutdown")
+                .eventOutcome("success")
+                .field("log.source", "application")
+                .log();
+        } catch (final Exception e) {
+            EcsLogger.error("com.auto1.pantera")
+                .message("Failed to shutdown storage executor pools")
+                .eventCategory("web")
+                .eventAction("executor_shutdown")
+                .eventOutcome("failure")
+                .error(e)
+                .field("log.source", "application")
+                .log();
+        }
     }
 
     /**
@@ -1607,6 +1624,7 @@ public final class VertxMain {
             try {
                 app.stop();
             } finally {
+                VertxMain.shutdownStoragePools();
                 EcsLogger.info("com.auto1.pantera")
                     .message(
                         "Pantera stopped in "
@@ -1640,54 +1658,46 @@ public final class VertxMain {
      * @param settings Settings.
      * @param port Pantera service main port
      * @param slices Slices cache
+     * @param listeners The server's own listeners, see {@link #ownListeners}
      */
     private void startRepos(
         final Vertx vertx,
         final Settings settings,
         final Repositories repos,
         final int port,
-        final RepositorySlices slices
+        final RepositorySlices slices,
+        final java.util.Map<String, Integer> listeners
     ) {
-        for (final RepoConfig repo : repos.configs()) {
+        final java.util.Collection<RepoConfig> all = repos.configs();
+        for (final RepoConfig repo : all) {
             try {
+                VertxMain.warnHttp3(new ConfigFile(repo.name()).name(), repo);
+                final Optional<String> shared = VertxMain.http3PortSharedWith(
+                    new ConfigFile(repo.name()).name(), repo, listeners, all
+                );
+                if (shared.isPresent()) {
+                    VertxMain.logHttp3PortShared(
+                        new ConfigFile(repo.name()).name(), repo.port().getAsInt(), shared.get()
+                    );
+                    continue;
+                }
                 repo.port().ifPresentOrElse(
                     prt -> {
                         final String name = new ConfigFile(repo.name()).name();
                         // Dedicated ports bypass MainSlice's ApiRoutingSlice/SliceByPath
                         // pipeline entirely, so the internal client-base marker scrub
                         // has to be applied here instead (see InternalHeaderScrubSlice).
-                        final Slice slice = new InternalHeaderScrubSlice(
+                        final Slice slice = VertxMain.dedicatedPort(
                             slices.slice(new Key.From(name), prt)
                         );
-                        if (repo.startOnHttp3()) {
-                            this.http3.computeIfAbsent(
-                                prt, key -> {
-                                    // EcsLoggingSlice is the client-facing entry
-                                    // wrapper: it drops client-sent internal headers
-                                    // (X-Pantera-Internal, pantera_login, X-Pantera-Ctx-*)
-                                    // and re-stamps the server-derived request context,
-                                    // exactly as the HTTP/1.1/2 listeners do via
-                                    // VertxSliceServer. Without it the dedicated HTTP/3
-                                    // listener would honour those forged headers.
-                                    // The peer is the QUIC connection's address.
-                                    final Http3Server server = new Http3Server(
-                                        peer -> VertxMain.http3Entry(slice, peer), prt,
-                                        new SslFactoryFromYaml(repo.repoYaml()).build()
-                                    );
-                                    server.start();
-                                    return server;
-                                }
-                            );
-                        } else {
-                            this.listenOn(
-                                slice,
-                                prt,
-                                vertx,
-                                settings.metrics(),
-                                settings.httpServerRequestTimeout(),
-                                settings.proxyProtocol()
-                            );
-                        }
+                        this.listenOn(
+                            slice,
+                            prt,
+                            vertx,
+                            settings.metrics(),
+                            settings.httpServerRequestTimeout(),
+                            settings.proxyProtocol()
+                        );
                         EcsLogger.info("com.auto1.pantera")
                             .message("Pantera repo was started on port")
                             .eventCategory("web")
@@ -1732,75 +1742,78 @@ public final class VertxMain {
     }
 
     /**
+     * Event bus of the started server, where repository events
+     * ({@link RepositoryEvents#ADDRESS}) are delivered.
+     *
+     * @return Event bus
+     */
+    io.vertx.core.eventbus.EventBus eventBus() {
+        return this.vertx.getDelegate().eventBus();
+    }
+
+    /**
      * Start the dedicated-port listener of a repository created or updated at
      * runtime. Binding blocks until the socket is bound and the bind completes
      * on an event loop, so it runs on a worker thread: running it on the
      * event loop that delivered the repository event deadlocked that loop.
      *
      * @param name Repository name
-     * @param cfg Repository config
      * @param prt Dedicated port
      * @param slices Slices cache
      * @param settings Settings
      */
     private void startRepoListener(
         final String name,
-        final RepoConfig cfg,
         final int prt,
         final RepositorySlices slices,
         final Settings settings
     ) {
-        this.vertx.getDelegate().executeBlocking(
+        VertxMain.startOnWorker(
+            this.vertx.getDelegate(), name, prt,
             () -> {
                 // Dedicated ports bypass MainSlice's ApiRoutingSlice/SliceByPath
                 // pipeline entirely, so the internal client-base marker scrub has
                 // to be applied here instead (see InternalHeaderScrubSlice).
-                final Slice slice = new InternalHeaderScrubSlice(
+                final Slice slice = VertxMain.dedicatedPort(
                     slices.slice(new Key.From(name), prt)
                 );
-                if (cfg.startOnHttp3()) {
-                    this.http3.computeIfAbsent(
-                        prt, key -> {
-                            // See startRepos: EcsLoggingSlice is the client-entry
-                            // wrapper that strips client-sent internal headers and
-                            // re-stamps request context, matching the HTTP/1.1/2 path.
-                            final Http3Server server = new Http3Server(
-                                peer -> VertxMain.http3Entry(slice, peer), prt,
-                                new SslFactoryFromYaml(cfg.repoYaml()).build()
-                            );
-                            server.start();
-                            return server;
-                        }
-                    );
-                } else {
-                    synchronized (this.servers) {
-                        final boolean exists = this.servers.stream()
-                            .anyMatch(srv -> srv.port() == prt);
-                        if (!exists) {
-                            this.listenOn(
-                                slice, prt, this.vertx, settings.metrics(),
-                                settings.httpServerRequestTimeout(),
-                                settings.proxyProtocol()
-                            );
-                        }
+                synchronized (this.servers) {
+                    final boolean exists = this.servers.stream()
+                        .anyMatch(srv -> srv.port() == prt);
+                    if (!exists) {
+                        this.listenOn(
+                            slice, prt, this.vertx, settings.metrics(),
+                            settings.httpServerRequestTimeout(),
+                            settings.proxyProtocol()
+                        );
                     }
                 }
-                return prt;
+            }
+        );
+    }
+
+    /**
+     * Start the listener of a repository on a worker thread, and record how it went.
+     *
+     * @param vertx Vert.x
+     * @param name Repository name
+     * @param prt Dedicated port
+     * @param start Starts the listener
+     * @return Completes once the outcome is recorded
+     */
+    static io.vertx.core.Future<Void> startOnWorker(
+        final io.vertx.core.Vertx vertx, final String name, final int prt,
+        final Runnable start
+    ) {
+        return vertx.<Void>executeBlocking(
+            () -> {
+                start.run();
+                return null;
             },
             false
-        ).onComplete(
+        ).andThen(
             res -> {
-                if (res.succeeded()) {
-                    EcsLogger.info("com.auto1.pantera")
-                        .message("Pantera repo was started on port")
-                        .eventCategory("web")
-                        .eventAction("repo_start")
-                        .eventOutcome("success")
-                        .field("repository.name", name)
-                        .field("destination.port", prt)
-                        .field("log.source", "application")
-                        .log();
-                } else {
+                if (res.failed()) {
                     EcsLogger.error("com.auto1.pantera")
                         .message("Failed to start the repository listener on its dedicated port")
                         .eventCategory("web")
@@ -1809,6 +1822,16 @@ public final class VertxMain {
                         .field("repository.name", name)
                         .field("destination.port", prt)
                         .error(res.cause())
+                        .field("log.source", "application")
+                        .log();
+                } else {
+                    EcsLogger.info("com.auto1.pantera")
+                        .message("Pantera repo was started on port")
+                        .eventCategory("web")
+                        .eventAction("repo_start")
+                        .eventOutcome("success")
+                        .field("repository.name", name)
+                        .field("destination.port", prt)
                         .field("log.source", "application")
                         .log();
                 }
@@ -1894,15 +1917,168 @@ public final class VertxMain {
     }
 
     /**
-     * Entry slice of an HTTP/3 listener: the client-facing wrapper with the QUIC
-     * peer. Forwarded headers are never read: nothing in front of a QUIC
-     * listener rewrites them, so on HTTP/3 they are client-written.
-     * @param slice Repository slice
-     * @param peer Address of the QUIC peer, null when unknown
-     * @return Entry slice
+     * Warns, at every start of a repository (the first start and each runtime
+     * add or reload), when its configuration asks for HTTP/3: its own
+     * {@code http3: true}, served over HTTP/1.1 and HTTP/2 instead, and
+     * {@code http_client.http3: true}, whose upstream requests use HTTP/1.1.
+     * Neither key changes anything else.
+     *
+     * @param name Repository name
+     * @param cfg Repository configuration
      */
-    static Slice http3Entry(final Slice slice, final String peer) {
-        return new EcsLoggingSlice(new LoggingSlice(slice), peer, null, true);
+    static void warnHttp3(final String name, final RepoConfig cfg) {
+        if (cfg.http3Requested()) {
+            EcsLogger.warn("com.auto1.pantera")
+                .message(
+                    String.format(
+                        "HTTP/3 is not available in this version; repository %s is served"
+                            + " over HTTP/1.1 and HTTP/2 only",
+                        name
+                    )
+                )
+                .eventCategory("configuration")
+                .eventAction(VertxMain.HTTP3_UNAVAILABLE)
+                .eventOutcome("failure")
+                .field("repository.name", name)
+                .field("log.source", "application")
+                .log();
+        }
+        if (cfg.http3ClientRequested()) {
+            EcsLogger.warn("com.auto1.pantera")
+                .message(VertxMain.HTTP3_CLIENT_UNAVAILABLE)
+                .eventCategory("configuration")
+                .eventAction(VertxMain.HTTP3_UNAVAILABLE)
+                .eventOutcome("failure")
+                .field("repository.name", name)
+                .field("log.source", "application")
+                .log();
+        }
+    }
+
+    /**
+     * Warns once, at start, when the HTTP client settings of {@code pantera.yml}
+     * ask for HTTP/3 ({@code meta.http_client.http3: true}): upstream requests
+     * use HTTP/1.1.
+     *
+     * @param settings HTTP client settings
+     */
+    static void warnHttp3Client(final com.auto1.pantera.http.client.HttpClientSettings settings) {
+        if (settings.http3()) {
+            EcsLogger.warn("com.auto1.pantera")
+                .message(VertxMain.HTTP3_CLIENT_UNAVAILABLE)
+                .eventCategory("configuration")
+                .eventAction(VertxMain.HTTP3_UNAVAILABLE)
+                .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+        }
+    }
+
+    /**
+     * The server's own listeners whose port a repository must not take, by
+     * what they are: the main port, the API port and, when metrics are
+     * served, the metrics port.
+     *
+     * @param main Main port
+     * @param api API port
+     * @param metrics Metrics settings
+     * @return Ports by listener, in that order
+     */
+    static java.util.Map<String, Integer> ownListeners(
+        final int main, final int api, final MetricsContext metrics
+    ) {
+        final java.util.Map<String, Integer> res = new java.util.LinkedHashMap<>();
+        res.put("the main port", main);
+        res.put("the API port", api);
+        metrics.endpointAndPort().ifPresent(
+            endpoint -> res.putIfAbsent("the metrics port", endpoint.getValue())
+        );
+        return res;
+    }
+
+    /**
+     * What else claims the port of a repository that asks for HTTP/3. Up to
+     * 2.2.20 that port was a UDP port, so its number could also be the port
+     * of a TCP listener; HTTP/3 is not available now and the repository
+     * would bind TCP on it. It never takes a port that anything else also
+     * claims: one of the server's own listeners or another repository,
+     * whether or not that one asks for HTTP/3 too.
+     *
+     * @param name Repository name
+     * @param cfg Repository configuration
+     * @param listeners The server's own listeners, see {@link #ownListeners}
+     * @param repos Every repository configuration
+     * @return What else claims the port: empty when nothing does, the
+     *  repository has no port of its own or does not ask for HTTP/3
+     */
+    static Optional<String> http3PortSharedWith(
+        final String name,
+        final RepoConfig cfg,
+        final java.util.Map<String, Integer> listeners,
+        final java.util.Collection<RepoConfig> repos
+    ) {
+        Optional<String> res = Optional.empty();
+        if (cfg.http3Requested()) {
+            final java.util.OptionalInt port = VertxMain.portOf(cfg);
+            if (port.isPresent()) {
+                final int prt = port.getAsInt();
+                res = listeners.entrySet().stream()
+                    .filter(listener -> listener.getValue() == prt)
+                    .map(java.util.Map.Entry::getKey)
+                    .findFirst()
+                    .or(
+                        () -> repos.stream()
+                            .filter(other -> !name.equals(new ConfigFile(other.name()).name()))
+                            .filter(other -> VertxMain.portOf(other).equals(port))
+                            .map(other -> "repository " + new ConfigFile(other.name()).name())
+                            .findFirst()
+                    );
+            }
+        }
+        return res;
+    }
+
+    /**
+     * Logs that a repository asking for HTTP/3 is not started because
+     * something else claims its port.
+     *
+     * @param name Repository name
+     * @param prt Its port
+     * @param other What else claims the port
+     */
+    static void logHttp3PortShared(final String name, final int prt, final String other) {
+        EcsLogger.error("com.auto1.pantera")
+            .message(
+                String.format(
+                    "Repository %s is not started: it asks for HTTP/3, which is not available"
+                        + " in this version, and its port %d is also used by %s",
+                    name, prt, other
+                )
+            )
+            .eventCategory("web")
+            .eventAction("repo_start")
+            .eventOutcome("failure")
+            .field("event.reason", VertxMain.HTTP3_PORT_SHARED)
+            .field("repository.name", name)
+            .field("destination.port", prt)
+            .field("log.source", "application")
+            .log();
+    }
+
+    /**
+     * Port of a repository, empty when it has none or it cannot be read.
+     *
+     * @param cfg Repository configuration
+     * @return Port
+     */
+    private static java.util.OptionalInt portOf(final RepoConfig cfg) {
+        java.util.OptionalInt res;
+        try {
+            res = cfg.port();
+        } catch (final RuntimeException err) {
+            res = java.util.OptionalInt.empty();
+        }
+        return res;
     }
 
     /**

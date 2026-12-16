@@ -85,7 +85,6 @@ class HttpClientSettingsTest {
         Assertions.assertEquals(25, stn.idleTimeout());
         Assertions.assertTrue(stn.trustAll());
         Assertions.assertTrue(stn.followRedirects());
-        Assertions.assertTrue(stn.http3());
         Assertions.assertEquals("/var/pantera/keystore.jks", stn.jksPath());
         Assertions.assertEquals("secret", stn.jksPwd());
         Assertions.assertEquals(stn.proxies().size(), 2);
@@ -112,7 +111,6 @@ class HttpClientSettingsTest {
         Assertions.assertEquals(500, stn.idleTimeout());
         Assertions.assertTrue(stn.trustAll());
         Assertions.assertTrue(stn.followRedirects());
-        Assertions.assertTrue(stn.http3());
         Assertions.assertEquals("/var/pantera/keystore.jks", stn.jksPath());
         Assertions.assertEquals("secret", stn.jksPwd());
         Assertions.assertEquals(stn.proxies().size(), 2);

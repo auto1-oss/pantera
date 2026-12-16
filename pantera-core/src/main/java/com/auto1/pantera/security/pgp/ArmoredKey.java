@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -28,6 +29,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.bouncycastle.bcpg.ArmoredOutputStream;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPPublicKey;
@@ -105,6 +107,28 @@ public final class ArmoredKey {
     }
 
     /**
+     * What a stored row stands for.
+     *
+     * @param keys Keys and subkeys fit to verify, by their 64-bit id
+     * @param unbacked Ids, 16 upper-case hex digits, of the subkeys bound to
+     *  sign that are left out because their binding carries no
+     *  back-signature of the subkey that verifies
+     */
+    public record Read(Map<Long, Signer> keys, List<String> unbacked) {
+
+        /**
+         * Ctor.
+         *
+         * @param keys Keys and subkeys fit to verify
+         * @param unbacked Subkeys left out for want of a back-signature
+         */
+        public Read {
+            keys = Map.copyOf(keys);
+            unbacked = List.copyOf(unbacked);
+        }
+    }
+
+    /**
      * Parse one public key, keeping only what its primary key verifiably
      * signed.
      *
@@ -142,7 +166,10 @@ public final class ArmoredKey {
      * newest verified self-signature states key flags without
      * {@code SIGN_DATA}; and each subkey whose newest binding by the primary
      * key verifies and, when it states key flags, includes {@code SIGN_DATA},
-     * and that the primary key did not revoke. Only signatures that verify
+     * carries the subkey's back-signature that verifies
+     * ({@link SelfSignatures#crossCertified}), and that the primary key did
+     * not revoke. A subkey for encryption only needs no back-signature: it
+     * gives no key either way. Only signatures that verify
      * count ({@link SelfSignatures}). Each key carries the expiry that same
      * self-signature or binding states; whether a key had expired is a
      * question of the data signature's time, which {@link PgpVerifier}
@@ -190,10 +217,24 @@ public final class ArmoredKey {
      * @throws IllegalArgumentException When armored cannot be read
      */
     public static Map<Long, Signer> keys(final String armored, final String keyIdHex) {
+        return ArmoredKey.read(armored, keyIdHex).keys();
+    }
+
+    /**
+     * What a stored row stands for, as {@link #keys(String, String)} gives
+     * it, with the signing subkeys it leaves out for want of a back-signature.
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @param keyIdHex Id of the row, 16 upper-case hex digits
+     * @return Keys and subkeys fit to verify, and the subkeys left out
+     * @throws IllegalArgumentException When armored cannot be read
+     */
+    public static Read read(final String armored, final String keyIdHex) {
         if (!ArmoredKey.keyedById(keyIdHex)) {
-            return Map.of();
+            return new Read(Map.of(), List.of());
         }
         final Map<Long, Signer> keys = new HashMap<>();
+        final Set<Long> unbacked = new LinkedHashSet<>();
         try {
             final long id = Long.parseUnsignedLong(keyIdHex, 16);
             boolean own = false;
@@ -202,21 +243,27 @@ public final class ArmoredKey {
             for (final PGPPublicKeyRing ring : rings) {
                 if (ring.getPublicKey().getKeyID() == id) {
                     own = true;
-                    keys.putAll(ArmoredKey.index(ring));
+                    keys.putAll(ArmoredKey.index(ring, unbacked));
                 }
             }
             if (!own) {
                 for (final PGPPublicKeyRing ring : rings) {
-                    final Signer signer = ArmoredKey.index(ring).get(id);
+                    final Set<Long> left = new HashSet<>();
+                    final Signer signer = ArmoredKey.index(ring, left).get(id);
                     if (signer != null) {
                         keys.put(id, signer);
+                    }
+                    if (left.contains(id)) {
+                        unbacked.add(id);
                     }
                 }
             }
         } catch (final IOException | PGPException | RuntimeException err) {
             throw new IllegalArgumentException("Stored OpenPGP key cannot be read", err);
         }
-        return keys;
+        return new Read(
+            keys, unbacked.stream().map(ArmoredKey::hex).collect(Collectors.toList())
+        );
     }
 
     /**
@@ -443,6 +490,20 @@ public final class ArmoredKey {
      * @return Keys and subkeys fit to verify, by their 64-bit id
      */
     private static Map<Long, Signer> index(final PGPPublicKeyRing ring) {
+        return ArmoredKey.index(ring, new HashSet<>());
+    }
+
+    /**
+     * The keys of one key that may verify a data signature, noting the
+     * subkeys bound to sign that are left out for want of a back-signature.
+     *
+     * @param ring The key
+     * @param unbacked Where the ids of those subkeys are added
+     * @return Keys and subkeys fit to verify, by their 64-bit id
+     */
+    private static Map<Long, Signer> index(
+        final PGPPublicKeyRing ring, final Set<Long> unbacked
+    ) {
         final Map<Long, Signer> keys = new HashMap<>();
         final PGPPublicKey primary = ring.getPublicKey();
         final Optional<PGPSignature> self = SelfSignatures.newest(primary);
@@ -458,14 +519,19 @@ public final class ArmoredKey {
                 final PGPPublicKey key = iter.next();
                 if (key.getKeyID() != primary.getKeyID()
                     && !SelfSignatures.revoked(primary, key)) {
-                    SelfSignatures.binding(primary, key)
+                    final Optional<PGPSignature> binding = SelfSignatures.binding(primary, key)
                         .filter(SelfSignatures::signs)
-                        .ifPresent(
-                            binding -> keys.put(
+                        .filter(ignored -> SelfSignatures.canSign(key));
+                    if (binding.isPresent()) {
+                        if (SelfSignatures.crossCertified(binding.get(), primary, key)) {
+                            keys.put(
                                 key.getKeyID(),
-                                new Signer(key, SelfSignatures.validSeconds(binding))
-                            )
-                        );
+                                new Signer(key, SelfSignatures.validSeconds(binding.get()))
+                            );
+                        } else {
+                            unbacked.add(key.getKeyID());
+                        }
+                    }
                 }
             }
         }

@@ -25,6 +25,7 @@ import com.auto1.pantera.http.client.auth.Authenticator;
 import com.auto1.pantera.http.client.jetty.JettyClientSlices;
 import com.auto1.pantera.http.misc.RandomFreePort;
 import com.auto1.pantera.http.slice.LoggingSlice;
+import com.auto1.pantera.http.slice.TrimPathSlice;
 import com.auto1.pantera.vertx.VertxSliceServer;
 import com.jcabi.log.Logger;
 import io.vertx.reactivex.core.Vertx;
@@ -106,12 +107,17 @@ final class ComposerProxySliceIT {
         this.server = new VertxSliceServer(
             ComposerProxySliceIT.VERTX,
             new LoggingSlice(
-                new ComposerProxySlice(
-                    this.client,
-                    URI.create("https://packagist.org"),
-                    new AstoRepository(this.storage),
-                    Authenticator.ANONYMOUS,
-                    Cache.NOP
+                // Mounted under the repository name, as Pantera serves it:
+                // the links the proxy emits are rooted at /composer.
+                new TrimPathSlice(
+                    new ComposerProxySlice(
+                        this.client,
+                        URI.create("https://packagist.org"),
+                        new AstoRepository(this.storage),
+                        Authenticator.ANONYMOUS,
+                        Cache.NOP
+                    ),
+                    "composer"
                 )
             )
         );
@@ -123,7 +129,7 @@ final class ComposerProxySliceIT {
             .withWorkingDirectory("/home/")
             .withFileSystemBind(this.tmp.toString(), "/home");
         this.cntn.start();
-        this.url = String.format("http://host.testcontainers.internal:%s", port);
+        this.url = String.format("http://host.testcontainers.internal:%s/composer", port);
     }
 
     @AfterEach

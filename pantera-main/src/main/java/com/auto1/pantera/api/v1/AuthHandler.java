@@ -218,8 +218,20 @@ public final class AuthHandler {
             ApiResponse.sendError(ctx, 400, "BAD_REQUEST", "Request body is required");
             return;
         }
-        final String name = body.getString("name");
-        final String pass = body.getString("pass");
+        final Object rawname = body.getValue("name");
+        final Object rawpass = body.getValue("pass");
+        if (!(rawname instanceof String) || ((String) rawname).isEmpty()
+            || !(rawpass instanceof String) || ((String) rawpass).isEmpty()) {
+            // A request without both fields is malformed (a client that
+            // sends "password", say): it is not a failed login, is not
+            // counted and never reaches the chain.
+            ApiResponse.sendError(
+                ctx, 400, "BAD_REQUEST", "Fields 'name' and 'pass' are required"
+            );
+            return;
+        }
+        final String name = (String) rawname;
+        final String pass = (String) rawpass;
         final String mfa = body.getString("mfa_code");
         // Failed sign-ins are decided inside the chain, by the failed-logins
         // policy, for this endpoint and for repository clients alike: a

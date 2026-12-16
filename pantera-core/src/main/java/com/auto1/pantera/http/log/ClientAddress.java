@@ -17,9 +17,8 @@ import java.util.List;
 /**
  * Client address of a repository request that a client cannot choose.
  *
- * <p>A listener that ignores forwarding headers (the proxy protocol, or HTTP/3)
- * takes the address the load balancer
- * reports as the peer and ignores forwarding headers. Otherwise forwarding
+ * <p>A listener that ignores forwarding headers (the proxy protocol) takes
+ * the address the load balancer reports as the peer. Otherwise forwarding
  * headers count only while {@code trust_forwarded_headers} is on (read at call
  * time): the right-most {@code X-Forwarded-For} entry, the one the nearest
  * trusted proxy appended, then {@code X-Real-IP}, then the peer.</p>

@@ -52,6 +52,7 @@ import com.auto1.pantera.helm.http.HelmSlice;
 import com.auto1.pantera.hex.http.HexSlice;
 import com.auto1.pantera.hex.http.RegistrySigner;
 import com.auto1.pantera.http.ContentLengthRestriction;
+import com.auto1.pantera.http.DedicatedPortBaseSlice;
 import com.auto1.pantera.http.DockerRoutingSlice;
 import com.auto1.pantera.http.GoSlice;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -187,6 +188,13 @@ public class RepositorySlices {
     private static final Pattern HEX_RELEASE_API = Pattern.compile(
         "^(?:/api)?(?:/repos/[^/]+)?/packages/[^/]+/releases/[^/]+/?$"
     );
+
+    /**
+     * Cap on the body of an {@code npm audit} of an npm proxy or group, set by
+     * {@code PANTERA_NPM_AUDIT_MAX_BODY_BYTES} (16 MiB by default), read once.
+     */
+    private static final long NPM_AUDIT_MAX_BODY =
+        com.auto1.pantera.npm.http.audit.AuditBodyCapSlice.configured();
 
     /**
      * Pantera settings.
@@ -1096,7 +1104,13 @@ public class RepositorySlices {
                 // asks the upstream: FileProxySlice lists the storage in plain
                 // text and answers a browser 404, so BrowsableSlice renders its
                 // HTML index of the same storage, behind the same credentials.
-                slice = browsableTrimPathSlice(this.proxyEvict(cfg, fileProxySlice), cfg);
+                // Without storage (valid: nothing is cached) there is no cache
+                // to list and the upstream answers listings, as in 2.2.20.
+                if (cfg.storageOpt().isPresent()) {
+                    slice = browsableTrimPathSlice(this.proxyEvict(cfg, fileProxySlice), cfg);
+                } else {
+                    slice = trimmed(cfg, this.proxyEvict(cfg, fileProxySlice));
+                }
                 break;
             case "terraform-proxy":
                 clientLease = jettyClientSlices(cfg); // NOPMD CloseResource - lifecycle owned by clientLease (closed in finally/exception handlers)
@@ -1110,7 +1124,7 @@ public class RepositorySlices {
                 // answers a browser 404, so BrowsableSlice renders its HTML index
                 // of the same storage, behind the same credentials (as file-proxy).
                 // Only /releases is browsable: the registry routes keep their 404s.
-                slice = trimPathSlice(this.releasesBrowsable(
+                slice = trimmed(cfg, this.releasesBrowsable(
                     this.proxyEvict(
                         cfg,
                         new CombinedAuthzSliceWrap(
@@ -1252,7 +1266,7 @@ public class RepositorySlices {
                 // them — php-proxy was effectively unauthenticated.
                 // The alias is stripped OUTSIDE the eviction, so a DELETE
                 // through /direct-dists/<x> evicts what a GET of it caches.
-                slice = trimPathSlice(new PathPrefixStripSlice(
+                slice = trimmed(cfg, new PathPrefixStripSlice(
                     this.proxyEvict(
                         cfg,
                         new CombinedAuthzSliceWrap(
@@ -1340,7 +1354,7 @@ public class RepositorySlices {
                 );
                 // Browsing disabled for proxy repos - files are fetched on-demand from upstream
                 // Directory structure is not meaningful for proxies
-                slice = trimPathSlice(this.proxyEvict(cfg, mavenProxySlice));
+                slice = trimmed(cfg, this.proxyEvict(cfg, mavenProxySlice));
                 break;
             case "go":
                 slice = browsableTrimPathSlice(
@@ -1361,7 +1375,7 @@ public class RepositorySlices {
             case "go-proxy":
                 clientLease = jettyClientSlices(cfg);
                 clientSlices = clientLease.client();
-                slice = trimPathSlice(this.proxyEvict(
+                slice = trimmed(cfg, this.proxyEvict(
                     cfg,
                     new CombinedAuthzSliceWrap(
                         new TimeoutSlice(
@@ -1395,21 +1409,17 @@ public class RepositorySlices {
                     ),
                     settings.httpClientSettings().proxyTimeout()
                 );
-                // npm-proxy routing: audit anonymous (via SecurityAuditProxySlice), login blocked, downloads require JWT
+                // npm-proxy routing: audits and downloads need read access,
+                // login is answered by Pantera, other user management is refused.
                 // A DELETE of a package path evicts its cached copy; the
                 // registry's own /-/ namespace and unpublish (-rev) paths
                 // keep their answers (declined / 405).
-                slice = trimPathSlice(this.proxyEvict(
+                slice = trimmed(cfg, this.proxyEvict(
                     cfg,
                     new com.auto1.pantera.http.rt.SliceRoute(
-                    // Audit - anonymous, SecurityAuditProxySlice already strips headers
-                    new com.auto1.pantera.http.rt.RtRulePath(
-                        new com.auto1.pantera.http.rt.RtRule.All(
-                            com.auto1.pantera.http.rt.MethodRule.POST,
-                            new com.auto1.pantera.http.rt.RtRule.ByPath(".*/-/npm/v1/security/.*")
-                        ),
-                        npmProxySlice
-                    ),
+                    // Audit - forwarded to the remotes; SecurityAuditProxySlice
+                    // strips the client's headers.
+                    this.npmAuditRoute(cfg, npmProxySlice),
                     // npm login / whoami / profile get are answered by
                     // Pantera itself (they concern the Pantera identity, not
                     // the upstream); other user management is refused.
@@ -1498,7 +1508,8 @@ public class RepositorySlices {
                 );
                 // Create audit slice that aggregates results from ALL members
                 // This is critical for vulnerability scanning - local repos return {},
-                // but proxy repos return actual vulnerabilities from upstream
+                // but proxy repos return actual vulnerabilities from upstream, so the
+                // proxy members (and nested groups with one) decide the answer.
                 // CRITICAL: Pass member NAMES so GroupAuditSlice can rewrite paths!
                 // The same member list backs the merged keys and search routes.
                 final java.util.List<String> auditMemberNames = cfg.members();
@@ -1508,19 +1519,15 @@ public class RepositorySlices {
                     ))
                     .collect(java.util.stream.Collectors.toList());
                 final Slice npmGroupAuditSlice = new com.auto1.pantera.npm.http.audit.GroupAuditSlice(
-                    auditMemberNames, auditMemberSlices
+                    cfg.name(), auditMemberNames, auditMemberSlices,
+                    proxyMembers(auditMemberNames)
                 );
-                // npm-group: audit anonymous, user management blocked, all other operations require auth
-                slice = trimPathSlice(
+                // npm-group: audits and all other reads need read access,
+                // user management is refused.
+                slice = trimmed(cfg,
                     new com.auto1.pantera.http.rt.SliceRoute(
-                        // Audit - anonymous, uses GroupAuditSlice to aggregate from all members
-                        new com.auto1.pantera.http.rt.RtRulePath(
-                            new com.auto1.pantera.http.rt.RtRule.All(
-                                com.auto1.pantera.http.rt.MethodRule.POST,
-                                new com.auto1.pantera.http.rt.RtRule.ByPath(".*/-/npm/v1/security/.*")
-                            ),
-                            npmGroupAuditSlice
-                        ),
+                        // Audit - GroupAuditSlice aggregates the answers of all members
+                        this.npmAuditRoute(cfg, npmGroupAuditSlice),
                         // npm login / whoami / profile get are answered by
                         // Pantera itself (they concern the Pantera identity,
                         // not any member); other user management is refused.
@@ -1661,7 +1668,7 @@ public class RepositorySlices {
                     this::getOrCreateMemberRegistry,
                     getOrCreateBulkhead(cfg.name()).drainExecutor()
                 );
-                slice = trimPathSlice(
+                slice = trimmed(cfg,
                     new CombinedAuthzSliceWrap(
                         new ComposerGroupSlice(
                             composerDelegate,
@@ -1702,7 +1709,7 @@ public class RepositorySlices {
                     this::getOrCreateMemberRegistry,
                     getOrCreateBulkhead(cfg.name()).drainExecutor()
                 );
-                slice = trimPathSlice(
+                slice = trimmed(cfg,
                     new CombinedAuthzSliceWrap(
                         new com.auto1.pantera.group.MavenGroupSlice(
                             mavenDelegate,
@@ -1737,7 +1744,7 @@ public class RepositorySlices {
                 // private versions + upstream versions); every other request
                 // goes through the generic declared-order walk.
                 final List<String> goFlatMembers = flattenMembers(cfg.name());
-                slice = trimPathSlice(
+                slice = trimmed(cfg,
                     new CombinedAuthzSliceWrap(
                         new com.auto1.pantera.group.GoGroupSlice(
                             new GroupResolver(
@@ -1776,7 +1783,7 @@ public class RepositorySlices {
                     this::getOrCreateMemberRegistry,
                     getOrCreateBulkhead(cfg.name()).drainExecutor()
                 );
-                slice = trimPathSlice(
+                slice = trimmed(cfg,
                     new CombinedAuthzSliceWrap(
                         RepositorySlices.genericGroup(cfg.type(), genericResolver),
                         authentication(),
@@ -1793,7 +1800,7 @@ public class RepositorySlices {
                 clientSlices = clientLease.client();
                 // Inside the /simple strip: a DELETE of /simple/<project>/
                 // and of /<project>/ both evict the cached index.
-                slice = trimPathSlice(
+                slice = trimmed(cfg,
                     new PathPrefixStripSlice(
                         this.proxyEvict(cfg, new CombinedAuthzSliceWrap(
                             // pip search (XML-RPC POST) cannot be proxied:
@@ -1858,7 +1865,7 @@ public class RepositorySlices {
                 break;
             case "deb":
                 // Native DELETE (Packages/Release upkeep) + search-index cascade.
-                slice = trimPathSlice(
+                slice = trimmed(cfg,
                     this.nativeDelete(
                         cfg,
                         new DebianSlice(
@@ -1920,7 +1927,7 @@ public class RepositorySlices {
             case "hexpm":
                 // The release revert API (mix hex.publish --revert) stays
                 // native; every other path is the generic delete.
-                slice = trimPathSlice(
+                slice = trimmed(cfg,
                     this.hostedDelete(
                         cfg,
                         new HexSlice(cfg.storage(), securityPolicy(), authentication(),
@@ -1936,7 +1943,7 @@ public class RepositorySlices {
             case "pypi":
                 // Native DELETE (simple-index upkeep) + search-index cascade,
                 // inside the /simple strip: the cascade sees the storage key.
-                slice = trimPathSlice(
+                slice = trimmed(cfg,
                     new PathPrefixStripSlice(
                         this.nativeDelete(
                             cfg,
@@ -2228,6 +2235,52 @@ public class RepositorySlices {
     }
 
     /**
+     * The {@code npm audit} route of an npm-proxy or npm-group repository. An audit
+     * reads in meaning: it asks what the repository knows about the packages it
+     * lists. So it needs what a read of the repository needs, credentials of a user
+     * who may read it or the grant of its {@code anonymous_read}
+     * ({@link AnonymousAccessSlice} treats the audit {@code POST}s as reads), and
+     * credentials that do not authenticate get 401, as on every other route.
+     *
+     * <p>The proxy and the group read the audit body whole and post it to each
+     * remote or member, so its size is capped outside them, before anything reads it
+     * ({@link com.auto1.pantera.npm.http.audit.AuditBodyCapSlice}): the members of a
+     * group get a body within the group's cap.</p>
+     *
+     * @param cfg Repository config
+     * @param target Slice answering the audit: the proxy, or the group's audit slice
+     * @return Route matching every audit request
+     */
+    private com.auto1.pantera.http.rt.RtRulePath npmAuditRoute(
+        final RepoConfig cfg, final Slice target
+    ) {
+        return new com.auto1.pantera.http.rt.RtRulePath(
+            new com.auto1.pantera.http.rt.RtRule.All(
+                com.auto1.pantera.http.rt.MethodRule.POST,
+                new com.auto1.pantera.http.rt.RtRule.ByPath(".*/-/npm/v1/security/.*")
+            ),
+            new CombinedAuthzSliceWrap(
+                new com.auto1.pantera.npm.http.audit.AuditBodyCapSlice(
+                    target,
+                    com.auto1.pantera.npm.http.audit.AuditBodyCapSlice.cap(
+                        RepositorySlices.NPM_AUDIT_MAX_BODY,
+                        cfg.contentLengthMax(),
+                        com.auto1.pantera.settings.policy.RequestLimitsSettingsLoader
+                            .maxRequestBodyBytes()
+                    ),
+                    cfg.name()
+                ),
+                authentication(),
+                tokens.auth(),
+                new OperationControl(
+                    securityPolicy(),
+                    new AdapterBasicPermission(cfg.name(), Action.Standard.READ)
+                )
+            )
+        );
+    }
+
+    /**
      * Account routes of an npm-proxy or npm-group repository. They concern
      * the caller's Pantera identity, never a member or the upstream, so they
      * are answered here: the legacy {@code npm login} / {@code npm adduser}
@@ -2506,6 +2559,26 @@ public class RepositorySlices {
         );
     }
 
+    /**
+     * Trim the first path segment (the repository name). On a dedicated port
+     * the client-facing base is stamped from that segment first, as
+     * {@code SliceByPath} does on the main port, so links keep it.
+     *
+     * @param cfg Repository config
+     * @param original Slice to wrap
+     * @return Trimming slice
+     */
+    private static Slice trimmed(final RepoConfig cfg, final Slice original) {
+        final Slice trim = trimPathSlice(original);
+        final Slice res;
+        if (cfg.port().isPresent()) {
+            res = new DedicatedPortBaseSlice(trim, cfg);
+        } else {
+            res = trim;
+        }
+        return res;
+    }
+
     private static Slice trimPathSlice(final Slice original) {
         return new TrimPathSlice(original, RepositorySlices.PATTERN);
     }
@@ -2606,7 +2679,7 @@ public class RepositorySlices {
      * @return Slice chain: TrimPathSlice(BrowsableSlice(origin))
      */
     private Slice browsableTrimPathSlice(final Slice origin, final RepoConfig cfg) {
-        return trimPathSlice(this.browsable(origin, cfg));
+        return trimmed(cfg, this.browsable(origin, cfg));
     }
 
     /**
@@ -3245,7 +3318,6 @@ public class RepositorySlices {
         private final String jksPath;
         private final String jksPwd;
         private final boolean followRedirects;
-        private final boolean http3;
         private final long connectTimeout;
         private final long idleTimeout;
         private final long proxyTimeout;
@@ -3259,7 +3331,6 @@ public class RepositorySlices {
             final String jksPath,
             final String jksPwd,
             final boolean followRedirects,
-            final boolean http3,
             final long connectTimeout,
             final long idleTimeout,
             final long proxyTimeout,
@@ -3272,7 +3343,6 @@ public class RepositorySlices {
             this.jksPath = jksPath;
             this.jksPwd = jksPwd;
             this.followRedirects = followRedirects;
-            this.http3 = http3;
             this.connectTimeout = connectTimeout;
             this.idleTimeout = idleTimeout;
             this.proxyTimeout = proxyTimeout;
@@ -3288,7 +3358,6 @@ public class RepositorySlices {
                 settings.jksPath(),
                 settings.jksPwd(),
                 settings.followRedirects(),
-                settings.http3(),
                 settings.connectTimeout(),
                 settings.idleTimeout(),
                 settings.proxyTimeout(),
@@ -3306,7 +3375,6 @@ public class RepositorySlices {
             final HttpClientSettings copy = new HttpClientSettings()
                 .setTrustAll(this.trustAll)
                 .setFollowRedirects(this.followRedirects)
-                .setHttp3(this.http3)
                 .setConnectTimeout(this.connectTimeout)
                 .setIdleTimeout(this.idleTimeout)
                 .setProxyTimeout(this.proxyTimeout)
@@ -3343,7 +3411,6 @@ public class RepositorySlices {
             }
             return this.trustAll == other.trustAll
                 && this.followRedirects == other.followRedirects
-                && this.http3 == other.http3
                 && this.connectTimeout == other.connectTimeout
                 && this.idleTimeout == other.idleTimeout
                 && this.proxyTimeout == other.proxyTimeout
@@ -3362,7 +3429,6 @@ public class RepositorySlices {
                 this.jksPath,
                 this.jksPwd,
                 this.followRedirects,
-                this.http3,
                 this.connectTimeout,
                 this.idleTimeout,
                 this.proxyTimeout,

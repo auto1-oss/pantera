@@ -194,8 +194,7 @@ public final class EcsLoggingSlice implements Slice {
 
     /**
      * Ctor for a listener where forwarding headers may never decide the client
-     * address: a proxy-protocol listener, or one with no trusted proxy such
-     * as HTTP/3.
+     * address: a proxy-protocol listener.
      * @param origin Origin slice
      * @param remoteAddress Remote client address
      * @param span Trace context of the request
