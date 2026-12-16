@@ -227,6 +227,19 @@ public interface Settings extends AutoCloseable {
     }
 
     /**
+     * Whether a user must change the password before using the management
+     * API ({@code users.must_change_password}), cached for the
+     * {@code /api/v1/*} filter. Exposed so the user handlers drop a user's
+     * entry when the password is changed or reset.
+     *
+     * @return The cached flag; empty in deployments without a database,
+     *  whose API refuses nothing for it
+     */
+    default Optional<com.auto1.pantera.auth.CachedMustChangePassword> mustChangePassword() {
+        return Optional.empty();
+    }
+
+    /**
      * The failed logins behind the login delay and the account lock of the
      * sign-in chain these settings built.
      *

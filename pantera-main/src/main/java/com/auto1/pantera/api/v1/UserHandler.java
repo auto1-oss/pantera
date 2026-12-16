@@ -106,6 +106,15 @@ public final class UserHandler {
     private final com.auto1.pantera.auth.CachedLocalEnabledFilter enabledFilter;
 
     /**
+     * Cached first-login password-change flag of the {@code /api/v1/*}
+     * filter, whose per-user entry is dropped with the other cached views of
+     * a user: the own password change clears the flag and the next request
+     * passes at once. May be {@code null} when the server has no database.
+     * @since 2.2.21
+     */
+    private final com.auto1.pantera.auth.CachedMustChangePassword mustChange;
+
+    /**
      * Privilege ceiling for user writes (B14/B15).
      */
     private final UserWriteGuard guard;
@@ -137,7 +146,7 @@ public final class UserHandler {
     }
 
     /**
-     * Full ctor.
+     * Ctor without the password-change flag.
      * @param users Crud users object
      * @param caches Pantera caches
      * @param security Pantera security
@@ -154,11 +163,36 @@ public final class UserHandler {
         final PanteraSecurity security, final RevocationBlocklist blocklist,
         final UserTokenDao tokenDao,
         final com.auto1.pantera.auth.CachedLocalEnabledFilter enabledFilter) {
+        this(users, caches, security, blocklist, tokenDao, enabledFilter, null);
+    }
+
+    /**
+     * Full ctor.
+     * @param users Crud users object
+     * @param caches Pantera caches
+     * @param security Pantera security
+     * @param blocklist Revocation blocklist for access-token revocation
+     *     on user disable; may be {@code null}
+     * @param tokenDao Token DAO for refresh / API token revocation on
+     *     user disable; may be {@code null}
+     * @param enabledFilter Cached local-enabled filter whose per-user
+     *     entry is invalidated on enable / disable / update / delete;
+     *     may be {@code null} when not wired
+     * @param mustChange Cached password-change flag whose per-user entry
+     *     is invalidated with the others; may be {@code null} when not wired
+     * @checkstyle ParameterNumberCheck (6 lines)
+     */
+    public UserHandler(final CrudUsers users, final PanteraCaches caches,
+        final PanteraSecurity security, final RevocationBlocklist blocklist,
+        final UserTokenDao tokenDao,
+        final com.auto1.pantera.auth.CachedLocalEnabledFilter enabledFilter,
+        final com.auto1.pantera.auth.CachedMustChangePassword mustChange) {
         this.users = users;
         this.ucache = caches.usersCache();
         this.pcache = caches.policyCache();
         this.policy = security.policy();
         this.enabledFilter = enabledFilter;
+        this.mustChange = mustChange;
         this.revoker = new com.auto1.pantera.auth.SessionRevoker(blocklist, tokenDao);
         this.guard = new UserWriteGuard(users, security.policy());
     }
@@ -447,6 +481,9 @@ public final class UserHandler {
         this.ucache.invalidate(uname);
         this.pcache.invalidate(uname);
         this.invalidateEnabled(uname);
+        if (this.mustChange != null) {
+            this.mustChange.invalidate(uname);
+        }
     }
 
     /**
@@ -499,9 +536,7 @@ public final class UserHandler {
             HandlerExecutor.get()
         ).whenComplete((ignored, err) -> {
             if (err == null) {
-                this.ucache.invalidate(uname);
-                this.pcache.invalidate(uname);
-                this.invalidateEnabled(uname);
+                this.invalidate(uname);
                 ctx.response().setStatusCode(200).end();
             } else {
                 final Throwable cause = err.getCause() != null ? err.getCause() : err;
@@ -579,7 +614,9 @@ public final class UserHandler {
                 // ucache is a PublishingCleanable wrapping CachedUsers:
                 // invalidate() does a full L1+L2 flush (the cache is keyed by
                 // SHA-256(username:password)) and broadcasts it cluster-wide.
-                // The policy and enabled-flag caches are refreshed too.
+                // The policy, enabled-flag and password-change caches are
+                // refreshed too: the user who had to change the password
+                // passes the API filter with the next request.
                 this.invalidate(uname);
                 ctx.response().setStatusCode(200).end();
             }
@@ -631,9 +668,7 @@ public final class UserHandler {
             HandlerExecutor.get()
         ).whenComplete((ignored, err) -> {
             if (err == null) {
-                this.ucache.invalidate(uname);
-                this.pcache.invalidate(uname);
-                this.invalidateEnabled(uname);
+                this.invalidate(uname);
                 ctx.response().setStatusCode(200).end();
             } else {
                 final Throwable cause = err.getCause() != null ? err.getCause() : err;
@@ -675,9 +710,7 @@ public final class UserHandler {
                 .log();
         }, HandlerExecutor.get()).whenComplete((ignored, err) -> {
             if (err == null) {
-                this.ucache.invalidate(uname);
-                this.pcache.invalidate(uname);
-                this.invalidateEnabled(uname);
+                this.invalidate(uname);
                 ctx.response().setStatusCode(200).end();
             } else {
                 final Throwable cause = err.getCause() != null ? err.getCause() : err;
