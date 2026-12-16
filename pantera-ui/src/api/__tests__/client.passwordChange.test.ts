@@ -5,6 +5,7 @@ import {
   type AxiosResponse,
   type InternalAxiosRequestConfig,
 } from 'axios'
+import { sentToPasswordChange } from '@/utils/passwordChange'
 
 const HOME = 'http://localhost:3000/'
 const CHANGE_PAGE = 'http://localhost:3000/auth/change-password'
@@ -96,6 +97,7 @@ describe('API client: a user who must change the password', () => {
     expect(sent, 'no refresh may be tried').toEqual(['GET /repositories'])
     expect(result, 'the caller must not fail, so no error is shown before the page changes')
       .toBe('pending')
+    expect(sentToPasswordChange(), 'the page must learn why it was opened').toBe(true)
   })
 
   it('leaves a refusal on the change-password page to the view', async () => {
@@ -109,6 +111,7 @@ describe('API client: a user who must change the password', () => {
 
     expect(window.location.href, 'the page must stay').toBe(CHANGE_PAGE)
     expect(localStorage.getItem('access_token'), 'the session must be kept').toBe('access-1')
+    expect(sentToPasswordChange(), 'no page load, no note').toBe(false)
   })
 
   it('sends the user there when the call repeated after a refresh is refused', async () => {

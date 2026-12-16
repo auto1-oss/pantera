@@ -4,6 +4,7 @@ import axios, {
   type AxiosRequestConfig,
 } from 'axios'
 import { rememberSignOutReason, type SignOutReason } from '@/utils/authError'
+import { rememberPasswordChangeRedirect } from '@/utils/passwordChange'
 
 /**
  * Axios config shape extended with a private retry marker.
@@ -153,6 +154,10 @@ export function initApiClient(baseUrl: string): AxiosInstance {
       // replaced. On that page itself the view shows the refusal.
       if (isPasswordChangeRequired(error)) {
         if (window.location.pathname !== PASSWORD_CHANGE_PAGE) {
+          // The page learns why it was opened: when /auth/me already says
+          // the password was changed, it stays instead of sending the person
+          // back here in a loop.
+          rememberPasswordChangeRedirect()
           window.location.href = PASSWORD_CHANGE_PAGE
           return new Promise<never>(() => {})
         }

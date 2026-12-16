@@ -85,8 +85,9 @@ public final class PasswordChangeGate {
      * password_change_check}) that names the user. Refusing would lock every
      * user out of the API while the database is down, the flag being set for
      * the bootstrap administrator only, and that user needs the database to
-     * sign in. A flag that was read stays in force: the cache keeps a user it
-     * read as flagged while it cannot read the flag again.</p>
+     * sign in. A flag the cache holds stays in force: it keeps a user it read
+     * as flagged while it cannot read the flag again, until the entry is
+     * dropped (idle, restart, eviction).</p>
      *
      * @param method HTTP method
      * @param path Path as the router matches it:

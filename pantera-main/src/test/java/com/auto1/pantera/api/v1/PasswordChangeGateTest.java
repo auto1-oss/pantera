@@ -49,6 +49,8 @@ final class PasswordChangeGateTest {
         "POST, /api/v1/users/bob/password",
         "POST, /api/v1/users/admin/password/x",
         "POST, /api/v1/users/admin%2Fx/password",
+        "POST, /api/v1/users/ADMIN/password",
+        "POST, /api/v1/users/Admin/password",
         "PUT, /api/v1/users/admin/password",
         "POST, /api/v1/auth/me",
         "GET, /api/v1/auth/refresh",
