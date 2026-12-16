@@ -448,6 +448,13 @@ public final class AsyncApiVerticle extends AbstractVerticle {
             this.jwtTokens != null
                 ? (com.auto1.pantera.auth.UnifiedJwtAuthHandler) this.jwtTokens.auth()
                 : null;
+        // First-login password change (2.2.21): while the signed-in user must
+        // change the password, the filter refuses the API but for the change.
+        final PasswordChangeGate passwordChange = new PasswordChangeGate(
+            this.settings.mustChangePassword()
+                .<com.auto1.pantera.auth.MustChangePassword>map(flags -> flags)
+                .orElse(com.auto1.pantera.auth.MustChangePassword.NONE)
+        );
         router.route("/api/v1/*").handler(ctx -> {
             final String path = ctx.request().path();
             // Skip JWT auth ONLY for the exact public routes (registered before
@@ -493,6 +500,19 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                             return;
                         }
                         final com.auto1.pantera.http.auth.AuthUser authUser = valid.user();
+                        // Every token of a user who must change the password
+                        // reaches /auth/me, /auth/refresh and the own
+                        // password change only. The steady path reads memory.
+                        if (passwordChange.refuses(
+                            ctx.request().method(), ctx.normalizedPath(), authUser.name(),
+                            new ApiAuditContext(ctx).value()
+                        )) {
+                            ApiResponse.sendError(
+                                ctx, 403, "PASSWORD_CHANGE_REQUIRED",
+                                "Change your password before using the API"
+                            );
+                            return;
+                        }
                         // Bridge into Vert.x User so ctx.user().principal() works
                         // for all downstream handlers (me, generate, list, settings, etc.)
                         // The verified type and JTI ride along so /auth/refresh can
@@ -595,7 +615,8 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                     ? new com.auto1.pantera.db.dao.UserTokenDao(this.dataSource) : null;
             new UserHandler(
                 users, this.caches, this.security, blocklist, utDao,
-                this.settings.cachedLocalEnabledFilter().orElse(null)
+                this.settings.cachedLocalEnabledFilter().orElse(null),
+                this.settings.mustChangePassword().orElse(null)
             ).register(router);
         }
         // Account lock: who is locked, and the unlock of one user or all.

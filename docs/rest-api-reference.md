@@ -48,6 +48,22 @@ All `/api/v1/*` endpoints require a JWT Bearer token in the `Authorization` head
 
 CORS is enabled for all `/api/v1/*` routes with `Access-Control-Allow-Origin: *`.
 
+**Password change required (2.2.21).** While a user must change the password (`must_change_password: true` in `GET /api/v1/auth/me`; the bootstrap administrator until its first change), every request with a token of that user is refused with `403`, whatever the token: a session of the UI or an API token. Only these pass:
+
+- `GET /api/v1/auth/me`
+- `POST /api/v1/auth/refresh`
+- `POST /api/v1/users/<own name>/password`: the user's own password change; another user's password stays refused
+
+```json
+{
+  "error": "PASSWORD_CHANGE_REQUIRED",
+  "message": "Change your password before using the API",
+  "status": 403
+}
+```
+
+The change revokes every token of the user, as every password change does: sign in again with the new password, and make new API tokens. The routes above that need no token are not affected. A server without a database has no such flag and refuses nothing for it.
+
 ### POST /api/v1/auth/token
 
 Authenticate with username and password. Returns an RS256-signed access token and a refresh token. Auth providers are tried in priority order (local, Okta, Keycloak).
@@ -282,9 +298,12 @@ Get the currently authenticated user's profile, including resolved permissions a
     "api_cooldown_permissions": ["read", "write"],
     "api_search_permissions": ["read", "write"],
     "can_delete_artifacts": true
-  }
+  },
+  "must_change_password": false
 }
 ```
+
+`must_change_password` (users kept in the database) `true` means the user must change the password before anything else: the other routes answer `403 PASSWORD_CHANGE_REQUIRED` until then ([Authentication](#1-authentication)).
 
 **curl example:**
 
@@ -1227,6 +1246,8 @@ Change a user's password.
 - **Another user's password** (reset): requires `api_user_permissions:change_password`, no `old_pass`, and the privilege ceiling of `PUT /api/v1/users/:name` — unless you hold `all_permission`, the target must hold no `all_permission` and only roles you also hold (`403` otherwise).
 
 Either way the new password must satisfy the password policy (`400 WEAK_PASSWORD`), and every live token of the user is revoked.
+
+A user who must change the password (`PASSWORD_CHANGE_REQUIRED`) can call this route for the own name only; the change clears the flag.
 
 **Authentication:** JWT Bearer token required.
 **Permission:** none for your own password; `api_user_permissions:change_password` to reset another user's
@@ -4667,6 +4688,7 @@ All API errors follow a consistent JSON format:
 | `BAD_REQUEST`     | 400         | Invalid request body or parameters   |
 | `UNAUTHORIZED`    | 401         | Missing or invalid credentials       |
 | `FORBIDDEN`       | 403         | Insufficient permissions             |
+| `PASSWORD_CHANGE_REQUIRED` | 403 | The user must change the password first; see [Authentication](#1-authentication) |
 | `NOT_FOUND`       | 404         | Resource not found                   |
 | `CONFLICT`        | 409         | Resource conflict (e.g., dependency) |
 | `INTERNAL_ERROR`  | 500         | Server-side error                    |
