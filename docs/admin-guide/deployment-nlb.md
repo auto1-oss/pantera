@@ -14,7 +14,7 @@ The Vert.x-served HTTP/1 + HTTP/2 listeners already honor the `meta.http_server.
 
 ## Checklist for NLB deployments
 
-1. NLB target-group protocol is TCP (Layer 4). Termination of TLS happens inside Pantera, not the LB.
+1. NLB target-group protocol is TCP (Layer 4). Pantera's repository listeners (the main port and every repository `port`) serve cleartext HTTP/1.1 and HTTP/2 and terminate no TLS: terminate it on the NLB, with a TLS listener forwarding to the TCP target group, and set `client_base_scheme` to `https` so the links Pantera writes say `https` (see [Client-facing base URL settings](../configuration-reference.md#client-facing-base-url-settings-auth_settings-table)).
 2. NLB is configured to send PROXY v2 on every target connection (target-group attribute `proxy_protocol_v2.enabled=true` on AWS NLB).
 3. For HTTP/1 + HTTP/2: set `meta.http_server.use-proxy-protocol: true` in `pantera.yml`.
 4. Verify access logs now show real client IPs (`client.ip` in the ECS JSON line), not the LB's IP.
