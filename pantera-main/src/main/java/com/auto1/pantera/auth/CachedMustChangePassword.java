@@ -27,20 +27,23 @@ import java.util.concurrent.ForkJoinPool;
  * from the database, kept in memory so that a request does not query it.
  *
  * <p>One instance serves every API verticle of the process. A flag is read
- * on the first request of a user, then again in the background at most once
- * per {@link #REFRESH} while the user keeps calling: the request that finds
- * it older gets the kept value, the next ones the new one. A change of the
- * flag through the API ({@code UserHandler}: own password change, reset,
- * delete, enable, disable) drops the entry here at once and on the other
- * nodes through the {@code pantera:cache:invalidate} channel of Valkey,
- * namespace {@link #NAMESPACE}, as the enabled flag of
- * {@link CachedLocalEnabledFilter} is dropped. A flag written to the table
- * by hand is seen within {@link #REFRESH}.</p>
+ * on the first request of a user. Once it is {@link #REFRESH} old, the next
+ * request starts a read in the background and still gets the old value, as
+ * does every request that arrives while the read runs. So a flag written to
+ * the table by hand is seen about {@link #REFRESH} later, once the user has
+ * made one more request. A change of the flag through the API
+ * ({@code UserHandler}: own password change, reset, delete, enable,
+ * disable) drops the entry here at once and on the other nodes through the
+ * {@code pantera:cache:invalidate} channel of Valkey, namespace
+ * {@link #NAMESPACE}, as the enabled flag of {@link CachedLocalEnabledFilter}
+ * is dropped.</p>
  *
  * <p>When the database fails, a flag that was read is kept: a refresh that
  * fails logs a {@code WARN} ({@code event.action: password_change_check})
- * and keeps the value, so a flagged user stays refused. A first read that
- * fails is not cached; the error goes to the caller, which decides
+ * and keeps the value, so a flagged user stays refused while the entry
+ * lives. An entry is gone when the user made no request for 10 minutes,
+ * after a restart and after an eviction; the read that follows, when it
+ * fails, is not cached and its error goes to the caller, which decides
  * ({@code PasswordChangeGate} lets the request through).</p>
  *
  * @since 2.2.21
