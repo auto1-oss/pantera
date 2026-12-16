@@ -1425,7 +1425,7 @@ The cap in force is the lowest of this setting, the repository's `content-length
 
 ### 2.6 HTTP/3 Protocol Support
 
-HTTP/3 is not available in 2.2.x. Repositories are served over HTTP/1.1 and HTTP/2, and requests to upstream registries use HTTP/1.1. The HTTP/3 settings are ignored, with a `WARN` for each one that turns HTTP/3 on:
+HTTP/3 is not available in 2.2.x or 2.3.0. Repositories are served over HTTP/1.1 and HTTP/2, and requests to upstream registries use HTTP/1.1. The HTTP/3 settings are ignored, with a `WARN` for each one that turns HTTP/3 on:
 
 | Setting | Where | What Pantera does |
 |---------|-------|-------------------|

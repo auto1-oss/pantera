@@ -349,7 +349,7 @@ The cause is logged only. Response bodies carry fixed generic text (`Upstream te
 
 ## HTTP/3 Settings
 
-HTTP/3 is not available in 2.2.x. A setting that turns it on is ignored and logged as a `WARN` under logger `com.auto1.pantera`, with `event.action: http3_unavailable`, `event.category: configuration` and `event.outcome: failure`:
+HTTP/3 is not available in 2.2.x or 2.3.0. A setting that turns it on is ignored and logged as a `WARN` under logger `com.auto1.pantera`, with `event.action: http3_unavailable`, `event.category: configuration` and `event.outcome: failure`:
 
 | Setting | When | `repository.name` | `message` |
 |---|---|---|---|
