@@ -6,11 +6,11 @@
   <parent>
     <groupId>com.auto1.pantera</groupId>
     <artifactId>pantera</artifactId>
-    <version>2.2.20</version>
+    <version>2.2.21</version>
   </parent>
 
   <artifactId>pantera-core</artifactId>
-  <version>2.2.20</version>
+  <version>2.2.21</version>
   <packaging>jar</packaging>
   <properties>
     <header.license>${project.basedir}/../LICENSE.header</header.license>
@@ -19,7 +19,7 @@
     <dependency>
       <groupId>com.auto1.pantera</groupId>
       <artifactId>pantera-storage-core</artifactId>
-      <version>2.2.20</version>
+      <version>2.2.21</version>
       <scope>compile</scope>
       <!-- Do not remove this exclusion! No tests will run if dependency is not excluded! -->
       <exclusions>
@@ -86,6 +86,12 @@
       <artifactId>caffeine</artifactId>
       <version>3.3.1</version>
       <scope>compile</scope>
+    </dependency>
+    <!-- PGP keyring and signature verification (com.auto1.pantera.security.pgp) -->
+    <dependency>
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bcpg-lts8on</artifactId>
+      <version>${bouncycastle-lts.version}</version>
     </dependency>
     <!-- Lettuce: Redis/Valkey client for L2 cache -->
     <dependency>
@@ -186,6 +192,22 @@
             <goals>
               <goal>test-jar</goal>
             </goals>
+          </execution>
+          <!-- The keyring contract alone, for pantera-main's database keyring
+               test: the whole test jar would bring this module's
+               log4j2-test.xml onto pantera-main's test classpath. -->
+          <execution>
+            <id>pgp-contract</id>
+            <goals>
+              <goal>test-jar</goal>
+            </goals>
+            <configuration>
+              <classifier>pgp-contract</classifier>
+              <includes>
+                <include>com/auto1/pantera/security/pgp/ScopedKeyringContract*.class</include>
+                <include>com/auto1/pantera/security/pgp/TestPgpKeys*.class</include>
+              </includes>
+            </configuration>
           </execution>
         </executions>
       </plugin>

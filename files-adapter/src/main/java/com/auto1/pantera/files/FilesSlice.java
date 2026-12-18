@@ -29,6 +29,7 @@ import com.auto1.pantera.http.rt.RtRule;
 import com.auto1.pantera.http.rt.RtRulePath;
 import com.auto1.pantera.http.rt.SliceRoute;
 import com.auto1.pantera.http.slice.HeadSlice;
+import com.auto1.pantera.http.slice.PlainDirectorySlice;
 import com.auto1.pantera.http.slice.KeyFromPath;
 import com.auto1.pantera.http.slice.SliceDelete;
 import com.auto1.pantera.http.slice.StorageArtifactSlice;
@@ -42,8 +43,6 @@ import com.auto1.pantera.security.perms.AdapterBasicPermission;
 import com.auto1.pantera.security.policy.Policy;
 import com.auto1.pantera.vertx.VertxSliceServer;
 
-import java.util.Arrays;
-import java.util.Locale;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.regex.Pattern;
@@ -192,12 +191,8 @@ public final class FilesSlice extends Slice.Wrap {
                                 // stored key: list it as plain text for non-browser
                                 // clients. Browsers fall through to a 404 so the
                                 // wrapping BrowsableSlice renders its HTML index.
-                                new PlainDirectory(),
-                                new ListBlobsSlice(
-                                    storage,
-                                    BlobListFormat.Standard.TEXT,
-                                    FilesSlice.PLAIN_TEXT
-                                )
+                                new PlainDirectorySlice.Rule(),
+                                new PlainDirectorySlice(storage)
                             ),
                             new RtRulePath(
                                 RtRule.FALLBACK,
@@ -309,31 +304,6 @@ public final class FilesSlice extends Slice.Wrap {
             )
         ) {
             server.start();
-        }
-    }
-
-    /**
-     * Matches a directory request (path ends with a slash) from a client
-     * that did not ask for HTML. A browser navigation lists a
-     * {@code text/html} media range (e.g.
-     * {@code text/html,application/xhtml+xml,...;q=0.9}); such requests are
-     * left to the blob route, whose 404 lets the wrapping
-     * {@code BrowsableSlice} serve its HTML directory index.
-     *
-     * @since 2.2.9
-     */
-    private static final class PlainDirectory implements RtRule {
-
-        @Override
-        public boolean apply(final RequestLine line, final Headers headers) {
-            return line.uri().getPath().endsWith("/")
-                && headers.stream()
-                    .filter(hdr -> Accept.NAME.equalsIgnoreCase(hdr.getKey()))
-                    .flatMap(hdr -> Arrays.stream(hdr.getValue().split(",")))
-                    .noneMatch(
-                        range -> range.trim().toLowerCase(Locale.ROOT)
-                            .startsWith(FilesSlice.HTML_TEXT)
-                    );
         }
     }
 }

@@ -172,8 +172,9 @@ public final class JdbcAuditService implements AuditService {
 
     /**
      * Minimal JSON encoder for the {@code details} map. Handles strings,
-     * numbers, booleans, and nested maps. Other types are rendered via
-     * {@code String.valueOf()} and quoted as strings. We avoid pulling in
+     * numbers, booleans, and collections, written as arrays. Other types,
+     * nested maps included, are rendered via {@code String.valueOf()} and
+     * quoted as strings. We avoid pulling in
      * Jackson here to keep the {@code pantera-main} dependency surface
      * unchanged.
      *
@@ -217,6 +218,19 @@ public final class JdbcAuditService implements AuditService {
         }
         if (value instanceof Number) {
             out.append(value);
+            return;
+        }
+        if (value instanceof java.util.Collection<?> items) {
+            out.append('[');
+            boolean first = true;
+            for (final Object item : items) {
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                appendValue(out, item);
+            }
+            out.append(']');
             return;
         }
         appendQuoted(out, String.valueOf(value));

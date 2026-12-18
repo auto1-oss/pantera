@@ -181,7 +181,7 @@ meta:
         type: fs
         path: /var/pantera/security
   policy:
-    type: pantera
+    type: local
     storage:
       type: fs
       path: /var/pantera/security

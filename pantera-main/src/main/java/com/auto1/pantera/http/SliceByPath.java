@@ -160,7 +160,7 @@ final class SliceByPath implements Slice {
      * @param cfg Repository configuration
      * @return Configured URL, or empty for any other repository type
      */
-    private static Optional<String> legacyComposerUrl(final RepoConfig cfg) {
+    static Optional<String> legacyComposerUrl(final RepoConfig cfg) {
         final Optional<String> result;
         if ("php".equals(cfg.type())) {
             result = cfg.settings().flatMap(yaml -> Optional.ofNullable(yaml.string("url")));

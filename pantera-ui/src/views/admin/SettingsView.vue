@@ -9,6 +9,7 @@ import {
   getCircuitBreakerSettings, updateCircuitBreakerSettings,
   getUpstreamBreakerSettings, updateUpstreamBreakerSettings,
   getDockerSettings, updateDockerSettings,
+  getFileProxyMetadataSettings, updateFileProxyMetadataSettings,
   getClientBaseUrlSettings, updateClientBaseUrlSettings,
   getRequestLimitsSettings, updateRequestLimitsSettings,
   getEgressSettings, updateEgressSettings,
@@ -27,6 +28,7 @@ import Card from 'primevue/card'
 import Button from 'primevue/button'
 import InputText from 'primevue/inputtext'
 import InputNumber from 'primevue/inputnumber'
+import Textarea from 'primevue/textarea'
 import InputSwitch from 'primevue/inputswitch'
 import Dropdown from 'primevue/dropdown'
 import AutoComplete from 'primevue/autocomplete'
@@ -50,6 +52,7 @@ const saving = ref<string | null>(null)
  */
 type SectionId =
   | 'prefixes' | 'jwt' | 'auth' | 'circuit_breaker' | 'upstream_breaker' | 'docker_proxy'
+  | 'file_proxy_metadata'
   | 'cooldown' | 'http_client' | 'bulkhead' | 'http_server'
   | 'external_links' | 'client_base_url'
   | 'request_limits' | 'egress' | 'failed_logins' | 'sign_in_report'
@@ -105,6 +108,10 @@ const SECTION_META: Record<SectionId, SectionMeta> = {
   },
   docker_proxy: {
     label: 'Docker Proxy Tags',
+    hotReload: true,
+  },
+  file_proxy_metadata: {
+    label: 'File proxy metadata',
     hotReload: true,
   },
   request_limits: {
@@ -192,6 +199,12 @@ const ubMaxBackoffSeconds = ref(3600)
 // an emptied number field holds null.
 const dockerTagRefreshSeconds = ref<number | null>(3600)
 
+// File proxy metadata: the patterns (one glob per line, relative to the
+// repository root) of the file-proxy paths refreshed in the background, and
+// the ISO-8601 age of a stored copy that starts a refresh.
+const fileProxyMetadataPaths = ref('**/index.json')
+const fileProxyMetadataMaxAge = ref('PT2H')
+
 // Security policy settings (2.2.9) — DB-backed, env vars are the fallback
 // tier only. Request & storage limits: the body cap is stored in bytes on
 // the server and edited here in MiB; fs storage roots is the
@@ -218,6 +231,8 @@ const failedLoginsUnlockAfterMinutes = ref(0)
 const failedLoginsForgetAfterMinutes = ref(0)
 const failedLoginsCountRejectedKeys = ref(false)
 const failedLoginsLockAllCredentials = ref(true)
+const failedLoginsFullLockEnabled = ref(true)
+const failedLoginsFullLockAddresses = ref<number | null>(3)
 const failedLoginsSecondFactorLimit = ref(5)
 const failedLoginsSecondFactorPauseMinutes = ref(15)
 // Sign-in report (2.2.15): whether Pantera notes who fails to sign in, and
@@ -268,7 +283,7 @@ const allProxyTypes = [
   'maven-proxy', 'docker-proxy', 'npm-proxy', 'pypi-proxy',
   'helm-proxy', 'go-proxy', 'nuget-proxy', 'debian-proxy',
   'rpm-proxy', 'conda-proxy', 'gem-proxy', 'conan-proxy',
-  'hexpm-proxy', 'php-proxy', 'file-proxy',
+  'hexpm-proxy', 'php-proxy', 'file-proxy', 'terraform-proxy',
 ]
 const proxyTypeSuggestions = ref<string[]>([])
 function searchProxyTypes(event: { query: string }) {
@@ -421,6 +436,10 @@ onMounted(async () => {
       getDockerSettings().then(s => {
         dockerTagRefreshSeconds.value = s.tag_refresh_seconds ?? 3600
       }),
+      getFileProxyMetadataSettings().then(s => {
+        fileProxyMetadataPaths.value = (s.file_proxy_metadata_paths ?? ['**/index.json']).join('\n')
+        fileProxyMetadataMaxAge.value = s.file_proxy_metadata_max_age ?? 'PT2H'
+      }),
       getClientBaseUrlSettings().then(s => {
         trustForwardedHeaders.value = s.trust_forwarded_headers === 'true'
         clientBaseHostAllowlist.value = s.client_base_host_allowlist ?? ''
@@ -448,6 +467,9 @@ onMounted(async () => {
         failedLoginsCountRejectedKeys.value = s.failed_logins_count_rejected_keys === 'true'
         // On unless the server says off: a missing value must not read as the weaker lock.
         failedLoginsLockAllCredentials.value = s.failed_logins_lock_all_credentials !== 'false'
+        // On unless the server says off, like the credential scope above.
+        failedLoginsFullLockEnabled.value = s.failed_logins_full_lock_enabled !== 'false'
+        failedLoginsFullLockAddresses.value = parseInt(s.failed_logins_full_lock_addresses ?? '3')
         failedLoginsSecondFactorLimit.value = parseInt(s.failed_logins_second_factor_limit ?? '5')
         failedLoginsSecondFactorPauseMinutes.value =
           parseInt(s.failed_logins_second_factor_pause_minutes ?? '15')
@@ -674,6 +696,58 @@ async function saveDockerSettings(): Promise<boolean> {
   }
 }
 
+/** The patterns of the card as a list: one per line, trimmed, blank lines dropped. */
+function metadataPatternList(): string[] {
+  return fileProxyMetadataPaths.value.split('\n').map(l => l.trim()).filter(Boolean)
+}
+
+/** A positive-looking ISO-8601 duration such as PT2H or P1D; the server decides about zero. */
+const ISO_DURATION = /^P(?=\d|T\d)(\d+D)?(T(?=\d)(\d+H)?(\d+M)?(\d+(\.\d+)?S)?)?$/
+
+/**
+ * What keeps the File proxy metadata card from being saved, or null. Shown in
+ * the card while editing and checked again by the save; the server validates
+ * the same and answers 400.
+ */
+const fileProxyMetadataProblem = computed<string | null>(() => {
+  if (!ISO_DURATION.test(fileProxyMetadataMaxAge.value.trim())) {
+    return 'Refresh a stored copy older than must be an ISO-8601 duration such as PT2H or P1D'
+  }
+  for (const glob of metadataPatternList()) {
+    const open = (glob.match(/[[{]/g) ?? []).length
+    const close = (glob.match(/[\]}]/g) ?? []).length
+    if (open !== close) return `Pattern ${glob} has an unclosed [ or {`
+  }
+  return null
+})
+
+/**
+ * Save the metadata patterns and period. Applies to the next request of the
+ * node that serves the save without a restart; other nodes read the change
+ * within 30 seconds.
+ */
+async function saveFileProxyMetadataSettings(): Promise<boolean> {
+  const problem = fileProxyMetadataProblem.value
+  if (problem) {
+    notify.error(problem)
+    return false
+  }
+  saving.value = 'file-proxy-metadata'
+  try {
+    await updateFileProxyMetadataSettings({
+      file_proxy_metadata_paths: metadataPatternList(),
+      file_proxy_metadata_max_age: fileProxyMetadataMaxAge.value.trim(),
+    })
+    notify.success('File proxy metadata settings saved')
+    return true
+  } catch (err) {
+    notify.error('Failed to save file proxy metadata settings', apiErrorMessage(err, 'Request failed'))
+    return false
+  } finally {
+    saving.value = null
+  }
+}
+
 async function saveRequestLimitsSettings(): Promise<boolean> {
   if (!Number.isFinite(maxRequestBodyMiB.value) || maxRequestBodyMiB.value < 1) {
     notify.error('Request body cap must be at least 1 MiB')
@@ -734,6 +808,7 @@ const FAILED_LOGINS_RANGES = {
   lockAfter: { label: 'Lock after failed logins', min: 0, max: 100 },
   unlockAfterMinutes: { label: 'Unlock automatically after (minutes)', min: 0, max: 1440 },
   forgetAfterMinutes: { label: 'Forget failures after (minutes)', min: 0, max: 43200 },
+  fullLockAddresses: { label: 'After failures from this many addresses', min: 2, max: 100 },
   secondFactorLimit: { label: 'Pause after unconfirmed sign-ins', min: 0, max: 100 },
   secondFactorPauseMinutes: { label: 'Pause (minutes)', min: 1, max: 1440 },
 }
@@ -751,6 +826,7 @@ const failedLoginsProblem = computed<string | null>(() => {
     ['lockAfter', failedLoginsLockAfter.value],
     ['unlockAfterMinutes', failedLoginsUnlockAfterMinutes.value],
     ['forgetAfterMinutes', failedLoginsForgetAfterMinutes.value],
+    ['fullLockAddresses', failedLoginsFullLockAddresses.value],
     ['secondFactorLimit', failedLoginsSecondFactorLimit.value],
     ['secondFactorPauseMinutes', failedLoginsSecondFactorPauseMinutes.value],
   ]
@@ -789,6 +865,8 @@ async function saveFailedLoginsSettings(): Promise<boolean> {
       failed_logins_forget_after_minutes: String(failedLoginsForgetAfterMinutes.value),
       failed_logins_count_rejected_keys: String(failedLoginsCountRejectedKeys.value),
       failed_logins_lock_all_credentials: String(failedLoginsLockAllCredentials.value),
+      failed_logins_full_lock_enabled: String(failedLoginsFullLockEnabled.value),
+      failed_logins_full_lock_addresses: String(failedLoginsFullLockAddresses.value),
       failed_logins_second_factor_limit: String(failedLoginsSecondFactorLimit.value),
       failed_logins_second_factor_pause_minutes: String(failedLoginsSecondFactorPauseMinutes.value),
     })
@@ -1063,6 +1141,8 @@ const TRACKED = {
   ubSeedBackoffSeconds,
   ubMaxBackoffSeconds,
   dockerTagRefreshSeconds,
+  fileProxyMetadataPaths,
+  fileProxyMetadataMaxAge,
   trustForwardedHeaders,
   clientBaseHostAllowlist,
   clientBaseUrl,
@@ -1080,6 +1160,8 @@ const TRACKED = {
   failedLoginsForgetAfterMinutes,
   failedLoginsCountRejectedKeys,
   failedLoginsLockAllCredentials,
+  failedLoginsFullLockEnabled,
+  failedLoginsFullLockAddresses,
   failedLoginsSecondFactorLimit,
   failedLoginsSecondFactorPauseMinutes,
   signInReportEnabled,
@@ -1130,6 +1212,7 @@ const SECTION_FIELDS: Record<Exclude<SectionId, 'bulkhead'>, BaselineKey[]> = {
     'ubSeedBackoffSeconds', 'ubMaxBackoffSeconds',
   ],
   docker_proxy: ['dockerTagRefreshSeconds'],
+  file_proxy_metadata: ['fileProxyMetadataPaths', 'fileProxyMetadataMaxAge'],
   client_base_url: [
     'trustForwardedHeaders', 'clientBaseHostAllowlist', 'clientBaseUrl', 'clientBaseScheme',
   ],
@@ -1140,6 +1223,7 @@ const SECTION_FIELDS: Record<Exclude<SectionId, 'bulkhead'>, BaselineKey[]> = {
     'failedLoginsMaxDelaySeconds', 'failedLoginsLockAfter',
     'failedLoginsUnlockAfterMinutes', 'failedLoginsForgetAfterMinutes',
     'failedLoginsCountRejectedKeys', 'failedLoginsLockAllCredentials',
+    'failedLoginsFullLockEnabled', 'failedLoginsFullLockAddresses',
     'failedLoginsSecondFactorLimit', 'failedLoginsSecondFactorPauseMinutes',
   ],
   sign_in_report: ['signInReportEnabled', 'signInReportRetentionDays'],
@@ -1182,6 +1266,7 @@ const isDirtyAuth = sectionDirty('auth')
 const isDirtyCircuitBreaker = sectionDirty('circuit_breaker')
 const isDirtyUpstreamBreaker = sectionDirty('upstream_breaker')
 const isDirtyDockerProxy = sectionDirty('docker_proxy')
+const isDirtyFileProxyMetadata = sectionDirty('file_proxy_metadata')
 const isDirtyClientBaseUrl = sectionDirty('client_base_url')
 const isDirtyRequestLimits = sectionDirty('request_limits')
 const isDirtyEgress = sectionDirty('egress')
@@ -1206,6 +1291,7 @@ const DIRTY_PER_SECTION: Record<SectionId, { value: boolean }> = {
   circuit_breaker: isDirtyCircuitBreaker,
   upstream_breaker: isDirtyUpstreamBreaker,
   docker_proxy: isDirtyDockerProxy,
+  file_proxy_metadata: isDirtyFileProxyMetadata,
   client_base_url: isDirtyClientBaseUrl,
   request_limits: isDirtyRequestLimits,
   egress: isDirtyEgress,
@@ -1238,6 +1324,7 @@ function saveSectionById(id: SectionId): Promise<boolean> {
     case 'circuit_breaker': return saveCircuitBreakerSettings()
     case 'upstream_breaker': return saveUpstreamBreakerSettings()
     case 'docker_proxy': return saveDockerSettings()
+    case 'file_proxy_metadata': return saveFileProxyMetadataSettings()
     case 'client_base_url': return saveClientBaseUrlSettings()
     case 'request_limits': return saveRequestLimitsSettings()
     case 'egress': return saveEgressSettings()
@@ -1642,6 +1729,74 @@ const SectionHeader = (props: { id: SectionId; dirty: boolean }) => {
         </template>
       </Card>
 
+      <!-- File proxy metadata: which cached files are refreshed in the background -->
+      <Card class="shadow-sm" data-testid="file-proxy-metadata-card">
+        <template #title>
+          <SectionHeader id="file_proxy_metadata" :dirty="isDirtyFileProxyMetadata" />
+        </template>
+        <template #subtitle>
+          A file-proxy repository stores every file it fetches. A file whose path matches a
+          metadata pattern (for example <code>index.json</code>, which changes upstream with
+          every release) is refreshed in the background once its stored copy is older than
+          the period below: the stored copy is served at once and the upstream is asked
+          after the answer. A failed refresh keeps the stored copy. Metadata is not held by
+          cooldown; the files it lists are still checked when they are downloaded.
+        </template>
+        <template #content>
+          <div class="space-y-4">
+            <div class="grid grid-cols-2 gap-4">
+              <div>
+                <label for="fileProxyMetadataPaths" class="text-sm text-gray-500 block mb-1">
+                  Metadata patterns
+                </label>
+                <Textarea
+                  id="fileProxyMetadataPaths"
+                  v-model="fileProxyMetadataPaths"
+                  rows="4"
+                  class="w-full font-mono text-sm"
+                  placeholder="**/index.json"
+                />
+                <span class="text-xs text-gray-400">
+                  One glob per line, relative to the repository root. Default:
+                  <code>**/index.json</code>. A pattern starting with <code>**/</code> also
+                  matches at the root. Empty: no file is refreshed.
+                </span>
+              </div>
+              <div>
+                <label for="fileProxyMetadataMaxAge" class="text-sm text-gray-500 block mb-1">
+                  Refresh a stored copy older than
+                </label>
+                <InputText
+                  id="fileProxyMetadataMaxAge"
+                  v-model="fileProxyMetadataMaxAge"
+                  class="w-full"
+                  placeholder="PT2H"
+                />
+                <span class="text-xs text-gray-400">
+                  ISO-8601 duration, for example <code>PT30M</code>, <code>PT2H</code> (default)
+                  or <code>P1D</code>. A repository can override both with its own
+                  "Metadata patterns" and "Refresh period".
+                </span>
+              </div>
+            </div>
+            <div
+              v-if="fileProxyMetadataProblem"
+              class="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded p-2"
+              data-testid="file-proxy-metadata-problem"
+            >
+              <i class="pi pi-times-circle mr-1" />
+              {{ fileProxyMetadataProblem }}.
+            </div>
+            <div class="text-xs text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded p-2">
+              <i class="pi pi-info-circle mr-1" />
+              Applies to the next request of the node that saves it, no restart needed; the
+              other nodes of a cluster read it within 30 seconds. The age of a copy is the
+              modification time of the stored file.
+            </div>
+          </div>
+        </template>
+      </Card>
+
       <!-- Client-Facing Base URL (forwarded-header trust + Host allowlist) -->
       <Card class="shadow-sm">
         <template #title>
@@ -1677,12 +1832,14 @@ const SectionHeader = (props: { id: SectionId; dirty: boolean }) => {
                 class="text-xs text-blue-400 bg-blue-500/10 border border-blue-500/20 rounded p-2"
               >
                 <i class="pi pi-info-circle mr-1" />
-                ENFORCED for every repository without an explicit <code>url:</code>:
-                the client-supplied <code>Host</code> and <code>X-Forwarded-*</code>
-                headers below are no longer consulted at all for those
-                repositories — only the repository's own <code>url:</code> (if
-                set) still wins. The repository-relative path is still derived
-                from the request.
+                ENFORCED for every repository on the main port without an
+                explicit <code>url:</code>: the client-supplied <code>Host</code>
+                and <code>X-Forwarded-*</code> headers are not consulted for
+                those repositories — only the repository's own <code>url:</code>
+                (if set) still wins. The repository-relative path is still
+                derived from the request. A repository on its own port is not
+                covered: it links to the origin it is served on, so the scheme,
+                trust and allowlist settings below still apply to it.
               </div>
               <span v-else class="text-xs text-gray-400">
                 Empty (default) leaves derivation to <code>Host</code> /
@@ -1732,8 +1889,8 @@ const SectionHeader = (props: { id: SectionId; dirty: boolean }) => {
                   Honour <code>X-Forwarded-Proto</code>/<code>-Host</code>/<code>-Prefix</code>.
                   Enable ONLY when a fronting reverse proxy overwrites these on
                   every inbound request — they are otherwise client-suppliable.
-                  Default: off. Ignored entirely while the canonical base URL
-                  above is set.
+                  Default: off. While the canonical base URL above is set,
+                  applies only to a repository on its own port.
                 </div>
               </div>
             </div>
@@ -1977,8 +2134,13 @@ const SectionHeader = (props: { id: SectionId; dirty: boolean }) => {
                   />
                   <span class="text-xs text-gray-400">
                     Default: 0. A failed login later than this after the previous one
-                    starts a new count. 0 = never: failures count until a successful
-                    password login or an unlock. Ends no lock.
+                    starts a new count. 0 = never: the failures of an address count until
+                    a successful password login from that address (one answered from the
+                    credential cache clears nothing) or an unlock. Towards
+                    locking the user everywhere, only failures of the last 24 hours after
+                    the user's last successful password login (or an unlock of the lock
+                    everywhere) count, and every address whose lock is in force.
+                    Ends no lock.
                   </span>
                 </div>
               </div>
@@ -2054,6 +2216,33 @@ const SectionHeader = (props: { id: SectionId; dirty: boolean }) => {
                     button; off = password sign-in only.
                   </div>
                 </div>
+              </div>
+              <div class="flex items-center gap-3">
+                <InputSwitch v-model="failedLoginsFullLockEnabled" />
+                <div>
+                  <div class="text-sm">Lock the user everywhere</div>
+                  <div class="text-xs text-gray-400">
+                    Default: on. Failed logins are counted per user and client address,
+                    and a lock holds for that address. On = a user who fails from enough
+                    different addresses is locked at every address; off = only the
+                    addresses that failed are locked. Turning it off does not unlock
+                    users who are already locked everywhere.
+                  </div>
+                </div>
+              </div>
+              <div class="max-w-xs">
+                <label class="text-sm text-gray-500 block mb-1">After failures from this many addresses</label>
+                <InputNumber
+                  v-model="failedLoginsFullLockAddresses"
+                  :min="2"
+                  :max="100"
+                  :disabled="!failedLoginsFullLockEnabled"
+                  class="w-full"
+                />
+                <span class="text-xs text-gray-400">
+                  Default: 3, from 2 to 100. Distinct client addresses with failed logins
+                  that set the lock everywhere.
+                </span>
               </div>
             </section>
 

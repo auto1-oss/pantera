@@ -85,7 +85,7 @@ async function loadFailedLogins() {
 }
 
 /**
- * Removes the lock and the count. For a user who is not locked the same
+ * Removes the lock and the count at every address, a full lock included. For a user who is not locked the same
  * call only clears the count, so the next failed logins start from zero.
  */
 async function handleUnlock() {
@@ -202,7 +202,7 @@ async function toggleEnabled() {
             Failed logins
             <Tag
               v-if="failedLogins"
-              :value="failedLogins.locked ? 'Locked' : 'Not locked'"
+              :value="failedLogins.fully_locked ? 'Locked at every address' : failedLogins.locked ? 'Locked' : 'Not locked'"
               :severity="failedLogins.locked ? 'danger' : 'success'"
               data-testid="failed-logins-state"
             />

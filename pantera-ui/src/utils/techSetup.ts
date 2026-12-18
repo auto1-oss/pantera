@@ -1,7 +1,7 @@
 import {
   siNpm, siDocker, siHelm, siGo, siNuget,
   siPhp, siDebian, siAnaconda, siGradle,
-  siRubygems, siConan, siElixir, siPypi,
+  siRubygems, siConan, siElixir, siPypi, siTerraform,
   type SimpleIcon,
 } from 'simple-icons'
 import { repoTypeColor } from './repoTypes'
@@ -33,6 +33,7 @@ export const SETUP_TECHS: TechDef[] = [
   { key: 'php',    label: 'PHP',      color: repoTypeColor('php'),    icon: siPhp,      repoTypes: ['php', 'php-proxy', 'php-group'],          publishable: true },
   { key: 'go',     label: 'Go',       color: repoTypeColor('go'),     icon: siGo,       repoTypes: ['go', 'go-proxy', 'go-group'],             publishable: true },
   { key: 'file',   label: 'File',     color: repoTypeColor('file'),   icon: null,       repoTypes: ['file', 'file-proxy', 'file-group'],       publishable: true },
+  { key: 'terraform', label: 'Terraform', color: repoTypeColor('terraform'), icon: siTerraform, repoTypes: ['terraform-proxy'],   publishable: false },
   { key: 'helm',   label: 'Helm',     color: repoTypeColor('helm'),   icon: siHelm,     repoTypes: ['helm'],                                   publishable: true },
   { key: 'nuget',  label: 'NuGet',    color: repoTypeColor('nuget'),  icon: siNuget,    repoTypes: ['nuget'],                                  publishable: true },
   { key: 'deb',    label: 'Debian',   color: repoTypeColor('deb'),    icon: siDebian,   repoTypes: ['deb'],                                    publishable: true },

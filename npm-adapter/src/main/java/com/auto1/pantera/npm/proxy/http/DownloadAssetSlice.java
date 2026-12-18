@@ -14,6 +14,7 @@ import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -227,6 +228,11 @@ public final class DownloadAssetSlice implements Slice {
                         CooldownResponseRegistry.instance()
                             .getOrThrow(this.repoType)
                             .forbidden(block)
+                    );
+                }
+                if (CooldownVerdicts.refusesDownload(result, false)) {
+                    return CompletableFuture.completedFuture(
+                        CooldownVerdicts.unavailable(req, headers)
                     );
                 }
                 return this.serveAsset(tgz, headers, ctx);

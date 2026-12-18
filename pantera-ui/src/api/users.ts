@@ -47,7 +47,9 @@ export async function changePassword(
   if (oldPass) {
     body.old_pass = oldPass
   }
-  await getApiClient().post(`/users/${name}/password`, body)
+  // Encoded: the API lets a user who must change the password reach the
+  // route of their own name only, so the name must arrive as one segment.
+  await getApiClient().post(`/users/${encodeURIComponent(name)}/password`, body)
 }
 
 export async function enableUser(name: string): Promise<void> {

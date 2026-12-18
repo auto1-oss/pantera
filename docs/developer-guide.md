@@ -41,7 +41,7 @@ Pantera is a universal binary artifact registry supporting 15+ package formats. 
 | Language          | Java (Temurin JDK)      | 21+       |
 | Build Tool        | Apache Maven            | 3.4+      |
 | HTTP Server       | Eclipse Vert.x          | 4.5.36    |
-| HTTP Client       | Eclipse Jetty           | 12.1.15   |
+| HTTP Client       | Eclipse Jetty           | 12.1.16   |
 | JSON Processing   | Jackson                 | 2.23.0    |
 | Database          | PostgreSQL + HikariCP   | 16+ / 7.x |
 | Distributed Cache | Valkey (via Lettuce)     | 8.x       |
@@ -608,14 +608,13 @@ Blocked thread detection: `BlockedThreadDiagnostics` is initialized at startup. 
 
 | Phase | Action | Why |
 |-------|--------|-----|
-| 1 | Stop HTTP/3 servers (Jetty) | Stop accepting new connections. |
-| 2 | Stop HTTP/1.1+2 servers (Vert.x) | Drain in-flight HTTP requests. |
-| 3 | Stop QuartzService | Halt scheduled jobs; prevent new job execution. |
-| 4 | Close ConfigWatchService | Stop filesystem watchers. |
-| 5 | Shutdown BlockedThreadDiagnostics | Clean up diagnostic monitoring threads. |
-| 6 | Close Settings | Releases storage resources (S3AsyncClient connections, file handles). |
-| 7 | Shutdown StorageExecutors | Graceful shutdown of READ/WRITE/LIST pools with 5s timeout; `shutdownNow()` on timeout. |
-| 8 | Close Vert.x instance (**last**) | Closes event loops and worker threads. Must be last because other components may still use event bus. |
+| 1 | Stop HTTP/1.1+2 servers (Vert.x) | Drain in-flight HTTP requests. |
+| 2 | Stop QuartzService | Halt scheduled jobs; prevent new job execution. |
+| 3 | Close ConfigWatchService | Stop filesystem watchers. |
+| 4 | Shutdown BlockedThreadDiagnostics | Clean up diagnostic monitoring threads. |
+| 5 | Close Settings | Releases storage resources (S3AsyncClient connections, file handles). |
+| 6 | Shutdown StorageExecutors | Graceful shutdown of READ/WRITE/LIST pools with 5s timeout; `shutdownNow()` on timeout. |
+| 7 | Close Vert.x instance (**last**) | Closes event loops and worker threads. Must be last because other components may still use event bus. |
 
 A JVM shutdown hook (`pantera-shutdown-hook` thread) triggers `stop()` on `SIGTERM`/`SIGINT`.
 
@@ -711,13 +710,15 @@ mvn clean install -Pitcase
 **Via Docker Compose (recommended):**
 
 ```bash
-# Build the Docker image
-cd pantera-main
+# Build the Docker image. Its base images come from Docker Hardened Images:
+# log in once with a Docker account.
+docker login dhi.io
 mvn clean package -DskipTests
-docker build -t pantera:2.0.0 --build-arg JAR_FILE=pantera-main-2.0.0.jar .
+docker build -t pantera:<version> --build-arg JAR_FILE=pantera-main-<version>.jar \
+  -f pantera-main/Dockerfile pantera-main
 
 # Start all services (Pantera, PostgreSQL, Valkey, Keycloak)
-cd docker-compose
+cd pantera-main/docker-compose
 cp .env.example .env   # Edit .env with your settings
 docker compose up -d
 
@@ -794,7 +795,7 @@ This script:
 4. Updates `.env` and `.env.example` `PANTERA_VERSION`.
 5. Updates Dockerfile `ENV PANTERA_VERSION`.
 
-**`build-and-deploy.sh`** -- Builds, packages, creates Docker image, and deploys to Docker Compose:
+**`build-and-deploy.sh`** -- Builds, packages, creates Docker image (after `docker login dhi.io`), and deploys to Docker Compose:
 
 ```bash
 # Fast build (skip tests)
@@ -1160,30 +1161,28 @@ Or at runtime via environment variable:
 
 ### Diagnostic Tools
 
-**Thread dump (from inside container):**
+The image has no shell and no JDK tools: run `jattach` (installed in the image, for `jstack`, `jmap` and `jcmd`) with `docker exec`, against Java, which is process 1. For anything else, start a debug container that shares the network of the Pantera container (`docker run --rm -it --network container:pantera nicolaka/netshoot`) or, on Kubernetes, `kubectl debug -it <pod> --image=<image> --target=<container>`.
+
+**Thread dump:**
 
 ```bash
-# Using jattach (installed in Docker image)
-jattach 1 threaddump
-
-# Using jstack (if JDK present)
-jstack <pid> > /var/pantera/logs/threaddump.txt
+docker exec pantera jattach 1 threaddump > threaddump.txt
 ```
 
 **Heap dump:**
 
 ```bash
-jattach 1 dumpheap /var/pantera/logs/dumps/heap.hprof
+docker exec pantera jattach 1 dumpheap /var/pantera/logs/dumps/heap.hprof
 ```
 
 **Java Flight Recorder:**
 
 ```bash
 # Start recording
-jattach 1 jcmd "JFR.start name=pantera duration=60s filename=/var/pantera/logs/pantera.jfr"
+docker exec pantera jattach 1 jcmd "JFR.start name=pantera duration=60s filename=/var/pantera/logs/pantera.jfr"
 
 # Dump recording
-jattach 1 jcmd "JFR.dump name=pantera filename=/var/pantera/logs/pantera.jfr"
+docker exec pantera jattach 1 jcmd "JFR.dump name=pantera filename=/var/pantera/logs/pantera.jfr"
 ```
 
 **Key metrics to watch:**

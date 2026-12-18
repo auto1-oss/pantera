@@ -15,6 +15,7 @@ import com.auto1.pantera.test.TestDeployment;
 import org.hamcrest.core.IsEqual;
 import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -46,6 +47,7 @@ final class HelmITCase {
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("helm/my-helm.yml", "my-helm")
             .withRepoConfig("helm/my-helm-port.yml", "my-helm-port")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(8081),
         () -> new TestDeployment.ClientContainer("pantera/helm-tests:1.0")
             .withWorkingDirectory("/w")
@@ -65,19 +67,23 @@ final class HelmITCase {
         this.containers.assertExec(
             "Failed to upload helm archive",
             new ContainerResultMatcher(new IsEqual<>(0)),
-            "curl", "-X", "PUT", String.format("%s/%s", url, "tomcat"),
+            "curl", "--fail", "--user", "alice:123",
+            "-X", "PUT", String.format("%s/%s", url, "tomcat"),
             "--upload-file", String.format("/w/%s", HelmITCase.CHART),
             "--verbose"
         );
         this.containers.assertExec(
             "Init failed",
             new ContainerResultMatcher(new IsEqual<>(0)),
-            "helm", "init", "--stable-repo-url", url, "--client-only"
+            // Helm 2 has no credentials option for the stable repository: it
+            // takes them from the URL, as Go's HTTP client sends them.
+            "helm", "init", "--stable-repo-url", HelmITCase.signedIn(url), "--client-only"
         );
         this.containers.assertExec(
             "Chart repository was not added",
             new ContainerResultMatcher(new IsEqual<>(0)),
-            "helm", "repo", "add", "chartrepo", url
+            "helm", "repo", "add", "--username", "alice", "--password", "123",
+            "chartrepo", url
         );
         this.containers.assertExec(
             "Repo update from chart repository failed",
@@ -87,5 +93,52 @@ final class HelmITCase {
             ),
             "helm", "repo", "update"
         );
+    }
+
+    /**
+     * A ChartMuseum-style client deletes a chart version by
+     * {@code DELETE /<repo>/api/charts/<name>/<version>}.
+     *
+     * @throws Exception On error
+     */
+    @Test
+    void deletesAChartThroughTheChartMuseumApi() throws Exception {
+        this.containers.assertExec(
+            "Failed to upload helm archive",
+            new ContainerResultMatcher(new IsEqual<>(0)),
+            "curl", "--fail", "--user", "alice:123",
+            "-X", "PUT", "http://pantera:8080/my-helm/tomcat",
+            "--upload-file", String.format("/w/%s", HelmITCase.CHART)
+        );
+        this.containers.assertExec(
+            "The chart is not served after its upload",
+            new ContainerResultMatcher(new IsEqual<>(0), new StringContains("200")),
+            "curl", "--silent", "--output", "/dev/null", "--write-out", "%{http_code}",
+            "--user", "alice:123",
+            String.format("http://pantera:8080/my-helm/tomcat/%s", HelmITCase.CHART)
+        );
+        this.containers.assertExec(
+            "The chart version was not deleted",
+            new ContainerResultMatcher(new IsEqual<>(0)),
+            "curl", "--fail", "--user", "alice:123",
+            "-X", "DELETE", "http://pantera:8080/my-helm/api/charts/tomcat/0.4.1"
+        );
+        this.containers.assertExec(
+            "The chart is still served after its deletion",
+            new ContainerResultMatcher(new IsEqual<>(0), new StringContains("404")),
+            "curl", "--silent", "--output", "/dev/null", "--write-out", "%{http_code}",
+            "--user", "alice:123",
+            String.format("http://pantera:8080/my-helm/tomcat/%s", HelmITCase.CHART)
+        );
+    }
+
+    /**
+     * The repository URL with alice's credentials.
+     *
+     * @param url Repository URL
+     * @return URL that signs in as alice
+     */
+    private static String signedIn(final String url) {
+        return url.replace("http://", "http://alice:123@");
     }
 }

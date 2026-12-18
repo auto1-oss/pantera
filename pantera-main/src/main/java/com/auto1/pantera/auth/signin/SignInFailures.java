@@ -248,9 +248,22 @@ public final class SignInFailures {
      * @param actor Who unlocked
      */
     public void unlocked(final String name, final String actor) {
+        this.unlocked(name, "", actor);
+    }
+
+    /**
+     * An administrator unlocked a user at a client address.
+     *
+     * @param name User name
+     * @param address Address that was unlocked: {@link FailedLoginStore#USER_WIDE}
+     *  for the lock of every address; empty for every row of the user, and
+     *  for the requests without an address
+     * @param actor Who unlocked
+     */
+    public void unlocked(final String name, final String address, final String actor) {
         this.note(
-            SignInFailure.UNLOCK, name, LoginSource.UNKNOWN, "", "unlocked", true, 1L, 0L, 0,
-            null, actor
+            SignInFailure.UNLOCK, name, new LoginSource(address, "", ""), "", "unlocked", true,
+            1L, 0L, 0, null, actor
         );
     }
 

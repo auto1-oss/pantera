@@ -48,6 +48,13 @@ public final class DockerProxyCooldownInspector implements CooldownInspector {
     private final com.github.benmanes.caffeine.cache.Cache<String, Boolean> seen;
 
     /**
+     * Versions whose release date could not be read (the image config could
+     * not be fetched), for a minute: a lookup of them fails, so cooldown
+     * cannot check them, instead of reading "no date".
+     */
+    private final com.github.benmanes.caffeine.cache.Cache<String, Boolean> failed;
+
+    /**
      * Official-image naming rule: release dates recorded by the cache layer
      * under the client's spelling ({@code nginx}) and looked up by the
      * cooldown layer under the canonical one ({@code library/nginx}) must
@@ -103,16 +110,52 @@ public final class DockerProxyCooldownInspector implements CooldownInspector {
             .expireAfterWrite(Duration.ofHours(1))  // Shorter TTL for seen cache
             .recordStats()
             .build();
+        this.failed = com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+            .maximumSize(10_000)
+            .expireAfterWrite(Duration.ofMinutes(1))
+            .build();
     }
 
     @Override
     public CompletableFuture<Optional<Instant>> releaseDate(final String artifact, final String version) {
         final String key = key(artifact, version);
-        return CompletableFuture.completedFuture(
-            Optional.ofNullable(this.releases.getIfPresent(key)).or(
-                () -> this.base.map(shared -> shared.releases.getIfPresent(key))
-            )
+        final Optional<Instant> date = Optional.ofNullable(this.releases.getIfPresent(key)).or(
+            () -> this.base.map(shared -> shared.releases.getIfPresent(key))
         );
+        final CompletableFuture<Optional<Instant>> res;
+        if (date.isEmpty() && this.failedLookup(key)) {
+            res = CompletableFuture.failedFuture(
+                new IllegalStateException(
+                    "Release date of " + artifact + ":" + version + " could not be read"
+                )
+            );
+        } else {
+            res = CompletableFuture.completedFuture(date);
+        }
+        return res;
+    }
+
+    /**
+     * Note that the release date of a version could not be read (its image
+     * config could not be fetched): for a minute a lookup of it fails.
+     *
+     * @param artifact Artifact
+     * @param version Tag or digest
+     */
+    public void recordFailure(final String artifact, final String version) {
+        this.failed.put(key(artifact, version), Boolean.TRUE);
+    }
+
+    /**
+     * Whether the date lookup of a key failed lately, here or in the
+     * repository's inspector.
+     *
+     * @param key Key
+     * @return True when it failed
+     */
+    private boolean failedLookup(final String key) {
+        return this.failed.getIfPresent(key) != null
+            || this.base.map(shared -> shared.failedLookup(key)).orElse(false);
     }
 
     @Override
@@ -143,6 +186,7 @@ public final class DockerProxyCooldownInspector implements CooldownInspector {
 
     public void recordRelease(final String artifact, final String version, final Instant release) {
         final String key = key(artifact, version);
+        this.failed.invalidate(key);
         if (this.seen.getIfPresent(key) == null) {
             this.seen.put(key, Boolean.TRUE);
         }

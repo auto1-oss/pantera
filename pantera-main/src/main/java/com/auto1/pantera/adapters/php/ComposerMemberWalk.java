@@ -13,6 +13,7 @@ package com.auto1.pantera.adapters.php;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.cooldown.response.CooldownResponseFactory;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.group.SliceResolver;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.LocalRefusal;
@@ -27,6 +28,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Sequential walk over Composer group members for the metadata paths the
@@ -36,6 +38,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * <ul>
  *   <li>200, 401/403 and a cooldown verdict are authoritative: the walk
  *       stops and the response is relayed;</li>
+ *   <li>a member whose cooldown could not check
+ *       ({@code X-Pantera-Cooldown: unavailable}) is not: its refusal is
+ *       kept, the walk continues, and the refusal is the answer only when
+ *       no member serves ({@link #exhausted});</li>
  *   <li>404 / 410 are misses: the walk continues;</li>
  *   <li>anything else (5xx, other 4xx, an exception) is a member failure:
  *       the walk continues and the failure is remembered, so a walk that
@@ -111,9 +117,14 @@ final class ComposerMemberWalk {
      *
      * @param state Walk state
      * @param line Group request line (for logs)
-     * @return 503 + Retry-After when a member failed, else 404
+     * @return The kept refusal of a member whose cooldown could not check,
+     *  503 + Retry-After when a member failed, else 404
      */
     Response exhausted(final State state, final RequestLine line) {
+        final Optional<Response> refused = state.unavailable();
+        if (refused.isPresent()) {
+            return refused.get();
+        }
         if (!state.failed()) {
             return ResponseBuilder.notFound().build();
         }
@@ -144,14 +155,28 @@ final class ComposerMemberWalk {
      * Whether a member response ends the walk.
      *
      * @param resp Member response
-     * @return True for 200, 401/403 and a cooldown verdict
+     * @return True for 200, 401/403 and a cooldown verdict; false for the
+     *  refusal of a member whose cooldown could not check
      */
     static boolean authoritative(final Response resp) {
         final RsStatus status = resp.status();
-        return status == RsStatus.OK
+        return !ComposerMemberWalk.unavailable(resp)
+            && (status == RsStatus.OK
             || status == RsStatus.FORBIDDEN
             || status == RsStatus.UNAUTHORIZED
-            || !resp.headers().values(CooldownResponseFactory.HEADER).isEmpty();
+            || !resp.headers().values(CooldownResponseFactory.HEADER).isEmpty());
+    }
+
+    /**
+     * Whether a member refused because its cooldown could not check a
+     * version it does not hold.
+     *
+     * @param resp Member response
+     * @return True for such a refusal
+     */
+    static boolean unavailable(final Response resp) {
+        return resp.headers().values(CooldownResponseFactory.HEADER)
+            .contains(CooldownVerdicts.UNAVAILABLE);
     }
 
     /**
@@ -201,6 +226,15 @@ final class ComposerMemberWalk {
             }
             if (ComposerMemberWalk.authoritative(resp)) {
                 return CompletableFuture.completedFuture(Optional.of(resp));
+            }
+            if (ComposerMemberWalk.unavailable(resp)) {
+                return resp.body().asBytesFuture()
+                    .exceptionally(drain -> new byte[0])
+                    .thenCompose(bytes -> {
+                        state.noteUnavailable(resp, bytes);
+                        this.memberFailed(member, line, "cooldown cannot check");
+                        return this.from(members, idx + 1, line, headers, state);
+                    });
             }
             return resp.body().asBytesFuture().thenCompose(drained -> {
                 this.classify(member, line, resp, state);
@@ -272,6 +306,30 @@ final class ComposerMemberWalk {
          * Largest Retry-After hint seen.
          */
         private final AtomicLong retry = new AtomicLong(0L);
+
+        /**
+         * First refusal of a member whose cooldown could not check.
+         */
+        private final AtomicReference<Response> refusal = new AtomicReference<>();
+
+        /**
+         * Keep the first refusal of a member whose cooldown could not check.
+         *
+         * @param resp Member answer
+         * @param bytes Its body, read
+         */
+        void noteUnavailable(final Response resp, final byte[] bytes) {
+            this.refusal.compareAndSet(
+                null, new Response(resp.status(), resp.headers(), new Content.From(bytes))
+            );
+        }
+
+        /**
+         * @return The kept refusal, empty when no member refused that way
+         */
+        Optional<Response> unavailable() {
+            return Optional.ofNullable(this.refusal.get());
+        }
 
         /**
          * Record a failure.

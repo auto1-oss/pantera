@@ -27,10 +27,10 @@ SOFTWARE.
   <parent>
     <groupId>com.auto1.pantera</groupId>
     <artifactId>pantera</artifactId>
-    <version>2.2.20</version>
+    <version>2.2.21</version>
   </parent>
   <artifactId>http-client</artifactId>
-  <version>2.2.20</version>
+  <version>2.2.21</version>
   <name>Pantera HTTP client</name>
   <url>https://github.com/auto1-oss/pantera/tree/master/http-client</url>
   <properties>
@@ -40,7 +40,7 @@ SOFTWARE.
     <dependency>
       <groupId>com.auto1.pantera</groupId>
       <artifactId>pantera-core</artifactId>
-      <version>2.2.20</version>
+      <version>2.2.21</version>
     </dependency>
     <dependency>
       <groupId>org.eclipse.jetty</groupId>
@@ -63,27 +63,6 @@ SOFTWARE.
       <version>${jetty.version}</version>
     </dependency>
     <dependency>
-      <groupId>org.eclipse.jetty.http3</groupId>
-      <artifactId>jetty-http3-client</artifactId>
-      <version>${jetty.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>org.eclipse.jetty.http3</groupId>
-      <artifactId>jetty-http3-client-transport</artifactId>
-      <version>${jetty.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>org.eclipse.jetty.http3</groupId>
-      <artifactId>jetty-http3-qpack</artifactId>
-      <version>${jetty.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>org.eclipse.jetty.http3</groupId>
-      <artifactId>jetty-http3-server</artifactId>
-      <version>${jetty.version}</version>
-      <scope>test</scope>
-    </dependency>
-    <dependency>
       <groupId>javax.json</groupId>
       <artifactId>javax.json-api</artifactId>
       <version>${javax.json.version}</version>
@@ -103,7 +82,7 @@ SOFTWARE.
     <dependency>
       <groupId>com.auto1.pantera</groupId>
       <artifactId>vertx-server</artifactId>
-      <version>2.2.20</version>
+      <version>2.2.21</version>
       <scope>test</scope>
     </dependency>
   </dependencies>
@@ -117,7 +96,6 @@ SOFTWARE.
           <testExcludes>
             <exclude>**/com/auto1/pantera/http/servlet/**</exclude>
             <exclude>**/com/auto1/pantera/http/slice/SliceITCase.java</exclude>
-            <exclude>**/com/auto1/pantera/http/client/jetty/JettyClientHttp3Test.java</exclude>
           </testExcludes>
         </configuration>
       </plugin>

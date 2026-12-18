@@ -40,6 +40,7 @@ final class NugetITCase {
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("nuget/nuget.yml", "my-nuget")
             .withRepoConfig("nuget/nuget-port.yml", "my-nuget-port")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(8081),
         () -> new TestDeployment.ClientContainer("mcr.microsoft.com/dotnet/sdk:5.0")
             .withWorkingDirectory("/w")
@@ -52,6 +53,20 @@ final class NugetITCase {
                 "",
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n",
                 "<configuration>",
+                "<packageSources>",
+                "<add key=\"pantera\" value=\"http://pantera:8080/my-nuget/index.json\" />",
+                "<add key=\"pantera-port\" value=\"http://pantera:8081/my-nuget-port/index.json\" />",
+                "</packageSources>",
+                "<packageSourceCredentials>",
+                "<pantera>",
+                "<add key=\"Username\" value=\"alice\" />",
+                "<add key=\"ClearTextPassword\" value=\"123\" />",
+                "</pantera>",
+                "<pantera-port>",
+                "<add key=\"Username\" value=\"alice\" />",
+                "<add key=\"ClearTextPassword\" value=\"123\" />",
+                "</pantera-port>",
+                "</packageSourceCredentials>",
                 "<disabledPackageSources>",
                 "<add key=\"nuget.org\" value=\"true\" />",
                 "</disabledPackageSources>",

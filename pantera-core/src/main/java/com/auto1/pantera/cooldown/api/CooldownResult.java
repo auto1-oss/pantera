@@ -20,17 +20,39 @@ public final class CooldownResult {
     private final boolean blocked;
     private final CooldownBlock block;
 
-    private CooldownResult(final boolean blocked, final CooldownBlock block) {
+    /**
+     * Whether cooldown really judged the version.
+     */
+    private final boolean evaluated;
+
+    private CooldownResult(
+        final boolean blocked, final CooldownBlock block, final boolean evaluated
+    ) {
         this.blocked = blocked;
         this.block = block;
+        this.evaluated = evaluated;
     }
 
     public static CooldownResult allowed() {
-        return new CooldownResult(false, null);
+        return new CooldownResult(false, null, true);
     }
 
     public static CooldownResult blocked(final CooldownBlock block) {
-        return new CooldownResult(true, block);
+        return new CooldownResult(true, block, true);
+    }
+
+    /**
+     * No verdict: the cooldown service could not check the version (its
+     * circuit breaker is open, the evaluation failed, or the release date
+     * could not be looked up). Not blocked; callers apply one rule for every
+     * repository type ({@code CooldownVerdicts}): a version already cached is
+     * served, a download of one that is not cached yet is refused, and a list
+     * decides by the release date alone.
+     *
+     * @return Unchecked result
+     */
+    public static CooldownResult unchecked() {
+        return new CooldownResult(false, null, false);
     }
 
     public boolean blocked() {
@@ -39,5 +61,15 @@ public final class CooldownResult {
 
     public Optional<CooldownBlock> block() {
         return Optional.ofNullable(this.block);
+    }
+
+    /**
+     * Whether cooldown judged the version. False for {@link #unchecked()}:
+     * cooldown could not tell.
+     *
+     * @return True when the result is a real verdict
+     */
+    public boolean evaluated() {
+        return this.evaluated;
     }
 }

@@ -71,8 +71,10 @@ final class GemITCase {
                     )
                 )
             ),
+            // gem push sends the key verbatim as the Authorization header: a
+            // Basic credential, as the user guide says.
             "env", String.format(
-                "GEM_HOST_API_KEY=%s",
+                "GEM_HOST_API_KEY=Basic %s",
                 new String(Base64.getEncoder().encode("alice:123".getBytes(StandardCharsets.UTF_8)))
             ),
             "gem", "push", "-v", "/w/rails-6.0.2.2.gem", "--host",
@@ -95,7 +97,7 @@ final class GemITCase {
                 new StringContainsInOrder(
                     new ListOf<>(
                         String.format(
-                            "GET http://pantera:%s/%s/quick/Marshal.4.8/%sspec.rz",
+                            "pantera:%s/%s/quick/Marshal.4.8/%sspec.rz",
                             port, repo, GemITCase.RAILS
                         ),
                         "200 OK",
@@ -105,7 +107,7 @@ final class GemITCase {
                 )
             ),
             "gem", "install", GemITCase.RAILS,
-            "--source", String.format("http://pantera:%s/%s", port, repo),
+            "--source", String.format("http://alice:123@pantera:%s/%s", port, repo),
             "--ignore-dependencies", "-V"
         );
     }

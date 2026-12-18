@@ -14,8 +14,10 @@ import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.auth.AuthRefusal;
 import com.auto1.pantera.http.auth.AuthUser;
 import com.auto1.pantera.http.auth.Authentication;
+import com.auto1.pantera.http.auth.LoginSource;
 import com.auto1.pantera.http.auth.PasswordCheck;
 import com.auto1.pantera.settings.policy.FailedLoginsConfig;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -161,6 +163,46 @@ final class LockedOutTest {
         MatcherAssert.assertThat(
             "a build with a valid key must not clear the count of an attack on its user",
             this.logins.state("alice").failures(), new IsEqual<>(1)
+        );
+    }
+
+    @Test
+    void userLockedAtOneAddressIsRefusedThereOnly() {
+        for (int idx = 0; idx < 3; idx += 1) {
+            this.logins.failed(
+                "alice", new LoginOrigin("192.0.2.66", "curl/8", "repository", "api_key")
+            );
+        }
+        final Authentication gate = new LockedOut(this.chain(true), this.logins);
+        MatcherAssert.assertThat(
+            "a key sent from the locked address is refused",
+            new PasswordCheck(
+                gate, new LoginSource("192.0.2.66", "curl/8", LoginSource.REPOSITORY)
+            ).now("alice", "key").refusal().map(AuthRefusal::reason),
+            new IsEqual<>(Optional.of("account_locked"))
+        );
+        MatcherAssert.assertThat(
+            "the same key from another address passes the gate",
+            new PasswordCheck(
+                gate, new LoginSource("198.51.100.9", "Apache-Maven/3.9", LoginSource.REPOSITORY)
+            ).now("alice", "key").user().map(AuthUser::name),
+            new IsEqual<>(Optional.of("alice"))
+        );
+    }
+
+    @Test
+    void userLockedEverywhereIsRefusedFromAnyAddress() {
+        for (final String address : List.of("203.0.113.1", "203.0.113.2", "203.0.113.3")) {
+            this.logins.failed(
+                "alice", new LoginOrigin(address, "curl/8", "repository", "password")
+            );
+        }
+        MatcherAssert.assertThat(
+            new PasswordCheck(
+                new LockedOut(this.chain(true), this.logins),
+                new LoginSource("198.51.100.9", "Apache-Maven/3.9", LoginSource.REPOSITORY)
+            ).now("alice", "key").refusal().map(AuthRefusal::reason),
+            new IsEqual<>(Optional.of("account_locked"))
         );
     }
 

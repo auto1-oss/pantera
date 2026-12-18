@@ -18,10 +18,14 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Instant;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
 
+import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.notFound;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
@@ -85,6 +89,31 @@ final class JFrogStorageApiSourceTest {
         final var src = new JFrogStorageApiSource(
             client, "http://localhost:" + WM.getPort(), "plugins-release");
         assertThrows(Exception.class, () -> src.fetch("com.example.artifact", "1.0").get());
+    }
+
+    @Test
+    void returnsEmptyOn410() throws Exception {
+        WM.stubFor(get(urlEqualTo(
+            "/api/storage/plugins-release/com/example/gone/1.0/gone-1.0.pom"))
+            .willReturn(aResponse().withStatus(410)));
+        final var src = new JFrogStorageApiSource(
+            client, "http://localhost:" + WM.getPort(), "plugins-release");
+        assertEquals(Optional.empty(), src.fetch("com.example.gone", "1.0").get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 401, 403, 429})
+    void failsOnAnswerThatIsNotNotFound(final int status) {
+        WM.stubFor(get(urlEqualTo(
+            "/api/storage/plugins-release/com/example/limited/1.0/limited-1.0.pom"))
+            .willReturn(aResponse().withStatus(status)));
+        final var src = new JFrogStorageApiSource(
+            client, "http://localhost:" + WM.getPort(), "plugins-release");
+        assertThrows(
+            ExecutionException.class,
+            () -> src.fetch("com.example.limited", "1.0").get(),
+            "a " + status + " is a failed lookup, not 'no date'"
+        );
     }
 
     @Test

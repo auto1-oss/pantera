@@ -13,10 +13,14 @@ package com.auto1.pantera.auth;
 import com.auto1.pantera.http.auth.AuthUser;
 import com.auto1.pantera.http.auth.Authentication;
 import com.auto1.pantera.http.log.EcsLogger;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.time.Duration;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import javax.sql.DataSource;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.mindrot.jbcrypt.BCrypt;
@@ -24,8 +28,16 @@ import org.mindrot.jbcrypt.BCrypt;
 /**
  * Database-backed authentication.
  * Authenticates users by querying the {@code users} table for username
- * and comparing the password against the stored {@code password_hash}.
- * Supports plain-text comparison (pantera provider) and SHA-256 hashing.
+ * and comparing the password against the stored {@code password_hash}:
+ * see {@link #accepts(String, String)} for the stored forms.
+ *
+ * <p>A user of a {@code security/users} file of type {@code sha256} is
+ * stored as a bcrypt hash of the digest the file holds, as 2.2.0 to 2.2.20
+ * stored it, with a copy in {@code digest_hash}. While the two are equal,
+ * a value that is a digest ({@link #isDigest(String)}) is checked as the
+ * digest, as before, which is deprecated and logged, and any other value
+ * as the password, by its digest: one bcrypt check either way. A password
+ * set in any other way changes {@code password_hash} and ends this.</p>
  *
  * @since 1.21
  */
@@ -40,10 +52,26 @@ public final class AuthFromDb implements Authentication {
      * SQL query to fetch password hash and provider for an enabled user.
      */
     private static final String SQL = String.join(" ",
-        "SELECT password_hash, auth_provider",
+        "SELECT password_hash, auth_provider, digest_hash",
         "FROM users",
         "WHERE username = ? AND enabled = true"
     );
+
+    /**
+     * A hex SHA-256 digest, as {@code DigestUtils.sha256Hex} writes it.
+     */
+    private static final Pattern DIGEST = Pattern.compile("[0-9a-f]{64}");
+
+    /**
+     * Users whose sign-in with a digest was logged in the last hour on this
+     * node. Shared by every instance: the sign-in chain has one, and the
+     * old-password check of a password change ({@code UserDao}) makes its own
+     * each time.
+     */
+    private static final Cache<String, Boolean> DIGESTS = Caffeine.newBuilder()
+        .expireAfterWrite(Duration.ofHours(1))
+        .maximumSize(10_000)
+        .build();
 
     /**
      * Database data source.
@@ -111,6 +139,9 @@ public final class AuthFromDb implements Authentication {
 
     @Override
     public Optional<AuthUser> user(final String name, final String pass) {
+        if (name == null || pass == null) {
+            return Optional.empty();
+        }
         try (Connection conn = this.source.getConnection();
              PreparedStatement ps = conn.prepareStatement(AuthFromDb.SQL)) {
             ps.setString(1, name);
@@ -125,14 +156,15 @@ public final class AuthFromDb implements Authentication {
                     if (!AuthFromDb.ARTIPIE.equals(provider)) {
                         return Optional.empty();
                     }
-                    // Bcrypt match
-                    if (hash.startsWith("$2") && BCrypt.checkpw(pass, hash)) {
-                        return Optional.of(new AuthUser(name, AuthFromDb.ARTIPIE));
+                    if (hash.equals(rs.getString("digest_hash"))) {
+                        return this.sha256File(name, pass, hash);
                     }
-                    // SHA-256 match (legacy passwords from YAML migration)
-                    // Transparently upgrade to bcrypt on successful login.
-                    if (hash.equals(DigestUtils.sha256Hex(pass))) {
-                        this.upgradeHashToBcrypt(name, pass);
+                    if (AuthFromDb.accepts(hash, pass)) {
+                        // A bare SHA-256 digest (imported before 2.2.0) is
+                        // upgraded to bcrypt on a successful login.
+                        if (AuthFromDb.bareDigest(hash, pass)) {
+                            this.upgradeHashToBcrypt(name, pass);
+                        }
                         return Optional.of(new AuthUser(name, AuthFromDb.ARTIPIE));
                     }
                 }
@@ -150,6 +182,77 @@ public final class AuthFromDb implements Authentication {
                 .log();
             return Optional.empty();
         }
+    }
+
+    /**
+     * Whether a stored password accepts a password, by the rule a login
+     * follows for every user but one of a {@code sha256} file: a bcrypt hash
+     * of the password, or a bare SHA-256 digest imported before 2.2.0.
+     *
+     * @param hash Stored password, not empty
+     * @param pass Password
+     * @return True on a match
+     */
+    public static boolean accepts(final String hash, final String pass) {
+        return hash.startsWith("$2") && BCrypt.checkpw(pass, hash)
+            || AuthFromDb.bareDigest(hash, pass);
+    }
+
+    /**
+     * Whether a value is a hex SHA-256 digest: 64 lower-case hex characters.
+     * The password policy refuses such a password.
+     *
+     * @param value Value
+     * @return True for a digest
+     */
+    public static boolean isDigest(final String value) {
+        return AuthFromDb.DIGEST.matcher(value).matches();
+    }
+
+    /**
+     * Sign in a user of a {@code sha256} file: a digest is checked as the
+     * digest and logged, any other value as the password.
+     *
+     * @param name User name
+     * @param pass What the client sent
+     * @param hash Stored bcrypt hash of the digest
+     * @return The user on a match
+     */
+    private Optional<AuthUser> sha256File(final String name, final String pass,
+        final String hash) {
+        final boolean digest = AuthFromDb.isDigest(pass);
+        final Optional<AuthUser> user;
+        if (BCrypt.checkpw(digest ? pass : DigestUtils.sha256Hex(pass), hash)) {
+            if (digest && AuthFromDb.DIGESTS.asMap().putIfAbsent(name, Boolean.TRUE) == null) {
+                EcsLogger.warn("com.auto1.pantera.auth")
+                    .message(
+                        "A user of security/users with type sha256 signed in with the digest "
+                            + "the file holds instead of the password. Signing in with the "
+                            + "digest is deprecated and will be removed in a later release: "
+                            + "sign in with the password. Logged once an hour per user and node"
+                    )
+                    .eventCategory("authentication")
+                    .eventAction("digest_sign_in")
+                    .eventOutcome("success")
+                    .field("user.name", name)
+                    .field("log.source", "application")
+                    .log();
+            }
+            user = Optional.of(new AuthUser(name, AuthFromDb.ARTIPIE));
+        } else {
+            user = Optional.empty();
+        }
+        return user;
+    }
+
+    /**
+     * Whether a stored password is the bare SHA-256 digest of a password.
+     * @param hash Stored password
+     * @param pass Password
+     * @return True on a match
+     */
+    private static boolean bareDigest(final String hash, final String pass) {
+        return hash.equals(DigestUtils.sha256Hex(pass));
     }
 
     /**

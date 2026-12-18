@@ -21,6 +21,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.BindMode;
 
 /**
@@ -47,6 +49,7 @@ public class HexpmITCase {
     final TestDeployment containers = new TestDeployment(
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("hexpm/hexpm.yml", "my-hexpm")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(8080),
         () -> new TestDeployment.ClientContainer("elixir:1.13.4")
             .withEnv("HEX_UNSAFE_REGISTRY", "1")
@@ -62,14 +65,26 @@ public class HexpmITCase {
             )
     );
 
-    @Test
-    void pushArtifact() throws IOException {
+    /**
+     * Publish by the legacy endpoint, and by the endpoints a client whose
+     * {@code HEX_API_URL} ends in {@code /api} uses.
+     *
+     * @param path Publish path
+     * @throws IOException On error
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "/my-hexpm/publish?replace=false",
+        "/my-hexpm/api/publish?replace=false",
+        "/my-hexpm/api/packages/decimal/releases"
+    })
+    void pushArtifact(final String path) throws IOException {
         this.containers.assertExec(
             "Failed to upload artifact",
             new ContainerResultMatcher(ContainerResultMatcher.SUCCESS),
-            "curl", "-X", "POST",
+            "curl", "--fail", "--user", "alice:123", "-X", "POST",
             "--data-binary", String.format("@./artifact/%s", HexpmITCase.TAR),
-            "http://pantera:8080/my-hexpm/publish?replace=false"
+            String.format("http://pantera:8080%s", path)
         );
         this.containers.assertPanteraContent(
             "Package was not added to storage",

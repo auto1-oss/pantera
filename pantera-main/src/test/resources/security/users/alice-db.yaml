@@ -1,0 +1,7 @@
+# alice on a server with a database, where she gets her permissions from a
+# role: the import into the database takes a user's roles, not the
+# permissions written in the user's file.
+type: plain
+pass: 123
+roles:
+  - all-repositories

@@ -23,11 +23,12 @@ import java.util.Optional;
  * The API key provider, with rejected keys counted as failed logins when
  * the policy says so ({@code failed_logins_count_rejected_keys}).
  *
- * <p>A rejected key counts for the user name it was sent with, by the rule
- * of {@link FailedLogins#keyRejected}, which also counts a key sent as a
- * Bearer token. An accepted key forgets no failures: a build that runs with
- * a valid key would otherwise keep clearing the count of an attack on its
- * user. Keys are not delayed; a locked user's key is stopped by
+ * <p>A rejected key counts for the user name it was sent with, at the client
+ * address of the login, by the rule of {@link FailedLogins#keyRejected},
+ * which also counts a key sent as a Bearer token. An accepted key forgets no
+ * failures: a build that runs with a valid key would otherwise keep clearing
+ * the count of an attack on its user. Keys are not delayed; the key of a
+ * user locked at that address or at every address is stopped by
  * {@link LockedOut}.</p>
  *
  * @since 2.2.15

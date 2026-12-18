@@ -16,7 +16,6 @@ import com.auto1.pantera.cache.ValkeyConnection;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import com.github.benmanes.caffeine.cache.Expiry;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.ScanArgs;
 import io.lettuce.core.ScanCursor;
@@ -30,7 +29,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
-import org.checkerframework.checker.index.qual.NonNegative;
 
 /**
  * High-performance cache for cooldown block decisions.
@@ -303,6 +301,22 @@ public final class CooldownCache implements Cleanable<String> {
         if (this.twoTier) {
             this.putL2Boolean(key, blocked, this.l2AllowedTtlSeconds);
         }
+    }
+
+    /**
+     * How long L1 still remembers the decision on a version.
+     *
+     * @param repoName Repository name
+     * @param artifact Artifact name
+     * @param version Version
+     * @return Time left; empty when nothing is remembered
+     */
+    public Optional<Duration> expiresIn(
+        final String repoName, final String artifact, final String version
+    ) {
+        final var expiry = this.decisions.policy().expireAfterWrite().orElseThrow();
+        return expiry.ageOf(blockKey(repoName, artifact, version))
+            .map(age -> expiry.getExpiresAfter().minus(age));
     }
 
     /**

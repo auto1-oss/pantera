@@ -1,0 +1,11 @@
+-- V159: a user of a security/users file of type sha256 signs in with the
+-- password as well as with the digest the file holds.
+--
+-- Such a file holds the hex SHA-256 digest of the password. 2.2.0 to 2.2.20
+-- stored it as a bcrypt hash of the digest, so the digest signed in and the
+-- password did not, and the clients of these users send the digest. 2.2.21
+-- stores the same hash, which 2.2.20 still reads, and copies it here. While
+-- password_hash equals the copy, the password signs in as well as the
+-- digest (deprecated). A password set in any other way, by any version,
+-- changes password_hash and ends it; 2.2.20 does not read this column.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS digest_hash VARCHAR(255);

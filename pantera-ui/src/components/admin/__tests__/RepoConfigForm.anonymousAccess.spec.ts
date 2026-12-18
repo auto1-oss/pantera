@@ -126,3 +126,115 @@ describe('RepoConfigForm — anonymous-access defaults', () => {
     expect(repo.anonymous_write).toBe(false)
   })
 })
+
+describe('RepoConfigForm — anonymous read on a group', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  function mountGroup(anonymousRead = false) {
+    return mount(RepoConfigForm, {
+      attachTo: document.body,
+      props: {
+        config: null,
+        readOnlyType: true,
+        initialConfig: {
+          repo: {
+            type: 'npm-group',
+            members: ['npm-local', 'npm-proxy'],
+            anonymous_read: anonymousRead,
+          },
+        },
+      },
+      global: { plugins: [[PrimeVue, { theme: { preset: Aura } }]] },
+    })
+  }
+
+  it('groupAnonymousReadAsksConfirmation', async () => {
+    const wrapper = mountGroup()
+    await flushPromises()
+    await wrapper.find('#anonRead').trigger('click')
+    await flushPromises()
+    const dialog = document.body.querySelector('[data-testid="anon-read-group-dialog"]')
+    expect(dialog, 'confirmation dialog is open').not.toBeNull()
+    expect(dialog?.textContent).toContain('npm-local')
+    expect(dialog?.textContent).toContain('npm-proxy')
+    // Not on until confirmed.
+    expect((wrapper.vm as unknown as { anonymousRead: boolean }).anonymousRead).toBe(false)
+    const confirm = document.body.querySelector('[data-testid="anon-read-group-confirm"]') as HTMLElement
+    confirm.click()
+    await flushPromises()
+    expect((wrapper.vm as unknown as { anonymousRead: boolean }).anonymousRead).toBe(true)
+    expect(lastEmittedRepo(wrapper as never).anonymous_read).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('cancelRevertsCheckbox', async () => {
+    const wrapper = mountGroup()
+    await flushPromises()
+    await wrapper.find('#anonRead').trigger('click')
+    await flushPromises()
+    const cancel = document.body.querySelector('[data-testid="anon-read-group-cancel"]') as HTMLElement
+    cancel.click()
+    await flushPromises()
+    expect((wrapper.vm as unknown as { anonymousRead: boolean }).anonymousRead).toBe(false)
+    expect(lastEmittedRepo(wrapper as never).anonymous_read).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('does not ask when the stored group already has the flag, or for a non-group', async () => {
+    const wrapper = mountGroup(true)
+    await flushPromises()
+    expect(document.body.querySelector('[data-testid="anon-read-group-dialog"]')).toBeNull()
+    wrapper.unmount()
+    const hosted = mount(RepoConfigForm, {
+      attachTo: document.body,
+      props: {
+        config: null,
+        readOnlyType: true,
+        initialConfig: { repo: { type: 'maven', storage: { type: 'fs', path: '/p' } } },
+      },
+      global: { plugins: [[PrimeVue, { theme: { preset: Aura } }]] },
+    })
+    await flushPromises()
+    await hosted.find('#anonRead').trigger('click')
+    await flushPromises()
+    expect(document.body.querySelector('[data-testid="anon-read-group-dialog"]')).toBeNull()
+    expect((hosted.vm as unknown as { anonymousRead: boolean }).anonymousRead).toBe(true)
+    hosted.unmount()
+  })
+})
+
+describe('RepoConfigForm — terraform-proxy', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  it('terraformForcesAnonymousRead: anonymous read is on, disabled and explained', async () => {
+    const wrapper = mountForm({
+      repo: {
+        type: 'terraform-proxy',
+        storage: { type: 'fs', path: '/var/pantera/data' },
+        remotes: [{ url: 'https://registry.terraform.io' }],
+        anonymous_read: false,
+      },
+    })
+    await flushPromises()
+    const exposed = wrapper.vm as unknown as { anonymousRead: boolean }
+    expect(exposed.anonymousRead).toBe(true)
+    expect(lastEmittedRepo(wrapper).anonymous_read).toBe(true)
+
+    const box = wrapper.find('#anonRead')
+    expect(box.attributes('disabled'), 'the checkbox is disabled').toBeDefined()
+    expect(wrapper.text()).toContain('Terraform and OpenTofu fetch provider packages without credentials')
+  })
+
+  it('leaves the checkbox enabled for other proxy types', async () => {
+    const wrapper = mountForm({
+      repo: {
+        type: 'maven-proxy',
+        storage: { type: 'fs', path: '/var/pantera/data' },
+        remotes: [{ url: 'https://repo1.maven.org/maven2' }],
+      },
+    })
+    await flushPromises()
+    expect(wrapper.find('#anonRead').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).not.toContain('Terraform and OpenTofu fetch')
+  })
+})

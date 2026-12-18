@@ -101,8 +101,9 @@ public final class RaceSlice implements Slice {
         // available in later repositories.
 
         if (this.targets.isEmpty()) {
-            // Consume request body to prevent Vert.x request leak
-            return body.asBytesFuture().thenApply(ignored ->
+            // Drain the request body to prevent a Vert.x request leak; nothing
+            // reads it, so it is never buffered.
+            return body.discard().thenApply(ignored ->
                 ResponseBuilder.notFound().build()
             );
         }
@@ -111,8 +112,10 @@ public final class RaceSlice implements Slice {
         // {@link Content} instances for each member. This is required for
         // POST requests (such as npm audit), where the body must be forwarded
         // to all members. For GET/HEAD requests the body is typically empty,
-        // so the additional buffering is negligible.
-        return body.asBytesFuture().thenCompose(requestBytes -> {
+        // so the additional buffering is negligible. The buffer grows with the
+        // bytes received: the declared Content-Length is not passed on, because
+        // the npm audit POST reaches a proxy before any credential is checked.
+        return new Content.From(body).asBytesFuture().thenCompose(requestBytes -> {
             if (this.targets.size() < 2) {
                 return this.race(this.targets, line, headers, requestBytes);
             }

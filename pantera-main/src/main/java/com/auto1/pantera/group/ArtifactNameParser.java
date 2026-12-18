@@ -90,6 +90,7 @@ public final class ArtifactNameParser {
             case "debian", "apt" -> parseDebian(urlPath);
             case "hex" -> parseHex(urlPath);
             case "file", "raw" -> parseFile(urlPath);
+            case "terraform" -> parseTerraform(urlPath);
             default -> Optional.empty();
         };
     }
@@ -472,6 +473,52 @@ public final class ArtifactNameParser {
         final String clean = stripLeadingSlash(urlPath);
         return clean.isEmpty() ? Optional.empty()
             : Optional.of(clean.replace('/', '.'));
+    }
+
+    /**
+     * Terraform URL or storage path to the index {@code name}, in lower case:
+     * <ul>
+     *   <li>{@code [v1/]providers/<ns>/<type>/...} to {@code <ns>/<type>};</li>
+     *   <li>{@code [v1/]modules/<ns>/<name>/<provider>/...} to
+     *   {@code <ns>/<name>/<provider>};</li>
+     *   <li>{@code releases/<product>/...} to {@code <product>}.</li>
+     * </ul>
+     * Anything else (the service discovery document, a bare listing) is empty.
+     */
+    static Optional<String> parseTerraform(final String urlPath) {
+        String clean = stripLeadingSlash(urlPath);
+        if (clean.startsWith("v1/")) {
+            clean = clean.substring("v1/".length());
+        }
+        final String[] seg = clean.split("/");
+        int need = 0;
+        if (seg.length > 0) {
+            switch (seg[0]) {
+                case "providers" -> need = 2;
+                case "modules" -> need = 3;
+                case "releases" -> need = 1;
+                default -> need = 0;
+            }
+        }
+        Optional<String> res = Optional.empty();
+        if (need > 0 && seg.length > need) {
+            final StringBuilder name = new StringBuilder();
+            boolean complete = true;
+            for (int idx = 1; idx <= need; idx += 1) {
+                if (seg[idx].isEmpty()) {
+                    complete = false;
+                    break;
+                }
+                if (idx > 1) {
+                    name.append('/');
+                }
+                name.append(seg[idx]);
+            }
+            if (complete) {
+                res = Optional.of(name.toString().toLowerCase(Locale.ROOT));
+            }
+        }
+        return res;
     }
 
     /**

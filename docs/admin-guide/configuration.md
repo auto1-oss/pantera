@@ -68,7 +68,7 @@ An ordered array of authentication providers. Pantera evaluates them top-to-bott
 meta:
   credentials:
     - type: env                # PANTERA_USER_NAME / PANTERA_USER_PASS
-    - type: pantera            # Native users
+    - type: local              # Native users (skipped with a database)
     - type: keycloak           # Keycloak OIDC
       url: "http://keycloak:8080"
       realm: pantera
@@ -88,12 +88,12 @@ For detailed configuration of each provider, see [Authentication](authentication
 
 ## meta.policy
 
-RBAC authorization policy. The `pantera` type uses YAML files for role and permission definitions.
+RBAC authorization policy. The `local` type, the only one, uses YAML files for role and permission definitions; without a database another type stops the start. With a database, roles and permissions are read from the database and `type` is not read.
 
 ```yaml
 meta:
   policy:
-    type: pantera
+    type: local
     eviction_millis: 180000    # Policy cache TTL (default: 3 min)
     storage:
       type: fs
@@ -353,10 +353,10 @@ meta:
       client-password: ${KEYCLOAK_CLIENT_SECRET}
     - type: jwt-password
     - type: env
-    - type: pantera
+    - type: local
 
   policy:
-    type: pantera
+    type: local
     eviction_millis: 180000
     storage:
       type: fs
@@ -409,7 +409,6 @@ meta:
 The following features are supported but configured primarily via the repository YAML. See the [Configuration Reference](../configuration-reference.md) for the full key list.
 
 - **Scheduled scripts (crontab).** Run Groovy or Python 2 scripts on a Quartz schedule from `meta.crontab`. See [Configuration Reference §1.13](../configuration-reference.md#113-metacrontab).
-- **HTTP/3 (experimental).** Enable per repository with `http3: true` + `http3_ssl.jks`, or enable client-side proxy upstreams with the `http3.client` environment variable. See [Configuration Reference §2.6](../configuration-reference.md#26-http3-protocol-support-experimental).
 - **Repository filters.** Include/exclude artifacts by glob or regexp patterns under the repo's `filters` block. See [Configuration Reference §2.7](../configuration-reference.md#27-repository-filters).
 
 ---
