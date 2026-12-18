@@ -8,16 +8,19 @@ import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.docker.Digest;
 import com.auto1.pantera.docker.Docker;
 import com.auto1.pantera.docker.cache.DockerProxyCooldownInspector;
 import com.auto1.pantera.docker.cooldown.CooldownImageName;
+import com.auto1.pantera.docker.cooldown.DockerCooldownResponseFactory;
 import com.auto1.pantera.docker.cooldown.DockerManifestByTagHandler;
 import com.auto1.pantera.docker.cooldown.DockerManifestByTagMetadataRequestDetector;
 import com.auto1.pantera.docker.cooldown.DockerMetadataRequestDetector;
 import com.auto1.pantera.docker.cooldown.DockerTagsListHandler;
+import com.auto1.pantera.docker.cooldown.StoredManifests;
 import com.auto1.pantera.docker.http.DigestHeader;
 import com.auto1.pantera.docker.http.PathPatterns;
 import com.auto1.pantera.docker.http.manifest.ManifestRequest;
@@ -110,6 +113,13 @@ public final class DockerProxyCooldownSlice implements Slice {
      */
     private final CooldownImageName names;
 
+    /**
+     * Whether the repository's cache holds a manifest: while cooldown
+     * cannot check a manifest, one it holds is served and one it does not
+     * hold is refused.
+     */
+    private final StoredManifests stored;
+
     public DockerProxyCooldownSlice(
         final Slice origin,
         final String repoName,
@@ -144,6 +154,37 @@ public final class DockerProxyCooldownSlice implements Slice {
         final Docker docker,
         final CooldownImageName names
     ) {
+        this(
+            origin, repoName, repoType, cooldown, inspector, docker, names,
+            StoredManifests.NONE
+        );
+    }
+
+    /**
+     * Ctor.
+     *
+     * @param origin Docker slice
+     * @param repoName Repository name
+     * @param repoType Repository type
+     * @param cooldown Cooldown service
+     * @param inspector Cooldown inspector
+     * @param docker Docker (for manifest config lookups)
+     * @param names Canonical cooldown artifact naming
+     * @param stored Whether the repository's cache holds a manifest
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
+    public DockerProxyCooldownSlice(
+        final Slice origin,
+        final String repoName,
+        final String repoType,
+        final CooldownService cooldown,
+        final DockerProxyCooldownInspector inspector,
+        final Docker docker,
+        final CooldownImageName names,
+        final StoredManifests stored
+    ) {
+        this.stored = stored;
         this.origin = origin;
         this.repoName = repoName;
         this.repoType = repoType;
@@ -157,7 +198,7 @@ public final class DockerProxyCooldownSlice implements Slice {
         this.tagsDetector = new DockerMetadataRequestDetector();
         this.manifestTagHandler = new DockerManifestByTagHandler(
             origin, cooldown, inspector, repoType, repoName, names,
-            this::recordTagRelease
+            this::recordTagRelease, stored
         );
         this.manifestTagDetector = new DockerManifestByTagMetadataRequestDetector();
     }
@@ -178,8 +219,11 @@ public final class DockerProxyCooldownSlice implements Slice {
         // `docker pull --all-tags` and `skopeo list-tags`.
         if (line.method() == RqMethod.GET && this.tagsDetector.isMetadataRequest(path)) {
             // Consume request body to match the invariant elsewhere that
-            // nothing leaks a Vert.x stream.
-            return body.asBytesFuture().thenCompose(ignored ->
+            // nothing leaks a Vert.x stream. Drained, not buffered: this
+            // runs before the docker slice checks any credential, and
+            // buffering would size its buffer from the declared
+            // Content-Length.
+            return body.discard().thenCompose(ignored ->
                 this.tagsHandler.handle(line, headers, new Login(headers).getValue())
             );
         }
@@ -253,11 +297,11 @@ public final class DockerProxyCooldownSlice implements Slice {
 
     /**
      * Evaluate cooldown for a digest-addressed manifest whose bytes are
-     * already buffered. Any failure while resolving the release date or
-     * evaluating falls back to serving the manifest: the upstream body was
-     * consumed into {@code bytes}, so the fallback MUST be rebuilt from them —
-     * handing back the original, drained response gave the client an empty
-     * body.
+     * already buffered. A failure while resolving the release date or
+     * evaluating cannot check the manifest: one the cache holds is served,
+     * rebuilt from {@code bytes} (the upstream body was consumed into them,
+     * so handing back the original, drained response gave the client an
+     * empty body), and one it does not hold is refused.
      */
     private CompletableFuture<Response> evaluateDigestManifest(
         final ManifestRequest request,
@@ -278,15 +322,17 @@ public final class DockerProxyCooldownSlice implements Slice {
                     new CooldownRequest(
                         this.repoType, this.repoName, artifact, version, user, Instant.now()
                     ),
-                    rebuilt, ctx, user
+                    rebuilt, ctx, user, request.name(), headers
                 ));
         } catch (final RuntimeException ex) {
-            return CompletableFuture.completedFuture(
-                this.manifestFallback(response, bytes, artifact, version, user, digest, ex)
+            return this.manifestFallback(
+                request, response, bytes, artifact, version, user, digest, ex, headers
             );
         }
-        return evaluated.exceptionally(
-            ex -> this.manifestFallback(response, bytes, artifact, version, user, digest, ex)
+        return evaluated.exceptionallyCompose(
+            ex -> this.manifestFallback(
+                request, response, bytes, artifact, version, user, digest, ex, headers
+            )
         );
     }
 
@@ -314,28 +360,45 @@ public final class DockerProxyCooldownSlice implements Slice {
         if (this.inspector.known(artifact, version)) {
             return CompletableFuture.completedFuture(null);
         }
+        // A date that could not be read is not registered: the version
+        // stays unknown (asked again next time) and its lookup fails for
+        // now, so cooldown cannot check it.
         return this.determineReleaseSync(request.name(), respHeaders, bytes, artifact, version, digest)
-            .thenAccept(release -> this.inspector.register(
-                artifact, version, release, user, this.repoName, digest
-            ));
+            .handle(
+                (release, err) -> {
+                    if (err == null) {
+                        this.inspector.register(
+                            artifact, version, release, user, this.repoName, digest
+                        );
+                    }
+                    return null;
+                }
+            );
     }
 
     /**
-     * Serve the buffered manifest after a processing failure (fail open, as
-     * before), logging the failure.
+     * After a processing failure cooldown could not check the manifest:
+     * serve the buffered manifest when the cache holds it, refuse it
+     * otherwise; log the failure. The version is noted as one whose date
+     * lookup failed, never registered as a known version without a date:
+     * a later request would skip reading its date and read "no date",
+     * which cooldown allows.
      */
-    private Response manifestFallback(
+    @SuppressWarnings("PMD.ExcessiveParameterList")
+    private CompletableFuture<Response> manifestFallback(
+        final ManifestRequest request,
         final Response response,
         final byte[] bytes,
         final String artifact,
         final String version,
         final String user,
         final Optional<String> digest,
-        final Throwable ex
+        final Throwable ex,
+        final Headers headers
     ) {
         EcsLogger.warn("com.auto1.pantera.adapters.docker")
             .field("repository.name", this.repoName)
-            .message("Failed to process manifest for cooldown; serving it unevaluated")
+            .message("Failed to process manifest for cooldown; the manifest is not checked")
             .eventCategory("web")
             .eventAction("manifest_process")
             .eventOutcome("failure")
@@ -344,8 +407,33 @@ public final class DockerProxyCooldownSlice implements Slice {
             .error(ex)
             .field("log.source", "application")
             .log();
-        this.inspector.register(artifact, version, Optional.empty(), user, this.repoName, digest);
-        return rebuild(response, bytes);
+        this.inspector.recordFailure(artifact, version);
+        digest.ifPresent(dgst -> this.inspector.recordFailure(artifact, dgst));
+        return this.unchecked(
+            new CooldownRequest(
+                this.repoType, this.repoName, artifact, version, user, Instant.now()
+            ),
+            request.name(), rebuild(response, bytes), headers
+        );
+    }
+
+    /**
+     * Answer for a manifest cooldown could not check: the cache's own copy
+     * is served, a manifest it does not hold is refused.
+     *
+     * @param request Cooldown request of the manifest (its version is the digest)
+     * @param name Image name as in the request path
+     * @param rebuilt Manifest to serve
+     * @param headers Request headers
+     * @return Answer
+     */
+    private CompletableFuture<Response> unchecked(
+        final CooldownRequest request, final String name, final Response rebuilt,
+        final Headers headers
+    ) {
+        return this.stored.holds(name, request.version()).thenApply(
+            held -> held ? rebuilt : DockerCooldownResponseFactory.unavailable(request, headers)
+        );
     }
 
     /**
@@ -389,33 +477,70 @@ public final class DockerProxyCooldownSlice implements Slice {
      * @param rebuilt Response to return when cooldown allows the fetch
      * @param ctx Request correlation context
      * @param owner Requesting user
+     * @param name Image name as in the request path
+     * @param headers Request headers
      * @return Forbidden response when blocked, otherwise {@code rebuilt}
+     * @checkstyle ParameterNumberCheck (10 lines)
      */
     private CompletableFuture<Response> evaluateAndAudit(
         final CooldownRequest cooldownRequest,
         final Response rebuilt,
         final AuditContext ctx,
-        final String owner
+        final String owner,
+        final String name,
+        final Headers headers
     ) {
         return this.cooldown.evaluate(cooldownRequest, this.inspector)
-            .thenApply(result -> {
-                if (result.blocked()) {
-                    AuditLogger.access(
-                        ctx, this.repoType, this.repoName,
-                        cooldownRequest.artifact(), cooldownRequest.version(), 0L, owner,
-                        AuditLogger.OUTCOME_FAILURE, AuditLogger.REASON_COOLDOWN_ACTIVE
+            .thenCompose(result -> {
+                final CompletableFuture<Response> res;
+                if (result.blocked() || result.evaluated()) {
+                    res = CompletableFuture.completedFuture(
+                        this.audited(result, cooldownRequest, rebuilt, ctx, owner)
                     );
-                    return CooldownResponseRegistry.instance()
-                        .getOrThrow(this.repoType)
-                        .forbidden(result.block().orElseThrow());
+                } else {
+                    res = this.unchecked(cooldownRequest, name, rebuilt, headers);
                 }
-                AuditLogger.access(
-                    ctx, this.repoType, this.repoName,
-                    cooldownRequest.artifact(), cooldownRequest.version(), 0L, owner,
-                    AuditLogger.OUTCOME_SUCCESS, null
-                );
-                return rebuilt;
+                return res;
             });
+    }
+
+    /**
+     * The answer for a verdict, audited.
+     *
+     * @param result Verdict
+     * @param cooldownRequest Cooldown evaluation request
+     * @param rebuilt Response to return when cooldown allows the fetch
+     * @param ctx Request correlation context
+     * @param owner Requesting user
+     * @return Forbidden response when blocked, otherwise {@code rebuilt}
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    private Response audited(
+        final CooldownResult result,
+        final CooldownRequest cooldownRequest,
+        final Response rebuilt,
+        final AuditContext ctx,
+        final String owner
+    ) {
+        final Response res;
+        if (result.blocked()) {
+            AuditLogger.access(
+                ctx, this.repoType, this.repoName,
+                cooldownRequest.artifact(), cooldownRequest.version(), 0L, owner,
+                AuditLogger.OUTCOME_FAILURE, AuditLogger.REASON_COOLDOWN_ACTIVE
+            );
+            res = CooldownResponseRegistry.instance()
+                .getOrThrow(this.repoType)
+                .forbidden(result.block().orElseThrow());
+        } else {
+            AuditLogger.access(
+                ctx, this.repoType, this.repoName,
+                cooldownRequest.artifact(), cooldownRequest.version(), 0L, owner,
+                AuditLogger.OUTCOME_SUCCESS, null
+            );
+            res = rebuilt;
+        }
+        return res;
     }
 
     /**
@@ -429,7 +554,9 @@ public final class DockerProxyCooldownSlice implements Slice {
      * @param artifact Canonical cooldown artifact name
      * @param version Version/digest
      * @param digest Optional digest
-     * @return CompletableFuture with optional release date
+     * @return CompletableFuture with optional release date (empty when the
+     *  manifest or its config has none); fails when the config could not be
+     *  fetched, which the inspector then answers as a failed lookup
      */
     private CompletableFuture<Optional<Instant>> determineReleaseSync(
         final String name,
@@ -470,19 +597,13 @@ public final class DockerProxyCooldownSlice implements Slice {
                 // Also record by digest
                 digest.ifPresent(d -> this.inspector.recordRelease(artifact, d, release.get()));
             }
-        }).exceptionally(ex -> {
-            EcsLogger.warn("com.auto1.pantera.adapters.docker")
-                .field("repository.name", this.repoName)
-                .message("Exception extracting release date")
-                .eventCategory("web")
-                .eventAction("release_date_extract")
-                .eventOutcome("failure")
-                .field("package.name", artifact)
-                .field("package.version", version)
-                .error(ex)
-                .field("log.source", "application")
-                .log();
-            return Optional.empty();
+        }).whenComplete((release, error) -> {
+            if (error != null) {
+                // Cooldown cannot check the version while its date cannot
+                // be read: not "no date".
+                this.inspector.recordFailure(artifact, version);
+                digest.ifPresent(d -> this.inspector.recordFailure(artifact, d));
+            }
         });
     }
 

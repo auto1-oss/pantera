@@ -279,8 +279,12 @@ final class AuthHandlerRefusalTest {
             )
         );
         try {
+            // Locked at the address the sign-ins come from: the TCP peer, as
+            // no proxy is trusted.
             for (int idx = 0; idx < 3; idx += 1) {
-                this.logins.failed("alice", LoginOrigin.UNKNOWN);
+                this.logins.failed(
+                    "alice", new LoginOrigin("127.0.0.1", "curl/8", "api", "password")
+                );
             }
             final java.util.List<String> answers = new java.util.ArrayList<>(5);
             for (int idx = 0; idx < 5; idx += 1) {
@@ -301,8 +305,8 @@ final class AuthHandlerRefusalTest {
 
     @Test
     void wrongPasswordsFromChangingAddressesLockTheName(final Vertx vertx) throws Exception {
-        // Failed logins are counted per user name: a new client address,
-        // spoofed or not, buys no new guesses.
+        // Failed logins are counted per client address as the server sees
+        // it: a spoofed forwarding header buys no new guesses.
         final HttpServer guarded = this.serve(
             vertx,
             new LockedOut(
@@ -344,7 +348,7 @@ final class AuthHandlerRefusalTest {
         );
         final FailedLogins policy = new FailedLogins(
             new InMemoryFailedLoginStore(),
-            () -> new FailedLoginsConfig(2, 1, 60, 3, 0, 0, false, true, 2, 15)
+            () -> new FailedLoginsConfig(2, 1, 60, 3, 0, 0, false, true, 2, 15, true, 3)
         );
         policy.reportTo(report);
         final AtomicInteger asked = new AtomicInteger();
@@ -402,7 +406,7 @@ final class AuthHandlerRefusalTest {
     @Test
     void okaButtonSignsInAUserWhoIsNotLocked() {
         MatcherAssert.assertThat(
-            this.handler.ssoSession("alice", "okta").accessToken().isEmpty(),
+            this.handler.ssoSession("alice", "okta", "192.0.2.7").accessToken().isEmpty(),
             new IsEqual<>(false)
         );
     }
@@ -413,7 +417,29 @@ final class AuthHandlerRefusalTest {
             this.logins.failed("alice", LoginOrigin.UNKNOWN);
         }
         Assertions.assertThrows(
-            AuthHandler.LockedAccount.class, () -> this.handler.ssoSession("alice", "okta")
+            AuthHandler.LockedAccount.class, () -> this.handler.ssoSession("alice", "okta", null)
+        );
+    }
+
+    @Test
+    void oktaButtonSignsInFromAnAddressThatIsNotLocked() {
+        for (int idx = 0; idx < 3; idx += 1) {
+            this.logins.failed(
+                "alice", new LoginOrigin("192.0.2.66", "curl/8", "api", "password")
+            );
+        }
+        MatcherAssert.assertThat(
+            "the address that guessed gets no session",
+            Assertions.assertThrows(
+                AuthHandler.LockedAccount.class,
+                () -> this.handler.ssoSession("alice", "okta", "192.0.2.66")
+            ) != null,
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the user's own browser does",
+            this.handler.ssoSession("alice", "okta", "198.51.100.9").accessToken().isEmpty(),
+            new IsEqual<>(false)
         );
     }
 

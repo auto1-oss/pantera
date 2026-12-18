@@ -37,6 +37,7 @@ import com.auto1.pantera.http.hm.RsHasBody;
 import com.auto1.pantera.http.hm.RsHasHeaders;
 import com.auto1.pantera.http.hm.RsHasStatus;
 import com.auto1.pantera.http.hm.SliceHasResponse;
+import com.auto1.pantera.http.log.RequestReasons;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.http.slice.PathPrefixStripSlice;
@@ -653,6 +654,52 @@ class ProxySliceTest {
         );
     }
 
+    @ParameterizedTest
+    @CsvSource({"unchecked", "failed"})
+    void metadataSidecarIsHiddenWhileCooldownCannotCheck(final String outcome) {
+        final TestClientSlices clients = new TestClientSlices(line ->
+            ResponseBuilder.ok()
+                .body("must-not-be-served".getBytes(StandardCharsets.UTF_8))
+                .build()
+        );
+        final CompletableFuture<com.auto1.pantera.cooldown.api.CooldownResult> result;
+        if ("failed".equals(outcome)) {
+            result = CompletableFuture.failedFuture(new IllegalStateException("database down"));
+        } else {
+            result = CompletableFuture.completedFuture(
+                com.auto1.pantera.cooldown.api.CooldownResult.unchecked()
+            );
+        }
+        final String slot = RequestReasons.instance().open();
+        final Headers headers = new Headers().add(RequestReasons.SLOT_HEADER, slot);
+        headers.addAll(this.authorization);
+        final Response response = this.newProxySliceWithCooldown(
+            clients, new FixedCooldownService(result)
+        ).response(
+            new RequestLine(
+                RqMethod.GET, "/packages/aa/bb/sample_pkg-9.9.9-py3-none-any.whl.metadata"
+            ),
+            headers,
+            Content.EMPTY
+        ).toCompletableFuture().join();
+        MatcherAssert.assertThat(
+            "the .metadata of a version cooldown cannot check is hidden; the client"
+                + " falls back to the file, which decides cached or new",
+            response.status(), Matchers.is(RsStatus.NOT_FOUND)
+        );
+        MatcherAssert.assertThat(
+            "the answer says cooldown could not check the version",
+            response.headers().values("X-Pantera-Cooldown"),
+            Matchers.contains("unavailable")
+        );
+        MatcherAssert.assertThat(
+            "the access record names why",
+            RequestReasons.instance().close(slot),
+            Matchers.is(Optional.of("cooldown_unavailable"))
+        );
+        Assertions.assertFalse(clients.invoked(), "the upstream is not asked");
+    }
+
     @Test
     void nonArtifactRaceRefetchesFromUpstreamInsteadOf404() {
         // The cached index entry is evicted between exists() and the direct
@@ -985,6 +1032,57 @@ class ProxySliceTest {
             return CompletableFuture.completedFuture(
                 com.auto1.pantera.cooldown.api.CooldownResult.allowed()
             );
+        }
+
+        @Override
+        public CompletableFuture<Void> unblock(
+            final String repoType, final String repoName,
+            final String artifact, final String version, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Void> unblockAll(
+            final String repoType, final String repoName, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<java.util.List<com.auto1.pantera.cooldown.api.CooldownBlock>> activeBlocks(
+            final String repoType, final String repoName
+        ) {
+            return CompletableFuture.completedFuture(java.util.Collections.emptyList());
+        }
+    }
+
+    /**
+     * Cooldown that answers every evaluation with one outcome.
+     */
+    private static final class FixedCooldownService implements CooldownService {
+
+        private final CompletableFuture<com.auto1.pantera.cooldown.api.CooldownResult> result;
+
+        FixedCooldownService(
+            final CompletableFuture<com.auto1.pantera.cooldown.api.CooldownResult> result
+        ) {
+            this.result = result;
+        }
+
+        @Override
+        public CompletableFuture<com.auto1.pantera.cooldown.api.CooldownResult> evaluate(
+            final com.auto1.pantera.cooldown.api.CooldownRequest request,
+            final com.auto1.pantera.cooldown.api.CooldownInspector inspector
+        ) {
+            return this.result;
+        }
+
+        @Override
+        public java.time.Duration window(
+            final com.auto1.pantera.cooldown.api.CooldownRequest request
+        ) {
+            return java.time.Duration.ofDays(7L);
         }
 
         @Override

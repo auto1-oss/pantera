@@ -164,6 +164,26 @@ final class JdbcCooldownServiceTest {
     }
 
     @Test
+    void unblockWithoutABlockLeavesTheActiveBlocksGauge() {
+        com.auto1.pantera.metrics.MicrometerMetrics.initialize(
+            new io.micrometer.core.instrument.simple.SimpleMeterRegistry()
+        );
+        com.auto1.pantera.cooldown.metrics.CooldownMetrics.getInstance()
+            .updateActiveBlocks("file-proxy", "gauge-files", 1);
+        // A file-proxy unblock also releases the "latest" block a 2.2.20 node
+        // may have written; where there is none, no block was released.
+        this.service.unblock(
+            "file-proxy", "gauge-files", "/tools/cli-1.0.tar.gz", "latest", "admin"
+        ).join();
+        MatcherAssert.assertThat(
+            com.auto1.pantera.metrics.MicrometerMetrics.getInstance().getRegistry()
+                .find("pantera.cooldown.active_blocks.repo")
+                .tag("repo_name", "gauge-files").gauge().value(),
+            new IsEqual<>(1.0)
+        );
+    }
+
+    @Test
     void allowsAfterManualUnblock() {
         this.insertArtifact("maven-proxy", "central", "com.test.pkg", "1.0.0");
         final CooldownRequest request =
@@ -906,6 +926,73 @@ final class JdbcCooldownServiceTest {
     }
 
     @Test
+    void adminUnblockedVersionWhoseDateBackfillFailedStaysListed() throws Exception {
+        // 2.0.0 and 3.0.0 were blocked; an administrator released 2.0.0.
+        // 4.0.0 has no row. The date source is down: the backfill of every
+        // undated version fails. The rows decide, as they do a download.
+        final Instant young = Instant.now().minus(Duration.ofHours(5));
+        for (final String version : List.of("2.0.0", "3.0.0")) {
+            MatcherAssert.assertThat(
+                version + " is blocked first",
+                this.service.evaluateWithKnownDate(
+                    new CooldownRequest(
+                        "npm-proxy", "npm_proxy", "listed-pkg", version, "alice", Instant.now()
+                    ),
+                    Optional.of(young)
+                ).join().blocked(),
+                new IsEqual<>(true)
+            );
+        }
+        this.service.unblock("npm-proxy", "npm_proxy", "listed-pkg", "2.0.0", "admin").join();
+        final com.auto1.pantera.publishdate.PublishDateRegistry before =
+            com.auto1.pantera.publishdate.PublishDateRegistries.instance();
+        com.auto1.pantera.publishdate.PublishDateRegistries.installDefault(
+            new com.auto1.pantera.publishdate.PublishDateRegistry() {
+                @Override
+                public CompletableFuture<Optional<Instant>> publishDate(
+                    final String type, final String name, final String version
+                ) {
+                    return CompletableFuture.failedFuture(
+                        new com.auto1.pantera.publishdate.PublishDateUnavailable(
+                            "source down", new IllegalStateException("429")
+                        )
+                    );
+                }
+
+                @Override
+                public CompletableFuture<Optional<Instant>> publishDate(
+                    final String type, final String name, final String version,
+                    final Mode mode
+                ) {
+                    final CompletableFuture<Optional<Instant>> res;
+                    if (mode == Mode.CACHE_ONLY) {
+                        res = CompletableFuture.completedFuture(Optional.empty());
+                    } else {
+                        res = this.publishDate(type, name, version);
+                    }
+                    return res;
+                }
+            }
+        );
+        try {
+            final byte[] out = new com.auto1.pantera.cooldown.metadata.MetadataFilterService(
+                this.freshService(), CooldownSettings.defaults(), new CooldownCache(),
+                new FilteredMetadataCache(), java.util.concurrent.ForkJoinPool.commonPool(), 50
+            ).filterMetadata(
+                "npm-proxy", "npm_proxy", "listed-pkg", new byte[0],
+                new Listed(), new Listed(), new Listed()
+            ).get();
+            MatcherAssert.assertThat(
+                "old kept, released kept; blocked and unchecked hidden",
+                new String(out, java.nio.charset.StandardCharsets.UTF_8),
+                new IsEqual<>("1.0.0,2.0.0")
+            );
+        } finally {
+            com.auto1.pantera.publishdate.PublishDateRegistries.installDefault(before);
+        }
+    }
+
+    @Test
     void unblockAllSurvivesDecisionCacheLoss() {
         final Instant released = Instant.now().minus(Duration.ofHours(3));
         for (int idx = 0; idx < 3; idx++) {
@@ -1187,6 +1274,84 @@ final class JdbcCooldownServiceTest {
     }
 
     @Test
+    void unblockingAFileProxyFileWritesAReleasedLatestRowForA2220Node() {
+        final String repo = "files_unblock";
+        final String path = "/tools/cli-1.0.tar.gz";
+        final CooldownInspector fresh = JdbcCooldownServiceTest.releasedAt(
+            Instant.now().minus(Duration.ofHours(1))
+        );
+        MatcherAssert.assertThat(
+            "2.2.21 blocks the file under its name",
+            this.service.evaluate(fileRequest(repo, path, "cli-1.0.tar.gz"), fresh)
+                .join().blocked(),
+            new IsEqual<>(true)
+        );
+        // As the cooldown routes do: the file, then the placeholder of 2.2.20.
+        this.service.unblock("file-proxy", repo, path, "cli-1.0.tar.gz", "alice").join();
+        this.service.unblock("file-proxy", repo, path, "latest", "alice").join();
+        MatcherAssert.assertThat(
+            "the block of the file is released",
+            this.statusOf(repo, path, "cli-1.0.tar.gz"), new IsEqual<>(Optional.of("INACTIVE"))
+        );
+        MatcherAssert.assertThat(
+            "a released latest row is written for a 2.2.20 node, which has none yet",
+            this.statusOf(repo, path, "latest"), new IsEqual<>(Optional.of("INACTIVE"))
+        );
+        MatcherAssert.assertThat(
+            "so the lookup of a 2.2.20 node (the path and latest) finds the release",
+            this.freshService().evaluate(fileRequest(repo, path, "latest"), fresh)
+                .join().blocked(),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void unblockingTheLatestBlockOfA2220NodeWritesAReleasedRowForTheFile() {
+        final String repo = "files_unblock_old";
+        final String path = "/tools/cli-2.0.tar.gz";
+        final CooldownInspector fresh = JdbcCooldownServiceTest.releasedAt(
+            Instant.now().minus(Duration.ofHours(1))
+        );
+        MatcherAssert.assertThat(
+            "a 2.2.20 node blocks the file under latest",
+            this.service.evaluate(fileRequest(repo, path, "latest"), fresh).join().blocked(),
+            new IsEqual<>(true)
+        );
+        this.service.unblock("file-proxy", repo, path, "cli-2.0.tar.gz", "alice").join();
+        this.service.unblock("file-proxy", repo, path, "latest", "alice").join();
+        MatcherAssert.assertThat(
+            "the latest block is released",
+            this.statusOf(repo, path, "latest"), new IsEqual<>(Optional.of("INACTIVE"))
+        );
+        MatcherAssert.assertThat(
+            "a released row is written for the file, which 2.2.21 asks for",
+            this.statusOf(repo, path, "cli-2.0.tar.gz"), new IsEqual<>(Optional.of("INACTIVE"))
+        );
+        MatcherAssert.assertThat(
+            "so a 2.2.21 node finds the release",
+            this.freshService().evaluate(fileRequest(repo, path, "cli-2.0.tar.gz"), fresh)
+                .join().blocked(),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void unblockingAFileProxyFileThatIsNotBlockedWritesNothing() {
+        final String repo = "files_never_blocked";
+        final String path = "/tools/cli-3.0.tar.gz";
+        this.service.unblock("file-proxy", repo, path, "cli-3.0.tar.gz", "alice").join();
+        this.service.unblock("file-proxy", repo, path, "latest", "alice").join();
+        MatcherAssert.assertThat(
+            "no row for the file",
+            this.statusOf(repo, path, "cli-3.0.tar.gz"), new IsEqual<>(Optional.empty())
+        );
+        MatcherAssert.assertThat(
+            "no row for latest",
+            this.statusOf(repo, path, "latest"), new IsEqual<>(Optional.empty())
+        );
+    }
+
+    @Test
     void freshDockerTagIsBlockedFromItsRecordedReleaseDate() {
         final com.auto1.pantera.publishdate.DbPublishDateRegistry dates =
             new com.auto1.pantera.publishdate.DbPublishDateRegistry(this.dataSource, java.util.Map.of());
@@ -1218,6 +1383,12 @@ final class JdbcCooldownServiceTest {
         }
     }
 
+    private static CooldownRequest fileRequest(
+        final String repo, final String path, final String version
+    ) {
+        return new CooldownRequest("file-proxy", repo, path, version, "u", Instant.now());
+    }
+
     private static CooldownRequest dockerRequest(
         final String repo, final String image, final String version
     ) {
@@ -1240,6 +1411,56 @@ final class JdbcCooldownServiceTest {
                 return CompletableFuture.completedFuture(List.of());
             }
         };
+    }
+
+    /**
+     * Versions 1.0.0 (released 30 days ago) to 4.0.0 (no inline date); a
+     * filter and a writer of them as well (comma-joined).
+     */
+    private static final class Listed implements
+        com.auto1.pantera.cooldown.metadata.MetadataParser<List<String>>,
+        com.auto1.pantera.cooldown.metadata.MetadataFilter<List<String>>,
+        com.auto1.pantera.cooldown.metadata.MetadataRewriter<List<String>> {
+
+        @Override
+        public List<String> parse(final byte[] bytes) {
+            return List.of("1.0.0", "2.0.0", "3.0.0", "4.0.0");
+        }
+
+        @Override
+        public List<String> extractVersions(final List<String> metadata) {
+            return metadata;
+        }
+
+        @Override
+        public Optional<String> getLatestVersion(final List<String> metadata) {
+            return Optional.of("1.0.0");
+        }
+
+        @Override
+        public java.util.Map<String, Instant> extractReleaseDates(final List<String> metadata) {
+            return java.util.Map.of("1.0.0", Instant.now().minus(Duration.ofDays(30)));
+        }
+
+        @Override
+        public List<String> filter(final List<String> metadata, final Set<String> hidden) {
+            return metadata.stream().filter(ver -> !hidden.contains(ver)).toList();
+        }
+
+        @Override
+        public List<String> updateLatest(final List<String> metadata, final String latest) {
+            return metadata;
+        }
+
+        @Override
+        public byte[] rewrite(final List<String> metadata) {
+            return String.join(",", metadata).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        }
+
+        @Override
+        public String contentType() {
+            return "application/json";
+        }
     }
 
     private JdbcCooldownService freshService() {

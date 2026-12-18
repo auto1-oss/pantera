@@ -16,8 +16,10 @@ import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.composer.MinifiedMetadata;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.metadata.MetadataParseException;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -41,6 +43,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Orchestrates cooldown-aware filtering of Composer per-package metadata
@@ -277,7 +280,8 @@ public final class ComposerPackageMetadataHandler {
             );
         }
         final Map<String, Instant> releaseDates = this.parser.extractReleaseDates(parsed);
-        return this.blockedVersions(pkg, versions, releaseDates, user).thenApply(blocked -> {
+        final AtomicBoolean unchecked = new AtomicBoolean();
+        return this.blockedVersions(pkg, versions, releaseDates, user, unchecked).thenApply(blocked -> {
             if (blocked.isEmpty()) {
                 // Fast path: forward upstream bytes verbatim.
                 AuditLogger.resolution(
@@ -294,7 +298,7 @@ public final class ComposerPackageMetadataHandler {
                 AuditLogger.resolution(
                     auditCtx, this.repoType, this.repoName, pkg, user, List.copyOf(blocked)
                 );
-                return this.allBlockedResponse(pkg);
+                return this.allBlockedResponse(pkg, unchecked.get());
             }
             try {
                 final byte[] body = MAPPER.writeValueAsBytes(filtered);
@@ -344,7 +348,7 @@ public final class ComposerPackageMetadataHandler {
      * endpoints as "package unavailable" and surfaces a clean error
      * to the operator.
      */
-    private Response allBlockedResponse(final String pkg) {
+    private Response allBlockedResponse(final String pkg, final boolean unchecked) {
         EcsLogger.info("com.auto1.pantera.composer")
             .message("Per-package metadata has no non-blocked versions — returning 404")
             .eventCategory("web")
@@ -356,7 +360,7 @@ public final class ComposerPackageMetadataHandler {
             .field("log.source", "application")
             .log();
         return ResponseBuilder.notFound()
-            .header("X-Pantera-Cooldown", "all-blocked")
+            .header("X-Pantera-Cooldown", CooldownVerdicts.allHidden(unchecked))
             .textBody(
                 "All versions of '" + pkg
                     + "' are under cooldown; no versions available."
@@ -373,18 +377,21 @@ public final class ComposerPackageMetadataHandler {
      * a {@code DbPublishDateRegistry} lookup with no source registered
      * for {@code composer}/{@code php} repo types and fail open).
      * Mirrors the npm/PyPI packument-inline shortcut introduced in
-     * {@code dbdde1736}. Swallows per-version errors to "allowed" so a
-     * transient cooldown-service hiccup never denies an entire response.
+     * {@code dbdde1736}. A version cooldown cannot check (no verdict, or a
+     * failed evaluation) is judged by its release date alone
+     * ({@link CooldownVerdicts#listHides}), so a cooldown outage never
+     * denies an entire response.
      */
     private CompletableFuture<Set<String>> blockedVersions(
         final String pkg, final List<String> candidates,
-        final Map<String, Instant> releaseDates, final String user
+        final Map<String, Instant> releaseDates, final String user,
+        final AtomicBoolean unchecked
     ) {
         final List<CompletableFuture<Boolean>> futures =
             new ArrayList<>(candidates.size());
         for (final String version : candidates) {
             futures.add(
-                this.isBlocked(pkg, version, releaseDates.get(version), user)
+                this.isBlocked(pkg, version, releaseDates.get(version), user, unchecked)
             );
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
@@ -401,7 +408,8 @@ public final class ComposerPackageMetadataHandler {
 
     private CompletableFuture<Boolean> isBlocked(
         final String pkg, final String version,
-        final Instant releaseDate, final String user
+        final Instant releaseDate, final String user,
+        final AtomicBoolean unchecked
     ) {
         final CooldownRequest req = new CooldownRequest(
             this.repoType,
@@ -412,10 +420,9 @@ public final class ComposerPackageMetadataHandler {
             Instant.now()
         );
         return this.cooldown.evaluateWithKnownDate(req, Optional.ofNullable(releaseDate))
-            .thenApply(result -> result.blocked())
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.composer")
-                    .message("Cooldown evaluation failed; treating version as allowed")
+                    .message("Cooldown evaluation failed; the version is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -425,8 +432,14 @@ public final class ComposerPackageMetadataHandler {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return false;
-            });
+                return CooldownResult.unchecked();
+            })
+            .thenCompose(
+                result -> CooldownVerdicts.listHides(
+                    this.cooldown, req, CooldownVerdicts.noted(result, unchecked),
+                    () -> CompletableFuture.completedFuture(Optional.ofNullable(releaseDate))
+                )
+            );
     }
 
     /**

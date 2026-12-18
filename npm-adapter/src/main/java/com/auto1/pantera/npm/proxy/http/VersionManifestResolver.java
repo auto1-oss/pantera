@@ -201,20 +201,41 @@ public final class VersionManifestResolver {
                     } else if (ex != null && VersionManifestResolver.allBlocked(ex, pkg)) {
                         verdict = CompletableFuture.completedFuture(Optional.empty());
                     } else if (ex != null && !DownloadPackageSlice.backendFailure(ex)) {
-                        // Only a cooldown backend failure may fall back to the
-                        // unfiltered packument; anything else fails the request.
+                        // Only a cooldown backend failure may fall back to a
+                        // packument decided by release date; anything else
+                        // fails the request.
                         verdict = CompletableFuture.failedFuture(ex);
+                    } else if (ex != null) {
+                        EcsLogger.warn("com.auto1.pantera.npm")
+                            .message("Cooldown filter error (version resolver) - the packument is decided by release date")
+                            .eventCategory("database")
+                            .eventAction("filter_error")
+                            .field("package.name", pkg)
+                            .error(ex)
+                            .field("log.source", "application")
+                            .log();
+                        verdict = this.skeleton(pkg).thenCompose(
+                            bytes -> this.cooldownMetadata.filterByReleaseDates(
+                                this.repoType, this.repoName, pkg, bytes,
+                                new NpmMetadataParser(), new NpmMetadataFilter(),
+                                new NpmMetadataRewriter()
+                            )
+                        ).handle(
+                            (dated, err) -> {
+                                final CompletableFuture<Optional<PackumentDecision>> res;
+                                if (err == null) {
+                                    res = CompletableFuture.completedFuture(
+                                        Optional.of(new PackumentDecision(dated))
+                                    );
+                                } else if (VersionManifestResolver.allBlocked(err, pkg)) {
+                                    res = CompletableFuture.completedFuture(Optional.empty());
+                                } else {
+                                    res = CompletableFuture.failedFuture(err);
+                                }
+                                return res;
+                            }
+                        ).thenCompose(java.util.function.Function.identity());
                     } else {
-                        if (ex != null) {
-                            EcsLogger.warn("com.auto1.pantera.npm")
-                                .message("Cooldown filter error (version resolver) - falling back to unfiltered")
-                                .eventCategory("database")
-                                .eventAction("filter_error")
-                                .field("package.name", pkg)
-                                .error(ex)
-                                .field("log.source", "application")
-                                .log();
-                        }
                         verdict = this.skeleton(pkg).thenApply(
                             bytes -> Optional.of(new PackumentDecision(bytes))
                         );

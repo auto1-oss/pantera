@@ -210,10 +210,20 @@ Every access record (logger `http.access`, `event.action: http_request`) with a 
 | `upstream_status_<code>` | The upstream answered `<code>`: `upstream_status_404` is the upstream's own "not found", `upstream_status_403` its refusal, `upstream_status_503` its failure. On a 404 with `upstream_status_401`, `_403`, `_400` and the like, see below. |
 | `upstream_no_files` | A PyPI proxy answered 404 for a project page that its upstream served (200) without a single file. The 404 is remembered in the negative cache like the upstream's own 404 (v2.2.15+). |
 | `connection_closed`, `connection_refused`, `connect_timeout`, `read_timeout`, `idle_timeout`, `request_timeout`, `unknown_host`, `tls_error`, `egress_denied`, `request_rejected` | The call to the upstream failed that way. The answer is a 5xx. |
+| `file_descriptors_exhausted` | The process ran out of file descriptors (`Too many open files`, EMFILE): a file could not be opened or read. A cached npm entry that cannot be read is served as a miss, with an `ERROR` record of `event.action: file_descriptors_exhausted`. See the [runbook](../runbooks/file-descriptors.md) (v2.2.21+). |
 | `bulkhead_full` | The repository had no free permit within its wait bound (503). |
 | `circuit_open` | The circuit breaker of the upstream, or of every remaining group member, is open. |
 | `cooldown_active` | Cooldown blocks the artifact. |
+| `cooldown_unavailable` | Cooldown cannot check the version (its circuit breaker is open, the evaluation failed, or the release date could not be looked up) and the version is not cached yet, so it is refused (403, `X-Pantera-Cooldown: unavailable`, `Retry-After`); a cached version is served. Also a version list whose every version is hidden while cooldown could not check one of them. The refusal of a download is also an `artifact_access` audit record with outcome `failure` and this reason. Every repository type (v2.2.21+). See [When Cooldown Cannot Check](cooldown.md#when-cooldown-cannot-check). |
+| `untrusted_key`, `unsigned`, `tampered`, `malformed` | A `terraform-proxy` refused a provider version (403): its `SHA256SUMS` is not signed by a key the repository trusts for the namespace (a new key waits in the PGP keyring), has no signature while the namespace expects one, does not match its signature or the registry's download answer, or cannot be read (v2.2.21+). For a provider package (`…_<os>_<arch>.zip`) the client gets 403 `tampered`, and nothing is stored, when the `SHA256SUMS` does not list the package or its sum is not the one pinned when a namespace that allows unsigned providers first served it (the package is not requested from the download host), and when the download host's answer declares an empty file (`Content-Length: 0`: the package is requested, then refused). A package whose bytes are not the ones its `SHA256SUMS` lists is found only once it has streamed, and it is never stored: its last bytes are held back until the sum is known, so a client never receives the whole file. When the forgery is found before any byte went out (a package that arrived in one piece), the client gets 502 with `Retry-After`. Otherwise it gets the 200 head and part of the body, and the download is broken off: a package fetched from the download host is sent chunked (the host's length is not passed on), so the client sees an unfinished chunked body over HTTP/1.1 (the connection is closed), or a reset stream over HTTP/2. Both write a `WARN` record (`event.reason: tampered`, logger `com.auto1.pantera.terraform`) and the `response_stream` record of the broken answer. A package that is stored has its verified sum stored beside it as `<package>.sha256` (not served). Under `/releases/` (HashiCorp's releases) the `SHA256SUMS` must be signed by a key trusted in the scope `terraform:registry.terraform.io/hashicorp` (pre-seeded by an admin, or pinned on first use by a `hashicorp/*` provider download): otherwise the answer is `untrusted_key` and its message says to pre-seed HashiCorp's key under that scope, since a release never pins a key on first use or stores one pending; a release without a signature is `unsigned` whatever the scope allows for providers; a file that the signed `SHA256SUMS` does not list is 404 `not_found` and is not fetched; a file whose bytes are not the listed ones is refused or broken off as a provider package is. |
+| `pins_unavailable` | A `terraform-proxy` could not read or write the pinned sums of provider packages, so a package of a namespace that allows unsigned providers was not served (503) (v2.2.21+). |
+| `download_host_not_allowed` | The registry named a download URL, or a redirect led to a host, that is not in the repository's `download_hosts`; for a module, `codeload.github.com` (where its GitHub archive is fetched) is not in them; for `/releases/`, `releases.hashicorp.com` is not in them (502) (v2.2.21+). |
+| `keyring_unavailable` | The PGP keyring could not be read, so the signature was not judged (503) (v2.2.21+). |
+| `upstream_malformed` | The registry's download answer lacks a field or names a URL that is not allowed, or gives no location for a module version (502) (v2.2.21+). |
+| `module_source_unsupported` | A `terraform-proxy` serves a module only from the archive of a GitHub repository at a ref: the registry's location for the version is not `git::https://github.com/<owner>/<repo>[//<subdirectory>]?ref=<ref>` (a relative location is resolved against the registry's download URL first). The client gets 502 with the source named, without its query (v2.2.21+). |
+| `module_archive_invalid` | A `terraform-proxy` refused the GitHub archive of a module version, and stored nothing. Codeload archives are `git archive` output, and only the tar headers `git archive` writes are read: POSIX ustar headers of regular files, directories (no data) and symbolic links (no data), at most one PAX header per entry (at most 4 KiB, keys `path`, `linkpath`, `mtime`) and one global PAX header as the very first header (at most 4 KiB, key `comment`); any other header type (GNU long names, hard links, devices, FIFOs, sparse files, vendor types), malformed PAX records, or an entry other than a directory whose name ends with `/` refuses the archive before the tar reader parses it. It is refused as well when it does not have exactly one top directory; when an entry name is absolute or has a `..` segment, a backslash or a segment of dots and spaces only once that directory is stripped; when a link may lead out of the archive (also through another link, with paths compared as a file system that ignores case and Unicode normalisation compares them), an entry is written through a link or a link takes the place of a directory that has entries; when its directories and links are too many or too long to check (8 MiB of path segments); or when it holds more than 100 000 entries or 512 MiB uncompressed. Each entry is checked before it is written out. Refused within its first megabyte (most modules), the client gets 502; refused later, the download is broken off before the end of the gzip stream, so the client never has a whole archive (v2.2.21+). |
 | `skipped_by_routing_rule` | A group answered 404 and asked no member: every member is limited by [routing rules](../configuration-reference.md#routing-rules) to other paths (v2.2.15+). When at least one member was asked, the record carries that member's reason instead. |
+| `audit_body_too_large` | An `npm-proxy` or `npm-group` refused an `npm audit` whose body is over the audit cap (413): `PANTERA_NPM_AUDIT_MAX_BODY_BYTES`, 16 MiB by default, or the repository's `content-length-max` or `max_request_body_bytes` when lower. A `WARN` record (`event.action: npm_audit`, logger `com.auto1.pantera.npm`) names the repository, the cap and the bytes declared or read (v2.2.21+). |
 | `login_delayed` | Logins of that user are delayed after failed logins (403 with `Retry-After`). No provider was asked. See [Failed Logins](failed-logins.md) (v2.2.15+). |
 | `second_factor_failed` | The identity provider accepted the password, but the second factor was not confirmed: the push was denied or not answered, or the code was wrong (401, the generic "Sign-in failed"). Not a failed login; it counts toward the pause (v2.2.15+). |
 | `sign_in_paused` | Password sign-in of that user is paused after sign-ins whose second factor was not confirmed (403 with `Retry-After`). No provider was asked and no push was sent (v2.2.15+). |
@@ -226,7 +236,7 @@ Every access record (logger `http.access`, `event.action: http_request`) with a 
 | `cache_write_failed`, `storage_unavailable`, `index_unavailable`, `deadline_exceeded`, `internal_error`, ... | A failure inside Pantera (the tokens of the 5xx cause records below). |
 | `not_found`, `authentication_required`, `forbidden`, `method_not_allowed`, `bad_request`, `conflict`, `rate_limited`, `client_error`, `bad_gateway`, `service_unavailable`, `gateway_timeout`, `server_error` | Nothing more specific is known: the token only names the status. `not_found` on a hosted repository is a path that is not in storage. On a 5xx it means the code that produced the answer did not say why; the cause record below may still have it. |
 
-When several things happened to one request, the one that explains most is reported: a failure, before a request Pantera refused to forward (`circuit_open`, `bulkhead_full`), before `cooldown_active`, before `negative_cache`, before an upstream 4xx, before `upstream_status_404`. So a group's 404 reads `negative_cache` if any of its members answered from its negative cache, and `upstream_status_404` only if every proxy member asked its upstream. A 401 or 403 that a group relays keeps the reason of the member that gave it.
+When several things happened to one request, the one that explains most is reported: a failure, before a request Pantera refused to forward (`circuit_open`, `bulkhead_full`, `cooldown_unavailable`), before `cooldown_active`, before `negative_cache`, before an upstream 4xx, before `upstream_status_404`. So a group's 404 reads `negative_cache` if any of its members answered from its negative cache, and `upstream_status_404` only if every proxy member asked its upstream. A 401 or 403 that a group relays keeps the reason of the member that gave it.
 
 Reasons are specific for Maven and Gradle proxies, npm, PyPI and Go proxies, file proxies, Composer dist archives, Docker blob and manifest downloads, and groups of any of them. The other paths report the status name.
 
@@ -265,6 +275,20 @@ event.action:"http_request" AND http.response.status_code:404 AND event.reason:"
 
 # everything that was not the upstream's own answer
 event.action:"http_request" AND http.response.status_code>=400 AND NOT event.reason:upstream_status_4*
+```
+
+### Management API refusals for a password change
+
+The management API (`/api/v1/*`) writes no access record. A request it refuses because its user must change the password first (`403 PASSWORD_CHANGE_REQUIRED`, v2.2.21+; see [Authentication](authentication.md#what-the-api-answers-until-the-password-is-changed)) leaves one `INFO` record of its own: logger `com.auto1.pantera.api.v1`, `event.action: api_request`, `event.category: authentication`, `event.outcome: failure`, `event.reason: password_change_required`, with `user.name`, `http.request.method`, `url.path`, `http.response.status_code: 403`, `trace.id` and `client.ip`.
+
+When the flag cannot be read because the database fails, the request is let through, and a `WARN` record names the user: `event.action: password_change_check`, `event.outcome: failure`, with `error.*` (logger `com.auto1.pantera.api.v1`). A node that already holds a flag for the user keeps refusing; the failed read that keeps it is a `WARN` of the same action (logger `com.auto1.pantera.auth`). After 10 minutes without a request from the user, a restart or an eviction the node holds no flag, and the user is let through with the first `WARN`.
+
+```text
+# scripts and sessions of users who must change the password
+event.action:"api_request" AND event.reason:"password_change_required"
+
+# flags that could not be read
+event.action:"password_change_check"
 ```
 
 ### The cause record of a 5xx
@@ -334,6 +358,26 @@ trace.id: "4bf92f3577b34da6a3ce929d0e0e4736" and not log.logger: "http.access"
 To rank causes across all 5xx: aggregate `event.reason` over `event.outcome: "failure" and http.response.status_code >= 500 and not log.logger: "http.access"`.
 
 The cause is logged only. Response bodies carry fixed generic text (`Upstream temporarily unavailable`, `Internal server error`) and never exception messages, stack traces, internal host names or paths. The `X-Pantera-Circuit-Open` marker and `Retry-After` headers are unchanged.
+
+---
+
+## HTTP/3 Settings
+
+HTTP/3 is not available in 2.2.x or 2.3.0. A setting that turns it on is ignored and logged as a `WARN` under logger `com.auto1.pantera`, with `event.action: http3_unavailable`, `event.category: configuration` and `event.outcome: failure`:
+
+| Setting | When | `repository.name` | `message` |
+|---|---|---|---|
+| `http3: true` of a repository | At every start of the repository: server start, and each time it is added or changed at runtime | The repository | `HTTP/3 is not available in this version; repository <name> is served over HTTP/1.1 and HTTP/2 only` |
+| `http_client.http3: true` of a repository | At every start of the repository | The repository | `HTTP/3 is not available in this version; outbound requests use HTTP/1.1` |
+| `meta.http_client.http3: true` of `pantera.yml` | Once, at server start | -- | `HTTP/3 is not available in this version; outbound requests use HTTP/1.1` |
+
+The repository is served over HTTP/1.1 and HTTP/2 on its port. Remove the setting to stop the `WARN`; see [HTTP/3 Protocol Support](../configuration-reference.md#26-http3-protocol-support).
+
+A repository with `http3: true` whose `port` is also the main port, the API port, the metrics port or the `port` of another repository is not started. It is logged as an `ERROR` under logger `com.auto1.pantera`, with `event.action: repo_start`, `event.outcome: failure`, `event.reason: http3_port_shared`, `repository.name`, `destination.port`, and a `message` that names what else uses the port (`the main port`, `the API port`, `the metrics port` or `repository <name>`), at every start of the repository. Everything else starts.
+
+```
+event.action:"http3_unavailable" OR event.reason:"http3_port_shared"
+```
 
 ---
 

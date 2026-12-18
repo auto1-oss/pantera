@@ -345,6 +345,28 @@ final class ComposerRootPackagesHandlerTest {
         );
     }
 
+    @Test
+    void decidesByReleaseDateWhenCooldownCannotCheck() throws Exception {
+        final String body = String.format(
+            "{\"packages\":{\"acme/foo\":{"
+                + "\"1.0.0\":{\"name\":\"acme/foo\",\"version\":\"1.0.0\","
+                + "\"time\":\"2024-01-01T00:00:00+00:00\"},"
+                + "\"2.0.0\":{\"name\":\"acme/foo\",\"version\":\"2.0.0\",\"time\":\"%s\"},"
+                + "\"3.0.0\":{\"name\":\"acme/foo\",\"version\":\"3.0.0\"}}}}",
+            Instant.now().minus(java.time.Duration.ofDays(1)).toString()
+        );
+        this.upstream.put("/packages.json", body);
+        this.cooldown.unchecked();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/packages.json"),
+            "alice", com.auto1.pantera.audit.AuditContext.NONE
+        ).get();
+        final JsonNode foo = MAPPER.readTree(bodyToBytes(resp)).get("packages").get("acme/foo");
+        assertThat("released long ago: kept", foo.has("1.0.0"), is(true));
+        assertThat("released yesterday: hidden", foo.has("2.0.0"), is(false));
+        assertThat("no date: kept", foo.has("3.0.0"), is(true));
+    }
+
     // ===== Helpers =====
 
     private static byte[] bodyToBytes(final Response resp) throws Exception {
@@ -402,6 +424,16 @@ final class ComposerRootPackagesHandlerTest {
         private final Set<Map.Entry<String, String>> blocked = new HashSet<>();
         private final java.util.concurrent.atomic.AtomicInteger evaluations =
             new java.util.concurrent.atomic.AtomicInteger();
+        private boolean unchecked;
+
+        void unchecked() {
+            this.unchecked = true;
+        }
+
+        @Override
+        public java.time.Duration window(final CooldownRequest request) {
+            return java.time.Duration.ofDays(7);
+        }
 
         void blockPair(final String pkg, final String version) {
             this.blocked.add(
@@ -430,6 +462,9 @@ final class ComposerRootPackagesHandlerTest {
 
         private CompletableFuture<CooldownResult> decide(final CooldownRequest request) {
             this.evaluations.incrementAndGet();
+            if (this.unchecked) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
             final Map.Entry<String, String> key = new AbstractMap.SimpleEntry<>(
                 request.artifact(), request.version()
             );

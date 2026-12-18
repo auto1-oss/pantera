@@ -431,6 +431,92 @@ final class DownloadAssetSliceTest {
         }
     }
 
+    @Test
+    void refusesAnUncachedTarballCooldownCannotCheck() {
+        final Storage storage = new InMemoryStorage();
+        final AtomicBoolean upstreamCalled = new AtomicBoolean(false);
+        final com.auto1.pantera.http.Response rsp = new DownloadAssetSlice(
+            new NpmProxy(
+                storage,
+                (line, headers, body) -> {
+                    upstreamCalled.set(true);
+                    return CompletableFuture.completedFuture(ResponseBuilder.notFound().build());
+                }
+            ),
+            new AssetPath(""), Optional.of(this.packages), DownloadAssetSliceTest.RNAME,
+            "npm-proxy", DownloadAssetSliceTest.unchecked(), noopInspector()
+        ).response(
+            new com.auto1.pantera.http.rq.RequestLine(
+                com.auto1.pantera.http.rq.RqMethod.GET, "/" + DownloadAssetSliceTest.TGZ
+            ),
+            com.auto1.pantera.http.Headers.EMPTY, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat("403", rsp.status().code(), new IsEqual<>(403));
+        MatcherAssert.assertThat(
+            "marker",
+            rsp.headers().values("X-Pantera-Cooldown"), new IsEqual<>(List.of("unavailable"))
+        );
+        MatcherAssert.assertThat("upstream not asked", upstreamCalled.get(), new IsEqual<>(false));
+        MatcherAssert.assertThat(
+            "nothing stored",
+            storage.exists(new Key.From(DownloadAssetSliceTest.TGZ)).join(), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void servesACachedTarballCooldownCannotCheck() {
+        final Storage storage = new InMemoryStorage();
+        this.saveFilesToStorage(storage);
+        final com.auto1.pantera.http.Response rsp = new DownloadAssetSlice(
+            new NpmProxy(storage, new SliceSimple(ResponseBuilder.notFound().build())),
+            new AssetPath(""), Optional.of(this.packages), DownloadAssetSliceTest.RNAME,
+            "npm-proxy", DownloadAssetSliceTest.unchecked(), noopInspector()
+        ).response(
+            new com.auto1.pantera.http.rq.RequestLine(
+                com.auto1.pantera.http.rq.RqMethod.GET, "/" + DownloadAssetSliceTest.TGZ
+            ),
+            com.auto1.pantera.http.Headers.EMPTY, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(rsp.status().code(), new IsEqual<>(200));
+    }
+
+    /**
+     * Cooldown that cannot check anything.
+     * @return Service
+     */
+    private static CooldownService unchecked() {
+        return new CooldownService() {
+            @Override
+            public CompletableFuture<CooldownResult> evaluate(
+                final CooldownRequest request, final CooldownInspector inspector
+            ) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
+
+            @Override
+            public CompletableFuture<Void> unblock(
+                final String rt, final String rn, final String art,
+                final String ver, final String actor
+            ) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> unblockAll(
+                final String rt, final String rn, final String actor
+            ) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<List<CooldownBlock>> activeBlocks(
+                final String rt, final String rn
+            ) {
+                return CompletableFuture.completedFuture(List.of());
+            }
+        };
+    }
+
     private void performRequestAndChecks(
         final String pathprefix, final VertxSliceServer server, final boolean expectEnqueue
     ) {

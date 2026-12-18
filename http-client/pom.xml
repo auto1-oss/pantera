@@ -63,27 +63,6 @@ SOFTWARE.
       <version>${jetty.version}</version>
     </dependency>
     <dependency>
-      <groupId>org.eclipse.jetty.http3</groupId>
-      <artifactId>jetty-http3-client</artifactId>
-      <version>${jetty.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>org.eclipse.jetty.http3</groupId>
-      <artifactId>jetty-http3-client-transport</artifactId>
-      <version>${jetty.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>org.eclipse.jetty.http3</groupId>
-      <artifactId>jetty-http3-qpack</artifactId>
-      <version>${jetty.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>org.eclipse.jetty.http3</groupId>
-      <artifactId>jetty-http3-server</artifactId>
-      <version>${jetty.version}</version>
-      <scope>test</scope>
-    </dependency>
-    <dependency>
       <groupId>javax.json</groupId>
       <artifactId>javax.json-api</artifactId>
       <version>${javax.json.version}</version>
@@ -117,7 +96,6 @@ SOFTWARE.
           <testExcludes>
             <exclude>**/com/auto1/pantera/http/servlet/**</exclude>
             <exclude>**/com/auto1/pantera/http/slice/SliceITCase.java</exclude>
-            <exclude>**/com/auto1/pantera/http/client/jetty/JettyClientHttp3Test.java</exclude>
           </testExcludes>
         </configuration>
       </plugin>

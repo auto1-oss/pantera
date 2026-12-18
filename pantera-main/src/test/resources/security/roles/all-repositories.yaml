@@ -1,0 +1,14 @@
+# Every action on every repository: the permissions alice.yaml gives
+# inline, as a role. A server with a database imports a user's roles from
+# security/users, not the permissions written in the user's file.
+permissions:
+  adapter_basic_permissions:
+    "*":
+      - "*"
+  docker_repository_permissions:
+    "*":
+      "*":
+        - "*"
+  docker_registry_permissions:
+    "*":
+      - base

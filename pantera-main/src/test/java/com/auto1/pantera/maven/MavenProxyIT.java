@@ -37,6 +37,7 @@ final class MavenProxyIT {
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("maven/maven-proxy.yml", "my-maven")
             .withRepoConfig("maven/maven-proxy-port.yml", "my-maven-port")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(8081),
         () -> new TestDeployment.ClientContainer("pantera/maven-tests:1.0")
             .withWorkingDirectory("/w")

@@ -17,10 +17,14 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Instant;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
 
+import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.notFound;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
@@ -75,6 +79,25 @@ final class GoProxySourceTest {
         WM.stubFor(get(urlPathMatching("/.*")).willReturn(notFound()));
         final var src = new GoProxySource(client, "http://localhost:" + WM.getPort());
         assertEquals(Optional.empty(), src.fetch("nope/nope", "v1").get());
+    }
+
+    @Test
+    void empty410() throws Exception {
+        WM.stubFor(get(urlPathMatching("/.*")).willReturn(aResponse().withStatus(410)));
+        final var src = new GoProxySource(client, "http://localhost:" + WM.getPort());
+        assertEquals(Optional.empty(), src.fetch("gone/gone", "v1").get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 401, 403, 429})
+    void failsOnAnswerThatIsNotNotFound(final int status) {
+        WM.stubFor(get(urlPathMatching("/.*")).willReturn(aResponse().withStatus(status)));
+        final var src = new GoProxySource(client, "http://localhost:" + WM.getPort());
+        assertThrows(
+            ExecutionException.class,
+            () -> src.fetch("x/limited", "v1").get(),
+            "a " + status + " is a failed lookup, not 'no date'"
+        );
     }
 
     @Test

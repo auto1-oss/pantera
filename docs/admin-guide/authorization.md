@@ -13,7 +13,7 @@ Pantera permissions are scoped into two categories:
 - **API permissions** -- Control access to management API operations (repository CRUD, user management, role management, cooldown management, search, storage alias management).
 - **Adapter permissions** -- Control per-repository artifact operations (read, write, delete).
 
-A user's effective permissions are the union of all permissions from their assigned roles plus any inline permissions defined directly on the user.
+A user's effective permissions are the union of all permissions from their assigned roles. Without a database, the inline permissions of a user file (`permissions:`) are added to them. With a database, a user gets permissions through roles only: the import of `security/users` takes the `roles` of a file and leaves its `permissions` out, so give such a user a role instead.
 
 ---
 
@@ -92,6 +92,31 @@ all_permission: {}
 ```
 
 Use this only for admin roles. It is equivalent to a superuser.
+
+---
+
+## Anonymous access
+
+A request without an `Authorization` header is refused with `401` and a `WWW-Authenticate: Basic realm="pantera"` challenge unless the repository allows it. Anonymous access is set **per repository** and is **off by default** for every repository type.
+
+| Flag | Effect when `true` |
+|------|--------------------|
+| `anonymous_read` | A `GET`, `HEAD` or `OPTIONS` without an `Authorization` header is served as the user `anonymous`, with no challenge. |
+| `anonymous_write` | Uploads without credentials are served. Hosted repositories only. |
+
+Rules:
+
+- **Wrong credentials still get `401`.** The flags apply only to requests that send no credentials.
+- **Delete is never granted.** A `DELETE` without credentials is refused with `401` whatever the flags say; deleting needs a user with the delete permission.
+- **A group's flag decides for everything read through it.** The `anonymous_read` of a group is the only one that counts for a read through the group; the members' own flags do not matter for reads through the group. Turning it on for a group opens the content of every member to anyone without credentials, so the UI asks for a confirmation that lists the members. Reading a member directly still follows the member's own flag.
+- **`anonymous_write` is for hosted repositories only.** It grants uploads, never a delete. That covers overwriting an upload on a repository that is not immutable, npm unpublish through a `PUT` of the packument, and docker tag moves. The repository API answers `400` with `anonymous_write is allowed on hosted repositories only` for a proxy or a group; a full-body `PUT` that echoes a stored legacy `true` on a proxy gets the same `400` until the flag is set to `false`. A configuration that already has it on a proxy or a group is loaded with the flag ignored and one `WARN` (`event.action: repository_config_invalid`, `event.reason: anonymous_write_not_hosted`).
+- **Bulk changes.** `POST /api/v1/repositories/access-policy/bulk` changes the flags of many repositories at once; see the [REST API reference](../rest-api-reference.md#post-apiv1repositoriesaccess-policybulk).
+- **The Terraform proxy type requires anonymous read.** Terraform can send credentials to the registry API, but it sends none when it downloads provider packages and module archives, so a `terraform-proxy` repository needs `anonymous_read: true`.
+
+### Package manager notes
+
+- **npm.** `npm audit` (`POST /-/npm/v1/security/advisories/bulk`, `/-/npm/v1/security/audits` and `/-/npm/v1/security/audits/quick`) works where `anonymous_read` is on, including through a flagged npm group, whose flag also opens its members to the audit. On an npm proxy or group an audit otherwise needs the credentials of a user who may read the repository, as a read does: credentials that do not authenticate get `401`, a user without the read permission `403`. An audit through a group also needs read on its members, as an install through it does. A member that refuses the user (`401`, `403`) or the size of the audit (`413`, when its `content-length-max` is lower) is left out of the report, with a `WARN` (`event.action: group_audit_member_refused`, logger `com.auto1.pantera.npm`) naming the group (`repository.name`), the member (`member.name`) and its status, never the credentials. Only a proxy member of the group (or a nested group with one) has advisories: a hosted member always answers an empty report. So the proxy members decide: when no proxy member answers and a member refused, the group answers that refusal, `401` if any member answered `401`, else `403`, and when every proxy member found the body too large, `413`, instead of an empty report that would read as clean. A user who may read the group and its hosted member but not its proxy member gets `403`. A group without a proxy member answers its hosted members' empty report. `npm whoami` and `GET /-/npm/v1/user` answer `401` for an anonymous caller.
+- **Docker.** The `/v2/` ping always asks for credentials, so classic docker clients need `docker login` even on a repository with `anonymous_read: true`; anonymous pulls for them would need a token endpoint, which Pantera does not provide. Manifests, blobs and tags of a flagged repository are served without credentials to clients that do not depend on the ping.
 
 ---
 
@@ -247,12 +272,12 @@ permissions:
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `type` | string | Yes | -- | Password encoding: `plain` |
-| `pass` | string | Yes | -- | User password |
+| `type` | string | Yes | -- | Password encoding: `plain`, or `sha256` when `pass` holds the SHA-256 digest of the password as 64 lower-case hex characters (`printf '%s' '<password>' \| sha256sum`). With a database such a user signs in with the password; signing in with the digest still works but is deprecated |
+| `pass` | string | Yes | -- | User password, or its digest for `sha256` |
 | `email` | string | No | -- | User email address |
 | `roles` | list | No | `[]` | Assigned role names |
 | `enabled` | boolean | No | `true` | Whether the account is active |
-| `permissions` | map | No | -- | Inline permissions (merged with role permissions) |
+| `permissions` | map | No | -- | Inline permissions, merged with role permissions. Without a database only: the import into a database takes `roles` and leaves `permissions` out |
 
 ### Managing Users via REST API
 
@@ -314,7 +339,7 @@ Permission lookups are cached to reduce database and file I/O overhead. The cach
 ```yaml
 meta:
   policy:
-    type: pantera
+    type: local
     eviction_millis: 180000    # 3 minutes
     storage:
       type: fs

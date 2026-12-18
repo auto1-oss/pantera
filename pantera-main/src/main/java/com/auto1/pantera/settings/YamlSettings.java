@@ -24,6 +24,7 @@ import com.auto1.pantera.asto.factory.Config;
 import com.auto1.pantera.asto.factory.StoragesLoader;
 import com.auto1.pantera.auth.AuthFromDb;
 import com.auto1.pantera.auth.AuthFromEnv;
+import com.auto1.pantera.auth.CachedMustChangePassword;
 import com.auto1.pantera.cache.ArtifactIndexCacheConfig;
 import com.auto1.pantera.cache.CacheInvalidationPubSub;
 import com.auto1.pantera.cache.GlobalCacheConfig;
@@ -36,6 +37,7 @@ import com.auto1.pantera.cooldown.YamlCooldownSettings;
 import com.auto1.pantera.cooldown.metadata.FilteredMetadataCacheConfig;
 import com.auto1.pantera.db.ArtifactDbFactory;
 import com.auto1.pantera.db.DbConsumer;
+import com.auto1.pantera.db.dao.UserDao;
 import com.auto1.pantera.auth.failedlogins.CountedKeys;
 import com.auto1.pantera.auth.failedlogins.DbFailedLoginStore;
 import com.auto1.pantera.auth.failedlogins.FailedLoginStore;
@@ -278,6 +280,12 @@ public final class YamlSettings implements Settings {
     private final com.auto1.pantera.auth.CachedLocalEnabledFilter cachedLocalEnabledFilter;
 
     /**
+     * Whether a user must change the password before using the management
+     * API, cached; {@code null} when no dataSource is configured.
+     */
+    private final CachedMustChangePassword mustChange;
+
+    /**
      * Failed logins behind the login delay and the account lock.
      */
     private final FailedLogins logins;
@@ -387,6 +395,13 @@ public final class YamlSettings implements Settings {
         );
         final CachedUsers auth = authChain.cachedUsers();
         this.cachedLocalEnabledFilter = authChain.enabledFilter();
+        // One flag cache for every API verticle of the process; a password
+        // change drops its entry here and, through psEarly, on the peers.
+        this.mustChange = this.artifactsDb
+            .map(
+                ds -> new CachedMustChangePassword(new UserDao(ds)::mustChangePassword, psEarly)
+            )
+            .orElse(null);
         this.logins = authChain.logins();
         this.lockWatch = YamlSettings.watchLocks(this.logins);
         this.security = new PanteraSecurity.FromYaml(
@@ -582,6 +597,11 @@ public final class YamlSettings implements Settings {
     public Optional<com.auto1.pantera.auth.CachedLocalEnabledFilter>
         cachedLocalEnabledFilter() {
         return Optional.ofNullable(this.cachedLocalEnabledFilter);
+    }
+
+    @Override
+    public Optional<CachedMustChangePassword> mustChangePassword() {
+        return Optional.ofNullable(this.mustChange);
     }
 
     @Override

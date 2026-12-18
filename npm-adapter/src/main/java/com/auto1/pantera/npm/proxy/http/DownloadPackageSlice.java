@@ -11,6 +11,7 @@
 package com.auto1.pantera.npm.proxy.http;
 
 import com.auto1.pantera.asto.Content;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Response;
@@ -292,12 +293,15 @@ public final class DownloadPackageSlice implements Slice {
     }
 
     /**
-     * Cooldown could not decide. Every version under cooldown answers 403. A
-     * cooldown backend failure (database error, timeout) serves the document
-     * unfiltered, as before 2.2.11, so an outage of the cooldown store does not
-     * break installs. Anything else answers 502: it came from evaluating the
-     * stored document, whose content comes from upstream, and must never be a
-     * way past cooldown.
+     * Cooldown could not decide. Every version under cooldown answers 403
+     * ({@code X-Pantera-Cooldown: unavailable} when cooldown could not check
+     * a version of it). A cooldown backend failure (database error, timeout)
+     * is a check that cannot be made: the document is decided by its
+     * release dates alone ({@link CooldownMetadataService#filterByReleaseDates}),
+     * so an outage of the cooldown store does not break installs and lists
+     * no version inside the window. Anything else answers 502: it came from
+     * evaluating the stored document, whose content comes from upstream, and
+     * must never be a way past cooldown.
      */
     private CompletableFuture<Response> filterFailed(
         final Stored stored,
@@ -317,7 +321,10 @@ public final class DownloadPackageSlice implements Slice {
                 .log();
             result = CompletableFuture.completedFuture(
                 ResponseBuilder.forbidden()
-                    .header("X-Pantera-Cooldown", "all-blocked")
+                    .header(
+                        "X-Pantera-Cooldown",
+                        CooldownVerdicts.allHidden(DownloadPackageSlice.unchecked(error))
+                    )
                     .jsonBody(
                         String.format(
                             "{\"error\":\"All versions of '%s' are under security cooldown. New packages must wait 7 days before installation.\",\"package\":\"%s\"}",
@@ -348,16 +355,67 @@ public final class DownloadPackageSlice implements Slice {
             );
         } else {
             EcsLogger.warn("com.auto1.pantera.npm")
-                .message("Cooldown filter error - falling back to unfiltered")
+                .message("Cooldown filter error - the packument is decided by release date")
                 .eventCategory("database")
                 .eventAction("filter_error")
                 .field("package.name", stored.name())
                 .error(error)
                 .field("log.source", "application")
                 .log();
-            result = this.raw(stored, prefix, headers, clientETag, Optional.empty(), "");
+            result = this.open(stored).thenCompose(
+                content -> content.map(body -> new PackumentSkeleton(body).bytes()).orElseGet(
+                    () -> CompletableFuture.failedFuture(
+                        new IllegalStateException("packument vanished: " + stored.name())
+                    )
+                )
+            ).thenCompose(
+                skeleton -> this.cooldownMetadata.filterByReleaseDates(
+                    this.repoType, this.repoName, stored.name(), skeleton,
+                    new NpmMetadataParser(), new NpmMetadataFilter(), new NpmMetadataRewriter()
+                )
+            ).handle(
+                (dated, err) -> {
+                    final CompletableFuture<Response> next;
+                    if (err == null) {
+                        next = this.filtered(
+                            stored, new PackumentDecision(dated), prefix, headers, clientETag
+                        );
+                    } else if (DownloadPackageSlice.allBlocked(err)) {
+                        next = this.filterFailed(stored, prefix, headers, clientETag, err);
+                    } else {
+                        next = CompletableFuture.completedFuture(
+                            ResponseBuilder.from(RsStatus.byCode(502)).jsonBody(
+                                String.format(
+                                    "{\"error\":\"Package metadata of '%s' could not be evaluated for cooldown\",\"package\":\"%s\"}",
+                                    stored.name(), stored.name()
+                                )
+                            ).build()
+                        );
+                    }
+                    return next;
+                }
+            ).thenCompose(Function.identity());
         }
         return result;
+    }
+
+    /**
+     * Whether every version was hidden because cooldown could not check one.
+     *
+     * @param error Failure carrying an {@link AllVersionsBlockedException}
+     * @return True when cooldown could not check a version of the list
+     */
+    private static boolean unchecked(final Throwable error) {
+        Throwable cause = error;
+        boolean res = false;
+        while (cause != null) {
+            if (cause instanceof AllVersionsBlockedException blocked) {
+                res = blocked.unchecked();
+                break;
+            }
+            cause = cause.getCause();
+        }
+        return res;
     }
 
     /**

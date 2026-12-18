@@ -448,6 +448,13 @@ public final class AsyncApiVerticle extends AbstractVerticle {
             this.jwtTokens != null
                 ? (com.auto1.pantera.auth.UnifiedJwtAuthHandler) this.jwtTokens.auth()
                 : null;
+        // First-login password change (2.2.21): while the signed-in user must
+        // change the password, the filter refuses the API but for the change.
+        final PasswordChangeGate passwordChange = new PasswordChangeGate(
+            this.settings.mustChangePassword()
+                .<com.auto1.pantera.auth.MustChangePassword>map(flags -> flags)
+                .orElse(com.auto1.pantera.auth.MustChangePassword.NONE)
+        );
         router.route("/api/v1/*").handler(ctx -> {
             final String path = ctx.request().path();
             // Skip JWT auth ONLY for the exact public routes (registered before
@@ -474,7 +481,11 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                 return;
             }
             final String rawToken = authHeader.substring(7);
-            unifiedAuth.validatedAsync(rawToken).toCompletableFuture()
+            // A lock after failed logins holds at the client address the
+            // sign-ins are counted at, or everywhere: the token is checked,
+            // told apart and counted there.
+            final String address = AuthHandler.clientIp(ctx);
+            unifiedAuth.validatedAsync(rawToken, address).toCompletableFuture()
                 .thenAccept(validOpt -> {
                     if (validOpt.isPresent()) {
                         final com.auto1.pantera.auth.UnifiedJwtAuthHandler.ValidatedToken valid =
@@ -489,6 +500,19 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                             return;
                         }
                         final com.auto1.pantera.http.auth.AuthUser authUser = valid.user();
+                        // Every token of a user who must change the password
+                        // reaches /auth/me, /auth/refresh and the own
+                        // password change only. The steady path reads memory.
+                        if (passwordChange.refuses(
+                            ctx.request().method(), ctx.normalizedPath(), authUser.name(),
+                            new ApiAuditContext(ctx).value()
+                        )) {
+                            ApiResponse.sendError(
+                                ctx, 403, "PASSWORD_CHANGE_REQUIRED",
+                                "Change your password before using the API"
+                            );
+                            return;
+                        }
                         // Bridge into Vert.x User so ctx.user().principal() works
                         // for all downstream handlers (me, generate, list, settings, etc.)
                         // The verified type and JTI ride along so /auth/refresh can
@@ -501,7 +525,7 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                         ctx.setUser(io.vertx.ext.auth.User.fromToken(rawToken));
                         ctx.user().principal().mergeIn(principal);
                         ctx.next();
-                    } else if (unifiedAuth.ownerLocked(rawToken)) {
+                    } else if (unifiedAuth.ownerLocked(rawToken, address)) {
                         // The session or key is fine; its user is locked
                         // after failed logins. The UI shows this message.
                         ApiResponse.sendError(
@@ -517,9 +541,7 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                         final boolean locked = unifiedAuth.rejected(
                             rawToken,
                             new com.auto1.pantera.http.auth.LoginSource(
-                                ctx.request().remoteAddress() == null
-                                    ? "" : ctx.request().remoteAddress().host(),
-                                ctx.request().getHeader("User-Agent"), "api"
+                                address, ctx.request().getHeader("User-Agent"), "api"
                             )
                         ).filter(
                             refusal -> refusal.status() == com.auto1.pantera.http.RsStatus.FORBIDDEN
@@ -593,7 +615,8 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                     ? new com.auto1.pantera.db.dao.UserTokenDao(this.dataSource) : null;
             new UserHandler(
                 users, this.caches, this.security, blocklist, utDao,
-                this.settings.cachedLocalEnabledFilter().orElse(null)
+                this.settings.cachedLocalEnabledFilter().orElse(null),
+                this.settings.mustChangePassword().orElse(null)
             ).register(router);
         }
         // Account lock: who is locked, and the unlock of one user or all.
@@ -665,10 +688,8 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                 new UserTokenDao(this.dataSource),
                 this.jwtTokens != null ? this.jwtTokens.blocklist() : null,
                 this.security.policy(),
-                this.settings.cacheInvalidationPubSub().orElse(null),
-                // WS4-maven.3: admin PGP keyring CRUD — additive, every
-                // other admin endpoint above is unaffected.
-                new com.auto1.pantera.db.dao.PgpKeyringDao(this.dataSource)
+                com.auto1.pantera.security.pgp.ScopedKeyrings.active(),
+                this.settings.cacheInvalidationPubSub()
             ).register(router);
             new SecurityPolicySettingsHandler(
                 new AuthSettingsDao(this.dataSource), this.security.policy(),

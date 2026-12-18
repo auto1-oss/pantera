@@ -59,6 +59,11 @@ public final class TestSettings implements Settings {
     private final Policy<?> policy;
 
     /**
+     * Authentication.
+     */
+    private final Authentication auth;
+
+    /**
      * Ctor.
      */
     public TestSettings() {
@@ -109,7 +114,16 @@ public final class TestSettings implements Settings {
     }
 
     /**
-     * Primary ctor.
+     * Ctor with a free access policy and the given authentication.
+     *
+     * @param auth Authentication
+     */
+    public TestSettings(final Authentication auth) {
+        this(new InMemoryStorage(), Yaml.createYamlMappingBuilder().build(), Policy.FREE, auth);
+    }
+
+    /**
+     * Ctor, with users from the environment.
      *
      * @param storage Storage
      * @param meta Yaml `meta` mapping
@@ -120,10 +134,28 @@ public final class TestSettings implements Settings {
         final YamlMapping meta,
         final Policy<?> policy
     ) {
+        this(storage, meta, policy, new AuthFromEnv());
+    }
+
+    /**
+     * Primary ctor.
+     *
+     * @param storage Storage
+     * @param meta Yaml `meta` mapping
+     * @param policy Access policy
+     * @param auth Authentication
+     */
+    public TestSettings(
+        final Storage storage,
+        final YamlMapping meta,
+        final Policy<?> policy,
+        final Authentication auth
+    ) {
         this.storage = storage;
         this.meta = meta;
         this.caches = new TestPanteraCaches();
         this.policy = policy;
+        this.auth = auth;
     }
 
     @Override
@@ -136,7 +168,7 @@ public final class TestSettings implements Settings {
         return new PanteraSecurity() {
             @Override
             public Authentication authentication() {
-                return new AuthFromEnv();
+                return TestSettings.this.auth;
             }
 
             @Override

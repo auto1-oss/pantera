@@ -275,6 +275,12 @@ function browseUrl(data: SearchResult): string {
     rtype.startsWith('nuget')
   ) {
     path = '/' + name
+  } else if (rtype === 'terraform-proxy') {
+    // One row per version. path_prefix is the version directory of a
+    // provider (providers/<ns>/<type>/<version>) or of a release
+    // (releases/<product>/<version>), and the module's own directory
+    // (modules/<ns>/<name>/<provider>), which holds <version>.tar.gz.
+    path = '/' + (realKey ? realKey.replace(/^\/+/, '') : '')
   } else if (rtype === 'file' || rtype === 'file-proxy' || rtype === 'file-group') {
     // artifact_path is the DOTTED display name -- the writer flattens every
     // separator into a dot, and that is not reversible (filenames and versions

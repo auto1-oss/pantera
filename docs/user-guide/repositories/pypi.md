@@ -107,6 +107,8 @@ The upload URL is the repository root. The PyPI-style `/legacy/` suffix
 (`http://pantera-host:8080/pypi-local/legacy/`) is accepted too; either way the
 file is stored at `<package>/<version>/<file>` in the repository.
 
+A file whose name is longer than 255 bytes is refused with `400`.
+
 ### Published files are immutable
 
 In a repository with the **Immutable artifacts** setting on (the default), a

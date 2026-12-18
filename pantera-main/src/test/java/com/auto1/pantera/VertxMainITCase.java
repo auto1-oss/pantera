@@ -36,6 +36,7 @@ final class VertxMainITCase {
                 () -> TestDeployment.PanteraContainer.defaultDefinition()
                     .withConfig("pantera-repo-config-key.yaml")
                     .withRepoConfig("binary/bin.yml", "my_configs/my-file")
+                    .withUser("security/users/alice.yaml", "alice")
             ),
             new MapEntry<>(
                 "pantera-invalid-repo-config",
@@ -87,7 +88,7 @@ final class VertxMainITCase {
                 ContainerResultMatcher.SUCCESS,
                 new StringContains("HTTP/1.1 200 OK")
             ),
-            "curl", "-i", "-X", "GET",
+            "curl", "-i", "--user", "alice:123", "-X", "GET",
             "http://pantera-config-key-present:8080/my-file/item.txt"
         );
     }

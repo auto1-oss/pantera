@@ -145,8 +145,86 @@ final class LockedUsersHandlerTest {
         MatcherAssert.assertThat("a lock was removed", body.getBoolean("unlocked"), new IsEqual<>(true));
         MatcherAssert.assertThat(
             "alice is free, bob is not",
-            List.of(this.logins.locked("alice@example.com"), this.logins.locked("bob")),
+            List.of(
+                this.logins.locked("alice@example.com", "192.0.2.7"),
+                this.logins.locked("bob", "192.0.2.7")
+            ),
             new IsEqual<>(List.of(false, true))
+        );
+    }
+
+    @Test
+    void listShowsAddressAndScope() throws Exception {
+        this.lock("alice");
+        for (final String address : List.of("203.0.113.1", "203.0.113.2", "203.0.113.3")) {
+            this.logins.failed(
+                "bob", new LoginOrigin(address, "curl/8", "repository", "password")
+            );
+        }
+        final JsonObject body = this.call(HttpMethod.GET, "/api/v1/locked-users").bodyAsJsonObject();
+        final java.util.Map<String, String> found = new java.util.HashMap<>();
+        for (int idx = 0; idx < body.getJsonArray("items").size(); idx += 1) {
+            final JsonObject item = body.getJsonArray("items").getJsonObject(idx);
+            found.put(
+                item.getString("name"), item.getString("address") + " " + item.getString("scope")
+            );
+        }
+        MatcherAssert.assertThat(
+            "a lock of one address, and a lock of every address",
+            found,
+            new IsEqual<>(java.util.Map.of("alice", "192.0.2.7 address", "bob", "* all"))
+        );
+        MatcherAssert.assertThat(
+            "one item per lock", body.getInteger("total"), new IsEqual<>(2)
+        );
+    }
+
+    @Test
+    void unlockWithAddressUnlocksOneRow() throws Exception {
+        this.lock("alice");
+        for (int idx = 0; idx < 3; idx += 1) {
+            this.logins.failed(
+                "alice", new LoginOrigin("198.51.100.9", "curl/8", "repository", "password")
+            );
+        }
+        final JsonObject body = this.call(
+            HttpMethod.POST, "/api/v1/users/alice/unlock?address=192.0.2.7"
+        ).bodyAsJsonObject();
+        MatcherAssert.assertThat(
+            "the lock of that address was removed, and the answer names it",
+            List.of(String.valueOf(body.getBoolean("unlocked")), body.getString("address")),
+            new IsEqual<>(List.of("true", "192.0.2.7"))
+        );
+        MatcherAssert.assertThat(
+            "that address is open, the other one stays locked",
+            List.of(
+                this.logins.locked("alice", "192.0.2.7"),
+                this.logins.locked("alice", "198.51.100.9")
+            ),
+            new IsEqual<>(List.of(false, true))
+        );
+    }
+
+    @Test
+    void unlockOfTheFullLockAloneKeepsTheLockOfAnAddress() throws Exception {
+        this.lock("alice");
+        for (final String address : List.of("203.0.113.1", "203.0.113.2")) {
+            this.logins.failed(
+                "alice", new LoginOrigin(address, "curl/8", "repository", "password")
+            );
+        }
+        MatcherAssert.assertThat(
+            "the user is locked everywhere", this.logins.fullyLocked("alice"),
+            new IsEqual<>(true)
+        );
+        this.call(HttpMethod.POST, "/api/v1/users/alice/unlock?address=%2A");
+        MatcherAssert.assertThat(
+            "the full lock is gone, the lock of the address stays",
+            List.of(
+                this.logins.fullyLocked("alice"), this.logins.locked("alice", "192.0.2.7"),
+                this.logins.locked("alice", "198.51.100.9")
+            ),
+            new IsEqual<>(List.of(false, true, false))
         );
     }
 
@@ -212,7 +290,8 @@ final class LockedUsersHandlerTest {
             new IsEqual<>(List.of(403, 403, 403, 403))
         );
         MatcherAssert.assertThat(
-            "and the lock stays", this.logins.locked("alice@example.com"), new IsEqual<>(true)
+            "and the lock stays", this.logins.locked("alice@example.com", "192.0.2.7"),
+            new IsEqual<>(true)
         );
     }
 

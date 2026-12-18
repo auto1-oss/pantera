@@ -14,6 +14,7 @@ import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.blocking.BlockingStorage;
 import com.auto1.pantera.asto.memory.InMemoryStorage;
+import com.auto1.pantera.http.auth.Authentication;
 import com.auto1.pantera.http.headers.Accept;
 import com.auto1.pantera.http.headers.ContentType;
 import com.auto1.pantera.security.policy.Policy;
@@ -45,6 +46,16 @@ final class FileSliceITCase {
     private static final String HOST = "localhost";
 
     /**
+     * User the client signs in as.
+     */
+    private static final String USER = "alice";
+
+    /**
+     * Password of the user.
+     */
+    private static final String PASSWORD = "secret";
+
+    /**
      * The port of slice server.
      */
     private int port;
@@ -68,12 +79,15 @@ final class FileSliceITCase {
     void setUp() {
         this.vertx = Vertx.vertx();
         this.storage = new InMemoryStorage();
+        // A repository serves no one without credentials unless its
+        // anonymous access is on: every request below signs in, as a
+        // real client does.
         this.server = new VertxSliceServer(
             this.vertx,
             new FilesSlice(
                 this.storage,
                 Policy.FREE,
-                (username, password) -> Optional.empty(),
+                new Authentication.Single(FileSliceITCase.USER, FileSliceITCase.PASSWORD),
                 FilesSlice.ANY_REPO,
                 Optional.empty()
             )
@@ -92,6 +106,7 @@ final class FileSliceITCase {
         final String hello = "Hello world!!!";
         final WebClient web = WebClient.create(this.vertx);
         web.put(this.port, FileSliceITCase.HOST, "/hello.txt")
+            .basicAuthentication(FileSliceITCase.USER, FileSliceITCase.PASSWORD)
             .rxSendBuffer(Buffer.buffer(hello.getBytes()))
             .blockingGet();
         MatcherAssert.assertThat(
@@ -108,6 +123,7 @@ final class FileSliceITCase {
         final String hello = "Hello world!!!!";
         final WebClient web = WebClient.create(this.vertx);
         web.put(this.port, FileSliceITCase.HOST, "/hello/world.txt")
+            .basicAuthentication(FileSliceITCase.USER, FileSliceITCase.PASSWORD)
             .rxSendBuffer(Buffer.buffer(hello.getBytes()))
             .blockingGet();
         MatcherAssert.assertThat(
@@ -128,6 +144,7 @@ final class FileSliceITCase {
         MatcherAssert.assertThat(
             new String(
                 web.get(this.port, FileSliceITCase.HOST, String.format("/%s", hellot))
+                    .basicAuthentication(FileSliceITCase.USER, FileSliceITCase.PASSWORD)
                     .rxSend()
                     .blockingGet()
                     .bodyAsBuffer()
@@ -147,6 +164,7 @@ final class FileSliceITCase {
         MatcherAssert.assertThat(
             new String(
                 web.get(this.port, FileSliceITCase.HOST, "/hello1.txt")
+                    .basicAuthentication(FileSliceITCase.USER, FileSliceITCase.PASSWORD)
                     .rxSend()
                     .blockingGet()
                     .bodyAsBuffer()
@@ -169,6 +187,7 @@ final class FileSliceITCase {
         final String fthree = "foo/bar/file3.txt";
         sto.save(new Key.From(fthree), "file 3 content".getBytes());
         final HttpResponse<Buffer> response = web.get(this.port, FileSliceITCase.HOST, uri)
+            .basicAuthentication(FileSliceITCase.USER, FileSliceITCase.PASSWORD)
             .putHeader(Accept.NAME, FilesSlice.PLAIN_TEXT)
             .rxSend()
             .blockingGet();
@@ -198,6 +217,7 @@ final class FileSliceITCase {
         sto.save(new Key.From("foo/barz/file2.txt"), "Content 2".getBytes());
         sto.save(new Key.From("foo/barz/file3.txt"), "Content 3".getBytes());
         final HttpResponse<Buffer> response = web.get(this.port, FileSliceITCase.HOST, uri)
+            .basicAuthentication(FileSliceITCase.USER, FileSliceITCase.PASSWORD)
             .putHeader(Accept.NAME, FilesSlice.HTML_TEXT)
             .rxSend()
             .blockingGet();
@@ -238,6 +258,7 @@ final class FileSliceITCase {
         final String hellot = "hell.txt";
         new BlockingStorage(this.storage).save(new Key.From(hellot), hello.getBytes());
         web.delete(this.port, FileSliceITCase.HOST, "/hell.txt")
+            .basicAuthentication(FileSliceITCase.USER, FileSliceITCase.PASSWORD)
             .rxSend()
             .blockingGet();
         MatcherAssert.assertThat(

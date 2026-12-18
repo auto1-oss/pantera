@@ -24,6 +24,7 @@ import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.cache.ProxyCacheWriter;
 import com.auto1.pantera.http.cache.UpstreamMiss;
 import com.auto1.pantera.http.log.FailureCause;
@@ -482,6 +483,11 @@ final class CachedProxySlice implements Slice {
                                 .forbidden(result.block().orElseThrow())
                         );
                     }
+                    if (CooldownVerdicts.refusesDownload(result, false)) {
+                        return CompletableFuture.completedFuture(
+                            CooldownVerdicts.unavailable(request, headers)
+                        );
+                    }
                     EcsLogger.debug("com.auto1.pantera.http")
                         .message("Cooldown passed, proceeding with fetch")
                         .eventCategory("web")
@@ -491,8 +497,11 @@ final class CachedProxySlice implements Slice {
                         .field("log.source", "application")
                         .log();
                     // Cooldown passed, proceed with fetch
-                    // Get the release date for database event
+                    // Get the release date for database event; a lookup
+                    // that fails leaves the event undated, never the
+                    // download failed.
                     return this.inspector.releaseDate(module, canonical)
+                        .exceptionally(err -> Optional.empty())
                         .thenCompose(releaseDate -> {
                             EcsLogger.debug("com.auto1.pantera.http")
                                 .message("Release date retrieved")

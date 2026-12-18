@@ -20,9 +20,11 @@ Cooldown decisions use artifact metadata (publish date, version) extracted from 
 A Maven or Gradle proxy dates an artifact when it first fetches it:
 
 - **The upstream is Maven Central** (`repo1.maven.org`, `repo.maven.apache.org`): the `Last-Modified` of the upstream's response is the day the artifact was released.
-- **Any other upstream** (v2.2.15+): the date is looked up at Maven Central, once per version, and kept in the publish-date table. When Maven Central does not have the artifact, or the lookup fails, the upstream's own `Last-Modified` is used.
+- **Any other upstream** (v2.2.15+): the date is looked up at Maven Central, once per version, and kept in the publish-date table. When Maven Central does not have the artifact (it answers `404` or `410`), a second source is asked: the JFrog storage API of `groovy.jfrog.io` (repository `plugins-release`), whose date is used when it has the artifact. When neither has it (both answer `404` or `410`), the upstream's own `Last-Modified` is used. When a lookup fails (Maven Central or the second source answers `429`, another `4xx` such as `401` or `403`, or a `5xx`, times out or cannot be reached, or the publish-date table cannot be read), cooldown cannot check the version: see [When Cooldown Cannot Check](#when-cooldown-cannot-check) (up to 2.2.20 a failed or rate-limited lookup read as "not there" and the upstream's date was used). The second source is asked only after Maven Central's "not found", never when Maven Central failed.
 
-The date that is kept with the artifact (in the search index and, for good, in the publish-date table) is the one cooldown decided with. An upstream's own date is kept only for Maven Central, or when Maven Central was asked and does not have the artifact; a date that was only a guess (the lookup failed, or cooldown is off for the repository so nobody asked) is not kept.
+> **Operations note.** A Maven artifact that is not on Maven Central, proxied from an upstream that is not Maven Central, can only be dated once `groovy.jfrog.io` has answered `404` for it. If that host stops answering `404` for paths it does not have (it asks for credentials, rate-limits or is unreachable), such versions cannot be checked: a version not cached yet is refused with `403` and `cooldown_unavailable` until the host answers again, and its listing hides it; versions already cached keep being served. The refusals show up as `event.reason: cooldown_unavailable` together with a `publish_date_fetch` failure record naming the package.
+
+The date that is kept with the artifact (in the search index and, for good, in the publish-date table) is the one cooldown decided with. An upstream's own date is kept only for Maven Central, or when Maven Central was asked and does not have the artifact; a date that was only a guess (cooldown is off for the repository, so nobody asked) is not kept.
 
 The second rule exists because an upstream that is itself a caching repository (Artifactory, Nexus) reports the day *it* cached a file. Up to 2.2.14 cooldown took that for the release date and blocked releases that were months old.
 
@@ -45,6 +47,7 @@ versions are invisible to client resolvers) as of v2.2.0.
 | docker-proxy       | `/v2/{name}/tags/list` filters the tags array; `/v2/{name}/manifests/{tag}` returns `MANIFEST_UNKNOWN` (404) when the tag is blocked or resolves to a blocked digest. |
 | go-proxy           | `/{module}/@v/list` and `/{module}/@latest`. If `@latest` is blocked, the response is rewritten to the highest non-blocked version; 403 if every version is blocked. Of a `@v/list` the newest 50 versions are evaluated; an older version cannot be inside a cooldown window. |
 | php-proxy (Composer) | `/packages/{vendor}/{pkg}.json` and `/p2/{vendor}/{pkg}.json`. The root `/packages.json` / `/repo.json` is served by the proxy itself and points Composer at `/p2/`, where versions are filtered. |
+| terraform-proxy    | Provider and module versions lists (`/v1/providers/{ns}/{type}/versions`, `/v1/modules/{ns}/{name}/{provider}/versions`): a version inside the window is removed; of the versions inside the window the newest 50 are evaluated and any younger one beyond them is removed without evaluation; a version the registry gives no release date stays (a registry without the v2 API, `404`/`410`, gives no dates, and that answer is cached like any other), one whose date the registry cannot give now (its v2 API fails) is removed unless it is stored (a provider whose `SHA256SUMS` or a module whose archive is in the cache); 403 with `X-Pantera-Cooldown: all-blocked` when every version is removed (`unavailable` when cooldown could not check one of them). A version asked for directly (download answer, package, module archive, or a file under `/releases/`) is refused with 403 `cooldown_active` while it is inside the window, a version without a release date is allowed, and a stored version is judged again by the date the registry gives now. While cooldown cannot check, see [When Cooldown Cannot Check](#when-cooldown-cannot-check). |
 | file-proxy         | **No metadata filtering.** See "file-proxy scope" below. |
 
 ### file-proxy scope: artifact-fetch layer only
@@ -59,6 +62,76 @@ and `X-Pantera-Cooldown: blocked`. An upstream that sends no `Last-Modified`
 cannot be dated, so its files are allowed. Files already in the cache are
 served without evaluation. Everything else (unblock API, admin UI listing,
 retention) works the same as for other adapter types.
+
+### When Cooldown Cannot Check
+
+Cooldown cannot check a version when its circuit breaker is open (after
+repeated database failures, 30 seconds at a time), when the evaluation fails,
+or when the release date of the version cannot be looked up: the publish-date
+table or the source it asks (Maven Central, the Go module proxy, the
+upstream's `HEAD` of a file-proxy, a Docker image config) fails, times out or
+answers anything but the version's date or "not found" (`404`, `410`): a `429`
+or another `4xx` is a failure too. A lookup that answers "no date" is not a
+failure. A source that failed is not asked again for 60 seconds (a
+60-second in-memory cache on each node remembers the failure), so a failing source is not asked on
+every request. A failed read of the publish-date table itself counts against
+the circuit breaker like any database failure; a date source that fails does
+not, so an outage of Maven Central or of the Go module proxy refuses only the
+versions it cannot date, never every version not cached yet. Since 2.2.21 every repository type
+follows one rule: **versions already in the cache keep being served; versions
+not cached yet are refused until cooldown works again** (up to 2.2.20 they
+were let through).
+
+- **Downloads** (the files of a version on a cache miss) are refused with
+  `403`, `X-Pantera-Cooldown: unavailable`, `Retry-After: 30` and
+  `event.reason: cooldown_unavailable`; nothing is fetched or stored. Each
+  refusal writes one `artifact_access` audit record with outcome `failure`
+  and reason `cooldown_unavailable`. A cache hit never reaches cooldown and
+  is served. A `docker-proxy` refusal carries a Registry v2 error body
+  (`DENIED`), so the client prints the reason.
+- **Version lists and metadata** are decided by the release date alone: a
+  version released before the window stays, one released inside the window is
+  hidden, one whose date lookup failed is hidden, one with no date at all
+  stays. A list therefore never becomes "all blocked" while it has versions
+  older than the window. A list whose every version ends hidden this way
+  answers with `X-Pantera-Cooldown: unavailable` and reason
+  `cooldown_unavailable` instead of `all-blocked`. A filtered document
+  decided this way is cached for 30 seconds only. An npm packument whose
+  filtering fails outside the evaluation (database error, timeout) is decided
+  the same way, by the release dates it carries (up to 2.2.20 it was served
+  unfiltered).
+- A version allowed because its date source answered that it has no release
+  date is a verdict like any other and is remembered for the full verdict
+  cache time. A version whose date lookup failed is never allowed that way:
+  a list decides it by its block row alone, as a download does. A block in
+  force hides it, a block an administrator released (or one that ended)
+  keeps it, and without a row it cannot be checked and is hidden. Nothing is
+  remembered for it.
+- In a group, a member that cannot check cooldown does not end the walk: the
+  next member that has the version serves it. The refusal is the group's
+  answer only when no member serves the version, and it is never kept in the
+  group's negative cache. A Maven group keeps the `maven-metadata.xml` its
+  member served for up to 10 minutes, so a list a member decided by release
+  date can be served from the group that long after cooldown works again.
+- A block that cooldown decided but could not save in the database still
+  blocks the request; the next request decides again. A block that another
+  node saved first (the row exists already) is not a database failure.
+- A version that has no release date at all is allowed, for every type
+  (`terraform-proxy` included).
+
+| Repository type | Refused while cooldown cannot check (not cached yet) | Decided by release date |
+|---|---|---|
+| maven-proxy, gradle-proxy | primary artifacts (`.jar`, `.pom`, `.module`, …) | `maven-metadata.xml` |
+| npm-proxy | tarballs | packument, `/{pkg}/latest` |
+| pypi-proxy | distribution files | `/simple/{pkg}/`, `/pypi/{pkg}/json`, `/pypi/{pkg}/{version}/json` |
+| go-proxy | `.zip`, `.info`, `.mod` | `@v/list`, `@latest` |
+| php-proxy (Composer) | dist archives | `/p2/…`, `/packages/…`, `/packages.json` |
+| docker-proxy | manifests by tag or digest that the cache does not hold (one it holds is served); a manifest a `HEAD` read is not copied into the cache | `/v2/{name}/tags/list` |
+| file-proxy | files | -- |
+| terraform-proxy | download answers, provider packages, module archives and `/releases/` files of a version that is not stored; a provider version whose `SHA256SUMS` is stored, or a module whose archive is stored, was admitted earlier and is served | provider and module versions lists |
+
+When cooldown can check again, a stored `terraform-proxy` version is judged as
+before: one the registry now dates inside the window is refused.
 
 ### Hosted-only adapters (out of scope)
 
@@ -244,12 +317,27 @@ How the blocked entries are named, per format where it is not obvious:
 | maven-proxy, gradle-proxy | dotted `groupId.artifactId` (`software.amazon.awssdk.annotations`); the unblock endpoint also accepts `groupId:artifactId` and normalises it -- one entry covers the version's jar, pom, `.module` and classifier jars | version directory; a timestamped SNAPSHOT upload uses its timestamped version |
 | go-proxy | module path | canonical Go version with the leading `v` (`v1.2.3`) -- the same entry covers `@v/list`, `@latest` and the `.info`/`.mod`/`.zip` downloads |
 | docker-proxy | image name without the repository prefix; on a Docker Hub upstream a single-segment name is its official image (`nginx` and `library/nginx` are both `library/nginx`) | tag, or manifest digest (`sha256:…`) |
-| file-proxy | request path | `latest` |
+| terraform-proxy | provider `<ns>/<type>`, module `<ns>/<name>/<provider>`, release `<product>`; all lower case | version as in the registry (`5.31.0`) -- one entry covers every platform zip of a provider version |
+| file-proxy | request path (`/tools/cli-1.0.tar.gz`) | file name, the last segment of the path (`cli-1.0.tar.gz`); before 2.2.21 the placeholder `latest`, which an unblock still accepts for a file-proxy |
 
 Unblocking a docker **tag** also releases the digests the tag points to at that
 moment -- its manifest digest and, for a multi-arch image, the per-platform
 child manifests -- so the pull succeeds end to end. Other digests of the same
 image are not released.
+
+Unblocking a `file-proxy` **file** also releases it under `latest`, the name
+a 2.2.20 node looks it up by, and an unblock of `latest` also releases the
+file name (see the [upgrade notes](upgrade-procedures.md)). When the other name
+has no block, the unblock writes one already released, so a node of either
+version finds the unblock. Every install does this, also one that never ran
+2.2.20, so one unblock of a file leaves two rows under `latest`:
+
+- a released row in the blocks table (`INACTIVE`, `blocked_by` `system`),
+  which the blocked list does not show and which is removed when the
+  file's cooldown window would have ended;
+- a second `MANUAL_UNBLOCK` entry in the cooldown history, by the same
+  administrator, with the version `latest`, the block reason of the file and
+  the time of the unblock as its block time, next to the entry of the file.
 
 ### Exempt Packages from Cooldown
 

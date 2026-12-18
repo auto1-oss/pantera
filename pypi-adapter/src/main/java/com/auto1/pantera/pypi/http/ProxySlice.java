@@ -24,8 +24,11 @@ import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
+import com.auto1.pantera.cooldown.response.CooldownResponseFactory;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
 import com.auto1.pantera.cooldown.api.CooldownService;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.cache.UpstreamMiss;
 import com.auto1.pantera.http.context.ContextualExecutor;
@@ -604,7 +607,10 @@ final class ProxySlice implements Slice {
      * response — PEP 658 already defines a missing {@code .metadata} as "not
      * available, fall back to the full distribution download", which then
      * correctly re-evaluates cooldown on the actual artifact bytes. Allowed
-     * requests fall through unchanged to the non-artifact serving path.
+     * requests fall through unchanged to the non-artifact serving path. A
+     * version cooldown cannot check (no verdict, or a failed evaluation)
+     * 404s the same way, marked {@code X-Pantera-Cooldown: unavailable}: the
+     * fallback download then serves a cached file and refuses a new one.
      * @checkstyle ParameterNumberCheck (5 lines)
      */
     private CompletableFuture<Response> checkMetadataCooldown(
@@ -614,7 +620,28 @@ final class ProxySlice implements Slice {
         final CooldownRequest request = new CooldownRequest(
             this.rtype, this.rname, info.artifact(), info.version(), user, Instant.now()
         );
-        return this.cooldown.evaluate(request, this.inspector).thenCompose(evaluation -> {
+        return this.cooldown.evaluate(request, this.inspector).exceptionally(err -> {
+            EcsLogger.warn("com.auto1.pantera.pypi")
+                .message("Cooldown evaluation failed; PEP 658 .metadata is hidden")
+                .eventCategory("database")
+                .eventAction("cooldown_evaluate")
+                .eventOutcome("failure")
+                .field("repository.name", this.rname)
+                .field("package.name", info.artifact())
+                .field("package.version", info.version())
+                .error(err)
+                .field("log.source", "application")
+                .log();
+            return CooldownResult.unchecked();
+        }).thenCompose(evaluation -> {
+            if (CooldownVerdicts.refusesDownload(evaluation, false)) {
+                CooldownVerdicts.refused(request, rqheaders);
+                return CompletableFuture.completedFuture(
+                    ResponseBuilder.notFound()
+                        .header(CooldownResponseFactory.HEADER, CooldownVerdicts.UNAVAILABLE)
+                        .build()
+                );
+            }
             if (evaluation.blocked()) {
                 EcsLogger.warn("com.auto1.pantera.pypi")
                     .message("PEP 658 .metadata BLOCKED by cooldown")
@@ -771,6 +798,11 @@ final class ProxySlice implements Slice {
                     CooldownResponseRegistry.instance()
                         .getOrThrow(this.rtype)
                         .forbidden(evaluation.block().orElseThrow())
+                );
+            }
+            if (CooldownVerdicts.refusesDownload(evaluation, false)) {
+                return CompletableFuture.completedFuture(
+                    CooldownVerdicts.unavailable(request, rqheaders)
                 );
             }
             EcsLogger.debug("com.auto1.pantera.pypi")
@@ -2142,22 +2174,34 @@ final class ProxySlice implements Slice {
         final Headers remote,
         final boolean remoteSuccess
     ) {
-        return this.inspector.releaseDate(info.artifact(), info.version()).thenCompose(existing -> {
+        return this.dateOf(info).thenCompose(existing -> {
             final boolean known = existing.isPresent();
             if (remoteSuccess) {
                 final Optional<Instant> header = this.releaseInstant(remote);
-                return this.inspector.releaseDate(info.artifact(), info.version())
+                return this.dateOf(info)
                     .thenApply(updated -> new ReleaseContext(
                         updated.or(() -> header),
                         known
                     ));
             }
             if (!known) {
-                return this.inspector.releaseDate(info.artifact(), info.version())
+                return this.dateOf(info)
                     .thenApply(updated -> new ReleaseContext(updated, false));
             }
             return CompletableFuture.completedFuture(new ReleaseContext(existing, true));
         });
+    }
+
+    /**
+     * Release date of an artifact for its event: a lookup that fails leaves
+     * the event undated, never the answer failed.
+     *
+     * @param info Artifact coordinates
+     * @return Date, empty when unknown
+     */
+    private CompletableFuture<Optional<Instant>> dateOf(final ArtifactCoordinates info) {
+        return this.inspector.releaseDate(info.artifact(), info.version())
+            .exceptionally(err -> Optional.empty());
     }
 
     private Optional<Instant> releaseInstant(final Headers headers) {

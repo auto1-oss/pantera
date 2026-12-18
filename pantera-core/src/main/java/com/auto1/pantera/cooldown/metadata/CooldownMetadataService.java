@@ -214,6 +214,40 @@ public interface CooldownMetadataService {
     void invalidate(String repoType, String repoName, String packageName);
 
     /**
+     * The metadata decided by release dates alone, as when cooldown cannot
+     * check its versions (see {@code CooldownVerdicts#listHides}): a version
+     * released before the window stays, one inside it is hidden, one whose
+     * date lookup failed is hidden, one without a date stays. For a caller
+     * whose cooldown evaluation failed outside the evaluation itself (a
+     * database error, a timeout); nothing is cached.
+     *
+     * @param repoType Repository type
+     * @param repoName Repository name
+     * @param packageName Package name
+     * @param rawMetadata Raw metadata bytes
+     * @param parser Metadata parser
+     * @param filter Metadata filter
+     * @param rewriter Metadata rewriter
+     * @param <T> Type of parsed metadata
+     * @return The filtered metadata; fails with {@link AllVersionsBlockedException}
+     *  when every version is hidden, and with
+     *  {@link UnsupportedOperationException} when the service cannot filter
+     */
+    default <T> CompletableFuture<byte[]> filterByReleaseDates(
+        final String repoType,
+        final String repoName,
+        final String packageName,
+        final byte[] rawMetadata,
+        final MetadataParser<T> parser,
+        final MetadataFilter<T> filter,
+        final MetadataRewriter<T> rewriter
+    ) {
+        return CompletableFuture.failedFuture(
+            new UnsupportedOperationException("Release-date filtering is not supported")
+        );
+    }
+
+    /**
      * Invalidate all cached metadata for a repository.
      *
      * @param repoType Repository type
