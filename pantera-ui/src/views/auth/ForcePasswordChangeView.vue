@@ -51,6 +51,8 @@ async function submit() {
   submitting.value = true
   try {
     await changePassword(auth.username, oldPassword.value, newPassword.value)
+    // The note is spent: opening this page by hand later must not show it.
+    forgetPasswordChangeRedirect()
     await auth.fetchUser()
     notify.success('Password changed successfully')
     router.replace({ name: 'dashboard' })

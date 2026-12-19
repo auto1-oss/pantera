@@ -107,7 +107,7 @@ public final class CachedMustChangePassword implements MustChangePassword, Clean
         this.flags = Caffeine.newBuilder()
             .maximumSize(10_000L)
             .refreshAfterWrite(refresh)
-            .expireAfterWrite(CachedMustChangePassword.IDLE)
+            .expireAfterAccess(CachedMustChangePassword.IDLE)
             .executor(executor)
             .ticker(ticker)
             .build(new Loader(source));
