@@ -1262,6 +1262,81 @@ public abstract class ScopedKeyringContract {
     }
 
     /**
+     * A copy that revokes a subkey of a key stored per key and per subkey,
+     * while its primary key stays valid: the join drops the old row of that
+     * subkey, so the subkey verifies nothing, and the primary key still
+     * verifies. Other keys stay.
+     */
+    @Test
+    public void copyRevokingASubkeyDropsItsOldRow() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys both = TestPgpKeys.generate("both@example.com").withNewSubkey();
+        this.storedPerKey(keyring, both);
+        keyring.add(ScopedKeyringContract.MAVEN, first.armored(), null, "admin");
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.MAVEN));
+        MatcherAssert.assertThat(
+            "the subkey verifies before",
+            verifier.verify(ScopedKeyringContract.DATA, both.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        keyring.add(
+            ScopedKeyringContract.MAVEN, both.withSubkeyRevoked().armored(), "subkey revoked",
+            "admin"
+        );
+        MatcherAssert.assertThat(
+            "no row keeps trusting the revoked subkey",
+            verifier.verify(ScopedKeyringContract.DATA, both.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        MatcherAssert.assertThat(
+            "the primary key still verifies",
+            verifier.verify(
+                ScopedKeyringContract.DATA, both.signWithPrimary(ScopedKeyringContract.DATA)
+            ),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "the old row of the subkey is gone, the key's own row and the other key stay",
+            ScopedKeyringContract.ids(keyring.all()),
+            new IsEqual<>(
+                List.of(both.keyIdHex(), first.keyIdHex()).stream().sorted()
+                    .collect(Collectors.toList())
+            )
+        );
+    }
+
+    /**
+     * A copy that revokes a subkey of a key the scope holds only in an old
+     * row under that subkey's id: the key is stored under its own id with
+     * the revocation and the old row is dropped.
+     */
+    @Test
+    public void copyRevokingASubkeyDropsAnOldSubkeyRow() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys both = TestPgpKeys.generate("both@example.com").withNewSubkey();
+        this.store(
+            keyring,
+            ScopedKeyringContract.handAdded(
+                TestPgpKeys.hex(both.signingKeyId()), ScopedKeyringContract.OTHER, both.armored()
+            )
+        );
+        keyring.add(
+            ScopedKeyringContract.MAVEN, both.withSubkeyRevoked().armored(), "subkey revoked",
+            "admin"
+        );
+        MatcherAssert.assertThat(
+            "the subkey verifies nothing",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.MAVEN))
+                .verify(ScopedKeyringContract.DATA, both.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        MatcherAssert.assertThat(
+            "the key is held under its own id only",
+            ScopedKeyringContract.ids(keyring.all()), new IsEqual<>(List.of(both.keyIdHex()))
+        );
+    }
+
+    /**
      * Dropping the row of a subkey added by hand on 2.2.20 also removes the
      * row of its primary key, which trusts the subkey too: once dropped, the
      * subkey verifies nothing.

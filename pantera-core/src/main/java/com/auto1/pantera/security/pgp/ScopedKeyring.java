@@ -263,7 +263,9 @@ public interface ScopedKeyring {
      * pending key is not trusted that way; and the rows stored before 2.2.21
      * under its subkeys' ids are dropped in the same change
      * ({@link ScopeSnapshot#retired}), so none keeps trusting a subkey of
-     * it. Only what the key's primary key verifiably signed is stored.
+     * it. A joined key that may sign drops in the same way the rows stored
+     * before 2.2.21 under the ids of the subkeys it revoked. Only what the
+     * key's primary key verifiably signed is stored.
      *
      * @param scope Scope
      * @param armored One OpenPGP public key, ASCII-armored or binary

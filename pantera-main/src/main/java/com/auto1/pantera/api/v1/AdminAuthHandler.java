@@ -275,8 +275,9 @@ public final class AdminAuthHandler {
      * fingerprint) is joined with the stored copy, whatever the new copy
      * carries, so a revocation in either copy is kept: it becomes trusted
      * when the joined key may sign, and keeps its state when it verifies
-     * nothing. Answers 201 with the scope, id and fingerprint of the key;
-     * 400 when the body is not one v4 public key of at most 64 KiB or the
+     * nothing. Answers 201 with the scope, id and fingerprint of the key,
+     * and the old rows of the subkeys it revoked, dropped with it
+     * ({@code dropped}, when there are any); 400 when the body is not one v4 public key of at most 64 KiB or the
      * keyring refuses it; 409 {@code pgp_key_unusable} when the key verifies
      * nothing: a key the scope does not hold is not added, the stored copy of
      * a key it holds took the new copy and verifies nothing (the message
@@ -356,25 +357,30 @@ public final class AdminAuthHandler {
                         + " verifies nothing" + old);
             } else {
                 final ArmoredKey key = added.key();
+                final Map<String, Object> details =
+                    AdminAuthHandler.added(scope.get(), key, description);
+                final JsonObject entry = new JsonObject()
+                    .put("scope", scope.get())
+                    .put("key_id_hex", key.keyIdHex())
+                    .put("fingerprint", key.fingerprint());
+                final String old;
+                if (added.dropped().isEmpty()) {
+                    old = "";
+                } else {
+                    details.put("dropped", added.dropped());
+                    entry.put("dropped", new JsonArray(added.dropped()));
+                    old = "; the old rows of its revoked subkeys are dropped: "
+                        + String.join(", ", added.dropped());
+                }
                 mutation.record(
                     "pgp_key_add", "PGP_KEY_ADD", key.keyIdHex(),
-                    "Admin added PGP key " + key.keyIdHex() + " to scope " + scope.get(),
-                    AdminAuthHandler.added(scope.get(), key, description), null
+                    "Admin added PGP key " + key.keyIdHex() + " to scope " + scope.get() + old,
+                    details, null
                 );
                 ctx.response()
                     .setStatusCode(201)
                     .putHeader("Content-Type", "application/json")
-                    .end(
-                        new JsonObject().put(
-                            "keys",
-                            new JsonArray().add(
-                                new JsonObject()
-                                    .put("scope", scope.get())
-                                    .put("key_id_hex", key.keyIdHex())
-                                    .put("fingerprint", key.fingerprint())
-                            )
-                        ).encode()
-                    );
+                    .end(new JsonObject().put("keys", new JsonArray().add(entry)).encode());
             }
         });
     }
@@ -603,7 +609,8 @@ public final class AdminAuthHandler {
      * old rows under its subkeys' ids) is joined with the stored copy,
      * whatever the new copy carries, so the revocations of either copy
      * count, and when it then verifies nothing the keyring drops its old
-     * rows ({@link ScopeSnapshot#retired}); a key the scope does not hold is
+     * rows, or when it may sign those of the subkeys it revoked
+     * ({@link ScopeSnapshot#retired}); a key the scope does not hold is
      * stored only when it may sign.
      * @param scope Scope, in lower case
      * @param data The key as the admin gave it

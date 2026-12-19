@@ -534,7 +534,21 @@ public final class ScopeSnapshot {
     public static List<String> oldRows(
         final List<ScopedKeyring.ScopedKey> rows, final ArmoredKey key
     ) {
-        final Set<String> ids = ArmoredKey.ids(key.armored(), key.keyIdHex());
+        return ScopeSnapshot.oldRows(rows, key, ArmoredKey.ids(key.armored(), key.keyIdHex()));
+    }
+
+    /**
+     * The old rows ({@link ArmoredKey#oldShape}) that stand for one of some
+     * ids ({@link ArmoredKey#ids(String, String)}), but for the key's own row.
+     *
+     * @param rows Every stored key of the scope, trusted or pending
+     * @param key The key
+     * @param ids Ids of the key and subkeys the rows are looked up for
+     * @return Ids of the rows, as stored, in order
+     */
+    private static List<String> oldRows(
+        final List<ScopedKeyring.ScopedKey> rows, final ArmoredKey key, final Set<String> ids
+    ) {
         return rows.stream()
             .filter(row -> !row.keyIdHex().equalsIgnoreCase(key.keyIdHex()))
             .filter(row -> ArmoredKey.oldShape(row.armored(), row.keyIdHex()))
@@ -547,9 +561,12 @@ public final class ScopeSnapshot {
     }
 
     /**
-     * The old rows ({@link #oldRows}) an admin's add drops: those of a key
-     * that, as stored, verifies nothing, so that none of them keeps trusting
-     * a key or subkey of it. A key that may sign keeps them.
+     * The old rows ({@link #oldRows}) an admin's add drops, so that none of
+     * them keeps trusting a key or subkey the stored key no longer lets
+     * verify: every old row of a key that, as stored, verifies nothing, and,
+     * for a key that may sign, the old rows of the subkeys it revoked
+     * ({@link ArmoredKey#revokedSubkeys()}). A key that may sign and revoked
+     * no subkey keeps them.
      *
      * @param rows Every stored key of the scope, trusted or pending
      * @param key The key as it is to be stored, joined with the stored copy
@@ -560,7 +577,7 @@ public final class ScopeSnapshot {
     ) {
         final List<String> res;
         if (ScopeSnapshot.usable(key, rows)) {
-            res = List.of();
+            res = ScopeSnapshot.oldRows(rows, key, key.revokedSubkeys());
         } else {
             res = ScopeSnapshot.oldRows(rows, key);
         }
@@ -568,9 +585,24 @@ public final class ScopeSnapshot {
     }
 
     /**
-     * Log that an admin's add dropped the old rows of a key that verifies
-     * nothing ({@link #retired}): {@code pgp_key_drop}, as a drop that takes
-     * old rows along is logged.
+     * Whether an admin's add of a key may drop old rows ({@link #retired}):
+     * the key, as stored, verifies nothing, or it revoked a subkey. When it
+     * may not, the rows of the scope need not be read.
+     *
+     * @param key The key as it is to be stored, joined with the stored copy
+     * @param rows Stored keys of the scope; only read when the key carries a
+     *  key revocation by a designated revoker
+     * @return Whether old rows may go
+     */
+    public static boolean retires(
+        final ArmoredKey key, final List<ScopedKeyring.ScopedKey> rows
+    ) {
+        return !ScopeSnapshot.usable(key, rows) || !key.revokedSubkeys().isEmpty();
+    }
+
+    /**
+     * Log that an admin's add dropped old rows of a key ({@link #retired}):
+     * {@code pgp_key_drop}, as a drop that takes old rows along is logged.
      *
      * @param scope Scope, in lower case
      * @param keyIdHex Id of the key
@@ -583,9 +615,10 @@ public final class ScopeSnapshot {
         if (!rows.isEmpty()) {
             EcsLogger.info("com.auto1.pantera.security.pgp")
                 .message(
-                    "A PGP key an admin added verifies nothing, and the rows stored before 2.2.21"
-                        + " for its subkeys are dropped with it: scope " + scope + ", key "
-                        + keyIdHex + ", rows " + String.join(", ", rows)
+                    "An admin added a copy of a PGP key after which the key verifies nothing"
+                        + " or a subkey of it is revoked, and the rows stored before 2.2.21 that"
+                        + " trusted them are dropped: scope " + scope + ", key " + keyIdHex
+                        + ", rows " + String.join(", ", rows)
                 )
                 .eventCategory("configuration")
                 .eventAction("pgp_key_drop")

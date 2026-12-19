@@ -4166,6 +4166,8 @@ Trust one OpenPGP v4 public key in a scope, keeping only what its primary key si
 }
 ```
 
+When the key, joined with the stored copy, revokes one of its subkeys, rows stored before 2.2.21 under that subkey's id (see [PGP Keyring](admin-guide/pgp-keyring.md#maven-keys-added-by-hand-on-2220)) are dropped in the same change, so none keeps trusting the revoked subkey. The key's entry then lists them (`"dropped": ["<ids>"]`), and so does the audit (`dropped`).
+
 **Response (400):** `public_key_armored` is missing, takes more than 64 KiB, or is not exactly one OpenPGP v4 public key (two keys in one block, a v3 or v6 key, anything else); the key joined with the stored copy of the same key would take more than 64 KiB, or that stored copy cannot be read (the stored row is left as it is); the scope is blank; or the body is not a JSON object. Export a large key without the certifications of other keys (`gpg --export --armor --export-options export-minimal <key id>`).
 
 **Response (409):** the key verifies nothing (its primary key is revoked or has no valid user id, or neither the primary key nor any subkey may sign data). A key the scope does not hold is not added:

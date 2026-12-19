@@ -392,10 +392,8 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                     state = ScopeSnapshot.added(stored.state(), stored.fingerprint(), key, held);
                 }
                 final List<String> old;
-                if (ScopeSnapshot.usable(key, held)) {
-                    old = List.of();
-                } else {
-                    old = ScopeSnapshot.oldRows(JdbcScopedKeyring.rows(conn, name), key);
+                if (ScopeSnapshot.retires(key, held)) {
+                    old = ScopeSnapshot.retired(JdbcScopedKeyring.rows(conn, name), key);
                     try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.DROP)) {
                         for (final String row : old) {
                             stmt.setString(1, name);
@@ -403,6 +401,8 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                             stmt.executeUpdate();
                         }
                     }
+                } else {
+                    old = List.of();
                 }
                 final int rows;
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.ADD)) {
@@ -839,8 +839,8 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
      * @param key The key as stored
      * @param rows Stored keys of the scope, read when the key carries a key
      *  revocation by a designated revoker
-     * @param old Ids of the old rows of the key dropped with it
-     *  ({@link ScopeSnapshot#retired})
+     * @param old Ids of the old rows of the key, or of its revoked subkeys,
+     *  dropped with it ({@link ScopeSnapshot#retired})
      */
     private record Added(
         boolean changed, ArmoredKey key, List<ScopedKey> rows, List<String> old

@@ -448,6 +448,87 @@ final class AdminPgpKeyringTest {
     }
 
     /**
+     * A copy that revokes the signing subkey of a key stored per key and per
+     * subkey, as 2.2.20 operators added keys by hand, while its primary key
+     * stays valid: the old row of the subkey goes with the join, so the
+     * subkey verifies nothing, the primary key still does, and the answer
+     * (201) and the audit name the old row dropped. A key held only in the
+     * old row of its subkey is stored under its own id, and the old row goes.
+     *
+     * @param vertx Vert.x
+     * @throws Exception When the call fails
+     */
+    @Test
+    void addCopyRevokingASubkeyDropsItsOldRow(final Vertx vertx) throws Exception {
+        final TestPgpKeys paired = TestPgpKeys.generate("paired@example.com").withNewSubkey();
+        final TestPgpKeys lone = TestPgpKeys.generate("lone@example.com").withNewSubkey();
+        final InMemoryScopedKeyring memory = (InMemoryScopedKeyring) this.keyring;
+        ScopedKeyringContract.storeAsIs(
+            memory, AdminPgpKeyringTest.handAdded(paired.keyIdHex(), paired.fingerprint(), paired)
+        );
+        for (final TestPgpKeys key : List.of(paired, lone)) {
+            ScopedKeyringContract.storeAsIs(
+                memory,
+                AdminPgpKeyringTest.handAdded(
+                    TestPgpKeys.hex(key.signingKeyId()), "0123456789ABCDEF0123456789ABCDEF01234567",
+                    key
+                )
+            );
+        }
+        final int port = this.serve(vertx, Policy.FREE);
+        final byte[] data = "maven-metadata".getBytes(StandardCharsets.US_ASCII);
+        for (final TestPgpKeys key : List.of(paired, lone)) {
+            final String sub = TestPgpKeys.hex(key.signingKeyId());
+            MatcherAssert.assertThat(
+                "the subkey verifies before",
+                new PgpVerifier(this.keyring.trusted("maven")).verify(data, key.sign(data)),
+                new IsEqual<>(PgpVerifier.Result.VERIFIED)
+            );
+            final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+                new JsonObject().put("scope", "maven").put(
+                    "public_key_armored",
+                    AdminPgpKeyringTest.text(key.withSubkeyRevoked().armored())
+                )
+            );
+            MatcherAssert.assertThat(
+                "no row keeps trusting the revoked subkey",
+                new PgpVerifier(this.keyring.trusted("maven")).verify(data, key.sign(data)),
+                new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+            );
+            MatcherAssert.assertThat(
+                "the primary key still verifies",
+                new PgpVerifier(this.keyring.trusted("maven"))
+                    .verify(data, key.signWithPrimary(data)),
+                new IsEqual<>(PgpVerifier.Result.VERIFIED)
+            );
+            MatcherAssert.assertThat(
+                "a copy that may sign is added", res.statusCode(), new IsEqual<>(201)
+            );
+            MatcherAssert.assertThat(
+                "the answer names the old row dropped",
+                res.bodyAsJsonObject().getJsonArray("keys").getJsonObject(0)
+                    .getJsonArray("dropped"),
+                new IsEqual<>(new JsonArray().add(sub))
+            );
+            MatcherAssert.assertThat(
+                "the audit lists the old row dropped",
+                this.audit.get(this.audit.size() - 1).details().get("dropped"),
+                new IsEqual<>(List.of(sub))
+            );
+        }
+        MatcherAssert.assertThat(
+            "each key is held under its own id only",
+            this.keyring.all().stream().map(ScopedKeyring.ScopedKey::keyIdHex)
+                .collect(Collectors.toList()),
+            new IsEqual<>(
+                List.of(paired.keyIdHex(), lone.keyIdHex()).stream().sorted()
+                    .collect(Collectors.toList())
+            )
+        );
+    }
+
+    /**
      * A revoked copy of a pending key is joined with the stored copy, which
      * stays pending and can no longer be approved.
      *
