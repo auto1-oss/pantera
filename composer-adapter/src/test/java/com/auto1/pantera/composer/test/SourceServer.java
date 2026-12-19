@@ -14,14 +14,12 @@ import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.blocking.BlockingStorage;
 import com.auto1.pantera.asto.memory.InMemoryStorage;
-import com.auto1.pantera.files.FilesSlice;
 import com.auto1.pantera.http.slice.LoggingSlice;
-import com.auto1.pantera.security.policy.Policy;
+import com.auto1.pantera.http.slice.StorageArtifactSlice;
 import com.auto1.pantera.vertx.VertxSliceServer;
 import io.vertx.reactivex.core.Vertx;
 
 import java.io.Closeable;
-import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -54,11 +52,9 @@ public final class SourceServer implements Closeable {
         this.storage = new InMemoryStorage();
         this.server = new VertxSliceServer(
             vertx, new LoggingSlice(
-            new FilesSlice(
-                this.storage, Policy.FREE,
-                (username, password) -> Optional.empty(),
-                "*", Optional.empty()
-            )), port
+            // A plain download of what was uploaded: the archives are fetched by
+            // Composer without credentials, so no authorization sits in front.
+            new StorageArtifactSlice(this.storage)), port
         );
         this.server.start();
     }
