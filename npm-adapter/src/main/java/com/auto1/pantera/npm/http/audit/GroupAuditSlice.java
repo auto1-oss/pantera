@@ -18,6 +18,7 @@ import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.log.EcsLogger;
+import com.auto1.pantera.http.log.RequestReasons;
 import com.auto1.pantera.http.rq.RequestLine;
 import java.io.StringReader;
 import java.net.URI;
@@ -47,13 +48,14 @@ import javax.json.JsonValue;
  * the merged report, with a {@code WARN} naming the group and the member. Only a
  * proxy member (or a nested group with one) has advisories: a hosted member always
  * answers an empty report. So when the group has a proxy member, the proxy members
- * decide: when none of them answers, the group relays the refusal of a member that
- * refused the caller (401 when any member answered 401, with its challenge, else
- * 403), or answers 413 when every proxy member found the body too large, instead of
- * an empty report that would read as clean. A group without a proxy member answers
- * the merged report of the members that answered, else such a refusal. Members that
- * fail or do not answer in time are left out; when no member decides and none
- * refused, the report is empty.
+ * decide; a group without one is decided by all of its members. When no member that
+ * decides answers, the group relays the refusal of a member that refused the caller
+ * (401 when any member answered 401, with its challenge, else 403); failing that, it
+ * answers 413 when every member that decides found the body too large, else 502
+ * ({@code {"error":"no member of the group could run the audit"}}), with a
+ * {@code WARN} naming each member and what it answered, instead of an empty report
+ * that would read as clean. Members that fail or do not answer in time are left
+ * out of a report.
  *
  * <p><b>Trace context contract.</b> Trace context (trace.id / span.id /
  * span.parent.id) is inherited from the {@code EcsLoggingSlice} MDC scope
@@ -77,6 +79,11 @@ public final class GroupAuditSlice implements Slice {
      * Logger name.
      */
     private static final String LOGGER = "com.auto1.pantera.npm";
+
+    /**
+     * Reason of the access record of a group audit that no member could run.
+     */
+    static final String FAILED = "audit_members_failed";
 
     /**
      * Named member with its slice.
@@ -239,7 +246,9 @@ public final class GroupAuditSlice implements Slice {
                         // getNow() is non-blocking; a member still pending did not answer
                         answers.add(future.getNow(Answer.NONE));
                     }
-                    return this.merged(answers, System.currentTimeMillis() - startTime);
+                    return this.merged(
+                        answers, headers, System.currentTimeMillis() - startTime
+                    );
                 });
         });
     }
@@ -249,30 +258,35 @@ public final class GroupAuditSlice implements Slice {
      * the merged advisories of the members that answered, when a member that decides
      * answered (a proxy member, or any member of a group without one); else the
      * refusal of a member that refused the caller (401 before 403); else 413 when
-     * every proxy member found the body too large; else an empty report.
+     * every member that decides found the body too large; else 502.
      * @param answers Members' answers
+     * @param headers Request headers, for the reason of a 413 or 502
      * @param duration Time taken, in milliseconds
      * @return Response
      */
-    private Response merged(final List<Answer> answers, final long duration) {
+    private Response merged(
+        final List<Answer> answers, final Headers headers, final long duration
+    ) {
         // Merge all vulnerability results using a Map to deduplicate
         final Map<String, JsonValue> merged = new HashMap<>();
         int emptyCount = 0;
         int nonEmptyCount = 0;
-        boolean answered = false;
-        boolean proxyAnswered = false;
-        int proxyCount = 0;
-        int proxyTooLarge = 0;
+        // Only a proxy member has advisories: when the group has one, a hosted
+        // member's empty answer must not make the audit read as clean.
+        final boolean byProxies = this.members.stream()
+            .anyMatch(member -> this.proxies.contains(member.name));
+        boolean decided = false;
+        int deciders = 0;
+        int tooLarge = 0;
         Answer unauthorized = null;
         Answer forbidden = null;
         for (int idx = 0; idx < answers.size(); idx++) {
             final Answer answer = answers.get(idx);
-            answered |= answer.answered();
-            if (this.proxies.contains(this.members.get(idx).name)) {
-                proxyCount += 1;
-                proxyAnswered |= answer.answered();
+            if (!byProxies || this.proxies.contains(this.members.get(idx).name)) {
+                deciders += 1;
+                decided |= answer.answered();
                 if (answer.tooLarge()) {
-                    proxyTooLarge += 1;
+                    tooLarge += 1;
                 }
             }
             if (answer.status == 401 && unauthorized == null) {
@@ -288,14 +302,6 @@ public final class GroupAuditSlice implements Slice {
                 answer.advisories.forEach(merged::put);
             }
         }
-        // Only a proxy member has advisories: when the group has one, a hosted
-        // member's empty answer must not make the audit read as clean.
-        final boolean decided;
-        if (proxyCount > 0) {
-            decided = proxyAnswered;
-        } else {
-            decided = answered;
-        }
         if (!decided && (unauthorized != null || forbidden != null)) {
             final Answer refusal;
             if (unauthorized != null) {
@@ -308,7 +314,7 @@ public final class GroupAuditSlice implements Slice {
                     String.format(
                         "NPM Group Audit - no %s answered and a member refused the caller:"
                             + " relaying %d",
-                        GroupAuditSlice.deciders(proxyCount), refusal.status
+                        GroupAuditSlice.deciders(byProxies), refusal.status
                     )
                 )
                 .eventCategory("web")
@@ -327,22 +333,10 @@ public final class GroupAuditSlice implements Slice {
             }
             return builder.build();
         }
-        if (!decided && proxyCount > 0 && proxyTooLarge == proxyCount) {
-            EcsLogger.warn(GroupAuditSlice.LOGGER)
-                .message(
-                    "NPM Group Audit - every proxy member found the body too large: relaying 413"
-                )
-                .eventCategory("web")
-                .eventAction("group_audit")
-                .eventOutcome("failure")
-                .duration(duration)
-                .field("repository.name", this.group)
-                .field("http.response.status_code", 413)
-                .field("log.source", "application")
-                .log();
-            return ResponseBuilder.payloadTooLarge()
-                .jsonBody(AuditBodyCapSlice.tooLargeBody())
-                .build();
+        if (!decided) {
+            return this.unanswered(
+                answers, headers, byProxies, deciders > 0 && deciders == tooLarge, duration
+            );
         }
         if (merged.isEmpty()) {
             EcsLogger.info(GroupAuditSlice.LOGGER)
@@ -379,13 +373,86 @@ public final class GroupAuditSlice implements Slice {
     }
 
     /**
+     * The group's answer when no member that decides answered and none refused the
+     * caller: 413 when every member that decides found the body too large, else 502.
+     * Either is logged at {@code WARN} with what each member answered.
+     * @param answers Members' answers
+     * @param headers Request headers, for the reason of the answer
+     * @param byProxies Whether the proxy members decide
+     * @param tooLarge Whether every member that decides found the body too large
+     * @param duration Time taken, in milliseconds
+     * @return Response
+     */
+    private Response unanswered(
+        final List<Answer> answers, final Headers headers, final boolean byProxies,
+        final boolean tooLarge, final long duration
+    ) {
+        final StringBuilder outcomes = new StringBuilder();
+        for (int idx = 0; idx < answers.size(); idx++) {
+            if (idx > 0) {
+                outcomes.append(", ");
+            }
+            outcomes.append(this.members.get(idx).name).append(": ");
+            final int status = answers.get(idx).status;
+            if (status == 0) {
+                outcomes.append("no answer");
+            } else {
+                outcomes.append(status);
+            }
+        }
+        final String deciders = GroupAuditSlice.deciders(byProxies);
+        final int code;
+        final String reason;
+        final String message;
+        final Response response;
+        if (tooLarge) {
+            code = 413;
+            reason = AuditBodyCapSlice.REASON;
+            message = String.format(
+                "NPM Group Audit - every %s found the body too large (%s): relaying 413",
+                deciders, outcomes
+            );
+            response = ResponseBuilder.payloadTooLarge()
+                .jsonBody(AuditBodyCapSlice.tooLargeBody())
+                .build();
+        } else {
+            code = 502;
+            reason = GroupAuditSlice.FAILED;
+            message = String.format(
+                "NPM Group Audit - no %s could run the audit (%s): answering 502",
+                deciders, outcomes
+            );
+            response = ResponseBuilder.badGateway()
+                .jsonBody(
+                    Json.createObjectBuilder()
+                        .add("error", "no member of the group could run the audit")
+                        .build()
+                )
+                .build();
+        }
+        RequestReasons.instance().note(headers, reason);
+        EcsLogger.warn(GroupAuditSlice.LOGGER)
+            .message(message)
+            .eventCategory("web")
+            .eventAction("group_audit")
+            .eventOutcome("failure")
+            .duration(duration)
+            .field("event.reason", reason)
+            .field("repository.name", this.group)
+            .field("http.response.status_code", code)
+            .field("log.source", "application")
+            .log();
+        return response;
+    }
+
+    /**
      * What decides a group's audit, for the log.
-     * @param proxies Number of proxy members
+     * @param byProxies Whether the proxy members decide
      * @return Description
      */
-    private static String deciders(final int proxies) {
+    private static String deciders(final boolean byProxies) {
         final String res;
-        if (proxies > 0) {
+        if (byProxies) {
             res = "proxy member";
         } else {
             res = "member";

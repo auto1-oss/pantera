@@ -21,6 +21,7 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.auth.AuthUser;
 import com.auto1.pantera.http.headers.Authorization;
+import com.auto1.pantera.http.log.AnswerReason;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.npm.http.audit.AuditBodyCapSlice;
@@ -77,9 +78,9 @@ import org.reactivestreams.Subscriber;
  * streamed. In every refusal the upstream is never asked. A group audit reaches each
  * member as a read of it: a member the user may not read is left out. Only the proxy
  * members have advisories, so they decide: when no proxy member answers and one
- * refuses, the group relays the refusal, and when every proxy member finds the body
- * too large, the group answers 413; a hosted member's empty report never makes the
- * audit read as clean. A group's
+ * refuses, the group relays the refusal; when every proxy member finds the body too
+ * large, the group answers 413; and when every proxy member fails, 502. A hosted
+ * member's empty report never makes the audit read as clean. A group's
  * {@code anonymous_read} opens its private members to the audit.
  *
  * @since 2.2.21
@@ -123,6 +124,16 @@ final class NpmAuditRouteTest {
     private HttpServer upstream;
 
     /**
+     * Fake upstream registry that fails every request.
+     */
+    private HttpServer down;
+
+    /**
+     * Requests the failing upstream was asked.
+     */
+    private final AtomicInteger failed = new AtomicInteger();
+
+    /**
      * Token service.
      */
     private JwtTokens tokens;
@@ -159,11 +170,23 @@ final class NpmAuditRouteTest {
             }
         );
         this.upstream.start();
+        this.down = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        this.down.createContext(
+            "/",
+            exchange -> {
+                this.failed.incrementAndGet();
+                exchange.getRequestBody().readAllBytes();
+                exchange.sendResponseHeaders(500, -1);
+                exchange.close();
+            }
+        );
+        this.down.start();
     }
 
     @AfterEach
     void stop() {
         this.upstream.stop(0);
+        this.down.stop(0);
     }
 
     @Test
@@ -523,6 +546,30 @@ final class NpmAuditRouteTest {
         );
     }
 
+    @Test
+    void groupWhoseProxyMemberFailsAnswers502(@TempDir final Path dir) throws Exception {
+        final Response response = NpmAuditRouteTest.audit(
+            this.slices(dir, Set.of()), "npm-mixed-down", NpmAuditRouteTest.reader()
+        );
+        MatcherAssert.assertThat(
+            "the only proxy member failed: 502, not the hosted member's empty report",
+            response.status().code(), new IsEqual<>(502)
+        );
+        MatcherAssert.assertThat(
+            "the answer says why",
+            response.body().asString(),
+            new IsEqual<>("{\"error\":\"no member of the group could run the audit\"}")
+        );
+        MatcherAssert.assertThat(
+            "the access record says why",
+            new AnswerReason(response).token(), new IsEqual<>(Optional.of("audit_members_failed"))
+        );
+        MatcherAssert.assertThat(
+            "the failing upstream was asked",
+            this.failed.get() > 0, new IsEqual<>(true)
+        );
+    }
+
     /**
      * The audit cap in force for the test repositories, which set no
      * {@code content-length-max}.
@@ -626,9 +673,11 @@ final class NpmAuditRouteTest {
      * {@code npm-group-2} of both; a hosted {@code npm}, a group {@code npm-mixed} of it
      * and {@code npm-proxy}, and a group {@code npm-mixed-small} of it and
      * {@code npm-proxy-small}, a proxy whose {@code content-length-max} is below any
-     * audit body. Alice may read them all; Bob signs in but may read none; Carol may
-     * read both groups and {@code npm-proxy-2}; Dave may read both groups but neither
-     * proxy; Erin may read {@code npm-mixed} and {@code npm} only.
+     * audit body; and a group {@code npm-mixed-down} of {@code npm} and
+     * {@code npm-proxy-down}, a proxy of an upstream that fails every request. Alice may
+     * read them all; Bob signs in but may read none; Carol may read both groups and
+     * {@code npm-proxy-2}; Dave may read both groups but neither proxy; Erin may read
+     * {@code npm-mixed} and {@code npm} only.
      * @param dir Storage dir
      * @param readable Whether the proxies, {@code npm-group}, {@code npm-group-2} and
      *  the hosted {@code npm} allow anonymous reads
@@ -697,6 +746,13 @@ final class NpmAuditRouteTest {
                     NpmAuditRouteTest.group("npm-mixed", List.of("npm", "npm-proxy"), anonymous),
                     NpmAuditRouteTest.group(
                         "npm-mixed-small", List.of("npm", "npm-proxy-small"), anonymous
+                    ),
+                    NpmAuditRouteTest.repo(
+                        "npm-proxy-down",
+                        this.proxyYaml(dir, "npm-proxy-down", this.down)
+                    ),
+                    NpmAuditRouteTest.group(
+                        "npm-mixed-down", List.of("npm", "npm-proxy-down"), anonymous
                     )
                 )
             ),
@@ -725,6 +781,19 @@ final class NpmAuditRouteTest {
      * @return Builder
      */
     private YamlMappingBuilder proxyYaml(final Path dir, final String name) {
+        return this.proxyYaml(dir, name, this.upstream);
+    }
+
+    /**
+     * YAML of an npm proxy of an upstream.
+     * @param dir Storage dir
+     * @param name Repository name
+     * @param remote Upstream
+     * @return Builder
+     */
+    private YamlMappingBuilder proxyYaml(
+        final Path dir, final String name, final HttpServer remote
+    ) {
         return Yaml.createYamlMappingBuilder()
             .add("type", "npm-proxy")
             .add(
@@ -739,7 +808,7 @@ final class NpmAuditRouteTest {
                 Yaml.createYamlSequenceBuilder().add(
                     Yaml.createYamlMappingBuilder().add(
                         "url",
-                        "http://127.0.0.1:" + this.upstream.getAddress().getPort()
+                        "http://127.0.0.1:" + remote.getAddress().getPort()
                     ).build()
                 ).build()
             );
