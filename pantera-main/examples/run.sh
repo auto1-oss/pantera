@@ -72,8 +72,7 @@ function start_pantera {
   docker run --rm --detach --name pantera \
     -v "$PWD/pantera.yml:/etc/pantera/pantera.yml" \
     -v "$PWD/.cfg:/var/pantera/cfg" \
-    -e PANTERA_USER_NAME=alice \
-    -e PANTERA_USER_PASS=qwerty123 \
+    -e PANTERA_BOOTSTRAP_ADMIN_PASSWORD='Example-Pass-123!' \
     --mount source=pantera-data,destination=/var/pantera/data \
     --user 2020:2021 \
     --net=pantera \
