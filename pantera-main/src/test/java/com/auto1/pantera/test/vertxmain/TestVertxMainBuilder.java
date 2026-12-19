@@ -29,6 +29,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.function.IntSupplier;
 
 /**
  * Pantera server builder.
@@ -81,6 +82,11 @@ public class TestVertxMainBuilder {
      */
     private static final int BIND_ATTEMPTS = 5;
 
+    /**
+     * Where the ports the builder picks itself come from.
+     */
+    private IntSupplier ports = TestVertxMainBuilder::freePort;
+
     private final Path base;
     private final Path repos;
     private final Path security;
@@ -98,6 +104,18 @@ public class TestVertxMainBuilder {
         this.security = createDirIfNotExists(this.base.resolve("security"));
         this.users = createDirIfNotExists(this.security.resolve("users"));
         this.roles = createDirIfNotExists(this.security.resolve("roles"));
+    }
+
+    /**
+     * Replaces where the ports the builder picks itself come from. For tests of the
+     * builder: it lets a test hand out a port that is taken.
+     *
+     * @param source Gives the next port
+     * @return TestVertxMainBuilder
+     */
+    public TestVertxMainBuilder withPortSource(final IntSupplier source) {
+        this.ports = source;
+        return this;
     }
 
     /**
@@ -273,7 +291,10 @@ public class TestVertxMainBuilder {
     }
 
     /**
-     * Builds and starts Pantera server.
+     * Builds and starts Pantera server on ports it picks itself. When one of
+     * them was taken by another program meanwhile (a {@link BindException} in
+     * the cause chain of the failure), it picks both again and starts anew,
+     * up to {@code BIND_ATTEMPTS} attempts in total.
      *
      * @return TestVertxMain
      * @throws IOException If failed
@@ -282,7 +303,7 @@ public class TestVertxMainBuilder {
         TestVertxMain res = null;
         for (int attempt = 1; res == null; attempt++) {
             try {
-                res = build(freePort());
+                res = build(this.ports.getAsInt(), this.ports.getAsInt());
             } catch (final RuntimeException | AssertionError err) {
                 if (attempt >= BIND_ATTEMPTS || !lostPort(err)) {
                     throw err;
@@ -293,24 +314,16 @@ public class TestVertxMainBuilder {
     }
 
     /**
-     * Builds and starts Pantera server.
+     * Builds and starts Pantera server on the given port. The port is the
+     * caller's choice, often written into a repository config already, so a
+     * port that is taken fails the build at once.
      *
      * @param port Pantera http server port
      * @return TestVertxMain
      * @throws IOException If failed
      */
     public TestVertxMain build(int port) throws IOException {
-        TestVertxMain res = null;
-        for (int attempt = 1; res == null; attempt++) {
-            try {
-                res = build(port, freePort());
-            } catch (final RuntimeException | AssertionError err) {
-                if (attempt >= BIND_ATTEMPTS || !lostPort(err)) {
-                    throw err;
-                }
-            }
-        }
-        return res;
+        return build(port, this.ports.getAsInt());
     }
 
     public TestVertxMain build(int port, int api) throws IOException {
