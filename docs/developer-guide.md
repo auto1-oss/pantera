@@ -1061,7 +1061,7 @@ Related invariants in the same class:
 |----------|---------|-----------|-------------|
 | Unit tests | `*Test.java` | `mvn test` | Fast, no external dependencies. Use `InMemoryStorage`, mocks. |
 | Integration tests | `*IT.java`, `*ITCase.java` | `mvn verify -Pitcase` | Require Docker (TestContainers). Test full adapter flows. |
-| Network integration tests | `@Tag("network")` on an `*IT.java` / `*ITCase.java` | `mvn verify -Pitcase -Dit.network=true` | Reach a public internet host at test time (Maven Central, PyPI, packagist.org, Docker registries). Failsafe excludes the tag by default, so `-Pitcase` alone stays offline. A test that only runs a local container is not tagged. |
+| Network integration tests | `@Tag("network")` on an `*IT.java` / `*ITCase.java` | `mvn verify -Pitcase -Dit.network=true` | Reach a public internet host at test time (Maven Central, PyPI, packagist.org, Docker registries). Failsafe excludes the tag by default, so `-Pitcase` alone stays offline. The tag marks tests whose behaviour goes through Pantera to a live public upstream; a test that only runs a local container, or whose Docker daemon pulls a pinned fixture image (as every Testcontainers test does), is not tagged. |
 | Database tests | Extend TestContainers PostgreSQL | `mvn verify -Pitcase` | Use `@Container` annotation with PostgreSQL TestContainer. |
 | Valkey tests | Gated by `VALKEY_HOST` env var | Manual | Require a running Valkey instance. Skipped when env var is absent. |
 

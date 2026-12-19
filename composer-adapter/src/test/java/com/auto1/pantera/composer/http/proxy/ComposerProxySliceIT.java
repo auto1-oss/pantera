@@ -15,8 +15,6 @@ import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.blocking.BlockingStorage;
 import com.auto1.pantera.asto.cache.Cache;
 import com.auto1.pantera.asto.fs.FileStorage;
-import com.auto1.pantera.asto.test.TestResource;
-import com.auto1.pantera.composer.AllPackages;
 import com.auto1.pantera.composer.AstoRepository;
 import com.auto1.pantera.composer.test.ComposerSimple;
 import com.auto1.pantera.composer.test.EmptyZip;
@@ -158,8 +156,6 @@ final class ComposerProxySliceIT {
         this.begin(URI.create("https://packagist.org"));
         new ComposerSimple(this.url, "psr/log", "1.1.3")
             .writeTo(this.tmp.resolve("composer.json"));
-        new TestResource("packages-remote.json")
-            .saveTo(this.storage, new Key.From("packages.json"));
         MatcherAssert.assertThat(
             this.exec("composer", "install", "--verbose", "--no-cache"),
             new AllOf<>(
@@ -222,7 +218,6 @@ final class ComposerProxySliceIT {
         this.begin(URI.create("https://packagist.org"));
         new ComposerSimple(this.url, name, vers)
             .writeTo(this.tmp.resolve("composer.json"));
-        new TestResource("packages.json").saveTo(this.storage, new AllPackages());
         MatcherAssert.assertThat(
             this.exec("composer", "install", "--verbose", "--no-cache"),
             new StringContains(false, String.format("Root composer.json requires %s, it could not be found in any version", name))
