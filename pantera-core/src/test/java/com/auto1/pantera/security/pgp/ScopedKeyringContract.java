@@ -512,6 +512,120 @@ public abstract class ScopedKeyringContract {
         );
     }
 
+    /**
+     * A subkey is valid only while its primary key is, as GnuPG has it
+     * ({@code merge_selfsigs}): once the primary key expired, a signature of
+     * its subkey is refused, whatever the subkey's own expiry says. A later
+     * expiry its primary key signs brings the subkey back.
+     */
+    @Test
+    public void expiredPrimaryEndsItsSubkeys() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys forever = TestPgpKeys.withSubkeyOutlivingPrimary(
+            "outliving@example.com", ScopedKeyringContract.CREATED, Duration.ofDays(1),
+            Duration.ZERO
+        );
+        final TestPgpKeys later = TestPgpKeys.withSubkeyOutlivingPrimary(
+            "outliving-later@example.com", ScopedKeyringContract.CREATED, Duration.ofDays(1),
+            Duration.ofDays(10)
+        );
+        keyring.add(ScopedKeyringContract.SCOPE, forever.armored(), null, "admin");
+        keyring.add(ScopedKeyringContract.SCOPE, later.armored(), null, "admin");
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE));
+        final Instant expiry = ScopedKeyringContract.CREATED.plus(Duration.ofDays(1));
+        MatcherAssert.assertThat(
+            "a signature of the subkey made while the primary key was valid verifies",
+            verifier.verify(
+                ScopedKeyringContract.DATA,
+                forever.sign(ScopedKeyringContract.DATA, ScopedKeyringContract.CREATED.plusSeconds(3600))
+            ),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "one made in the second the primary key expires verifies, as in GnuPG",
+            verifier.verify(ScopedKeyringContract.DATA, forever.sign(ScopedKeyringContract.DATA, expiry)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "one made a second later, by a subkey that never expires, is refused",
+            verifier.verify(
+                ScopedKeyringContract.DATA,
+                forever.sign(ScopedKeyringContract.DATA, expiry.plusSeconds(1))
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        MatcherAssert.assertThat(
+            "and so is one of a subkey that expires later than its primary key",
+            verifier.verify(
+                ScopedKeyringContract.DATA,
+                later.sign(ScopedKeyringContract.DATA, expiry.plus(Duration.ofDays(1)))
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        keyring.offer(
+            ScopedKeyringContract.SCOPE, later.renewed(Duration.ofDays(30)).armored(),
+            "a later request"
+        );
+        MatcherAssert.assertThat(
+            "once the primary key's owner extends it, the subkey verifies up to its own expiry",
+            verifier.verify(
+                ScopedKeyringContract.DATA,
+                later.sign(ScopedKeyringContract.DATA, expiry.plus(Duration.ofDays(1)))
+            ),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "and no further",
+            verifier.verify(
+                ScopedKeyringContract.DATA,
+                later.sign(ScopedKeyringContract.DATA, ScopedKeyringContract.CREATED.plus(Duration.ofDays(11)))
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
+    /**
+     * A key is expired once the time its expiry names has passed, compared
+     * as GnuPG compares it ({@code has_expired = key_expire >= curtime ? 0 :
+     * key_expire} in {@code getkey.c}): a signature made in the very second
+     * a primary key or a subkey expires still verifies, one made a second
+     * later does not.
+     */
+    @Test
+    public void expiryBoundaryAsGnuPgComparesIt() {
+        final ScopedKeyring keyring = this.keyring();
+        keyring.add(ScopedKeyringContract.SCOPE, ephemeral.armored(), null, "admin");
+        keyring.add(ScopedKeyringContract.SCOPE, expiring.armored(), null, "admin");
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE));
+        final Instant expiry = ScopedKeyringContract.CREATED.plus(Duration.ofDays(1));
+        MatcherAssert.assertThat(
+            "a primary key that signs, in the second it expires and the next one",
+            List.of(
+                verifier.verify(
+                    ScopedKeyringContract.DATA, ephemeral.sign(ScopedKeyringContract.DATA, expiry)
+                ),
+                verifier.verify(
+                    ScopedKeyringContract.DATA,
+                    ephemeral.sign(ScopedKeyringContract.DATA, expiry.plusSeconds(1))
+                )
+            ),
+            new IsEqual<>(List.of(PgpVerifier.Result.VERIFIED, PgpVerifier.Result.UNTRUSTED_KEY))
+        );
+        MatcherAssert.assertThat(
+            "a signing subkey, in the second it expires and the next one",
+            List.of(
+                verifier.verify(
+                    ScopedKeyringContract.DATA, expiring.sign(ScopedKeyringContract.DATA, expiry)
+                ),
+                verifier.verify(
+                    ScopedKeyringContract.DATA,
+                    expiring.sign(ScopedKeyringContract.DATA, expiry.plusSeconds(1))
+                )
+            ),
+            new IsEqual<>(List.of(PgpVerifier.Result.VERIFIED, PgpVerifier.Result.UNTRUSTED_KEY))
+        );
+    }
+
     @Test
     public void collidingKeyNotTrusted() {
         final ScopedKeyring keyring = this.keyring();

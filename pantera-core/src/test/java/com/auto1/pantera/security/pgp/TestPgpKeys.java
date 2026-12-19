@@ -235,6 +235,25 @@ public final class TestPgpKeys {
     }
 
     /**
+     * A key created at a time whose primary key only certifies and expires,
+     * with a signing subkey that expires later, or never.
+     *
+     * @param user User id
+     * @param created When the key and its subkey were created
+     * @param primary How long the primary key is valid after its creation
+     * @param subkey How long the subkey is valid after its creation, zero for
+     *  ever
+     * @return New key; it signs with the subkey
+     */
+    public static TestPgpKeys withSubkeyOutlivingPrimary(
+        final String user, final Instant created, final Duration primary, final Duration subkey
+    ) {
+        return TestPgpKeys.create(
+            user, Subkey.SIGNING, false, false, created, primary, subkey
+        );
+    }
+
+    /**
      * This key as published again with its signing subkey bound anew, valid
      * for a span after the subkey's creation: how a publisher extends the
      * expiry of a key.
@@ -807,6 +826,35 @@ public final class TestPgpKeys {
         final String user, final Subkey kind, final boolean signs, final boolean revoked,
         final Instant created, final Duration valid
     ) {
+        final Duration primary;
+        final Duration subkey;
+        if (kind == Subkey.NONE) {
+            primary = valid;
+            subkey = Duration.ZERO;
+        } else {
+            primary = Duration.ZERO;
+            subkey = valid;
+        }
+        return TestPgpKeys.create(user, kind, signs, revoked, created, primary, subkey);
+    }
+
+    /**
+     * Generate a key.
+     *
+     * @param user User id
+     * @param kind Kind of subkey
+     * @param signs Whether the primary key may sign data
+     * @param revoked Whether the primary key is revoked
+     * @param created When the keys were created
+     * @param valid How long the primary key is valid, zero for ever
+     * @param subvalid How long the subkey is valid, zero for ever
+     * @return New key
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    private static TestPgpKeys create(
+        final String user, final Subkey kind, final boolean signs, final boolean revoked,
+        final Instant created, final Duration valid, final Duration subvalid
+    ) {
         try {
             final Date date = Date.from(created);
             final PGPKeyPair primary = TestPgpKeys.pair(date);
@@ -817,7 +865,7 @@ public final class TestPgpKeys {
             } else {
                 flags.setKeyFlags(false, KeyFlags.CERTIFY_OTHER);
             }
-            if (kind == Subkey.NONE && !valid.isZero()) {
+            if (!valid.isZero()) {
                 flags.setKeyExpirationTime(false, valid.getSeconds());
             }
             final PGPKeyRingGenerator gen = TestPgpKeys.generator(primary, user, flags.generate());
@@ -833,8 +881,8 @@ public final class TestPgpKeys {
                 } else {
                     subflags.setKeyFlags(false, KeyFlags.SIGN_DATA);
                 }
-                if (!valid.isZero()) {
-                    subflags.setKeyExpirationTime(false, valid.getSeconds());
+                if (!subvalid.isZero()) {
+                    subflags.setKeyExpirationTime(false, subvalid.getSeconds());
                 }
                 if (kind == Subkey.ENCRYPTION) {
                     gen.addSubKey(sub, subflags.generate(), null);

@@ -109,14 +109,19 @@ public final class PgpVerifier {
      *
      * <p>The keyring decided, when it indexed the key, how long the key is
      * valid: from the primary key's newest verified self-signature, or the
-     * subkey's newest verified binding ({@link KeyringStore#validSeconds(long)}).
-     * A key without one verifies nothing. No self-signature is verified here:
+     * subkey's newest verified binding, cut at its primary key's expiry
+     * ({@link KeyringStore#validSeconds(long)}). A key without one verifies
+     * nothing. No self-signature is verified here:
      * verifying changes the state of a signature object, and the stored keys
      * are shared by every check. Bouncy Castle's {@code getValidSeconds()} is
      * not used either: it reads signatures that nobody verified.</p>
      *
      * <p>The signature's own creation time decides, never the clock of this
-     * process: a signature made while the key was valid stays valid.</p>
+     * process: a signature made while the key was valid stays valid. A key is
+     * expired only after the second its expiry names, as GnuPG compares
+     * ({@code has_expired = key_expire >= curtime ? 0 : key_expire} in
+     * {@code g10/getkey.c}): a signature made in that very second
+     * verifies.</p>
      *
      * @param key Key that made the signature
      * @param signature Signature

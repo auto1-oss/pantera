@@ -235,6 +235,29 @@ final class PgpVerifierTest {
     }
 
     @Test
+    @DisplayName("Expiry: a subkey is valid only while its primary key is")
+    void subkeySignatureAfterPrimaryExpiryIsUntrusted() throws Exception {
+        final java.time.Instant created = java.time.Instant.parse("2020-01-01T00:00:00Z");
+        final TestPgpKeys key = TestPgpKeys.withSubkeyOutlivingPrimary(
+            "outliving@example.com", created, java.time.Duration.ofDays(1),
+            java.time.Duration.ZERO
+        );
+        final InMemoryKeyringStore store = new InMemoryKeyringStore();
+        store.addAsciiArmored(key.armored());
+        final PgpVerifier verifier = new PgpVerifier(store);
+        MatcherAssert.assertThat(
+            "reason: made while the primary key was valid → VERIFIED",
+            verifier.verify(PAYLOAD, key.sign(PAYLOAD, created.plusSeconds(3600))),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "reason: made after the primary key expired, by a subkey that never expires → UNTRUSTED_KEY",
+            verifier.verify(PAYLOAD, key.sign(PAYLOAD, created.plus(java.time.Duration.ofDays(2)))),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
+    @Test
     @DisplayName("Expiry: a subkey binding made by another key does not extend the subkey")
     void strangerBindingIgnoredByVerifier() throws Exception {
         final java.time.Instant created = java.time.Instant.parse("2020-01-01T00:00:00Z");

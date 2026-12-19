@@ -104,27 +104,69 @@ final class SelfSignatures {
     /**
      * How long a key is valid after its creation, as its primary key
      * verifiably said: the expiry of the primary key's newest verified
-     * self-signature for the primary key, of the subkey's newest verified
-     * binding for a subkey. Neither key flags nor revocations are looked at.
+     * self-signature for the primary key; for a subkey, the expiry of its
+     * newest verified binding, cut at the primary key's own expiry
+     * ({@link #within}). Neither key flags nor revocations are looked at.
      *
      * @param primary Primary key
      * @param key The primary key or one of its subkeys
      * @return Seconds, zero for ever; empty when the primary key has no
-     *  verified self-signature or the subkey no verified binding: such a key
-     *  verifies nothing
+     *  verified self-signature, the subkey no verified binding, or the
+     *  primary key expired before the subkey was made: such a key verifies
+     *  nothing
      */
     static OptionalLong validity(final PGPPublicKey primary, final PGPPublicKey key) {
         OptionalLong res = OptionalLong.empty();
         final Optional<PGPSignature> self = SelfSignatures.newest(primary);
         if (self.isPresent()) {
-            final Optional<PGPSignature> sig;
+            final long valid = SelfSignatures.validSeconds(self.get());
             if (key.getKeyID() == primary.getKeyID()) {
-                sig = self;
+                res = OptionalLong.of(valid);
             } else {
-                sig = SelfSignatures.binding(primary, key);
+                final Optional<PGPSignature> binding = SelfSignatures.binding(primary, key);
+                if (binding.isPresent()) {
+                    res = SelfSignatures.within(
+                        primary, valid, key, SelfSignatures.validSeconds(binding.get())
+                    );
+                }
             }
-            if (sig.isPresent()) {
-                res = OptionalLong.of(SelfSignatures.validSeconds(sig.get()));
+        }
+        return res;
+    }
+
+    /**
+     * How long a subkey is valid after its creation, given its binding and
+     * its primary key's validity. A subkey is valid only while its primary
+     * key is: GnuPG ({@code merge_selfsigs} in {@code g10/getkey.c}) marks
+     * every subkey of an expired primary key expired, with the primary key's
+     * expiry when the subkey's own is later or never. So the subkey expires
+     * when the first of the two expires.
+     *
+     * @param primary Primary key
+     * @param valid How long the primary key is valid after its creation, as
+     *  its newest verified self-signature says; zero for ever
+     * @param subkey Subkey
+     * @param own How long the subkey is valid after its creation, as its
+     *  newest verified binding says; zero for ever
+     * @return Seconds after the subkey's creation, zero for ever; empty when
+     *  the primary key expires no later than the second the subkey was
+     *  made: such a subkey verifies nothing
+     */
+    static OptionalLong within(
+        final PGPPublicKey primary, final long valid, final PGPPublicKey subkey, final long own
+    ) {
+        final OptionalLong res;
+        if (valid == 0L) {
+            res = OptionalLong.of(own);
+        } else {
+            final long left = primary.getCreationTime().getTime() / 1000L + valid
+                - subkey.getCreationTime().getTime() / 1000L;
+            if (left <= 0L) {
+                res = OptionalLong.empty();
+            } else if (own == 0L || own > left) {
+                res = OptionalLong.of(left);
+            } else {
+                res = OptionalLong.of(own);
             }
         }
         return res;

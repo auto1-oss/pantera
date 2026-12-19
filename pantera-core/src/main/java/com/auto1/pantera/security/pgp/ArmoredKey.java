@@ -100,8 +100,8 @@ public final class ArmoredKey {
      *
      * @param key The key or subkey
      * @param validSeconds How long it is valid after its creation, as its
-     *  primary key's newest verified self-signature or binding says; zero
-     *  for ever
+     *  primary key's newest verified self-signature or binding says, for a
+     *  subkey no longer than its primary key; zero for ever
      */
     public record Signer(PGPPublicKey key, long validSeconds) {
     }
@@ -171,9 +171,11 @@ public final class ArmoredKey {
      * not revoke. A subkey for encryption only needs no back-signature: it
      * gives no key either way. Only signatures that verify
      * count ({@link SelfSignatures}). Each key carries the expiry that same
-     * self-signature or binding states; whether a key had expired is a
-     * question of the data signature's time, which {@link PgpVerifier}
-     * answers.</p>
+     * self-signature or binding states; a subkey is valid only while its
+     * primary key is, so its expiry is cut at the primary key's
+     * ({@link SelfSignatures#within}), and a subkey made after its primary
+     * key expired gives no key. Whether a key had expired is a question of
+     * the data signature's time, which {@link PgpVerifier} answers.</p>
      *
      * @param armored ASCII-armored public keys as stored
      * @return Keys and subkeys fit to verify, by their 64-bit id
@@ -505,11 +507,9 @@ public final class ArmoredKey {
         final PGPPublicKey primary = ring.getPublicKey();
         final Optional<PGPSignature> self = SelfSignatures.newest(primary);
         if (self.isPresent() && !SelfSignatures.revoked(primary)) {
+            final long valid = SelfSignatures.validSeconds(self.get());
             if (SelfSignatures.signs(self.get())) {
-                keys.put(
-                    primary.getKeyID(),
-                    new Signer(primary, SelfSignatures.validSeconds(self.get()))
-                );
+                keys.put(primary.getKeyID(), new Signer(primary, valid));
             }
             final Iterator<PGPPublicKey> iter = ring.getPublicKeys();
             while (iter.hasNext()) {
@@ -521,10 +521,9 @@ public final class ArmoredKey {
                         .filter(ignored -> SelfSignatures.canSign(key));
                     if (binding.isPresent()) {
                         if (SelfSignatures.crossCertified(binding.get(), primary, key)) {
-                            keys.put(
-                                key.getKeyID(),
-                                new Signer(key, SelfSignatures.validSeconds(binding.get()))
-                            );
+                            SelfSignatures.within(
+                                primary, valid, key, SelfSignatures.validSeconds(binding.get())
+                            ).ifPresent(seconds -> keys.put(key.getKeyID(), new Signer(key, seconds)));
                         } else {
                             unbacked.add(key.getKeyID());
                         }
