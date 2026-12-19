@@ -47,7 +47,7 @@ import org.junit.jupiter.api.Timeout;
  */
 final class VertxSliceServerBodyLimitTest {
 
-    private static final String HOST = "localhost";
+    private static final String HOST = "127.0.0.1";
 
     private static final long LIMIT = 1024L;
 

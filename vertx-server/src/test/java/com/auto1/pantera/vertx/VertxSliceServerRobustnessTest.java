@@ -29,8 +29,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-import java.io.IOException;
-import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
@@ -60,7 +58,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 final class VertxSliceServerRobustnessTest {
 
-    private static final String HOST = "localhost";
+    private static final String HOST = "127.0.0.1";
 
     private int port;
     private Vertx vertx;
@@ -69,7 +67,6 @@ final class VertxSliceServerRobustnessTest {
 
     @BeforeEach
     void setUp() throws Exception {
-        this.port = findFreePort();
         this.vertx = Vertx.vertx();
         this.client = WebClient.create(
             this.vertx,
@@ -115,7 +112,7 @@ final class VertxSliceServerRobustnessTest {
                     return ResponseBuilder.ok().textBody("too late").build();
                 });
             },
-            new HttpServerOptions().setPort(this.port),
+            new HttpServerOptions().setPort(0).setHost(HOST),
             timeout
         ));
 
@@ -154,7 +151,7 @@ final class VertxSliceServerRobustnessTest {
                     return ResponseBuilder.ok().textBody("ok").build();
                 });
             },
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0).setHost(HOST)
         ));
 
         final int totalRequests = 100;
@@ -201,7 +198,7 @@ final class VertxSliceServerRobustnessTest {
                     .body(new Content.From(Flowable.error(bodyError)))
                     .build()
             ),
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0).setHost(HOST)
         ));
 
         final HttpResponse<Buffer> response = this.client
@@ -229,7 +226,7 @@ final class VertxSliceServerRobustnessTest {
                 requestCount.incrementAndGet();
                 throw new IllegalStateException("Slice processing failed");
             },
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0).setHost(HOST)
         ));
 
         // Make multiple requests to ensure server stays healthy
@@ -253,7 +250,7 @@ final class VertxSliceServerRobustnessTest {
             (line, headers, body) -> CompletableFuture.failedFuture(
                 new RuntimeException("Async processing failed")
             ),
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0).setHost(HOST)
         ));
 
         final HttpResponse<Buffer> response = this.client
@@ -272,7 +269,7 @@ final class VertxSliceServerRobustnessTest {
             (line, headers, body) -> CompletableFuture.completedFuture(
                 ResponseBuilder.ok().build()
             ),
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0).setHost(HOST)
         ));
 
         final HttpResponse<Buffer> response = this.client
@@ -304,7 +301,7 @@ final class VertxSliceServerRobustnessTest {
                         .build()
                 );
             },
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0).setHost(HOST)
         ));
 
         final HttpResponse<Buffer> response = this.client
@@ -333,7 +330,7 @@ final class VertxSliceServerRobustnessTest {
                     ResponseBuilder.ok().textBody("request " + requestCount.get()).build()
                 );
             },
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0).setHost(HOST)
         ));
 
         final int totalRequests = 50;
@@ -364,7 +361,7 @@ final class VertxSliceServerRobustnessTest {
                             .textBody("received " + bytes.length + " bytes")
                             .build();
                     }),
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0).setHost(HOST)
         ));
 
         final byte[] requestBody = "Hello, Server!".getBytes();
@@ -386,7 +383,7 @@ final class VertxSliceServerRobustnessTest {
             (line, headers, body) -> CompletableFuture.completedFuture(
                 ResponseBuilder.ok().textBody("pong").build()
             ),
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0).setHost(HOST)
         ));
 
         final int totalRequests = 500;
@@ -432,7 +429,7 @@ final class VertxSliceServerRobustnessTest {
                         .build()
                 );
             },
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0).setHost(HOST)
         ));
 
         // Make request but don't fully consume body (client will still receive it)
@@ -463,7 +460,7 @@ final class VertxSliceServerRobustnessTest {
                     ResponseBuilder.ok().textBody("success").build()
                 );
             },
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0).setHost(HOST)
         ));
 
         int successCount = 0;
@@ -570,62 +567,25 @@ final class VertxSliceServerRobustnessTest {
         );
     }
 
-    private static int findFreePort() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            return socket.getLocalPort();
-        }
-    }
-
     /**
-     * Build and start a server via {@code factory}, retrying with a freshly
-     * picked {@link #port} on a transient bind failure.
+     * Build and start a server via {@code factory}, which binds port {@code 0}
+     * on the loopback address: the operating system picks a port nothing else
+     * holds, so there is no probe-then-bind race. The bound port is read from
+     * the started server into {@link #port}.
      *
-     * <p>{@code findFreePort()} has an inherent probe-then-release race: the
-     * port it returns can be grabbed by ANOTHER test's server in the same JVM
-     * before this test binds to it. {@link VertxSliceServer#start()} already
-     * retries a few times on the SAME port (absorbs the OS-level TIME_WAIT
-     * window), but that cannot help if a live peer test is actually holding
-     * the port for its own duration — only a fresh port re-roll can. This is
-     * the "belt" on top of that "suspenders".
-     *
-     * @param factory Builds a server bound to the current {@link #port}
+     * @param factory Builds a server for port {@code 0} on {@code 127.0.0.1}
      * @return The started server
-     * @throws Exception If binding fails on every attempt
      */
     private VertxSliceServer startServer(
         final java.util.function.Supplier<VertxSliceServer> factory
-    ) throws Exception {
-        final int maxAttempts = 3;
-        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-            final VertxSliceServer candidate = factory.get();
-            try {
-                candidate.start();
-                return candidate;
-            } catch (final RuntimeException ex) {
-                candidate.close();
-                if (attempt == maxAttempts || !isBindException(ex)) {
-                    throw ex;
-                }
-                this.port = findFreePort();
-            }
+    ) {
+        final VertxSliceServer candidate = factory.get();
+        try {
+            this.port = candidate.start();
+        } catch (final RuntimeException ex) {
+            candidate.close();
+            throw ex;
         }
-        throw new IllegalStateException("unreachable");
-    }
-
-    /**
-     * Whether {@code ex} (or a cause in its chain) is a {@link java.net.BindException}.
-     *
-     * @param ex Exception thrown by {@link VertxSliceServer#start()}
-     * @return True if a {@link java.net.BindException} is anywhere in the cause chain
-     */
-    private static boolean isBindException(final Throwable ex) {
-        Throwable cause = ex;
-        while (cause != null) {
-            if (cause instanceof java.net.BindException) {
-                return true;
-            }
-            cause = cause.getCause();
-        }
-        return false;
+        return candidate;
     }
 }

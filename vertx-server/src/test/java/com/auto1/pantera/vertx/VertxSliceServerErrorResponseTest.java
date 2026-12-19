@@ -49,7 +49,7 @@ import org.junit.jupiter.api.Timeout;
  */
 final class VertxSliceServerErrorResponseTest {
 
-    private static final String HOST = "localhost";
+    private static final String HOST = "127.0.0.1";
 
     private static final String CAP = "VertxSliceServerErrorCap";
 

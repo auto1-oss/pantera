@@ -59,6 +59,26 @@ final class VertxSliceServerBackpressureTest {
     private VertxSliceServer server;
     private int port;
 
+    /**
+     * Opens a GET connection to the server on the loopback address, with timeouts.
+     * {@code @Timeout} interrupts the test thread, but a thread blocked in a
+     * socket connect or read does not react to that: without these timeouts a
+     * connection that is never accepted, or a stalled body, hangs the build.
+     *
+     * @param port Server port
+     * @param path Request path
+     * @return Connection
+     * @throws IOException On error
+     */
+    private static HttpURLConnection open(final int port, final String path) throws IOException {
+        final HttpURLConnection conn = (HttpURLConnection)
+            new URL("http://127.0.0.1:" + port + path).openConnection();
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(10_000);
+        conn.setReadTimeout(60_000);
+        return conn;
+    }
+
     @BeforeEach
     void setUp() {
         this.vertx = Vertx.vertx();
@@ -91,9 +111,7 @@ final class VertxSliceServerBackpressureTest {
         this.port = this.server.start();
 
         // Download via HTTP
-        final HttpURLConnection conn = (HttpURLConnection) 
-            new URL("http://localhost:" + this.port + "/test").openConnection();
-        conn.setRequestMethod("GET");
+        final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(this.port, "/test");
         conn.setConnectTimeout(5000);
         conn.setReadTimeout(60000);
 
@@ -129,9 +147,7 @@ final class VertxSliceServerBackpressureTest {
         this.server = new VertxSliceServer(this.vertx, slice, 0);
         this.port = this.server.start();
 
-        final HttpURLConnection conn = (HttpURLConnection) 
-            new URL("http://localhost:" + this.port + "/test").openConnection();
-        conn.setRequestMethod("GET");
+        final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(this.port, "/test");
 
         final long startTime = System.nanoTime();
         
@@ -173,9 +189,7 @@ final class VertxSliceServerBackpressureTest {
         this.server = new VertxSliceServer(this.vertx, slice, 0);
         this.port = this.server.start();
 
-        final HttpURLConnection conn = (HttpURLConnection) 
-            new URL("http://localhost:" + this.port + "/test").openConnection();
-        conn.setRequestMethod("GET");
+        final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(this.port, "/test");
 
         final Runtime runtime = Runtime.getRuntime();
         runtime.gc();
@@ -227,9 +241,7 @@ final class VertxSliceServerBackpressureTest {
         this.server = new VertxSliceServer(this.vertx, slice, 0);
         this.port = this.server.start();
 
-        final HttpURLConnection conn = (HttpURLConnection) 
-            new URL("http://localhost:" + this.port + "/test").openConnection();
-        conn.setRequestMethod("GET");
+        final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(this.port, "/test");
 
         assertEquals(200, conn.getResponseCode());
         
@@ -272,9 +284,7 @@ final class VertxSliceServerBackpressureTest {
 
         // Do 5 sequential downloads
         for (int i = 0; i < 5; i++) {
-            final HttpURLConnection conn = (HttpURLConnection) 
-                new URL("http://localhost:" + this.port + "/test" + i).openConnection();
-            conn.setRequestMethod("GET");
+            final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(this.port, "/test" + i);
 
             final AtomicLong bytesRead = new AtomicLong(0);
             try (InputStream in = conn.getInputStream()) {
@@ -314,10 +324,7 @@ final class VertxSliceServerBackpressureTest {
             final int clientId = i;
             futures[i] = CompletableFuture.runAsync(() -> {
                 try {
-                    final HttpURLConnection conn = (HttpURLConnection) 
-                        new URL("http://localhost:" + this.port + "/client" + clientId)
-                            .openConnection();
-                    conn.setRequestMethod("GET");
+                    final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(this.port, "/client" + clientId);
 
                     try (InputStream in = conn.getInputStream()) {
                         final byte[] buffer = new byte[64 * 1024];
@@ -333,7 +340,7 @@ final class VertxSliceServerBackpressureTest {
             });
         }
 
-        CompletableFuture.allOf(futures).join();
+        CompletableFuture.allOf(futures).get(90, TimeUnit.SECONDS);
 
         assertEquals(0, errors.get(), "No errors in concurrent downloads");
         assertEquals(size * numClients, totalBytes.get(), 
@@ -360,9 +367,7 @@ final class VertxSliceServerBackpressureTest {
         this.server = new VertxSliceServer(this.vertx, slice, 0);
         this.port = this.server.start();
 
-        final HttpURLConnection conn = (HttpURLConnection) 
-            new URL("http://localhost:" + this.port + "/test").openConnection();
-        conn.setRequestMethod("GET");
+        final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(this.port, "/test");
         conn.setConnectTimeout(5000);
         conn.setReadTimeout(120000);
 
@@ -420,10 +425,7 @@ final class VertxSliceServerBackpressureTest {
             final int clientId = i;
             futures[i] = CompletableFuture.runAsync(() -> {
                 try {
-                    final HttpURLConnection conn = (HttpURLConnection) 
-                        new URL("http://localhost:" + this.port + "/client" + clientId)
-                            .openConnection();
-                    conn.setRequestMethod("GET");
+                    final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(this.port, "/client" + clientId);
                     conn.setConnectTimeout(5000);
                     conn.setReadTimeout(60000);
 
@@ -461,7 +463,7 @@ final class VertxSliceServerBackpressureTest {
             });
         }
 
-        CompletableFuture.allOf(futures).join();
+        CompletableFuture.allOf(futures).get(90, TimeUnit.SECONDS);
 
         if (!errors.isEmpty()) {
             System.err.println("Errors: " + errors);
@@ -490,9 +492,7 @@ final class VertxSliceServerBackpressureTest {
             try (VertxSliceServer testServer = new VertxSliceServer(this.vertx, slice, 0)) {
                 final int testPort = testServer.start();
 
-                final HttpURLConnection conn = (HttpURLConnection) 
-                    new URL("http://localhost:" + testPort + "/test").openConnection();
-                conn.setRequestMethod("GET");
+                final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(testPort, "/test");
 
                 final long declaredLength = Long.parseLong(conn.getHeaderField("Content-Length"));
                 assertEquals(size, declaredLength, "Declared Content-Length must match");
