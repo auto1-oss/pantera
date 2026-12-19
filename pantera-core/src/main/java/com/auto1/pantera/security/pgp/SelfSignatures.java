@@ -30,9 +30,10 @@ import org.bouncycastle.openpgp.operator.bc.BcPGPContentVerifierBuilderProvider;
  * What a primary key says about itself and its subkeys, counting only the
  * signatures it verifiably made: its self-signatures (a direct-key signature,
  * a certification or a revocation of one of its user ids), its subkey
- * bindings and its revocations. A signature that names the primary key as issuer but does not
- * verify against it counts for nothing, so nobody without the primary key's
- * private key can extend its expiry, give it a key flag or bind a subkey.
+ * bindings and its revocations. A signature that names the primary key as
+ * issuer but does not verify against it counts for nothing, so nobody
+ * without the primary key's private key can extend its expiry, give it a key
+ * flag or bind a subkey.
  * Bouncy Castle's {@code getValidSeconds()} and key-flag lookups read
  * signatures without verifying them and are not used.
  *

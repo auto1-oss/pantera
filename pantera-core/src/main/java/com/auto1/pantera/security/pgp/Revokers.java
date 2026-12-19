@@ -84,21 +84,26 @@ final class Revokers {
     }
 
     /**
-     * The keys stored in a scope, read from the rows on first use. A row
-     * that cannot be read gives none.
+     * The keys stored in a scope, read from the rows on first use, once for
+     * this instance and every one made {@link #with} it. A row that cannot
+     * be read gives none.
      *
      * @param rows Every stored key of the scope
      * @return Revokers
      */
     static Revokers rows(final List<ScopedKeyring.ScopedKey> rows) {
+        final List<List<PGPPublicKeyRing>> read = new ArrayList<>(1);
         return new Revokers(
             List.of(
                 () -> {
-                    final List<PGPPublicKeyRing> res = new ArrayList<>(rows.size());
-                    for (final ScopedKeyring.ScopedKey row : rows) {
-                        res.addAll(Revokers.read(row));
+                    if (read.isEmpty()) {
+                        final List<PGPPublicKeyRing> res = new ArrayList<>(rows.size());
+                        for (final ScopedKeyring.ScopedKey row : rows) {
+                            res.addAll(Revokers.read(row));
+                        }
+                        read.add(res);
                     }
-                    return res;
+                    return read.get(0);
                 }
             )
         );

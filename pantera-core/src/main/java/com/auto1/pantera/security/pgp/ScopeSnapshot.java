@@ -409,7 +409,7 @@ public final class ScopeSnapshot {
             EcsLogger.warn("com.auto1.pantera.security.pgp")
                 .message(
                     "A stored PGP key took the certifications of a copy offered later and has"
-                        + " no key that may sign any more (revoked): " + what
+                        + " no key that may sign any more (revoked, or no valid user id): " + what
                 )
                 .eventCategory("configuration")
                 .eventAction("pgp_key_unusable")
