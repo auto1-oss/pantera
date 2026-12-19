@@ -45,11 +45,7 @@ import javax.sql.DataSource;
  *       we return empty and log a warning.</li>
  *   <li>Inner returns a user AND local row exists AND is enabled →
  *       we pass through.</li>
- *   <li>Inner returns the env user AND no local row exists → we return
- *       empty and log a warning: with a database the env user is a
- *       database user without a password, and no row is as good as a
- *       disabled one.</li>
- *   <li>Inner returns another user AND no local row exists yet → we pass
+ *   <li>Inner returns a user AND no local row exists yet → we pass
  *       through. Cases like SSO first-time provisioning create the
  *       row after authentication, so an absent row is not a block.
  *       The post-login provisioning step in the OAuth callback handler
@@ -94,25 +90,6 @@ public final class LocalEnabledFilter implements Authentication {
             return result;
         }
         final Boolean enabled = this.loadEnabled(username);
-        if (enabled == null && AuthFromEnv.CONTEXT.equals(result.get().authContext())) {
-            // The env user signs in with a database only as a database
-            // user of that name (without a password): no row is refused
-            // as a disabled row is.
-            EcsLogger.warn("com.auto1.pantera.auth")
-                .message(
-                    "Authentication rejected: the env user has no database user. With a "
-                        + "database, create a user with this name and no password (Users "
-                        + "page or POST /api/v1/users) and give it roles, or disable the "
-                        + "env provider"
-                )
-                .eventCategory("authentication")
-                .eventAction("login")
-                .eventOutcome("failure")
-                .field("user.name", username)
-                .field("log.source", "application")
-                .log();
-            return Optional.empty();
-        }
         if (enabled == null) {
             // No local row yet — SSO first-time provisioning path.
             // Allow through; the OAuth callback handler owns the
