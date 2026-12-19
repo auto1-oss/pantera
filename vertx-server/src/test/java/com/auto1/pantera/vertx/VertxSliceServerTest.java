@@ -346,12 +346,15 @@ public final class VertxSliceServerTest {
 
     @Test
     public void serverMayStartOnRandomPort() {
-        final VertxSliceServer srv = new VertxSliceServer(
-            this.vertx,
-            (line, headers, body) -> CompletableFuture.completedFuture(
-                ResponseBuilder.ok().headers(headers).body(body).build()
+        final VertxSliceServer srv = LoopbackServer.of(
+            new VertxSliceServer(
+                this.vertx,
+                (line, headers, body) -> CompletableFuture.completedFuture(
+                    ResponseBuilder.ok().headers(headers).body(body).build()
+                )
             )
         );
+        this.server = srv;
         MatcherAssert.assertThat(srv.start(), new IsNot<>(new IsEqual<>(0)));
     }
 
@@ -362,7 +365,7 @@ public final class VertxSliceServerTest {
             (line, headers, body) -> CompletableFuture.completedFuture(
                 ResponseBuilder.ok().headers(headers).body(body).build()
             ),
-            new HttpServerOptions().setPort(0)
+            new HttpServerOptions().setPort(0).setHost(VertxSliceServerTest.HOST)
         ));
         this.server = srv;
         MatcherAssert.assertThat(
@@ -637,7 +640,7 @@ public final class VertxSliceServerTest {
             (line, headers, body) -> CompletableFuture.completedFuture(
                 ResponseBuilder.ok().build()
             ),
-            new HttpServerOptions().setPort(0),
+            new HttpServerOptions().setPort(0).setHost(VertxSliceServerTest.HOST),
             java.time.Duration.ofMinutes(1),
             java.time.Duration.ofSeconds(30),
             customThreshold
@@ -681,7 +684,7 @@ public final class VertxSliceServerTest {
         this.server = this.startServer(() -> new VertxSliceServer(
             this.vertx,
             echoSlice,
-            new HttpServerOptions().setPort(0),
+            new HttpServerOptions().setPort(0).setHost(VertxSliceServerTest.HOST),
             java.time.Duration.ofMinutes(1),
             java.time.Duration.ofSeconds(30),
             customThreshold
@@ -733,7 +736,7 @@ public final class VertxSliceServerTest {
                 (line, headers, body) -> CompletableFuture.completedFuture(
                     ResponseBuilder.ok().build()
                 ),
-                new HttpServerOptions().setPort(0),
+                new HttpServerOptions().setPort(0).setHost(VertxSliceServerTest.HOST),
                 java.time.Duration.ofMinutes(1),
                 java.time.Duration.ofSeconds(30),
                 0L
@@ -747,7 +750,7 @@ public final class VertxSliceServerTest {
                 (line, headers, body) -> CompletableFuture.completedFuture(
                     ResponseBuilder.ok().build()
                 ),
-                new HttpServerOptions().setPort(0),
+                new HttpServerOptions().setPort(0).setHost(VertxSliceServerTest.HOST),
                 java.time.Duration.ofMinutes(1),
                 java.time.Duration.ofSeconds(30),
                 -1L
@@ -884,7 +887,7 @@ public final class VertxSliceServerTest {
     private VertxSliceServer startServer(
         final java.util.function.Supplier<VertxSliceServer> factory
     ) {
-        final VertxSliceServer candidate = factory.get();
+        final VertxSliceServer candidate = LoopbackServer.of(factory.get());
         try {
             this.port = candidate.start();
         } catch (final RuntimeException ex) {

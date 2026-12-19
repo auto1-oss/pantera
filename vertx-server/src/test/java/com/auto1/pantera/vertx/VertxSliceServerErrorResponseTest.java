@@ -178,7 +178,7 @@ final class VertxSliceServerErrorResponseTest {
                     String.format("cannot create directory %s", INTERNAL)
                 )
             ),
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(this.port).setHost(HOST)
         );
         // Ephemeral port, read back from start(): probing then binding races (-T8).
         this.port = this.server.start();
