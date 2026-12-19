@@ -112,6 +112,16 @@ public final class VertxSliceServer implements Closeable {
     private static final Duration DEFAULT_DRAIN_TIMEOUT = Duration.ofSeconds(30);
 
     /**
+     * Longest time the rest of a request body is read and thrown away after an
+     * HTTP/1.x answer given before that body was read, before the connection is
+     * closed (see {@link UnreadBody}). nginx's default {@code lingering_time}: long
+     * enough for a client that writes the whole body before it reads the answer to
+     * finish writing a body of a few hundred MiB on a fast link, short enough that a
+     * refused upload of many GiB does not hold the connection.
+     */
+    static final Duration DEFAULT_LINGERING = Duration.ofSeconds(30);
+
+    /**
      * Default body buffer threshold in bytes (1 MB).
      * Request bodies smaller than this value are buffered in memory for simpler error handling.
      * Request bodies equal to or larger than this value are streamed from disk to avoid OOM.
@@ -215,6 +225,22 @@ public final class VertxSliceServer implements Closeable {
      * {@link #DEFAULT_MAX_REQUEST_BODY_BYTES}.
      */
     private final LongSupplier maxRequestBodyBytes;
+
+    /**
+     * Longest time the rest of an unread body is read and thrown away before the
+     * connection closes; see {@link #DEFAULT_LINGERING}.
+     */
+    private final Duration lingering;
+
+    /**
+     * HTTP/1.x connections an answer marked {@code Connection: close} because their
+     * body was not read: a request that comes after it on such a connection is
+     * never served. Weak keys: a closed connection leaves the set with its object.
+     */
+    private final Set<io.vertx.core.http.HttpConnection> closing =
+        java.util.Collections.synchronizedSet(
+            java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>())
+        );
 
     /**
      * Flag to reject new requests during graceful shutdown drain window.
@@ -436,6 +462,34 @@ public final class VertxSliceServer implements Closeable {
         final long bodyBufferThreshold,
         final LongSupplier maxRequestBodyBytes
     ) {
+        this(
+            vertx, served, options, requestTimeout, drainTimeout, bodyBufferThreshold,
+            maxRequestBodyBytes, VertxSliceServer.DEFAULT_LINGERING
+        );
+    }
+
+    /**
+     * Canonical constructor, with the bound of the read of an unread body (tests).
+     * @param vertx The vertx.
+     * @param served The slice to be served.
+     * @param options The options to use.
+     * @param requestTimeout Maximum time to process a single request. Zero disables timeout enforcement.
+     * @param drainTimeout Maximum time to wait for in-flight requests to drain during shutdown.
+     * @param bodyBufferThreshold Body buffer threshold in bytes; must be positive.
+     * @param maxRequestBodyBytes Live source of the hard cap on a single request body in bytes.
+     * @param lingering Longest time the rest of a body answered unread is read and
+     *     thrown away before the connection closes; must be positive.
+     */
+    VertxSliceServer(
+        final Vertx vertx,
+        final Slice served,
+        final HttpServerOptions options,
+        final Duration requestTimeout,
+        final Duration drainTimeout,
+        final long bodyBufferThreshold,
+        final LongSupplier maxRequestBodyBytes,
+        final Duration lingering
+    ) {
         this.vertx = Objects.requireNonNull(vertx, "vertx must not be null");
         // T-S05: wrap the served slice in the outermost security-headers
         // decorator. Emit HSTS only when this listener is TLS-terminated
@@ -464,6 +518,10 @@ public final class VertxSliceServer implements Closeable {
             maxRequestBodyBytes, "maxRequestBodyBytes must not be null"
         );
         this.bodyBufferThreshold = bodyBufferThreshold;
+        this.lingering = Objects.requireNonNull(lingering, "lingering must not be null");
+        if (lingering.isZero() || lingering.isNegative()) {
+            throw new IllegalArgumentException("lingering must be positive");
+        }
         this.serverRef = new AtomicReference<>();
     }
 
@@ -697,7 +755,7 @@ public final class VertxSliceServer implements Closeable {
      * Refuse a request whose body exceeds the hard cap with
      * {@code 413 Payload Too Large}, logging the state transition. On
      * HTTP/1.x the answer is marked {@code Connection: close}, and the caller
-     * closes the connection once it is written ({@link UnreadBody#close()}),
+     * closes the connection after it ({@link UnreadBody#close()}),
      * because an unread (declared) or partially-read (chunked) body would
      * otherwise desync keep-alive framing; on HTTP/2 only the stream is reset.
      *
@@ -787,6 +845,12 @@ public final class VertxSliceServer implements Closeable {
      */
     private Handler<HttpServerRequest> proxyHandler() {
         return (HttpServerRequest req) -> {
+            if (UnreadBody.closes(req, this.closing)) {
+                // An earlier answer on this HTTP/1.x connection said Connection:
+                // close, its body unread: a request after that body is not served.
+                req.connection().getDelegate().close();
+                return;
+            }
             // FAST PATH: Handle NLB/load-balancer health checks directly in Vert.x
             // without going through any middleware (metrics, logging, timeouts, futures).
             // This guarantees zero connection leak risk and sub-millisecond response.
@@ -834,10 +898,12 @@ public final class VertxSliceServer implements Closeable {
                 req.response(), requestId
             );
             // An HTTP/1.x answer given before the body was read to its end
-            // closes the connection after it (see UnreadBody). Watched on the
-            // streaming path, where the slice reads the body; a body below the
-            // buffer threshold is read in full before the slice runs.
-            final UnreadBody unread = new UnreadBody(req);
+            // closes the connection after it, once the rest of the body was
+            // read and thrown away or the lingering bound expired (see
+            // UnreadBody). Watched on the streaming path, where the slice reads
+            // the body, and on the declared-size 413; a body below the buffer
+            // threshold is read in full before the slice runs.
+            final UnreadBody unread = new UnreadBody(req, this.closing, this.lingering);
 
             try {
                 // Set transaction metadata
@@ -870,6 +936,18 @@ public final class VertxSliceServer implements Closeable {
                     // into Content.From and, on an auth-denial path, into an eager
                     // allocation of that size. Chunked bodies are metered below.
                     if (contentLength > this.maxRequestBodyBytes.getAsLong()) {
+                        if (req.version() != HttpVersion.HTTP_2) {
+                            // Held paused until the answer is out, then read and
+                            // thrown away before the connection closes.
+                            final io.vertx.core.Context here = io.vertx.core.Vertx.currentContext();
+                            unread.watch(
+                                new RequestBodyPublisher(
+                                    req.getDelegate(),
+                                    here != null ? here : this.vertx.getDelegate().getOrCreateContext(),
+                                    contentLength
+                                )
+                            );
+                        }
                         this.rejectTooLarge(req, guardedResponse, contentLength, unread);
                         unread.close();
                         transaction.setResult("error");
@@ -1156,11 +1234,12 @@ public final class VertxSliceServer implements Closeable {
         final io.vertx.core.Context reqContext = io.vertx.core.Vertx.currentContext();
         final RequestBodyPublisher bodyStream = new RequestBodyPublisher(
             req.getDelegate(),
-            reqContext != null ? reqContext : this.vertx.getDelegate().getOrCreateContext()
+            reqContext != null ? reqContext : this.vertx.getDelegate().getOrCreateContext(),
+            contentLength
         );
         // An answer whose head is written before the slice read the body to its
         // end (it refused the body, or failed) closes an HTTP/1.x connection.
-        unread.watch(bodyStream::ended);
+        unread.watch(bodyStream);
 
         // Create Content: with known size when Content-Length is present,
         // or without size for chunked transfers. Either way the ACTUAL bytes
