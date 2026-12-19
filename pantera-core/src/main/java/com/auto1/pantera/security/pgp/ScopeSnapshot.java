@@ -11,6 +11,7 @@
 package com.auto1.pantera.security.pgp;
 
 import com.auto1.pantera.http.log.EcsLogger;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -487,7 +488,11 @@ public final class ScopeSnapshot {
      * <p>Two rows that each hold one key under the id of its primary key
      * never take each other down, whatever ids they share: anyone can
      * publish a key that binds another key's public subkey, and dropping
-     * such a key must not drop the other one.</p>
+     * such a key must not drop the other one. For the same reason a row is
+     * taken along only when its block holds a key the dropped row stands
+     * for (same fingerprint, {@link ArmoredKey#owners}): dropping a key
+     * that binds another key's subkey leaves the other key's old row under
+     * that subkey's id.</p>
      *
      * @param rows Every stored key of the scope, trusted or pending
      * @param keyIdHex Id of the dropped key, 16 hex digits
@@ -504,12 +509,14 @@ public final class ScopeSnapshot {
         if (target.isPresent()) {
             final ScopedKeyring.ScopedKey named = target.get();
             final Set<String> gone = ArmoredKey.ids(named.armored(), named.keyIdHex());
+            final Set<String> owners = ArmoredKey.owners(named.armored(), named.keyIdHex());
             final boolean old = ArmoredKey.oldShape(named.armored(), named.keyIdHex());
             res = rows.stream()
                 .filter(
                     row -> row.keyIdHex().equalsIgnoreCase(named.keyIdHex())
                         || (old || ArmoredKey.oldShape(row.armored(), row.keyIdHex()))
                         && !Collections.disjoint(ArmoredKey.ids(row.armored(), row.keyIdHex()), gone)
+                        && !Collections.disjoint(ArmoredKey.fingerprints(row.armored()), owners)
                 )
                 .map(ScopedKeyring.ScopedKey::keyIdHex)
                 .sorted()
@@ -538,8 +545,12 @@ public final class ScopeSnapshot {
     }
 
     /**
-     * The old rows ({@link ArmoredKey#oldShape}) that stand for one of some
-     * ids ({@link ArmoredKey#ids(String, String)}), but for the key's own row.
+     * The old rows ({@link ArmoredKey#oldShape}) of a key that stand for one
+     * of some ids ({@link ArmoredKey#ids(String, String)}), but for the key's
+     * own row. An old row is the key's only when its block holds the key
+     * (same fingerprint, {@link ArmoredKey#fingerprints}): anyone can publish
+     * a key that binds another key's public subkey, and the other key's old
+     * row under that subkey's id is not that key's.
      *
      * @param rows Every stored key of the scope, trusted or pending
      * @param key The key
@@ -555,6 +566,7 @@ public final class ScopeSnapshot {
             .filter(
                 row -> !Collections.disjoint(ArmoredKey.ids(row.armored(), row.keyIdHex()), ids)
             )
+            .filter(row -> ArmoredKey.fingerprints(row.armored()).contains(key.fingerprint()))
             .map(ScopedKeyring.ScopedKey::keyIdHex)
             .sorted()
             .collect(Collectors.toUnmodifiableList());
@@ -627,6 +639,71 @@ public final class ScopeSnapshot {
                 .field("log.source", "application")
                 .log();
         }
+    }
+
+    /**
+     * Whether a scope trusts a key, or a subkey of it, through the rows that
+     * hold the key: its own row, under its primary key's id with its
+     * fingerprint, and its old rows ({@link #oldRows}). A row of another key
+     * that binds a subkey of it, as anyone can publish, does not count.
+     *
+     * @param rows Every stored key of the scope, trusted or pending
+     * @param key The key
+     * @return Whether one of those rows is trusted and lets a key verify
+     */
+    public static boolean trusts(
+        final List<ScopedKeyring.ScopedKey> rows, final ArmoredKey key
+    ) {
+        final List<ScopedKeyring.ScopedKey> own = rows.stream()
+            .filter(row -> row.keyIdHex().equalsIgnoreCase(key.keyIdHex()))
+            .filter(row -> key.fingerprint().equalsIgnoreCase(row.fingerprint()))
+            .collect(Collectors.toList());
+        final Set<String> ids = new HashSet<>(ArmoredKey.ids(key.armored(), key.keyIdHex()));
+        own.forEach(row -> ids.addAll(ArmoredKey.ids(row.armored(), row.keyIdHex())));
+        final Set<String> held = new HashSet<>(ScopeSnapshot.oldRows(rows, key, ids));
+        own.forEach(row -> held.add(row.keyIdHex()));
+        final Revokers revokers = Revokers.rows(rows);
+        return rows.stream()
+            .filter(row -> ScopeSnapshot.TRUSTED.equals(row.state()))
+            .filter(row -> held.contains(row.keyIdHex()))
+            .anyMatch(row -> !ScopeSnapshot.parsed(row, revokers).isEmpty());
+    }
+
+    /**
+     * The keys and subkeys an add would let verify by dropping old rows
+     * ({@link #retired}) beyond what the scope lets verify with the added
+     * row and without the drop. Dropping rows can only do that by dropping
+     * the only copy the scope holds of a designated revoker's key
+     * ({@link Revokers}): a revocation it made no longer verifies, and the
+     * key it revoked verifies again.
+     *
+     * @param rows Every stored key of the scope, trusted or pending
+     * @param row The row the add stores, in place of any row under its id
+     * @param gone Ids of the old rows the add drops
+     * @return Ids of the keys and subkeys, 16 upper-case hex digits, in
+     *  order; empty when the drop widens nothing
+     */
+    public static List<String> widened(
+        final List<ScopedKeyring.ScopedKey> rows, final ScopedKeyring.ScopedKey row,
+        final List<String> gone
+    ) {
+        final List<ScopedKeyring.ScopedKey> joined = new ArrayList<>(rows.size());
+        rows.stream()
+            .filter(stored -> !stored.keyIdHex().equalsIgnoreCase(row.keyIdHex()))
+            .forEach(joined::add);
+        joined.add(row);
+        final ScopeSnapshot with = new ScopeSnapshot(joined, ScopedKeyring.Mark.NONE);
+        final ScopeSnapshot without = new ScopeSnapshot(
+            joined.stream()
+                .filter(stored -> gone.stream().noneMatch(stored.keyIdHex()::equalsIgnoreCase))
+                .collect(Collectors.toList()),
+            ScopedKeyring.Mark.NONE
+        );
+        return without.trusted.keySet().stream()
+            .filter(id -> !with.trusted.containsKey(id))
+            .map(ArmoredKey::hex)
+            .sorted()
+            .collect(Collectors.toUnmodifiableList());
     }
 
     /**

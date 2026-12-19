@@ -4166,7 +4166,7 @@ Trust one OpenPGP v4 public key in a scope, keeping only what its primary key si
 }
 ```
 
-When the key, joined with the stored copy, revokes one of its subkeys, rows stored before 2.2.21 under that subkey's id (see [PGP Keyring](admin-guide/pgp-keyring.md#maven-keys-added-by-hand-on-2220)) are dropped in the same change, so none keeps trusting the revoked subkey. The key's entry then lists them (`"dropped": ["<ids>"]`), and so does the audit (`dropped`).
+When the key, joined with the stored copy, revokes one of its subkeys, rows stored before 2.2.21 under that subkey's id whose block holds the key (see [PGP Keyring](admin-guide/pgp-keyring.md#maven-keys-added-by-hand-on-2220)) are dropped in the same change, so none keeps trusting the revoked subkey. The key's entry then lists them (`"dropped": ["<ids>"]`), and so does the audit (`dropped`).
 
 **Response (400):** `public_key_armored` is missing, takes more than 64 KiB, or is not exactly one OpenPGP v4 public key (two keys in one block, a v3 or v6 key, anything else); the key joined with the stored copy of the same key would take more than 64 KiB, or that stored copy cannot be read (the stored row is left as it is); the scope is blank; or the body is not a JSON object. Export a large key without the certifications of other keys (`gpg --export --armor --export-options export-minimal <key id>`).
 
@@ -4186,6 +4186,16 @@ When the scope holds the key, the copy was joined with the stored one all the sa
 {
   "error": "pgp_key_unusable",
   "message": "Key DEADBEEF12345678 has no key that may sign (revoked, no valid user id, no signing key, or signing subkeys without their back-signature). The scope holds it: the stored copy took the signatures of this one, its revocations included, and verifies nothing",
+  "status": 409
+}
+```
+
+An add never widens trust by dropping old rows. When an old row the add would drop holds the only key of a designated revoker the scope holds, dropping it would let a key that revoker revoked verify again: nothing is changed, nothing is audited, and the answer is `409 pgp_key_unusable`, telling you to drop the key instead:
+
+```json
+{
+  "error": "pgp_key_unusable",
+  "message": "Key DEADBEEF12345678: adding this copy would drop its old rows (0123456789ABCDEF), and with them the only key of a designated revoker the scope holds, so keys DEADBEEF12345678 would verify again. Nothing is changed. Drop the key instead: Drop removes it and its old rows",
   "status": 409
 }
 ```
@@ -4246,7 +4256,7 @@ curl -X POST "http://localhost:8086/api/v1/admin/pgp-keys/DEADBEEF12345678/appro
 
 Drop a key, trusted or pending. To replace a leaked key, add or approve its replacement first, then drop the leaked one.
 
-A drop also removes the rows stored before 2.2.21 that share a key or subkey with the dropped key. Only `maven` keys added by hand on 2.2.20 have such rows, a block of several keys or a row under a subkey's id: dropping the primary key's row drops its subkeys' rows, and dropping a subkey's row drops its primary key's row (see [PGP Keyring](admin-guide/pgp-keyring.md#maven-keys-added-by-hand-on-2220)). Two rows that each hold one key under its primary key id never drop each other, whatever key ids they share. The `PGP_KEY_DROP` audit lists every row removed (`dropped`, a JSON array of key ids).
+A drop also removes the rows stored before 2.2.21 that share a key or subkey with the dropped key and whose block holds a key the dropped row stands for (same fingerprint), so dropping a key that binds another publisher's subkey leaves that publisher's old row. Only `maven` keys added by hand on 2.2.20 have such rows, a block of several keys or a row under a subkey's id: dropping the primary key's row drops its subkeys' rows, and dropping a subkey's row drops its primary key's row (see [PGP Keyring](admin-guide/pgp-keyring.md#maven-keys-added-by-hand-on-2220)). Two rows that each hold one key under its primary key id never drop each other, whatever key ids they share. The `PGP_KEY_DROP` audit lists every row removed (`dropped`, a JSON array of key ids).
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_admin_permissions:admin`

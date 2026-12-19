@@ -32,7 +32,6 @@ import io.vertx.ext.web.RoutingContext;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -281,7 +280,10 @@ public final class AdminAuthHandler {
      * keyring refuses it; 409 {@code pgp_key_unusable} when the key verifies
      * nothing: a key the scope does not hold is not added, the stored copy of
      * a key it holds took the new copy and verifies nothing (the message
-     * says which, and names the old rows of the key dropped with it). The
+     * says which, and names the old rows of the key dropped with it), or
+     * nothing is changed because dropping the old rows of the key would let
+     * keys verify again ({@link ScopedKeyring.Widening}; the message tells
+     * the admin to drop the key). The
      * key is parsed on a worker: it verifies every signature the key
      * carries.
      * @param ctx Routing context
@@ -319,6 +321,13 @@ public final class AdminAuthHandler {
             if (cause instanceof IllegalArgumentException) {
                 ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
                     "public_key_armored is not accepted: " + cause.getMessage());
+            } else if (cause instanceof ScopedKeyring.Widening widening) {
+                ApiResponse.sendError(ctx, 409, "pgp_key_unusable",
+                    "Key " + widening.key() + ": adding this copy would drop its old rows ("
+                        + String.join(", ", widening.old()) + "), and with them the only key"
+                        + " of a designated revoker the scope holds, so keys "
+                        + String.join(", ", widening.keys()) + " would verify again. Nothing is"
+                        + " changed. Drop the key instead: Drop removes it and its old rows");
             } else if (err != null) {
                 mutation.record(
                     "pgp_key_add", "PGP_KEY_ADD", "unknown",
@@ -606,7 +615,8 @@ public final class AdminAuthHandler {
 
     /**
      * Add a key for an admin. A key the scope holds (same fingerprint, or
-     * old rows under its subkeys' ids) is joined with the stored copy,
+     * old rows under its subkeys' ids whose block holds it) is joined with
+     * the stored copy,
      * whatever the new copy carries, so the revocations of either copy
      * count, and when it then verifies nothing the keyring drops its old
      * rows, or when it may sign those of the subkeys it revoked
@@ -626,11 +636,11 @@ public final class AdminAuthHandler {
         final Optional<ScopedKeyring.ScopedKey> held = AdminAuthHandler.held(rows, key);
         final Added res;
         if (held.isPresent() || !ScopeSnapshot.oldRows(rows, key).isEmpty()) {
-            final boolean before = this.trusts(scope, key, rows);
+            final boolean before = ScopeSnapshot.trusts(rows, key);
             this.keyring.add(scope, data, description, actor);
             this.sync.changed(this.keyring, scope);
             final List<ScopedKeyring.ScopedKey> after = this.stored(scope);
-            final boolean verifies = this.trusts(scope, key, after);
+            final boolean verifies = ScopeSnapshot.trusts(after, key);
             if (before && !verifies) {
                 ScopeSnapshot.stopped(
                     scope, key.keyIdHex(),
@@ -654,26 +664,6 @@ public final class AdminAuthHandler {
             res = new Added(key, false, false, List.of());
         }
         return res;
-    }
-
-    /**
-     * Whether the scope trusts a key or a subkey of it, with what its rows
-     * hold: the key's own row, or an old row under one of its subkeys' ids.
-     * @param scope Scope, in lower case
-     * @param key The key
-     * @param rows Stored keys of the scope
-     * @return Whether one of its keys may verify in the scope
-     */
-    private boolean trusts(
-        final String scope, final ArmoredKey key, final List<ScopedKeyring.ScopedKey> rows
-    ) {
-        final Set<String> ids = new HashSet<>(ArmoredKey.ids(key.armored(), key.keyIdHex()));
-        AdminAuthHandler.held(rows, key)
-            .ifPresent(row -> ids.addAll(ArmoredKey.ids(row.armored(), row.keyIdHex())));
-        return ids.stream().anyMatch(
-            id -> this.keyring.trust(scope, Long.parseUnsignedLong(id, 16))
-                == ScopedKeyring.Trust.TRUSTED
-        );
     }
 
     /**

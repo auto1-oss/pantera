@@ -385,6 +385,50 @@ public final class ArmoredKey {
     }
 
     /**
+     * The keys of a stored block that hold a key id, as their primary key or
+     * a subkey: the keys a row under that id may stand for. A block that
+     * cannot be read holds none.
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @param keyIdHex Id of a key or subkey, 16 hex digits
+     * @return Fingerprints of their primary keys, 40 upper-case hex digits
+     */
+    public static Set<String> owners(final String armored, final String keyIdHex) {
+        final Set<String> res = new HashSet<>();
+        try {
+            final long id = Long.parseUnsignedLong(keyIdHex, 16);
+            for (final PGPPublicKeyRing ring
+                : ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8))) {
+                if (ring.getPublicKey(id) != null) {
+                    res.add(ArmoredKey.fingerprint(ring));
+                }
+            }
+        } catch (final IOException | PGPException | RuntimeException err) {
+            res.clear();
+        }
+        return res;
+    }
+
+    /**
+     * The keys a stored block holds. A block that cannot be read holds none.
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @return Fingerprints of their primary keys, 40 upper-case hex digits
+     */
+    public static Set<String> fingerprints(final String armored) {
+        final Set<String> res = new HashSet<>();
+        try {
+            for (final PGPPublicKeyRing ring
+                : ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8))) {
+                res.add(ArmoredKey.fingerprint(ring));
+            }
+        } catch (final IOException | PGPException | RuntimeException err) {
+            res.clear();
+        }
+        return res;
+    }
+
+    /**
      * Whether stored armored keys hold a key that may verify a data
      * signature: {@link #keys(String)} is not empty.
      *
@@ -394,6 +438,20 @@ public final class ArmoredKey {
      */
     public static boolean usable(final String armored) {
         return !ArmoredKey.keys(armored).isEmpty();
+    }
+
+    /**
+     * Fingerprint of the primary key of a key.
+     *
+     * @param ring The key
+     * @return 40 upper-case hex digits
+     */
+    private static String fingerprint(final PGPPublicKeyRing ring) {
+        final StringBuilder hex = new StringBuilder(ArmoredKey.FINGERPRINT * 2);
+        for (final byte part : ring.getPublicKey().getFingerprint()) {
+            hex.append(String.format(Locale.ROOT, "%02X", part));
+        }
+        return hex.toString();
     }
 
     /**
@@ -421,11 +479,7 @@ public final class ArmoredKey {
      * @return 40 upper-case hex digits
      */
     public String fingerprint() {
-        final StringBuilder hex = new StringBuilder(ArmoredKey.FINGERPRINT * 2);
-        for (final byte part : this.ring.getPublicKey().getFingerprint()) {
-            hex.append(String.format(Locale.ROOT, "%02X", part));
-        }
-        return hex.toString();
+        return ArmoredKey.fingerprint(this.ring);
     }
 
     /**

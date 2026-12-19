@@ -502,11 +502,26 @@ public final class TestPgpKeys {
      * @return The key as published again; it signs with the same subkey
      */
     public TestPgpKeys withSubkeyRevoked() {
-        final PGPPublicKey primary = this.published.getPublicKey();
-        if (this.signer.getKeyID() == primary.getKeyID()) {
+        if (this.signer.getKeyID() == this.published.getPublicKey().getKeyID()) {
             throw new IllegalStateException("The key signs with its primary key");
         }
-        final PGPPublicKey subkey = this.published.getPublicKey(this.signer.getKeyID());
+        return this.withSubkeyRevoked(this.signer.getKeyID());
+    }
+
+    /**
+     * This key as published again with a revocation of one of its subkeys,
+     * made by its primary key: a subkey it bound, its own or another key's
+     * ({@link #withSubkeyOf}).
+     *
+     * @param keyId Id of the subkey
+     * @return The key as published again; it signs with the same key
+     */
+    public TestPgpKeys withSubkeyRevoked(final long keyId) {
+        final PGPPublicKey primary = this.published.getPublicKey();
+        final PGPPublicKey subkey = this.published.getPublicKey(keyId);
+        if (subkey == null || keyId == primary.getKeyID()) {
+            throw new IllegalStateException("The key has no such subkey");
+        }
         try {
             return new TestPgpKeys(
                 PGPPublicKeyRing.insertPublicKey(
