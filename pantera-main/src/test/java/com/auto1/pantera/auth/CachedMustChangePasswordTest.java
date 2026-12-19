@@ -127,6 +127,39 @@ final class CachedMustChangePasswordTest {
     }
 
     @Test
+    void entryLivesTenMinutesAfterTheLastRequest() {
+        final Table table = new Table().set("admin", true);
+        final CachedMustChangePassword cache = table.cache();
+        cache.flagged("admin");
+        table.clock.addAndGet(Duration.ofSeconds(5L).toNanos());
+        cache.flagged("admin");
+        table.broken = true;
+        table.clock.addAndGet(Duration.ofMinutes(10L).minusSeconds(1L).toNanos());
+        MatcherAssert.assertThat(
+            "a request 10 minutes after the entry was written, but less after the last"
+                + " request, finds the entry: the refresh that fails keeps the flag",
+            cache.flagged("admin"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void entryNoRequestAskedForTenMinutesIsDropped() {
+        final Table table = new Table().set("admin", true);
+        final CachedMustChangePassword cache = table.cache();
+        cache.flagged("admin");
+        table.clock.addAndGet(Duration.ofSeconds(5L).toNanos());
+        cache.flagged("admin");
+        table.broken = true;
+        table.clock.addAndGet(Duration.ofMinutes(10L).plusSeconds(1L).toNanos());
+        MatcherAssert.assertThat(
+            "after 10 minutes without a request the entry is gone, and the read that"
+                + " follows reaches the database",
+            Assertions.assertThrows(IllegalStateException.class, () -> cache.flagged("admin")),
+            new IsInstanceOf(IllegalStateException.class)
+        );
+    }
+
+    @Test
     void userWithoutRowIsNotFlagged() {
         MatcherAssert.assertThat(
             new Table().cache().flagged("env-admin"), new IsEqual<>(false)
