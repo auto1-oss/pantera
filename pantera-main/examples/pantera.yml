@@ -12,12 +12,9 @@ meta:
   
   # Authentication providers (evaluated in order)
   credentials:
-    # Environment variables (PANTERA_USER_NAME, PANTERA_USER_PASS). It only
-    # signs that user in and grants no permissions. With artifacts_database
-    # (below) the database is the policy: the env user has no permissions
-    # until a database user of the same name exists and holds roles. See
-    # docs/admin-guide/authentication.md#environment-variables-provider-type-env
-    - type: env
+    # With artifacts_database (below) users are database users: sign in as the
+    # bootstrap administrator (PANTERA_BOOTSTRAP_ADMIN_PASSWORD). A type: env
+    # entry is ignored with a database.
     - type: local    # Native users: the files under users/ of the policy storage (skipped with a database)
   
   # Authorization policy (with artifacts_database the database is the policy)

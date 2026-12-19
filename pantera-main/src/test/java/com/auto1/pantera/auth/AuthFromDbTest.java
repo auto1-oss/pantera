@@ -236,4 +236,18 @@ class AuthFromDbTest {
         assertTrue(result.isEmpty(),
             "non-local provider rows must not authenticate via AuthFromDb");
     }
+
+    @Test
+    void userWithoutPasswordNeverSignsIn() throws Exception {
+        insertUser("nohash", null, "local", true);
+        insertUser("emptyhash", "", "local", true);
+        for (final String name : new String[] {"nohash", "emptyhash"}) {
+            for (final String pass : new String[] {"", "secret", "null", "Correct!Horse123"}) {
+                MatcherAssert.assertThat(
+                    String.format("%s signs in with the password '%s'", name, pass),
+                    this.auth.user(name, pass), new IsEqual<>(Optional.empty())
+                );
+            }
+        }
+    }
 }

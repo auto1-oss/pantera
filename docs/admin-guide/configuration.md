@@ -67,7 +67,7 @@ An ordered array of authentication providers. Pantera evaluates them top-to-bott
 ```yaml
 meta:
   credentials:
-    - type: env                # PANTERA_USER_NAME / PANTERA_USER_PASS
+    - type: env                # PANTERA_USER_NAME / PANTERA_USER_PASS (without a database only)
     - type: local              # Native users (skipped with a database)
     - type: keycloak           # Keycloak OIDC
       url: "http://keycloak:8080"
@@ -352,7 +352,6 @@ meta:
       client-id: pantera
       client-password: ${KEYCLOAK_CLIENT_SECRET}
     - type: jwt-password
-    - type: env
     - type: local
 
   policy:

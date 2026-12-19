@@ -104,8 +104,8 @@ Group response-body drain concurrency is sized automatically per repository by t
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` | (none) | Initial password for the auto-created `admin` user, consumed once on the first database-backed start (before any admin exists). If unset, a random password is generated and written to `<pantera.home>/bootstrap-admin-password` (default `/var/pantera/bootstrap-admin-password`, mode 0600); the startup log records only that path, never the password. `must_change_password` is set either way. |
-| `PANTERA_USER_NAME` | (none) | Username for the optional `env` auth provider (`type: env`). Not the database bootstrap admin. |
-| `PANTERA_USER_PASS` | (none) | Password for the optional `env` auth provider. |
+| `PANTERA_USER_NAME` | (none) | Username for the optional `env` auth provider (`type: env`), used only without a database (ignored with one). Not the database bootstrap admin. |
+| `PANTERA_USER_PASS` | (none) | Password for the optional `env` auth provider (without a database only). |
 | `PANTERA_INIT` | `false` | Set to `true` to auto-initialize default example configurations on first start |
 | `PANTERA_VERSION` | `2.2.9` | Version identifier. Set automatically in the Docker image. |
 | `PANTERA_DOWNLOAD_TOKEN_SECRET` | (see description) | HMAC key that signs direct-download tokens (`POST .../artifact/download-token` → `GET .../artifact/download-direct`). Must be **at least 32 bytes of random material**; a shorter value aborts startup. When unset: in DB-backed deployments a random 256-bit key is generated once and persisted in `auth_settings` (`download_token_secret`), so every HA node shares it; in database-less single-instance mode an ephemeral random key is generated per process. The key is never derived from process metadata (before 2.2.9 it fell back to a predictable `pantera-download-<pid>-<user>` value — set this variable or upgrade). Tokens are single-use, expire after 60 s, reject future-dated timestamps, and require the issuing user to still hold repository READ at redemption. |

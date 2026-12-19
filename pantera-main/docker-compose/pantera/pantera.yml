@@ -11,7 +11,6 @@ meta:
     refresh-token-expiry-seconds: 604800
   
   credentials:
-    # - type: env
     # - type: pantera
     - type: keycloak
       url: "http://keycloak:8080"

@@ -91,7 +91,7 @@ the first provider that recognizes the credentials authenticates the request.
 
 | Index | `type` value | Description |
 |-------|-------------|-------------|
-| -- | `env` | Reads username/password from `PANTERA_USER_NAME` / `PANTERA_USER_PASS` environment variables |
+| -- | `env` | Reads username/password from `PANTERA_USER_NAME` / `PANTERA_USER_PASS` environment variables. Without a database only: with `artifacts_database` set it is ignored |
 | -- | `local` | Native file-based users: the user YAML files under `users/` of the policy storage. Skipped with a database, whose users sign in first |
 | -- | `keycloak` | OpenID Connect via Keycloak |
 | -- | `okta` | OpenID Connect via Okta |
@@ -99,7 +99,7 @@ the first provider that recognizes the credentials authenticates the request.
 
 #### Provider: `env`
 
-No additional keys. Authentication credentials are taken from environment variables.
+No additional keys. Authentication credentials are taken from environment variables. Used only on a server without a database; with `artifacts_database` set the entry is ignored (one `WARN` at start) and users sign in as database users.
 
 ```yaml
 credentials:
@@ -207,7 +207,6 @@ meta:
       group-roles:
         - pantera_readers: "reader"
         - pantera_admins: "admin"
-    - type: env
     - type: local
 ```
 
@@ -745,7 +744,6 @@ meta:
       group-roles:
         - pantera_readers: "reader"
         - pantera_admins: "admin"
-    - type: env
     - type: local
 
   policy:
@@ -1899,8 +1897,8 @@ Java application directly (unless noted).
 | Variable | Description |
 |----------|-------------|
 | `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` | Initial password for the auto-created `admin` user, consumed once on the first database-backed start. Unset → a random password is written to `<pantera.home>/bootstrap-admin-password` (default `/var/pantera/bootstrap-admin-password`, mode 0600); the log records only that path. |
-| `PANTERA_USER_NAME` | Username for the `env` credential provider (`type: env`) |
-| `PANTERA_USER_PASS` | Password for the `env` credential provider. Not the bootstrap admin -- see `PANTERA_BOOTSTRAP_ADMIN_PASSWORD`. |
+| `PANTERA_USER_NAME` | Username for the `env` credential provider (`type: env`); used only without a database |
+| `PANTERA_USER_PASS` | Password for the `env` credential provider (without a database only). Not the bootstrap admin -- see `PANTERA_BOOTSTRAP_ADMIN_PASSWORD`. |
 | `PANTERA_CONFIG` | Path to pantera.yml inside the container (default: `/etc/pantera/pantera.yml`) |
 | `PANTERA_VERSION` | Docker image tag / application version |
 
@@ -1974,8 +1972,6 @@ complete variable reference for the Docker Compose stack.
 |----------|--------------|-------------|
 | **Pantera** | | |
 | `PANTERA_VERSION` | `2.0.0` | Docker image version tag |
-| `PANTERA_USER_NAME` | `pantera` | Username for the `env` auth provider (dev stack); not the bootstrap admin |
-| `PANTERA_USER_PASS` | (set one) | Password for the `env` auth provider (dev stack) |
 | `PANTERA_CONFIG` | `/etc/pantera/pantera.yml` | Config file path in container |
 | **AWS** | | |
 | `AWS_CONFIG_FILE` | `/home/.aws/config` | AWS config path in container |
