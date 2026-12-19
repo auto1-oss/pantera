@@ -99,9 +99,8 @@ public final class LocalAuditSlice implements Slice {
         // Consume the request body first — always, on every path, so a
         // large dependency-tree payload from `npm audit` never leaks a
         // Vert.x buffer regardless of which shape we answer with. Drained,
-        // not buffered: the answer does not depend on it, no credential is
-        // checked before it, and buffering would size its buffer from the
-        // declared Content-Length.
+        // not buffered: the answer does not depend on it, and buffering
+        // would size its buffer from the declared Content-Length.
         return body.discard().thenApply(ignored -> {
             final String path = line.uri().getPath();
             final boolean bulk = path.endsWith("/bulk");

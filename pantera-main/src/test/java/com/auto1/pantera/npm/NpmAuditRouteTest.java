@@ -66,19 +66,20 @@ import org.junit.jupiter.api.io.TempDir;
 import org.reactivestreams.Subscriber;
 
 /**
- * {@code npm audit} on an npm proxy and an npm group, through the real
- * {@link RepositorySlices} wiring and a real token service: an audit needs what a read
- * of the repository needs. The token {@code npm login} issues to a user who may read
- * the repository audits it, and the audit reaches the upstream with its body; the
- * token of a user who may not read it gets 403; credentials that do not authenticate
- * get 401; without credentials, only a repository with {@code anonymous_read} serves
- * it. A body over the audit cap (16 MiB by default) gets 413, unread when it is
- * declared, cut off at the cap when it is streamed. In every refusal the upstream is
- * never asked. A group audit reaches each member as a read of it: a member the user
- * may not read is left out. Only the proxy members have advisories, so they decide:
- * when no proxy member answers and one refuses, the group relays the refusal, and
- * when every proxy member finds the body too large, the group answers 413; a hosted
- * member's empty report never makes the audit read as clean. A group's
+ * {@code npm audit} on an npm proxy, an npm group and a hosted npm repository, through
+ * the real {@link RepositorySlices} wiring and a real token service: an audit needs what
+ * a read of the repository needs. The token {@code npm login} issues to a user who may
+ * read the repository audits it, and the audit reaches the upstream with its body (a
+ * hosted repository answers its empty report); the token of a user who may not read it
+ * gets 403; credentials that do not authenticate get 401; without credentials, only a
+ * repository with {@code anonymous_read} serves it. A body over the audit cap (16 MiB
+ * by default) gets 413, unread when it is declared, cut off at the cap when it is
+ * streamed. In every refusal the upstream is never asked. A group audit reaches each
+ * member as a read of it: a member the user may not read is left out. Only the proxy
+ * members have advisories, so they decide: when no proxy member answers and one
+ * refuses, the group relays the refusal, and when every proxy member finds the body
+ * too large, the group answers 413; a hosted member's empty report never makes the
+ * audit read as clean. A group's
  * {@code anonymous_read} opens its private members to the audit.
  *
  * @since 2.2.21
@@ -168,7 +169,7 @@ final class NpmAuditRouteTest {
     @Test
     void credentialsThatDoNotAuthenticateGet401(@TempDir final Path dir) throws Exception {
         final RepositorySlices slices = this.slices(dir, false);
-        for (final String repo : List.of("npm-proxy", "npm-group")) {
+        for (final String repo : List.of("npm-proxy", "npm-group", "npm")) {
             for (final String credentials : List.of("Basic Zm9vOmJhcg==", "Bearer not-a-token")) {
                 MatcherAssert.assertThat(
                     String.format("%s: %s is refused", repo, credentials),
@@ -237,7 +238,7 @@ final class NpmAuditRouteTest {
     @Test
     void npmLoginTokenOfANonReaderIsForbidden(@TempDir final Path dir) throws Exception {
         final RepositorySlices slices = this.slices(dir, false);
-        for (final String repo : List.of("npm-proxy", "npm-group")) {
+        for (final String repo : List.of("npm-proxy", "npm-group", "npm")) {
             MatcherAssert.assertThat(
                 String.format("%s: a user who may not read the repository may not audit", repo),
                 NpmAuditRouteTest.audit(
@@ -274,6 +275,55 @@ final class NpmAuditRouteTest {
                     NpmAuditRouteTest.forwarded(), NpmAuditRouteTest.forwarded()
                 )
             )
+        );
+    }
+
+    @Test
+    void hostedAuditNeedsReadAccess(@TempDir final Path dir) throws Exception {
+        final RepositorySlices slices = this.slices(dir, false);
+        MatcherAssert.assertThat(
+            "the password of a user who may not read the hosted repository does not audit it",
+            NpmAuditRouteTest.audit(
+                slices, "npm",
+                Headers.from(new Authorization.Basic("bob", NpmAuditRouteTest.PASSWORD))
+            ).status().code(),
+            new IsEqual<>(403)
+        );
+        final List<Headers> readers = List.of(
+            NpmAuditRouteTest.reader(),
+            Headers.from(new Authorization.Bearer(NpmAuditRouteTest.login(slices, "npm", "alice")))
+        );
+        for (final Headers credentials : readers) {
+            final Response response = NpmAuditRouteTest.audit(slices, "npm", credentials);
+            MatcherAssert.assertThat(
+                "a reader audits the hosted repository",
+                response.status().code(), new IsEqual<>(200)
+            );
+            MatcherAssert.assertThat(
+                "with its empty report",
+                response.body().asString(), new IsEqual<>("{}")
+            );
+        }
+    }
+
+    @Test
+    void anonymousHostedAuditNeedsAnonymousRead(@TempDir final Path dir) throws Exception {
+        MatcherAssert.assertThat(
+            "a hosted repository without anonymous_read asks for credentials",
+            NpmAuditRouteTest.audit(
+                this.slices(dir.resolve("private"), false), "npm", Headers.EMPTY.copy()
+            ).status().code(),
+            new IsEqual<>(401)
+        );
+        final Response response = NpmAuditRouteTest.audit(
+            this.slices(dir.resolve("readable"), true), "npm", Headers.EMPTY.copy()
+        );
+        MatcherAssert.assertThat(
+            "anonymous_read serves the audit of a hosted repository",
+            response.status().code(), new IsEqual<>(200)
+        );
+        MatcherAssert.assertThat(
+            "with its empty report", response.body().asString(), new IsEqual<>("{}")
         );
     }
 
@@ -580,13 +630,14 @@ final class NpmAuditRouteTest {
      * read both groups and {@code npm-proxy-2}; Dave may read both groups but neither
      * proxy; Erin may read {@code npm-mixed} and {@code npm} only.
      * @param dir Storage dir
-     * @param readable Whether every repository allows anonymous reads
+     * @param readable Whether the proxies, {@code npm-group}, {@code npm-group-2} and
+     *  the hosted {@code npm} allow anonymous reads
      * @return Repository slices
      */
     private RepositorySlices slices(final Path dir, final boolean readable) {
         final Set<String> anonymous;
         if (readable) {
-            anonymous = Set.of("npm-proxy", "npm-proxy-2", "npm-group", "npm-group-2");
+            anonymous = Set.of("npm-proxy", "npm-proxy-2", "npm-group", "npm-group-2", "npm");
         } else {
             anonymous = Set.of();
         }
@@ -638,7 +689,7 @@ final class NpmAuditRouteTest {
                     NpmAuditRouteTest.group(
                         "npm-group-2", List.of("npm-proxy", "npm-proxy-2"), anonymous
                     ),
-                    NpmAuditRouteTest.hosted(dir, "npm"),
+                    NpmAuditRouteTest.hosted(dir, "npm", anonymous),
                     NpmAuditRouteTest.repo(
                         "npm-proxy-small",
                         this.proxyYaml(dir, "npm-proxy-small").add("content-length-max", "10")
@@ -698,20 +749,26 @@ final class NpmAuditRouteTest {
      * A hosted npm repository.
      * @param dir Storage dir
      * @param name Repository name
+     * @param anonymous Repositories that allow anonymous reads
      * @return Config
      */
-    private static RepoConfig hosted(final Path dir, final String name) {
+    private static RepoConfig hosted(
+        final Path dir, final String name, final Set<String> anonymous
+    ) {
         return NpmAuditRouteTest.repo(
             name,
-            Yaml.createYamlMappingBuilder()
-                .add("type", "npm")
-                .add(
-                    "storage",
-                    Yaml.createYamlMappingBuilder()
-                        .add("type", "fs")
-                        .add("path", dir.resolve(name).toString())
-                        .build()
-                )
+            NpmAuditRouteTest.flag(
+                Yaml.createYamlMappingBuilder()
+                    .add("type", "npm")
+                    .add(
+                        "storage",
+                        Yaml.createYamlMappingBuilder()
+                            .add("type", "fs")
+                            .add("path", dir.resolve(name).toString())
+                            .build()
+                    ),
+                anonymous.contains(name)
+            )
         );
     }
 
