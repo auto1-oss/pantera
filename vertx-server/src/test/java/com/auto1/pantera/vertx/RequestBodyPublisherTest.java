@@ -145,6 +145,55 @@ final class RequestBodyPublisherTest {
 
     @Test
     @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void bodyIsEndedOnlyOnceItsEndReachedTheSubscriber() throws Exception {
+        final Http2LikeStream stream = this.onContext(() -> new Http2LikeStream(this.context));
+        final RequestBodyPublisher body = this.onContext(
+            () -> new RequestBodyPublisher(stream, this.context)
+        );
+        MatcherAssert.assertThat(
+            "a body nobody subscribed to is not read",
+            body.ended(), new IsEqual<>(false)
+        );
+        final Recorder rec = new Recorder();
+        this.foreign.submit(() -> body.subscribe(rec)).get();
+        rec.subscription().request(1L);
+        stream.awaitDemand();
+        this.onContext(() -> stream.emit("a"));
+        MatcherAssert.assertThat(
+            "a body read in part is not read to its end",
+            body.ended(), new IsEqual<>(false)
+        );
+        this.onContext(() -> stream.end(() -> { }));
+        rec.awaitTerminal();
+        MatcherAssert.assertThat(
+            "a body whose end reached the subscriber is read to its end",
+            body.ended(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void cancelledBodyIsNotEnded() throws Exception {
+        final Http2LikeStream stream = this.onContext(() -> new Http2LikeStream(this.context));
+        final RequestBodyPublisher body = this.onContext(
+            () -> new RequestBodyPublisher(stream, this.context)
+        );
+        final Recorder rec = new Recorder();
+        this.foreign.submit(() -> body.subscribe(rec)).get();
+        rec.subscription().request(1L);
+        stream.awaitDemand();
+        this.onContext(() -> stream.emit("a"));
+        rec.subscription().cancel();
+        // Let the cancellation reach the stream.
+        this.onContext(() -> null);
+        MatcherAssert.assertThat(
+            "the rest of a cancelled body may still be on the connection",
+            body.ended(), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
     void bodyThatEndedBeforeHandlersWereInstalledFailsInsteadOfHanging() throws Exception {
         final Http2LikeStream stream = this.onContext(() -> new Http2LikeStream(this.context));
         final RequestBodyPublisher body = this.onContext(

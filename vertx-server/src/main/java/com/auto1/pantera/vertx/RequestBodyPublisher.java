@@ -76,6 +76,11 @@ final class RequestBodyPublisher implements Publisher<ByteBuffer> {
     private final AtomicBoolean subscribed;
 
     /**
+     * Whether the body was read to its end.
+     */
+    private final AtomicBoolean ended;
+
+    /**
      * Ctor. Must be called on {@code context}: the stream is paused at once
      * so no body bytes are delivered before a subscriber asks for them.
      * @param stream Request body stream
@@ -85,7 +90,19 @@ final class RequestBodyPublisher implements Publisher<ByteBuffer> {
         this.stream = Objects.requireNonNull(stream, "stream must not be null");
         this.context = Objects.requireNonNull(context, "context must not be null");
         this.subscribed = new AtomicBoolean();
+        this.ended = new AtomicBoolean();
         stream.pause();
+    }
+
+    /**
+     * Whether the request body was read to its end: its end reached the
+     * subscriber. False while nobody subscribed, while the body is being read,
+     * and after the subscriber cancelled or the body failed: the rest of the
+     * body may then still be on the connection.
+     * @return True once the body was read to its end
+     */
+    boolean ended() {
+        return this.ended.get();
     }
 
     @Override
@@ -294,6 +311,7 @@ final class RequestBodyPublisher implements Publisher<ByteBuffer> {
             if (!this.done) {
                 this.done = true;
                 this.detach();
+                RequestBodyPublisher.this.ended.set(true);
                 this.downstream.onComplete();
             }
         }
