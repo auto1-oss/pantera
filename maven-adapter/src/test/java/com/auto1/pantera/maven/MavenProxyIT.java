@@ -36,6 +36,7 @@ import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -47,6 +48,7 @@ import org.testcontainers.containers.GenericContainer;
  * Integration test for {@link com.auto1.pantera.maven.http.MavenProxySlice}.
  */
 @EnabledOnOs({OS.LINUX, OS.MAC})
+@Tag("network")
 final class MavenProxyIT {
 
     /**

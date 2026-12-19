@@ -14,6 +14,7 @@ import org.hamcrest.core.IsNot;
 import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.containers.Container;
@@ -24,6 +25,7 @@ import java.nio.file.Path;
 /**
  * Integration test for {@link ProxyDocker}.
  */
+@Tag("network")
 final class DockerProxyIT {
 
     @TempDir
