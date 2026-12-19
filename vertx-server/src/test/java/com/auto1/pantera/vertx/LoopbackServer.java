@@ -20,7 +20,7 @@ import java.lang.reflect.Field;
  * be given a port that another program listens on at {@code 127.0.0.1}. Requests of
  * the test to {@code 127.0.0.1} then reach that program, which answers late, wrongly or
  * not at all. Bound to {@code 127.0.0.1} itself, the server never gets such a port.
- * The server keeps the options of its production constructor; only the host changes.
+ * The server keeps the options its constructor builds; only the host changes.
  *
  * @since 2.2.21
  */

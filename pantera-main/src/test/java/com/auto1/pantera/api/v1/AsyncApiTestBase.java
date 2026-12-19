@@ -185,7 +185,7 @@ public class AsyncApiTestBase {
         for (int attempt = 1; verticle == null; attempt++) {
             // AsyncApiVerticle still takes a JWTAuth parameter for backward compat,
             // but since 2.1.0 it's dead code (RS256 path via jwtTokens is mandatory).
-            // Production passes null here — mirror that to stay honest.
+            // The real server passes null here — mirror that to stay honest.
             final AsyncApiVerticle candidate = new AsyncApiVerticle(
                 new TestPanteraCaches(),
                 storage,
