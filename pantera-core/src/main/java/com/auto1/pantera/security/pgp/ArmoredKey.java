@@ -483,6 +483,24 @@ public final class ArmoredKey {
     }
 
     /**
+     * The subkeys the primary key revoked: a subkey revocation that
+     * verifies. Such a subkey verifies nothing, whatever the rest of the key
+     * may ({@link #keys(String)}).
+     *
+     * @return Their ids, as 16 upper-case hex digits
+     */
+    public Set<String> revokedSubkeys() {
+        final PGPPublicKey primary = this.ring.getPublicKey();
+        final Set<String> ids = new HashSet<>();
+        for (final PGPPublicKey key : ArmoredKey.list(this.ring.getPublicKeys())) {
+            if (key.getKeyID() != primary.getKeyID() && SelfSignatures.revoked(primary, key)) {
+                ids.add(ArmoredKey.hex(key.getKeyID()));
+            }
+        }
+        return ids;
+    }
+
+    /**
      * The designated revokers that made a key revocation of this key and
      * whose keys neither this key nor its scope holds: the revocation cannot
      * be verified and is ignored.

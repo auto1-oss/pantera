@@ -496,6 +496,37 @@ public final class TestPgpKeys {
     }
 
     /**
+     * This key as published again with a revocation of the subkey that
+     * signs, made by its primary key; the primary key stays valid.
+     *
+     * @return The key as published again; it signs with the same subkey
+     */
+    public TestPgpKeys withSubkeyRevoked() {
+        final PGPPublicKey primary = this.published.getPublicKey();
+        if (this.signer.getKeyID() == primary.getKeyID()) {
+            throw new IllegalStateException("The key signs with its primary key");
+        }
+        final PGPPublicKey subkey = this.published.getPublicKey(this.signer.getKeyID());
+        try {
+            return new TestPgpKeys(
+                PGPPublicKeyRing.insertPublicKey(
+                    this.published,
+                    PGPPublicKey.addCertification(
+                        subkey,
+                        TestPgpKeys.certify(
+                            PGPSignature.SUBKEY_REVOCATION, this.master.getPrivateKey(),
+                            primary, subkey, null
+                        )
+                    )
+                ),
+                this.master, this.signer
+            );
+        } catch (final PGPException err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    /**
      * This key with a binding of its signing subkey made by another key,
      * stating a later expiry: what someone without the primary key's
      * private key can add to a published copy.

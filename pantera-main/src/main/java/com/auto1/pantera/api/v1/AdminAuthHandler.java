@@ -32,11 +32,13 @@ import io.vertx.ext.web.RoutingContext;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -282,13 +284,15 @@ public final class AdminAuthHandler {
      * fingerprint) is joined with the stored copy, whatever the new copy
      * carries, so a revocation in either copy is kept: it becomes trusted
      * when the joined key may sign, and keeps its state when it verifies
-     * nothing. Answers 201 with the scope, id and fingerprint of the key;
-     * 400 when the body is not one v4 public key of at most 64 KiB or the
+     * nothing. Answers 201 with the scope, id and fingerprint of the key,
+     * and the old rows of the subkeys it revoked, dropped with it
+     * ({@code dropped}, when there are any); 400 when the body is not one v4 public key of at most 64 KiB or the
      * keyring refuses it; 409 {@code pgp_key_unusable} when the key verifies
      * nothing: a key the scope does not hold is not added, the stored copy of
      * a key it holds took the new copy and verifies nothing (the message
-     * says which). The key is parsed on a worker: it verifies every
-     * signature the key carries.
+     * says which, and names the old rows of the key dropped with it). The
+     * key is parsed on a worker: it verifies every signature the key
+     * carries.
      * @param ctx Routing context
      */
     private void addPgpKey(final RoutingContext ctx) {
@@ -340,38 +344,52 @@ public final class AdminAuthHandler {
                 final Map<String, Object> details =
                     AdminAuthHandler.added(scope.get(), key, description);
                 details.put("verifies", false);
+                final String old;
+                if (added.dropped().isEmpty()) {
+                    old = "";
+                } else {
+                    details.put("dropped", added.dropped());
+                    old = ". The old rows of its keys are dropped: "
+                        + String.join(", ", added.dropped());
+                }
                 mutation.record(
                     "pgp_key_add", "PGP_KEY_ADD", key.keyIdHex(),
                     "Admin added a copy of PGP key " + key.keyIdHex() + " to scope "
-                        + scope.get() + "; joined with the stored copy, it verifies nothing",
+                        + scope.get() + "; joined with the stored copy, it verifies nothing"
+                        + old,
                     details, null
                 );
                 ApiResponse.sendError(ctx, 409, "pgp_key_unusable",
                     "Key " + key.keyIdHex() + " has no key that may sign ("
                         + AdminAuthHandler.UNUSABLE + "). The scope holds it: the stored copy"
                         + " took the signatures of this one, its revocations included, and"
-                        + " verifies nothing");
+                        + " verifies nothing" + old);
             } else {
                 final ArmoredKey key = added.key();
+                final Map<String, Object> details =
+                    AdminAuthHandler.added(scope.get(), key, description);
+                final JsonObject entry = new JsonObject()
+                    .put("scope", scope.get())
+                    .put("key_id_hex", key.keyIdHex())
+                    .put("fingerprint", key.fingerprint());
+                final String old;
+                if (added.dropped().isEmpty()) {
+                    old = "";
+                } else {
+                    details.put("dropped", added.dropped());
+                    entry.put("dropped", new JsonArray(added.dropped()));
+                    old = "; the old rows of its revoked subkeys are dropped: "
+                        + String.join(", ", added.dropped());
+                }
                 mutation.record(
                     "pgp_key_add", "PGP_KEY_ADD", key.keyIdHex(),
-                    "Admin added PGP key " + key.keyIdHex() + " to scope " + scope.get(),
-                    AdminAuthHandler.added(scope.get(), key, description), null
+                    "Admin added PGP key " + key.keyIdHex() + " to scope " + scope.get() + old,
+                    details, null
                 );
                 ctx.response()
                     .setStatusCode(201)
                     .putHeader("Content-Type", "application/json")
-                    .end(
-                        new JsonObject().put(
-                            "keys",
-                            new JsonArray().add(
-                                new JsonObject()
-                                    .put("scope", scope.get())
-                                    .put("key_id_hex", key.keyIdHex())
-                                    .put("fingerprint", key.fingerprint())
-                            )
-                        ).encode()
-                    );
+                    .end(new JsonObject().put("keys", new JsonArray().add(entry)).encode());
             }
         });
     }
@@ -597,9 +615,12 @@ public final class AdminAuthHandler {
     }
 
     /**
-     * Add a key for an admin. A key the scope holds (same fingerprint) is
-     * joined with the stored copy, whatever the new copy carries, so the
-     * revocations of either copy count; a key the scope does not hold is
+     * Add a key for an admin. A key the scope holds (same fingerprint, or
+     * old rows under its subkeys' ids) is joined with the stored copy,
+     * whatever the new copy carries, so the revocations of either copy
+     * count, and when it then verifies nothing the keyring drops its old
+     * rows, or when it may sign those of the subkeys it revoked
+     * ({@link ScopeSnapshot#retired}); a key the scope does not hold is
      * stored only when it may sign.
      * @param scope Scope, in lower case
      * @param data The key as the admin gave it
@@ -614,24 +635,55 @@ public final class AdminAuthHandler {
         final List<ScopedKeyring.ScopedKey> rows = this.stored(scope);
         final Optional<ScopedKeyring.ScopedKey> held = AdminAuthHandler.held(rows, key);
         final Added res;
-        if (held.isPresent()) {
+        if (held.isPresent() || !ScopeSnapshot.oldRows(rows, key).isEmpty()) {
+            final boolean before = this.trusts(scope, key, rows);
             this.keyring.add(scope, data, description, actor);
             this.sync.changed(this.keyring, scope);
             final List<ScopedKeyring.ScopedKey> after = this.stored(scope);
-            final Optional<ScopedKeyring.ScopedKey> row = AdminAuthHandler.held(after, key);
-            final boolean verifies = row.isPresent() && AdminAuthHandler.usable(row.get(), after);
-            if (!verifies && row.isPresent() && AdminAuthHandler.usable(held.get(), rows)) {
-                ScopeSnapshot.stopped(scope, key.keyIdHex(), row.get().state(), actor);
+            final boolean verifies = this.trusts(scope, key, after);
+            if (before && !verifies) {
+                ScopeSnapshot.stopped(
+                    scope, key.keyIdHex(),
+                    AdminAuthHandler.held(after, key).map(ScopedKeyring.ScopedKey::state)
+                        .orElse(ScopeSnapshot.TRUSTED),
+                    actor
+                );
             }
-            res = new Added(key, true, verifies);
+            final Set<String> left = after.stream().map(ScopedKeyring.ScopedKey::keyIdHex)
+                .collect(Collectors.toSet());
+            res = new Added(
+                key, true, verifies,
+                rows.stream().map(ScopedKeyring.ScopedKey::keyIdHex)
+                    .filter(id -> !left.contains(id)).sorted().collect(Collectors.toList())
+            );
         } else if (ScopeSnapshot.usable(key, rows)) {
             this.keyring.add(scope, data, description, actor);
             this.sync.changed(this.keyring, scope);
-            res = new Added(key, true, true);
+            res = new Added(key, true, true, List.of());
         } else {
-            res = new Added(key, false, false);
+            res = new Added(key, false, false, List.of());
         }
         return res;
+    }
+
+    /**
+     * Whether the scope trusts a key or a subkey of it, with what its rows
+     * hold: the key's own row, or an old row under one of its subkeys' ids.
+     * @param scope Scope, in lower case
+     * @param key The key
+     * @param rows Stored keys of the scope
+     * @return Whether one of its keys may verify in the scope
+     */
+    private boolean trusts(
+        final String scope, final ArmoredKey key, final List<ScopedKeyring.ScopedKey> rows
+    ) {
+        final Set<String> ids = new HashSet<>(ArmoredKey.ids(key.armored(), key.keyIdHex()));
+        AdminAuthHandler.held(rows, key)
+            .ifPresent(row -> ids.addAll(ArmoredKey.ids(row.armored(), row.keyIdHex())));
+        return ids.stream().anyMatch(
+            id -> this.keyring.trust(scope, Long.parseUnsignedLong(id, 16))
+                == ScopedKeyring.Trust.TRUSTED
+        );
     }
 
     /**
@@ -1596,7 +1648,10 @@ public final class AdminAuthHandler {
      * @param stored Whether the keyring stored it or joined it with a
      *  stored copy
      * @param verifies Whether the key, as the scope holds it now, may sign
+     * @param dropped Ids of the old rows of the key the add dropped
      */
-    private record Added(ArmoredKey key, boolean stored, boolean verifies) {
+    private record Added(
+        ArmoredKey key, boolean stored, boolean verifies, List<String> dropped
+    ) {
     }
 }

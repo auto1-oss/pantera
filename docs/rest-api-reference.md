@@ -4166,6 +4166,8 @@ Trust one OpenPGP v4 public key in a scope, keeping only what its primary key si
 }
 ```
 
+When the key, joined with the stored copy, revokes one of its subkeys, old rows under that subkey's id, added by hand on 2.2.20 or stored by a 2.3.0 pre-release (see [PGP Keyring](admin-guide/pgp-keyring.md#maven-keys-from-2220-or-a-230-pre-release)), are dropped in the same change, so none keeps trusting the revoked subkey. The key's entry then lists them (`"dropped": ["<ids>"]`), and so does the audit (`dropped`).
+
 **Response (400):** `public_key_armored` is missing, takes more than 64 KiB, or is not exactly one OpenPGP v4 public key (two keys in one block, a v3 or v6 key, anything else); the key joined with the stored copy of the same key would take more than 64 KiB, or that stored copy cannot be read (the stored row is left as it is); the scope is blank; or the body is not a JSON object. Export a large key without the certifications of other keys (`gpg --export --armor --export-options export-minimal <key id>`).
 
 **Response (409):** the key verifies nothing (its primary key is revoked or has no valid user id, or neither the primary key nor any subkey may sign data). A key the scope does not hold is not added:
@@ -4178,7 +4180,7 @@ Trust one OpenPGP v4 public key in a scope, keeping only what its primary key si
 }
 ```
 
-When the scope holds the key, the copy was joined with the stored one all the same: the stored key took its revocations (or kept its own) and verifies nothing from then on. It keeps its state, and the change is audited (`PGP_KEY_ADD`, with `verifies: false`). A 2xx would say the key is trusted, so the answer stays `409 pgp_key_unusable`, as for any key that verifies nothing; the message says the stored copy changed:
+When the scope holds the key, the copy was joined with the stored one all the same: the stored key took its revocations (or kept its own) and verifies nothing from then on. It keeps its state, and the change is audited (`PGP_KEY_ADD`, with `verifies: false`). Old rows under the id of one of its subkeys, added by hand on 2.2.20 or stored by a 2.3.0 pre-release (see [PGP Keyring](admin-guide/pgp-keyring.md#maven-keys-from-2220-or-a-230-pre-release)), are dropped with it, as a drop takes them, so none keeps trusting a subkey; a key held only in such rows is stored under its own id. The message then ends with `The old rows of its keys are dropped: <ids>`, and the audit lists them (`dropped`). A 2xx would say the key is trusted, so the answer stays `409 pgp_key_unusable`, as for any key that verifies nothing; the message says the stored copy changed:
 
 ```json
 {
