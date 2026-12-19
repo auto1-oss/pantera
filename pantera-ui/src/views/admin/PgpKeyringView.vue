@@ -58,7 +58,7 @@ const armoredKey = ref('')
 const description = ref('')
 const formValid = computed(() => armoredKey.value.trim().length > 0 && scope.value.trim().length > 0)
 
-const UNUSABLE = 'The key cannot sign anything: its primary key is revoked, or neither it nor any subkey may sign data. It was not trusted.'
+const UNUSABLE = 'The key cannot sign anything: its primary key is revoked or has no valid user id, or neither it nor any subkey may sign data. It was not trusted.'
 
 function errorCode(err: unknown): string | undefined {
   return (err as { response?: { data?: { error?: string } } }).response?.data?.error

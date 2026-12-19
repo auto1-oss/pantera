@@ -195,10 +195,10 @@ public interface ScopedKeyring {
      *
      * <p>Only what the key's primary key verifiably signed is stored
      * ({@link ArmoredKey#parse(byte[])}). A key that verifies nothing
-     * ({@link ArmoredKey#usable()}: its primary key is revoked, or neither
-     * the primary key nor a subkey may sign data) is never pinned: it is
-     * stored pending, even in a scope without a trusted key, and the offer
-     * is logged ({@code pgp_key_unusable}).</p>
+     * ({@link ArmoredKey#usable()}: its primary key is revoked or has no
+     * valid user id, or neither the primary key nor a subkey may sign data)
+     * is never pinned: it is stored pending, even in a scope without a
+     * trusted key, and the offer is logged ({@code pgp_key_unusable}).</p>
      *
      * <p>A key the scope already holds keeps its state and takes what this
      * copy adds to the stored one ({@link ArmoredKey#refreshes(String)}): a

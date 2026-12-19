@@ -46,11 +46,12 @@ import org.bouncycastle.openpgp.bc.BcPGPPublicKeyRingCollection;
  *
  * <p>Only what the primary key verifiably signed is kept
  * ({@link #parse(byte[])}): on the primary key, its revocations, its
- * direct-key signatures and its user ids with their certifications by the
- * primary key itself; on each subkey, its bindings and revocations by the
- * primary key. User ids without such a certification, certifications by
- * other keys, user attributes, and subkeys the primary key neither bound nor
- * revoked are dropped, as is every signature that does not verify. So a
+ * direct-key signatures and its user ids with their certifications and
+ * revocations by the primary key itself; on each subkey, its bindings and
+ * revocations by the primary key. User ids without such a certification,
+ * certifications by other keys, user attributes, and subkeys the primary key
+ * neither bound nor revoked are dropped, as is every signature that does not
+ * verify. So a
  * copy of a key can tell nothing about it that its owner did not sign, and
  * a stored key does not grow with certifications others add to a published
  * copy. A key takes at most {@value #MAX_BYTES} bytes.</p>
@@ -161,7 +162,8 @@ public final class ArmoredKey {
      * key id, with their primary keys.
      *
      * <p>A primary key that revoked itself (a {@code KEY_REVOCATION}
-     * signature that verifies), or that has no verified self-signature, gives
+     * signature that verifies), or that has no valid user id (one it
+     * certified and did not revoke, {@link SelfSignatures#self}), gives
      * none, not even its subkeys. Otherwise: the primary key, unless its
      * newest verified self-signature states key flags without
      * {@code SIGN_DATA}; and each subkey whose newest binding by the primary
@@ -505,10 +507,10 @@ public final class ArmoredKey {
     ) {
         final Map<Long, Signer> keys = new HashMap<>();
         final PGPPublicKey primary = ring.getPublicKey();
-        final Optional<PGPSignature> self = SelfSignatures.newest(primary);
+        final Optional<SelfSignatures.Self> self = SelfSignatures.self(primary);
         if (self.isPresent() && !SelfSignatures.revoked(primary)) {
-            final long valid = SelfSignatures.validSeconds(self.get());
-            if (SelfSignatures.signs(self.get())) {
+            final long valid = self.get().validSeconds();
+            if (self.get().signs()) {
                 keys.put(primary.getKeyID(), new Signer(primary, valid));
             }
             final Iterator<PGPPublicKey> iter = ring.getPublicKeys();
@@ -556,10 +558,12 @@ public final class ArmoredKey {
             final List<PGPSignature> dropped = new ArrayList<>();
             boolean certified = false;
             for (final PGPSignature sig : ArmoredKey.list(primary.getSignaturesForID(id))) {
-                if (PGPSignature.isCertification(sig.getSignatureType())
+                final int type = sig.getSignatureType();
+                if (PGPSignature.isCertification(type)
                     && SelfSignatures.certifies(sig, id, primary)) {
                     certified = true;
-                } else {
+                } else if (type != PGPSignature.CERTIFICATION_REVOCATION
+                    || !SelfSignatures.certifies(sig, id, primary)) {
                     dropped.add(sig);
                 }
             }

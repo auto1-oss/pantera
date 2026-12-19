@@ -289,8 +289,9 @@ public final class ScopeSnapshot {
     ) {
         EcsLogger.warn("com.auto1.pantera.security.pgp")
             .message(
-                "An offered PGP key has no key that may sign (revoked, no signing key, or"
-                    + " signing subkeys without their back-signature) and is stored as pending,"
+                "An offered PGP key has no key that may sign (revoked, no valid user id, no"
+                    + " signing key, or signing subkeys without their back-signature) and is"
+                    + " stored as pending,"
                     + " never pinned: scope " + scope
                     + ", key " + key.keyIdHex() + ", fingerprint " + key.fingerprint()
                     + ", requested for " + requestedFor

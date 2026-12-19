@@ -175,6 +175,7 @@ describe('PgpKeyringView', () => {
     const err = toasts().find(t => t.severity === 'error')
     expect(err, 'error toast').toBeDefined()
     expect(`${err!.summary} ${err!.detail}`).toMatch(/revoked|may sign/i)
+    expect(err!.detail, 'names a key without a valid user id').toMatch(/no valid user id/i)
   })
 
   it('unusableKeyMessageShown: adding an unusable key shows the message in the dialog', async () => {
