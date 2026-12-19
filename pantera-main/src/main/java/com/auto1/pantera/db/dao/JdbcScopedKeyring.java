@@ -275,16 +275,22 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                             stmt.executeUpdate();
                         }
                     }
+                    final List<ScopedKey> rows;
+                    if (fresh.isPresent()) {
+                        rows = JdbcScopedKeyring.scoped(conn, name, fresh.get());
+                    } else {
+                        rows = List.of();
+                    }
                     out = new Offered(
                         fresh.isPresent(),
                         ScopeSnapshot.offered(name, stored.state(), stored.fingerprint(), key),
-                        stored.state(), fresh.orElse(null), false
+                        stored.state(), fresh.orElse(null), false, rows
                     );
                 } else {
                     out = new Offered(
                         false,
                         ScopeSnapshot.offered(name, stored.state(), stored.fingerprint(), key),
-                        stored.state(), null, false
+                        stored.state(), null, false, List.of()
                     );
                 }
                 return out;
@@ -298,7 +304,10 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
             ScopeSnapshot.unusable(name, key, requestedFor);
         }
         if (res.refreshed() != null) {
-            ScopeSnapshot.refreshed(name, res.refreshed(), res.state());
+            ScopeSnapshot.refreshed(name, res.refreshed(), res.state(), res.rows());
+            ScopeSnapshot.revocations(name, res.refreshed(), res.rows());
+        } else if (res.changed()) {
+            ScopeSnapshot.revocations(name, key, res.rows());
         }
         return res.trust();
     }
@@ -364,7 +373,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     ) {
         final String name = ScopedKeyring.scope(scope);
         final ArmoredKey offered = ArmoredKey.parse(armored);
-        final int rows = this.transaction(
+        final Added res = this.transaction(
             name,
             conn -> {
                 final Stored stored = JdbcScopedKeyring.stored(conn, name, offered.keyIdHex());
@@ -374,6 +383,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                 } else {
                     key = offered.over(stored.fingerprint(), stored.armored());
                 }
+                final int rows;
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.ADD)) {
                     stmt.setString(1, name);
                     stmt.setString(2, key.keyIdHex());
@@ -381,13 +391,15 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                     stmt.setString(4, key.armored());
                     stmt.setString(5, actor);
                     stmt.setString(6, description);
-                    return stmt.executeUpdate();
+                    rows = stmt.executeUpdate();
                 }
+                return new Added(rows > 0, key, JdbcScopedKeyring.scoped(conn, name, key));
             },
             "Failed to add a PGP key"
         );
-        if (rows > 0) {
+        if (res.changed()) {
             this.changed(name);
+            ScopeSnapshot.revocations(name, res.key(), res.rows());
         }
     }
 
@@ -595,7 +607,8 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     private static Offered insert(
         final Connection conn, final String scope, final ArmoredKey key, final String requestedFor
     ) throws SQLException {
-        final boolean usable = key.usable();
+        final List<ScopedKey> rows = JdbcScopedKeyring.scoped(conn, scope, key);
+        final boolean usable = ScopeSnapshot.usable(key, rows);
         final boolean inserted;
         try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.OFFER)) {
             stmt.setString(1, scope);
@@ -614,8 +627,38 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
         return new Offered(
             inserted,
             ScopeSnapshot.offered(scope, stored.state(), stored.fingerprint(), key),
-            stored.state(), null, inserted && !usable
+            stored.state(), null, inserted && !usable, rows
         );
+    }
+
+    /**
+     * The stored keys of a scope a key's designated revokers may be among
+     * ({@link ScopeSnapshot#usable(ArmoredKey, List)}), read in a transaction
+     * that holds the lock of the scope: only when the key carries a key
+     * revocation by a designated revoker.
+     *
+     * @param conn Connection of the transaction
+     * @param scope Scope, in lower case
+     * @param key The key
+     * @return Every stored key of the scope; none when the key carries no
+     *  such revocation
+     * @throws SQLException On a database failure
+     */
+    private static List<ScopedKey> scoped(
+        final Connection conn, final String scope, final ArmoredKey key
+    ) throws SQLException {
+        final List<ScopedKey> res;
+        if (key.designatedRevocation()) {
+            try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.SCOPE_KEYS)) {
+                stmt.setString(1, scope);
+                try (ResultSet rows = stmt.executeQuery()) {
+                    res = JdbcScopedKeyring.keys(rows);
+                }
+            }
+        } else {
+            res = List.of();
+        }
+        return res;
     }
 
     /**
@@ -744,10 +787,24 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
      * @param state State of the stored key
      * @param refreshed The stored key when the offer refreshed it, else null
      * @param unusable Whether the offer stored a key that may not sign
+     * @param rows Stored keys of the scope, read when the key stored carries
+     *  a key revocation by a designated revoker
      */
     private record Offered(
-        boolean changed, Trust trust, String state, ArmoredKey refreshed, boolean unusable
+        boolean changed, Trust trust, String state, ArmoredKey refreshed, boolean unusable,
+        List<ScopedKey> rows
     ) {
+    }
+
+    /**
+     * What an add came to.
+     *
+     * @param changed Whether the add stored or changed a row
+     * @param key The key as stored
+     * @param rows Stored keys of the scope, read when the key carries a key
+     *  revocation by a designated revoker
+     */
+    private record Added(boolean changed, ArmoredKey key, List<ScopedKey> rows) {
     }
 
     /**

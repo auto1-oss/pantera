@@ -38,8 +38,10 @@ import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 import org.apache.logging.log4j.message.MapMessage;
+import org.bouncycastle.bcpg.sig.KeyFlags;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPPublicKeyRing;
+import org.bouncycastle.openpgp.PGPSignature;
 import org.bouncycastle.openpgp.PGPUtil;
 import org.bouncycastle.openpgp.bc.BcPGPPublicKeyRingCollection;
 import org.hamcrest.MatcherAssert;
@@ -505,6 +507,507 @@ public abstract class ScopedKeyringContract {
             ),
             new IsNot<>(new IsEqual<>(PgpVerifier.Result.VERIFIED))
         );
+    }
+
+    /**
+     * A subkey is valid only while its primary key is, as GnuPG has it
+     * ({@code merge_selfsigs}): once the primary key expired, a signature of
+     * its subkey is refused, whatever the subkey's own expiry says. A later
+     * expiry its primary key signs brings the subkey back.
+     */
+    @Test
+    public void expiredPrimaryEndsItsSubkeys() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys forever = TestPgpKeys.withSubkeyOutlivingPrimary(
+            "outliving@example.com", ScopedKeyringContract.CREATED, Duration.ofDays(1),
+            Duration.ZERO
+        );
+        final TestPgpKeys later = TestPgpKeys.withSubkeyOutlivingPrimary(
+            "outliving-later@example.com", ScopedKeyringContract.CREATED, Duration.ofDays(1),
+            Duration.ofDays(10)
+        );
+        keyring.add(ScopedKeyringContract.SCOPE, forever.armored(), null, "admin");
+        keyring.add(ScopedKeyringContract.SCOPE, later.armored(), null, "admin");
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE));
+        final Instant expiry = ScopedKeyringContract.CREATED.plus(Duration.ofDays(1));
+        MatcherAssert.assertThat(
+            "a signature of the subkey made while the primary key was valid verifies",
+            verifier.verify(
+                ScopedKeyringContract.DATA,
+                forever.sign(ScopedKeyringContract.DATA, ScopedKeyringContract.CREATED.plusSeconds(3600))
+            ),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "one made in the second the primary key expires verifies, as in GnuPG",
+            verifier.verify(ScopedKeyringContract.DATA, forever.sign(ScopedKeyringContract.DATA, expiry)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "one made a second later, by a subkey that never expires, is refused",
+            verifier.verify(
+                ScopedKeyringContract.DATA,
+                forever.sign(ScopedKeyringContract.DATA, expiry.plusSeconds(1))
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        MatcherAssert.assertThat(
+            "and so is one of a subkey that expires later than its primary key",
+            verifier.verify(
+                ScopedKeyringContract.DATA,
+                later.sign(ScopedKeyringContract.DATA, expiry.plus(Duration.ofDays(1)))
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        keyring.offer(
+            ScopedKeyringContract.SCOPE, later.renewed(Duration.ofDays(30)).armored(),
+            "a later request"
+        );
+        MatcherAssert.assertThat(
+            "once the primary key's owner extends it, the subkey verifies up to its own expiry",
+            verifier.verify(
+                ScopedKeyringContract.DATA,
+                later.sign(ScopedKeyringContract.DATA, expiry.plus(Duration.ofDays(1)))
+            ),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "and no further",
+            verifier.verify(
+                ScopedKeyringContract.DATA,
+                later.sign(ScopedKeyringContract.DATA, ScopedKeyringContract.CREATED.plus(Duration.ofDays(11)))
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
+    /**
+     * A key is expired once the time its expiry names has passed, compared
+     * as GnuPG compares it ({@code has_expired = key_expire >= curtime ? 0 :
+     * key_expire} in {@code getkey.c}): a signature made in the very second
+     * a primary key or a subkey expires still verifies, one made a second
+     * later does not.
+     */
+    @Test
+    public void expiryBoundaryAsGnuPgComparesIt() {
+        final ScopedKeyring keyring = this.keyring();
+        keyring.add(ScopedKeyringContract.SCOPE, ephemeral.armored(), null, "admin");
+        keyring.add(ScopedKeyringContract.SCOPE, expiring.armored(), null, "admin");
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE));
+        final Instant expiry = ScopedKeyringContract.CREATED.plus(Duration.ofDays(1));
+        MatcherAssert.assertThat(
+            "a primary key that signs, in the second it expires and the next one",
+            List.of(
+                verifier.verify(
+                    ScopedKeyringContract.DATA, ephemeral.sign(ScopedKeyringContract.DATA, expiry)
+                ),
+                verifier.verify(
+                    ScopedKeyringContract.DATA,
+                    ephemeral.sign(ScopedKeyringContract.DATA, expiry.plusSeconds(1))
+                )
+            ),
+            new IsEqual<>(List.of(PgpVerifier.Result.VERIFIED, PgpVerifier.Result.UNTRUSTED_KEY))
+        );
+        MatcherAssert.assertThat(
+            "a signing subkey, in the second it expires and the next one",
+            List.of(
+                verifier.verify(
+                    ScopedKeyringContract.DATA, expiring.sign(ScopedKeyringContract.DATA, expiry)
+                ),
+                verifier.verify(
+                    ScopedKeyringContract.DATA,
+                    expiring.sign(ScopedKeyringContract.DATA, expiry.plusSeconds(1))
+                )
+            ),
+            new IsEqual<>(List.of(PgpVerifier.Result.VERIFIED, PgpVerifier.Result.UNTRUSTED_KEY))
+        );
+    }
+
+    /**
+     * A revocation of a user id by its primary key is kept when the key is
+     * stored, as GnuPG keeps it. A key with another valid user id still
+     * verifies.
+     */
+    @Test
+    public void userIdRevocationIsKept() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys key = TestPgpKeys.generate("kept@example.com").withUserId(
+            "gone@example.com", KeyFlags.SIGN_DATA | KeyFlags.CERTIFY_OTHER, true
+        );
+        MatcherAssert.assertThat(
+            "a key with a valid user id is pinned",
+            keyring.offer(ScopedKeyringContract.SCOPE, key.armored(), ScopedKeyringContract.ASKED),
+            new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+        );
+        MatcherAssert.assertThat(
+            "the stored copy keeps the revocation of the other user id",
+            ScopedKeyringContract.revokedUserIds(keyring.all().get(0).armored()),
+            new IsEqual<>(List.of("gone@example.com"))
+        );
+        MatcherAssert.assertThat(
+            "and the key verifies",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE)).verify(
+                ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)
+            ),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+    }
+
+    /**
+     * A primary key without a valid user id (one it certified and did not
+     * revoke since) is not valid for verification, nor are its subkeys: GnuPG
+     * imports no key without a self-signed user id. Such a key is never
+     * pinned, and verifies nothing even when an admin adds it.
+     */
+    @Test
+    public void keyWithoutValidUserIdVerifiesNothing() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys orphan =
+            TestPgpKeys.withSigningSubkey("orphan@example.com").withUserIdRevoked();
+        final TestPgpKeys bare = TestPgpKeys.withoutUserId();
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            MatcherAssert.assertThat(
+                "a key whose only user id is revoked is not pinned, nor is a key with none",
+                List.of(
+                    keyring.offer(
+                        ScopedKeyringContract.SCOPE, orphan.armored(), ScopedKeyringContract.ASKED
+                    ),
+                    keyring.offer(
+                        ScopedKeyringContract.SCOPE, bare.armored(), ScopedKeyringContract.ASKED
+                    )
+                ),
+                new IsEqual<>(List.of(ScopedKeyring.Trust.PENDING, ScopedKeyring.Trust.PENDING))
+            );
+            MatcherAssert.assertThat(
+                "each is logged as unusable",
+                Collections.frequency(logs.actions(), "pgp_key_unusable"),
+                new IsEqual<>(2)
+            );
+        }
+        keyring.add(ScopedKeyringContract.SCOPE, orphan.armored(), null, "admin");
+        keyring.add(ScopedKeyringContract.SCOPE, bare.armored(), null, "admin");
+        MatcherAssert.assertThat(
+            "added by an admin, neither primary key nor the subkey is trusted",
+            List.of(
+                keyring.trust(ScopedKeyringContract.SCOPE, orphan.keyId()),
+                keyring.trust(ScopedKeyringContract.SCOPE, orphan.signingKeyId()),
+                keyring.trust(ScopedKeyringContract.SCOPE, bare.keyId())
+            ),
+            new IsEqual<>(
+                List.of(
+                    ScopedKeyring.Trust.UNKNOWN, ScopedKeyring.Trust.UNKNOWN,
+                    ScopedKeyring.Trust.UNKNOWN
+                )
+            )
+        );
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE));
+        MatcherAssert.assertThat(
+            "and their signatures are refused",
+            List.of(
+                verifier.verify(ScopedKeyringContract.DATA, orphan.sign(ScopedKeyringContract.DATA)),
+                verifier.verify(ScopedKeyringContract.DATA, bare.sign(ScopedKeyringContract.DATA))
+            ),
+            new IsEqual<>(
+                List.of(PgpVerifier.Result.UNTRUSTED_KEY, PgpVerifier.Result.UNTRUSTED_KEY)
+            )
+        );
+    }
+
+    /**
+     * The certification of a revoked user id no longer speaks for the key,
+     * as in GnuPG: a newer one that lets the primary key sign does not once
+     * the user id it certifies is revoked.
+     */
+    @Test
+    public void revokedUserIdDoesNotLetThePrimaryKeySign() {
+        final ScopedKeyring keyring = this.keyring();
+        final String other = "terraform:registry.example.com/other";
+        final TestPgpKeys key = TestPgpKeys.withSigningSubkey("certifier@example.com");
+        final TestPgpKeys granted = key.withUserId(
+            "signer@example.com", KeyFlags.SIGN_DATA | KeyFlags.CERTIFY_OTHER, false
+        );
+        final TestPgpKeys withdrawn = key.withUserId(
+            "signer@example.com", KeyFlags.SIGN_DATA | KeyFlags.CERTIFY_OTHER, true
+        );
+        keyring.add(ScopedKeyringContract.SCOPE, granted.armored(), null, "admin");
+        keyring.add(other, withdrawn.armored(), null, "admin");
+        MatcherAssert.assertThat(
+            "the primary key signs while that user id stands",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE)).verify(
+                ScopedKeyringContract.DATA, granted.signWithPrimary(ScopedKeyringContract.DATA)
+            ),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "and not once it is revoked",
+            new PgpVerifier(keyring.trusted(other)).verify(
+                ScopedKeyringContract.DATA, withdrawn.signWithPrimary(ScopedKeyringContract.DATA)
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        MatcherAssert.assertThat(
+            "its subkey still verifies: the key has a valid user id",
+            new PgpVerifier(keyring.trusted(other)).verify(
+                ScopedKeyringContract.DATA, withdrawn.sign(ScopedKeyringContract.DATA)
+            ),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+    }
+
+    /**
+     * A key stored before user id revocations were kept lost them: it stays
+     * as stored, and takes the revocation when it is offered or added again.
+     */
+    @Test
+    public void storedKeyTakesItsUserIdRevocationWhenOfferedAgain() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys key = TestPgpKeys.withSigningSubkey("later@example.com");
+        this.store(keyring, ScopedKeyringContract.trustedRow(key));
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE));
+        MatcherAssert.assertThat(
+            "the stored copy verifies",
+            verifier.verify(ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        keyring.offer(
+            ScopedKeyringContract.SCOPE, key.withUserIdRevoked().armored(), "a later request"
+        );
+        MatcherAssert.assertThat(
+            "the stored copy took the revocation of its only user id",
+            ScopedKeyringContract.revokedUserIds(keyring.all().get(0).armored()),
+            new IsEqual<>(List.of("later@example.com"))
+        );
+        MatcherAssert.assertThat(
+            "and verifies nothing any more",
+            verifier.verify(ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
+    /**
+     * Reading user id revocations makes no stored key valid that was
+     * refused before. Rows added by hand on 2.2.20 kept every signature, so
+     * a newer certification of a revoked user id that says the primary key
+     * only certifies still refuses it, though an older user id lets it sign.
+     */
+    @Test
+    public void storedKeyRefusedBeforeStaysRefused() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys key = TestPgpKeys.generate("signs@example.com")
+            .withUserId("narrow@example.com", KeyFlags.CERTIFY_OTHER, true);
+        this.store(keyring, ScopedKeyringContract.trustedRow(key));
+        MatcherAssert.assertThat(
+            "the primary key, whose newest certification says it only certifies, verifies nothing",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE)).verify(
+                ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
+    /**
+     * A revocation made by a key's designated revoker is kept when the key is
+     * stored. It revokes the key once the scope holds the revoker's key, in
+     * any state, as GnuPG applies it once the revoker's key is in the
+     * keyring. Until then it is ignored, with a {@code WARN} when the key is
+     * stored, naming the revoker.
+     */
+    @Test
+    public void designatedRevokerInScopeRevokes() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys revoker = TestPgpKeys.generate("revoker@example.com");
+        final TestPgpKeys key = TestPgpKeys.withRevoker("revocable@example.com", revoker);
+        keyring.add(ScopedKeyringContract.SCOPE, key.armored(), null, "admin");
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE));
+        MatcherAssert.assertThat(
+            "a key that names a revoker verifies",
+            verifier.verify(ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            keyring.offer(
+                ScopedKeyringContract.SCOPE, key.revokedBy(revoker).armored(), "a later request"
+            );
+            MatcherAssert.assertThat(
+                "the revocation by a revoker the scope does not hold is logged once",
+                logs.records().stream()
+                    .filter(rec -> "revocation_key_missing".equals(rec.reason()))
+                    .map(rec -> List.of(rec.level().name(), rec.action()))
+                    .collect(Collectors.toList()),
+                new IsEqual<>(List.of(List.of("WARN", "pgp_key_revocation")))
+            );
+            MatcherAssert.assertThat(
+                "naming the revoker",
+                logs.records().stream()
+                    .filter(rec -> "revocation_key_missing".equals(rec.reason()))
+                    .allMatch(rec -> rec.message().contains(revoker.fingerprint())),
+                new IsEqual<>(true)
+            );
+        }
+        MatcherAssert.assertThat(
+            "the stored copy keeps the revocation",
+            ScopedKeyringContract.revocationsBy(keyring.all().get(0).armored(), revoker.keyId()),
+            new IsEqual<>(1)
+        );
+        MatcherAssert.assertThat(
+            "the key verifies while the scope does not hold the revoker's key",
+            verifier.verify(ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "the revoker's key is stored pending",
+            keyring.offer(ScopedKeyringContract.SCOPE, revoker.armored(), ScopedKeyringContract.ASKED),
+            new IsEqual<>(ScopedKeyring.Trust.PENDING)
+        );
+        MatcherAssert.assertThat(
+            "and the key is revoked",
+            verifier.verify(ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
+    /**
+     * A revoker's key in the same block revokes as well: a row added by hand
+     * on 2.2.20 may hold several keys.
+     */
+    @Test
+    public void designatedRevokerInSameBlockRevokes() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys revoker = TestPgpKeys.generate("block-revoker@example.com");
+        final TestPgpKeys key = TestPgpKeys.withRevoker("block@example.com", revoker)
+            .revokedBy(revoker);
+        final byte[] block = TestPgpKeys.block(key, revoker);
+        this.store(
+            keyring, ScopedKeyringContract.handAdded(key.keyIdHex(), key.fingerprint(), block)
+        );
+        MatcherAssert.assertThat(
+            "the revoked key verifies nothing",
+            new PgpVerifier(keyring.trusted(ScopedKeyring.MAVEN)).verify(
+                ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        MatcherAssert.assertThat(
+            "the block gives the revoker's key alone",
+            ArmoredKey.keys(new String(block, StandardCharsets.US_ASCII)).keySet(),
+            new IsEqual<>(Set.of(revoker.keyId()))
+        );
+    }
+
+    /**
+     * A key a revoker in the scope revoked is not pinned, even when the
+     * scope has no trusted key.
+     */
+    @Test
+    public void keyRevokedByRevokerInScopeNotPinned() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys revoker = TestPgpKeys.generate("pending-revoker@example.com");
+        this.store(keyring, ScopedKeyringContract.row(revoker, "pending"));
+        final TestPgpKeys key = TestPgpKeys.withRevoker("unpinned@example.com", revoker)
+            .revokedBy(revoker);
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            MatcherAssert.assertThat(
+                "the revoked key is stored pending",
+                keyring.offer(
+                    ScopedKeyringContract.SCOPE, key.armored(), ScopedKeyringContract.ASKED
+                ),
+                new IsEqual<>(ScopedKeyring.Trust.PENDING)
+            );
+            MatcherAssert.assertThat(
+                "logged as unusable, its revoker is not missing",
+                logs.records().stream()
+                    .map(rec -> rec.action() + "/" + rec.reason())
+                    .collect(Collectors.toList()),
+                new IsEqual<>(List.of("pgp_key_unusable/null"))
+            );
+        }
+        MatcherAssert.assertThat(
+            "the scope has no trusted key",
+            keyring.trustedKeys(ScopedKeyringContract.SCOPE),
+            new IsEqual<>(List.of())
+        );
+    }
+
+    /**
+     * A revocation that names the designated revoker but does not verify
+     * over the key, one made before the revoker's key was created, and one
+     * made by a key that is not a designated revoker revoke nothing; the
+     * last is not even kept.
+     */
+    @Test
+    public void revocationThatDoesNotVerifyIsIgnored() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys revoker = TestPgpKeys.generate("true-revoker@example.com");
+        final TestPgpKeys stranger = TestPgpKeys.generate("stranger@example.com");
+        final TestPgpKeys key = TestPgpKeys.withRevoker("kept-valid@example.com", revoker);
+        final TestPgpKeys other = TestPgpKeys.withRevoker("other@example.com", revoker)
+            .revokedBy(revoker);
+        MatcherAssert.assertThat(
+            "the revoker's key is pinned",
+            keyring.offer(ScopedKeyringContract.SCOPE, revoker.armored(), ScopedKeyringContract.ASKED),
+            new IsEqual<>(ScopedKeyring.Trust.TRUSTED)
+        );
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            keyring.add(
+                ScopedKeyringContract.SCOPE,
+                key.withRevocationsOf(other)
+                    .revokedBy(revoker, Instant.now().minus(Duration.ofDays(1)))
+                    .revokedBy(stranger)
+                    .armored(),
+                null, "admin"
+            );
+            MatcherAssert.assertThat(
+                "no revoker is missing",
+                logs.reasons(),
+                new IsEqual<>(List.of())
+            );
+        }
+        MatcherAssert.assertThat(
+            "the key verifies",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE)).verify(
+                ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)
+            ),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        final String stored = ScopedKeyringContract.find(keyring.all(), key.keyIdHex()).armored();
+        MatcherAssert.assertThat(
+            "the revocations naming the revoker are kept, the stranger's is not",
+            List.of(
+                ScopedKeyringContract.revocationsBy(stored, revoker.keyId()),
+                ScopedKeyringContract.revocationsBy(stored, stranger.keyId())
+            ),
+            new IsEqual<>(List.of(2, 0))
+        );
+    }
+
+    /**
+     * A copy of a key keeps at most eight revocations by designated revokers:
+     * nobody can grow a stored key with signatures that only the revoker's
+     * key could tell apart. A copy offered again changes nothing.
+     */
+    @Test
+    public void designatedRevocationsAreBounded() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys revoker = TestPgpKeys.generate("busy-revoker@example.com");
+        TestPgpKeys key = TestPgpKeys.withRevoker("flooded@example.com", revoker);
+        final Instant now = Instant.now();
+        for (int idx = 0; idx < 10; idx += 1) {
+            key = key.revokedBy(revoker, now.plusSeconds(idx));
+        }
+        keyring.add(ScopedKeyringContract.SCOPE, key.armored(), null, "admin");
+        MatcherAssert.assertThat(
+            "eight are kept",
+            ScopedKeyringContract.revocationsBy(keyring.all().get(0).armored(), revoker.keyId()),
+            new IsEqual<>(8)
+        );
+        try (Capture logs = Capture.of("com.auto1.pantera.security.pgp")) {
+            keyring.offer(ScopedKeyringContract.SCOPE, key.armored(), "a later request");
+            MatcherAssert.assertThat(
+                "the same copy offered again changes nothing",
+                logs.actions(),
+                new IsEqual<>(List.of())
+            );
+        }
     }
 
     @Test
@@ -2025,6 +2528,90 @@ public abstract class ScopedKeyringContract {
             boolean res = false;
             while (!res && rings.hasNext()) {
                 res = rings.next().getPublicKey(keyId) != null;
+            }
+            return res;
+        } catch (final IOException err) {
+            throw new UncheckedIOException(err);
+        } catch (final PGPException err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    /**
+     * How many revocations of its primary key a stored key carries that a
+     * key made.
+     *
+     * @param armored ASCII-armored key as stored
+     * @param issuer Id of the key that made them
+     * @return Count
+     */
+    private static int revocationsBy(final String armored, final long issuer) {
+        try (InputStream decoder = PGPUtil.getDecoderStream(
+            new ByteArrayInputStream(armored.getBytes(StandardCharsets.US_ASCII))
+        )) {
+            int res = 0;
+            final Iterator<PGPPublicKeyRing> rings =
+                new BcPGPPublicKeyRingCollection(decoder).getKeyRings();
+            while (rings.hasNext()) {
+                final Iterator<PGPSignature> sigs = rings.next().getPublicKey()
+                    .getSignaturesOfType(PGPSignature.KEY_REVOCATION);
+                while (sigs.hasNext()) {
+                    if (sigs.next().getKeyID() == issuer) {
+                        res += 1;
+                    }
+                }
+            }
+            return res;
+        } catch (final IOException err) {
+            throw new UncheckedIOException(err);
+        } catch (final PGPException err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    /**
+     * A stored key of the scope in a state, as offered on first use.
+     *
+     * @param key Key
+     * @param state State
+     * @return Stored key
+     */
+    private static ScopedKeyring.ScopedKey row(final TestPgpKeys key, final String state) {
+        return new ScopedKeyring.ScopedKey(
+            ScopedKeyringContract.SCOPE, key.keyIdHex(), key.fingerprint(),
+            new String(key.armored(), StandardCharsets.US_ASCII), state,
+            ScopedKeyringContract.ASKED, "first-use", Instant.now(), null
+        );
+    }
+
+    /**
+     * The user ids of a stored key that carry a revocation, made by anyone.
+     *
+     * @param armored ASCII-armored key as stored
+     * @return User ids, in the order of the key
+     */
+    private static List<String> revokedUserIds(final String armored) {
+        try (InputStream decoder = PGPUtil.getDecoderStream(
+            new ByteArrayInputStream(armored.getBytes(StandardCharsets.US_ASCII))
+        )) {
+            final List<String> res = new ArrayList<>();
+            final Iterator<PGPPublicKeyRing> rings =
+                new BcPGPPublicKeyRingCollection(decoder).getKeyRings();
+            while (rings.hasNext()) {
+                final org.bouncycastle.openpgp.PGPPublicKey primary = rings.next().getPublicKey();
+                final Iterator<String> users = primary.getUserIDs();
+                while (users.hasNext()) {
+                    final String user = users.next();
+                    final Iterator<PGPSignature> sigs = primary.getSignaturesForID(user);
+                    boolean revoked = false;
+                    while (sigs != null && sigs.hasNext()) {
+                        revoked = revoked || sigs.next().getSignatureType()
+                            == PGPSignature.CERTIFICATION_REVOCATION;
+                    }
+                    if (revoked) {
+                        res.add(user);
+                    }
+                }
             }
             return res;
         } catch (final IOException err) {

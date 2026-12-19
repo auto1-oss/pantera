@@ -49,7 +49,9 @@ public interface KeyringStore {
      * How long a stored key is valid after its creation, as its primary key
      * verifiably said when the key was indexed: the expiry of the primary
      * key's newest verified self-signature for a primary key, of the newest
-     * verified binding for a subkey. {@link PgpVerifier} reads it on every
+     * verified binding for a subkey, cut at its primary key's expiry (a
+     * subkey is valid only while its primary key is). {@link PgpVerifier}
+     * reads it on every
      * check and never verifies a self-signature itself: verifying changes the
      * state of a signature object, and stored keys are shared by every check.
      *

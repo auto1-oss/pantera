@@ -10,12 +10,15 @@
  */
 package com.auto1.pantera.security.pgp;
 
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import org.bouncycastle.bcpg.PublicKeyAlgorithmTags;
 import org.bouncycastle.bcpg.SignatureSubpacketTags;
 import org.bouncycastle.bcpg.sig.KeyFlags;
+import org.bouncycastle.bcpg.sig.RevocationKey;
 import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.PGPPublicKey;
 import org.bouncycastle.openpgp.PGPSignature;
@@ -26,10 +29,11 @@ import org.bouncycastle.openpgp.operator.bc.BcPGPContentVerifierBuilderProvider;
 /**
  * What a primary key says about itself and its subkeys, counting only the
  * signatures it verifiably made: its self-signatures (a direct-key signature,
- * a certification of one of its user ids), its subkey bindings and its
- * revocations. A signature that names the primary key as issuer but does not
- * verify against it counts for nothing, so nobody without the primary key's
- * private key can extend its expiry, give it a key flag or bind a subkey.
+ * a certification or a revocation of one of its user ids), its subkey
+ * bindings and its revocations. A signature that names the primary key as
+ * issuer but does not verify against it counts for nothing, so nobody
+ * without the primary key's private key can extend its expiry, give it a key
+ * flag or bind a subkey.
  * Bouncy Castle's {@code getValidSeconds()} and key-flag lookups read
  * signatures without verifying them and are not used.
  *
@@ -45,40 +49,112 @@ import org.bouncycastle.openpgp.operator.bc.BcPGPContentVerifierBuilderProvider;
 final class SelfSignatures {
 
     /**
+     * Bit of the class of a revocation-key subpacket that must be set.
+     */
+    private static final int REVOKER_CLASS = 0x80;
+
+    /**
+     * Length of a v4 fingerprint in bytes.
+     */
+    private static final int V4_FINGERPRINT = 20;
+
+    /**
+     * Length of a v6 fingerprint in bytes.
+     */
+    private static final int V6_FINGERPRINT = 32;
+
+    /**
      * Ctor.
      */
     private SelfSignatures() {
     }
 
     /**
-     * The newest self-signature of a primary key that verifies: a direct-key
-     * signature or a certification of one of its user ids.
+     * What a primary key fit for verification says about itself.
+     *
+     * @param signs Whether it may sign data
+     * @param validSeconds How long it is valid after its creation, zero for
+     *  ever
+     */
+    record Self(boolean signs, long validSeconds) {
+    }
+
+    /**
+     * What a primary key says about itself, when it is fit for verification
+     * at all: when it has a valid user id, one it certified (a certification
+     * that verifies) and did not revoke since. A user id is revoked when its
+     * newest verified self-signature is a certification revocation (type
+     * {@code 0x30}); a certification made after the revocation makes it
+     * valid again, as in GnuPG ({@code merge_selfsigs_main} in
+     * {@code g10/getkey.c}), and on equal times the revocation wins. A primary
+     * key without a valid user id, or with no user id but a direct-key
+     * signature, is not fit: GnuPG imports no key without a self-signed user
+     * id ({@code key ...: no valid user IDs}), and Pantera also refuses a key
+     * whose every user id is revoked.
+     *
+     * <p>The key flags and the expiry come from the newest verified
+     * self-signature that is a direct-key signature or a certification of a
+     * valid user id: GnuPG ignores the certification of a revoked user id. A
+     * newer certification of a revoked user id can still narrow them (no
+     * {@code SIGN_DATA}, an earlier expiry), never widen them: Pantera read
+     * such certifications before it kept user id revocations, and a key it
+     * refused then stays refused.</p>
      *
      * @param primary Primary key
-     * @return The newest verified self-signature, if any
+     * @return What it says; empty when it is not fit for verification
      */
-    static Optional<PGPSignature> newest(final PGPPublicKey primary) {
-        PGPSignature newest = null;
+    static Optional<Self> self(final PGPPublicKey primary) {
+        PGPSignature any = null;
+        PGPSignature live = null;
         final Iterator<PGPSignature> direct = primary.getSignaturesOfType(PGPSignature.DIRECT_KEY);
         while (direct.hasNext()) {
             final PGPSignature sig = direct.next();
             if (SelfSignatures.verifies(sig, primary, null)) {
-                newest = SelfSignatures.newer(newest, sig);
+                any = SelfSignatures.newer(any, sig);
+                live = SelfSignatures.newer(live, sig);
             }
         }
+        boolean named = false;
         final Iterator<byte[]> ids = primary.getRawUserIDs();
         while (ids.hasNext()) {
             final byte[] id = ids.next();
-            final Iterator<PGPSignature> certs = primary.getSignaturesForID(id);
-            while (certs != null && certs.hasNext()) {
-                final PGPSignature sig = certs.next();
-                if (PGPSignature.isCertification(sig.getSignatureType())
+            PGPSignature cert = null;
+            PGPSignature withdrawn = null;
+            final Iterator<PGPSignature> sigs = primary.getSignaturesForID(id);
+            while (sigs != null && sigs.hasNext()) {
+                final PGPSignature sig = sigs.next();
+                final int type = sig.getSignatureType();
+                if (PGPSignature.isCertification(type)
                     && SelfSignatures.certifies(sig, id, primary)) {
-                    newest = SelfSignatures.newer(newest, sig);
+                    cert = SelfSignatures.newer(cert, sig);
+                } else if (type == PGPSignature.CERTIFICATION_REVOCATION
+                    && SelfSignatures.certifies(sig, id, primary)) {
+                    withdrawn = SelfSignatures.newer(withdrawn, sig);
+                }
+            }
+            if (cert != null) {
+                any = SelfSignatures.newer(any, cert);
+                if (withdrawn == null
+                    || cert.getCreationTime().after(withdrawn.getCreationTime())) {
+                    named = true;
+                    live = SelfSignatures.newer(live, cert);
                 }
             }
         }
-        return Optional.ofNullable(newest);
+        final Optional<Self> res;
+        if (named) {
+            res = Optional.of(
+                new Self(
+                    SelfSignatures.signs(any) && SelfSignatures.signs(live),
+                    SelfSignatures.earlier(
+                        SelfSignatures.validSeconds(any), SelfSignatures.validSeconds(live)
+                    )
+                )
+            );
+        } else {
+            res = Optional.empty();
+        }
+        return res;
     }
 
     /**
@@ -103,28 +179,176 @@ final class SelfSignatures {
 
     /**
      * How long a key is valid after its creation, as its primary key
-     * verifiably said: the expiry of the primary key's newest verified
-     * self-signature for the primary key, of the subkey's newest verified
-     * binding for a subkey. Neither key flags nor revocations are looked at.
+     * verifiably said: the primary key's own expiry ({@link #self}) for the
+     * primary key; for a subkey, the expiry of its newest verified binding,
+     * cut at the primary key's own expiry ({@link #within}). Neither key
+     * flags nor key revocations are looked at.
      *
      * @param primary Primary key
      * @param key The primary key or one of its subkeys
-     * @return Seconds, zero for ever; empty when the primary key has no
-     *  verified self-signature or the subkey no verified binding: such a key
+     * @return Seconds, zero for ever; empty when the primary key is not fit
+     *  for verification ({@link #self}), the subkey has no verified binding,
+     *  or the primary key expired before the subkey was made: such a key
      *  verifies nothing
      */
     static OptionalLong validity(final PGPPublicKey primary, final PGPPublicKey key) {
         OptionalLong res = OptionalLong.empty();
-        final Optional<PGPSignature> self = SelfSignatures.newest(primary);
+        final Optional<Self> self = SelfSignatures.self(primary);
         if (self.isPresent()) {
-            final Optional<PGPSignature> sig;
+            final long valid = self.get().validSeconds();
             if (key.getKeyID() == primary.getKeyID()) {
-                sig = self;
+                res = OptionalLong.of(valid);
             } else {
-                sig = SelfSignatures.binding(primary, key);
+                final Optional<PGPSignature> binding = SelfSignatures.binding(primary, key);
+                if (binding.isPresent()) {
+                    res = SelfSignatures.within(
+                        primary, valid, key, SelfSignatures.validSeconds(binding.get())
+                    );
+                }
             }
-            if (sig.isPresent()) {
-                res = OptionalLong.of(SelfSignatures.validSeconds(sig.get()));
+        }
+        return res;
+    }
+
+    /**
+     * How long a subkey is valid after its creation, given its binding and
+     * its primary key's validity. A subkey is valid only while its primary
+     * key is: GnuPG ({@code merge_selfsigs} in {@code g10/getkey.c}) marks
+     * every subkey of an expired primary key expired, with the primary key's
+     * expiry when the subkey's own is later or never. So the subkey expires
+     * when the first of the two expires.
+     *
+     * @param primary Primary key
+     * @param valid How long the primary key is valid after its creation
+     *  ({@link #self}); zero for ever
+     * @param subkey Subkey
+     * @param own How long the subkey is valid after its creation, as its
+     *  newest verified binding says; zero for ever
+     * @return Seconds after the subkey's creation, zero for ever; empty when
+     *  the primary key expires no later than the second the subkey was
+     *  made: such a subkey verifies nothing
+     */
+    static OptionalLong within(
+        final PGPPublicKey primary, final long valid, final PGPPublicKey subkey, final long own
+    ) {
+        final OptionalLong res;
+        if (valid == 0L) {
+            res = OptionalLong.of(own);
+        } else {
+            final long left = primary.getCreationTime().getTime() / 1000L + valid
+                - subkey.getCreationTime().getTime() / 1000L;
+            if (left <= 0L) {
+                res = OptionalLong.empty();
+            } else if (own == 0L || own > left) {
+                res = OptionalLong.of(left);
+            } else {
+                res = OptionalLong.of(own);
+            }
+        }
+        return res;
+    }
+
+    /**
+     * The fingerprints of the designated revokers of a primary key: the keys
+     * it named in a revocation-key subpacket of a direct-key self-signature
+     * that verifies, as GnuPG reads them ({@code parse_revkeys} and
+     * {@code merge_selfsigs_main}): from the hashed area of every such
+     * signature, not only the newest, with bit {@code 0x80} of the class
+     * set and a fingerprint of 20 or 32 bytes.
+     *
+     * @param primary Primary key
+     * @return Fingerprints, in the order the key names them
+     */
+    static List<byte[]> revokers(final PGPPublicKey primary) {
+        final List<byte[]> res = new ArrayList<>(1);
+        final Iterator<PGPSignature> direct = primary.getSignaturesOfType(PGPSignature.DIRECT_KEY);
+        while (direct.hasNext()) {
+            final PGPSignature sig = direct.next();
+            final PGPSignatureSubpacketVector hashed = sig.getHashedSubPackets();
+            if (hashed != null && hashed.getRevocationKeys().length > 0
+                && SelfSignatures.verifies(sig, primary, null)) {
+                for (final RevocationKey named : hashed.getRevocationKeys()) {
+                    final byte[] fpr = named.getFingerprint();
+                    if ((named.getSignatureClass() & SelfSignatures.REVOKER_CLASS) != 0
+                        && (fpr.length == SelfSignatures.V4_FINGERPRINT
+                        || fpr.length == SelfSignatures.V6_FINGERPRINT)) {
+                        res.add(fpr);
+                    }
+                }
+            }
+        }
+        return res;
+    }
+
+    /**
+     * The 64-bit key id a fingerprint stands for: the last eight bytes of a
+     * v4 fingerprint, the first eight of a v6 one.
+     *
+     * @param fingerprint Fingerprint of 20 or 32 bytes
+     * @return Key id
+     */
+    static long keyId(final byte[] fingerprint) {
+        final int from;
+        if (fingerprint.length == SelfSignatures.V4_FINGERPRINT) {
+            from = fingerprint.length - Long.BYTES;
+        } else {
+            from = 0;
+        }
+        long res = 0L;
+        for (int idx = from; idx < from + Long.BYTES; idx += 1) {
+            res = res << Byte.SIZE | fingerprint[idx] & 0xFFL;
+        }
+        return res;
+    }
+
+    /**
+     * Whether a key is valid enough, in GnuPG's sense, for a signature it
+     * made to count: a primary key with a direct-key self-signature or a
+     * self-signature over one of its user ids (a certification or a
+     * revocation) that verifies; a subkey whose primary key is such a key,
+     * with a binding that verifies and carries the subkey's back-signature.
+     * Neither revocations nor expiry of the key are looked at: GnuPG counts
+     * a revocation that a revoked or expired designated revoker made
+     * ({@code check_revocation_keys} in {@code g10/sig-check.c}).
+     *
+     * @param primary Primary key of the key
+     * @param key The primary key or one of its subkeys
+     * @return Whether it is valid
+     */
+    static boolean valid(final PGPPublicKey primary, final PGPPublicKey key) {
+        boolean res = SelfSignatures.selfSigned(primary);
+        if (res && key.getKeyID() != primary.getKeyID()) {
+            final Optional<PGPSignature> binding = SelfSignatures.binding(primary, key);
+            res = binding.isPresent()
+                && SelfSignatures.crossCertified(binding.get(), primary, key);
+        }
+        return res;
+    }
+
+    /**
+     * Whether a primary key carries a self-signature that verifies: a
+     * direct-key signature, or a certification or revocation of one of its
+     * user ids.
+     *
+     * @param primary Primary key
+     * @return Whether it does
+     */
+    private static boolean selfSigned(final PGPPublicKey primary) {
+        boolean res = false;
+        final Iterator<PGPSignature> direct = primary.getSignaturesOfType(PGPSignature.DIRECT_KEY);
+        while (!res && direct.hasNext()) {
+            res = SelfSignatures.verifies(direct.next(), primary, null);
+        }
+        final Iterator<byte[]> ids = primary.getRawUserIDs();
+        while (!res && ids.hasNext()) {
+            final byte[] id = ids.next();
+            final Iterator<PGPSignature> sigs = primary.getSignaturesForID(id);
+            while (!res && sigs != null && sigs.hasNext()) {
+                final PGPSignature sig = sigs.next();
+                final int type = sig.getSignatureType();
+                res = (PGPSignature.isCertification(type)
+                    || type == PGPSignature.CERTIFICATION_REVOCATION)
+                    && SelfSignatures.certifies(sig, id, primary);
             }
         }
         return res;
@@ -322,6 +546,25 @@ final class SelfSignatures {
                     }
                 }
             }
+        }
+        return res;
+    }
+
+    /**
+     * The earlier of two expiries, each in seconds after a key's creation.
+     *
+     * @param one Expiry, zero for never
+     * @param other Expiry, zero for never
+     * @return The earlier one, zero when neither expires
+     */
+    private static long earlier(final long one, final long other) {
+        final long res;
+        if (one == 0L) {
+            res = other;
+        } else if (other == 0L) {
+            res = one;
+        } else {
+            res = Math.min(one, other);
         }
         return res;
     }

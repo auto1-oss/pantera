@@ -38,7 +38,7 @@ Approve only after you have checked the key with the publisher. A publisher that
 
 ## When a key is offered again
 
-A key Pantera already stores is refreshed when it is offered again, by a fetch or by an admin. It keeps its state (a `pending` key stays pending) and takes what the new copy adds that its **primary key** signed: a later expiry, a new signing subkey, a new user id, or a revocation. Everything else is dropped: certifications made by other keys, user attributes, and anything the primary key did not sign. A key takes at most **64 KiB** as given and as stored; an offer that would make the stored key larger is not joined, the stored copy is kept and the event is logged. Export a large key without other people's certifications:
+A key Pantera already stores is refreshed when it is offered again, by a fetch or by an admin. It keeps its state (a `pending` key stays pending) and takes what the new copy adds that its **primary key** signed: a later expiry, a new signing subkey, a new user id, a revocation of a user id, or a revocation of the key. Revocations of the key made by its designated revokers are taken too (see [Key validity](#key-validity-as-gnupg-applies-it)). Everything else is dropped: certifications made by other keys, user attributes, and anything the primary key did not sign. A key takes at most **64 KiB** as given and as stored; an offer that would make the stored key larger is not joined, the stored copy is kept and the event is logged. Export a large key without other people's certifications:
 
 ```bash
 gpg --export --armor --export-options export-minimal <key id>
@@ -46,9 +46,25 @@ gpg --export --armor --export-options export-minimal <key id>
 
 A revocation therefore reaches Pantera as soon as the publisher's updated key is offered, or you add it again.
 
+## Key validity, as GnuPG applies it
+
+A trusted key verifies a package only while GnuPG 2.4 would count it valid. Pantera applies GnuPG's rules:
+
+- **Expiry.** A key is valid up to and including the second its expiry names, and expired from the next second (GnuPG compares `key_expire >= curtime`). The time the package's signature was made decides, never the time Pantera checks it: a package signed while the key was valid stays valid.
+- **A subkey ends with its primary key.** A signing subkey is valid only while its primary key is. Once the primary key has expired, the subkey verifies nothing, whatever its own expiry says, and a revoked primary key leaves no subkey that verifies. When the publisher extends the primary key's expiry and the new copy reaches Pantera, the subkey verifies again, up to its own expiry.
+- **A key needs a valid user id.** A user id is valid when the primary key certified it and did not revoke it since: a user id whose newest self-signature is a revocation is revoked, and a later certification makes it valid again. A key whose every user id is revoked, or that has none, verifies nothing, nor do its subkeys. The certification of a revoked user id no longer lets the primary key sign or extends its expiry. Revocations of user ids are stored with the key.
+- **Designated revokers.** A key can name other keys its designated revokers (`gpg --edit-key <key id>`, then `addrevoker`). A revocation of the key made by a designated revoker revokes it when it verifies with the revoker's key, taken from the same armored block or from any key stored in the same scope, `trusted` or `pending`. As in GnuPG, the revoker's key must carry a valid self-signature and be older than the revocation; a revoker whose own key is revoked or expired still revokes.
+- **Signing subkeys need their back-signature** (see [below](#signing-subkeys-need-their-back-signature)).
+
+A revocation by a designated revoker whose key the scope does not hold cannot be verified. Pantera keeps it with the key and ignores it, as GnuPG does, and logs a `WARN` when the key is stored: `event.action: pgp_key_revocation`, `event.outcome: failure`, `event.reason: revocation_key_missing`, with the scope, the key and the revoker's fingerprint. The key may be revoked: get the revoker's key from the publisher and add it to the scope; from then on the revocation revokes the key. Dropping the revoker's key makes the revocation unverifiable again, and the key valid again, as in GnuPG. A key keeps at most eight such revocations: nobody can tell one that verifies from one that does not without the revoker's key, so a copy of the key cannot grow the stored one with more.
+
+Pantera is stricter than GnuPG in one place: GnuPG still checks the signatures of a key whose every user id is revoked (it shows the key with no validity), Pantera refuses them. A key you trust explicitly is the only trust Pantera has, so a key whose owner withdrew every identity is not trusted.
+
+Keys stored before these rules keep what they were stored with. Old rows, added by hand on 2.2.20 or stored by a 2.3.0 pre-release (see [Maven keys from 2.2.20 or a 2.3.0 pre-release](#maven-keys-from-2220-or-a-230-pre-release)), are read with these rules as they are stored. A key stored by a build that dropped the revocations of its user ids, or those of its designated revokers, stays as stored and verifies as it did; offering or adding the key again brings the revocations back and applies the rules. None of these rules makes a key valid that was refused before.
+
 ## Unusable keys
 
-A key is **unusable** when its primary key is revoked, or when neither the primary key nor any subkey may sign data. An unusable key is never pinned on first use: it is stored `pending` and logged. Approving it, or adding it with **Add key**, is refused with `409 pgp_key_unusable`, and the page says so. Ask the publisher for a current key.
+A key is **unusable** when its primary key is revoked (by itself, or by a designated revoker whose key the scope holds), when it has no valid user id, or when neither the primary key nor any subkey may sign data. An unusable key is never pinned on first use: it is stored `pending` and logged. Approving it, or adding it with **Add key**, is refused with `409 pgp_key_unusable`, and the page says so. Ask the publisher for a current key.
 
 ## Signing subkeys need their back-signature
 

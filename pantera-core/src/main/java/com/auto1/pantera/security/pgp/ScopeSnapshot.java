@@ -85,8 +85,9 @@ public final class ScopeSnapshot {
             .collect(Collectors.toUnmodifiableList());
         this.trusted = new HashMap<>();
         this.pending = new HashSet<>();
+        final Revokers revokers = Revokers.rows(rows);
         for (final ScopedKeyring.ScopedKey row : rows) {
-            final Map<Long, ArmoredKey.Signer> parsed = ScopeSnapshot.parsed(row);
+            final Map<Long, ArmoredKey.Signer> parsed = ScopeSnapshot.parsed(row, revokers);
             if (ScopeSnapshot.TRUSTED.equals(row.state())) {
                 this.trusted.putAll(parsed);
             } else {
@@ -289,8 +290,9 @@ public final class ScopeSnapshot {
     ) {
         EcsLogger.warn("com.auto1.pantera.security.pgp")
             .message(
-                "An offered PGP key has no key that may sign (revoked, no signing key, or"
-                    + " signing subkeys without their back-signature) and is stored as pending,"
+                "An offered PGP key has no key that may sign (revoked, no valid user id, no"
+                    + " signing key, or signing subkeys without their back-signature) and is"
+                    + " stored as pending,"
                     + " never pinned: scope " + scope
                     + ", key " + key.keyIdHex() + ", fingerprint " + key.fingerprint()
                     + ", requested for " + requestedFor
@@ -303,6 +305,81 @@ public final class ScopeSnapshot {
     }
 
     /**
+     * Whether a key may verify a data signature in a scope
+     * ({@link ArmoredKey#usable()}), a key revocation by a designated
+     * revoker counting when it verifies with the revoker's key from the
+     * scope ({@link Revokers}).
+     *
+     * @param key The key
+     * @param rows Every stored key of the scope; only read when the key
+     *  carries a key revocation by a designated revoker
+     *  ({@link ArmoredKey#designatedRevocation()})
+     * @return Whether the key may verify
+     */
+    public static boolean usable(final ArmoredKey key, final List<ScopedKeyring.ScopedKey> rows) {
+        final boolean res;
+        if (key.designatedRevocation()) {
+            res = key.usable(Revokers.rows(rows));
+        } else {
+            res = key.usable();
+        }
+        return res;
+    }
+
+    /**
+     * Whether stored armored keys hold a key that may verify a data
+     * signature in a scope ({@link ArmoredKey#usable(String)}), a key
+     * revocation by a designated revoker counting when it verifies with the
+     * revoker's key from the block or the scope.
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @param rows Every stored key of the scope
+     * @return Whether one of the keys may verify
+     * @throws IllegalArgumentException When armored cannot be read
+     */
+    public static boolean usable(final String armored, final List<ScopedKeyring.ScopedKey> rows) {
+        return !ArmoredKey.keys(armored, Revokers.rows(rows)).isEmpty();
+    }
+
+    /**
+     * Log, when a key is stored or changed, the key revocations by its
+     * designated revokers that cannot be verified: the scope holds no key of
+     * the revoker. Such a revocation is ignored, as GnuPG ignores it
+     * ({@code key ... may be revoked: revocation key ... not present}), until
+     * the revoker's key is stored in the scope; then it revokes the key.
+     * Logged {@code pgp_key_revocation}, reason
+     * {@code revocation_key_missing}.
+     *
+     * @param scope Scope, in lower case
+     * @param key The key as stored
+     * @param rows Every stored key of the scope; only read when the key
+     *  carries a key revocation by a designated revoker
+     */
+    public static void revocations(
+        final String scope, final ArmoredKey key, final List<ScopedKeyring.ScopedKey> rows
+    ) {
+        if (key.designatedRevocation()) {
+            final List<String> missing = key.missingRevokers(Revokers.rows(rows));
+            if (!missing.isEmpty()) {
+                EcsLogger.warn("com.auto1.pantera.security.pgp")
+                    .message(
+                        "A PGP key carries a revocation by a designated revoker whose key the"
+                            + " scope does not hold; the revocation is ignored until that key"
+                            + " is added to the scope, and the key may be revoked: scope "
+                            + scope + ", key " + key.keyIdHex() + ", fingerprint "
+                            + key.fingerprint() + ", revoker " + String.join(", ", missing)
+                    )
+                    .eventCategory("configuration")
+                    .eventAction("pgp_key_revocation")
+                    .eventOutcome("failure")
+                    .field("event.reason", "revocation_key_missing")
+                    .field("log.source", "application")
+                    .log();
+            }
+        }
+    }
+
+    /**
      * Log that a stored key took what a copy offered later adds to it: a new
      * subkey, a later expiry or a revocation. A key that may no longer sign
      * after it is logged as unusable.
@@ -310,10 +387,15 @@ public final class ScopeSnapshot {
      * @param scope Scope, in lower case
      * @param key The stored key as it is now
      * @param state State of the stored key, which the refresh keeps
+     * @param rows Every stored key of the scope; only read when the key
+     *  carries a key revocation by a designated revoker
      */
-    public static void refreshed(final String scope, final ArmoredKey key, final String state) {
+    public static void refreshed(
+        final String scope, final ArmoredKey key, final String state,
+        final List<ScopedKeyring.ScopedKey> rows
+    ) {
         final String what = "scope " + scope + ", key " + key.keyIdHex() + ", state " + state;
-        if (key.usable()) {
+        if (ScopeSnapshot.usable(key, rows)) {
             EcsLogger.info("com.auto1.pantera.security.pgp")
                 .message(
                     "A stored PGP key took the certifications of a copy offered later: " + what
@@ -327,7 +409,7 @@ public final class ScopeSnapshot {
             EcsLogger.warn("com.auto1.pantera.security.pgp")
                 .message(
                     "A stored PGP key took the certifications of a copy offered later and has"
-                        + " no key that may sign any more (revoked): " + what
+                        + " no key that may sign any more (revoked, or no valid user id): " + what
                 )
                 .eventCategory("configuration")
                 .eventAction("pgp_key_unusable")
@@ -436,10 +518,17 @@ public final class ScopeSnapshot {
      * back-signature keeps its other keys; the subkeys left out are logged
      * once for each read of the row.
      *
+     * <p>A key revocation by a designated revoker counts when it verifies
+     * with the revoker's key from the row's block or from any row of the
+     * scope, trusted or pending ({@link Revokers}).</p>
+     *
      * @param row Stored key
+     * @param revokers Keys of the scope
      * @return Keys and subkeys by id
      */
-    private static Map<Long, ArmoredKey.Signer> parsed(final ScopedKeyring.ScopedKey row) {
+    private static Map<Long, ArmoredKey.Signer> parsed(
+        final ScopedKeyring.ScopedKey row, final Revokers revokers
+    ) {
         if (!ArmoredKey.keyedById(row.keyIdHex())) {
             EcsLogger.warn("com.auto1.pantera.security.pgp")
                 .message(
@@ -455,7 +544,7 @@ public final class ScopeSnapshot {
         }
         Map<Long, ArmoredKey.Signer> res;
         try {
-            final ArmoredKey.Read read = ArmoredKey.read(row.armored(), row.keyIdHex());
+            final ArmoredKey.Read read = ArmoredKey.read(row.armored(), row.keyIdHex(), revokers);
             ScopeSnapshot.unbacked(row, read.unbacked());
             res = read.keys();
         } catch (final IllegalArgumentException err) {
