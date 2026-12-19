@@ -107,7 +107,7 @@ final class VertxSliceServerBackpressureTest {
                 .build()
         );
 
-        this.server = new VertxSliceServer(this.vertx, slice, 0);
+        this.server = LoopbackServer.of(new VertxSliceServer(this.vertx, slice, 0));
         this.port = this.server.start();
 
         // Download via HTTP
@@ -144,7 +144,7 @@ final class VertxSliceServerBackpressureTest {
                 .build()
         );
 
-        this.server = new VertxSliceServer(this.vertx, slice, 0);
+        this.server = LoopbackServer.of(new VertxSliceServer(this.vertx, slice, 0));
         this.port = this.server.start();
 
         final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(this.port, "/test");
@@ -186,7 +186,7 @@ final class VertxSliceServerBackpressureTest {
                 .build()
         );
 
-        this.server = new VertxSliceServer(this.vertx, slice, 0);
+        this.server = LoopbackServer.of(new VertxSliceServer(this.vertx, slice, 0));
         this.port = this.server.start();
 
         final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(this.port, "/test");
@@ -238,7 +238,7 @@ final class VertxSliceServerBackpressureTest {
                 .build()
         );
 
-        this.server = new VertxSliceServer(this.vertx, slice, 0);
+        this.server = LoopbackServer.of(new VertxSliceServer(this.vertx, slice, 0));
         this.port = this.server.start();
 
         final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(this.port, "/test");
@@ -279,7 +279,7 @@ final class VertxSliceServerBackpressureTest {
                 .build()
         );
 
-        this.server = new VertxSliceServer(this.vertx, slice, 0);
+        this.server = LoopbackServer.of(new VertxSliceServer(this.vertx, slice, 0));
         this.port = this.server.start();
 
         // Do 5 sequential downloads
@@ -312,7 +312,7 @@ final class VertxSliceServerBackpressureTest {
                 .build()
         );
 
-        this.server = new VertxSliceServer(this.vertx, slice, 0);
+        this.server = LoopbackServer.of(new VertxSliceServer(this.vertx, slice, 0));
         this.port = this.server.start();
 
         final AtomicLong totalBytes = new AtomicLong(0);
@@ -364,7 +364,7 @@ final class VertxSliceServerBackpressureTest {
                 .build()
         );
 
-        this.server = new VertxSliceServer(this.vertx, slice, 0);
+        this.server = LoopbackServer.of(new VertxSliceServer(this.vertx, slice, 0));
         this.port = this.server.start();
 
         final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(this.port, "/test");
@@ -411,7 +411,7 @@ final class VertxSliceServerBackpressureTest {
                 .build()
         );
 
-        this.server = new VertxSliceServer(this.vertx, slice, 0);
+        this.server = LoopbackServer.of(new VertxSliceServer(this.vertx, slice, 0));
         this.port = this.server.start();
 
         final AtomicLong successCount = new AtomicLong(0);
@@ -489,7 +489,7 @@ final class VertxSliceServerBackpressureTest {
                     .build()
             );
 
-            try (VertxSliceServer testServer = new VertxSliceServer(this.vertx, slice, 0)) {
+            try (VertxSliceServer testServer = LoopbackServer.of(new VertxSliceServer(this.vertx, slice, 0))) {
                 final int testPort = testServer.start();
 
                 final HttpURLConnection conn = VertxSliceServerBackpressureTest.open(testPort, "/test");

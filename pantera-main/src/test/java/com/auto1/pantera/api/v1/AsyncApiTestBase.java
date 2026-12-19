@@ -25,6 +25,7 @@ import com.auto1.pantera.security.policy.Policy;
 import com.auto1.pantera.settings.PanteraSecurity;
 import com.auto1.pantera.test.TestPanteraCaches;
 import com.auto1.pantera.test.TestSettings;
+import com.auto1.pantera.test.vertxmain.TestVertxMainBuilder;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.vertx.core.Vertx;
@@ -90,6 +91,11 @@ public class AsyncApiTestBase {
      * RS256 test token, generated dynamically in setUp.
      */
     static String TEST_TOKEN;
+
+    /**
+     * Attempts to start the verticle on a fresh port.
+     */
+    private static final int BIND_ATTEMPTS = 5;
 
     /**
      * Server port.
@@ -170,27 +176,43 @@ public class AsyncApiTestBase {
         final JwtTokens jwtTokens = new JwtTokens(
             privateKey, publicKey, null, null, null
         );
-        // AsyncApiVerticle still takes a JWTAuth parameter for backward compat,
-        // but since 2.1.0 it's dead code (RS256 path via jwtTokens is mandatory).
-        // Production passes null here — mirror that to stay honest.
-        final AsyncApiVerticle verticle = new AsyncApiVerticle(
-            new TestPanteraCaches(),
-            storage,
-            0,
-            security,
-            Optional.empty(),
-            null,
-            Optional.empty(),
-            NoopCooldownService.INSTANCE,
-            com.auto1.pantera.cooldown.metadata.NoopCooldownMetadataService.INSTANCE,
-            new TestSettings(),
-            this.testIndex(),
-            sharedDs,
-            jwtTokens
-        );
-        vertx.deployVerticle(verticle, ctx.succeedingThenComplete());
-        this.waitForActualPort(verticle);
+        // The verticle listens on the wildcard address. A port the operating system
+        // picks for a wildcard bind with address reuse can be one that another
+        // program listens on at 127.0.0.1, which then answers the requests of the
+        // test. So the port comes from a probe without address reuse, and a lost
+        // race (the verticle logs the failed bind and never reports a port) is
+        // answered with a fresh port.
+        AsyncApiVerticle verticle = null;
+        for (int attempt = 1; verticle == null; attempt++) {
+            // AsyncApiVerticle still takes a JWTAuth parameter for backward compat,
+            // but since 2.1.0 it's dead code (RS256 path via jwtTokens is mandatory).
+            // The real server passes null here — mirror that to stay honest.
+            final AsyncApiVerticle candidate = new AsyncApiVerticle(
+                new TestPanteraCaches(),
+                storage,
+                TestVertxMainBuilder.freePort(),
+                security,
+                Optional.empty(),
+                null,
+                Optional.empty(),
+                NoopCooldownService.INSTANCE,
+                com.auto1.pantera.cooldown.metadata.NoopCooldownMetadataService.INSTANCE,
+                new TestSettings(),
+                this.testIndex(),
+                sharedDs,
+                jwtTokens
+            );
+            final String id = vertx.deployVerticle(candidate)
+                .toCompletionStage().toCompletableFuture().get(TEST_TIMEOUT, TimeUnit.SECONDS);
+            if (this.waitForActualPort(candidate, attempt < AsyncApiTestBase.BIND_ATTEMPTS)) {
+                verticle = candidate;
+            } else {
+                vertx.undeploy(id).toCompletionStage().toCompletableFuture()
+                    .get(TEST_TIMEOUT, TimeUnit.SECONDS);
+            }
+        }
         this.port = verticle.actualPort();
+        ctx.completeNow();
     }
 
     /**
@@ -317,19 +339,24 @@ public class AsyncApiTestBase {
     /**
      * Waits until the verticle has started listening and the actual port is known.
      * @param verticle The deployed AsyncApiVerticle instance
+     * @param retry Whether the caller starts another verticle when this one did not listen
+     * @return True when it listens, false when it did not within the wait and a retry follows
      */
-    private void waitForActualPort(final AsyncApiVerticle verticle) {
-        final long deadline = System.currentTimeMillis() + Duration.ofMinutes(1).toMillis();
+    private boolean waitForActualPort(final AsyncApiVerticle verticle, final boolean retry) {
+        final long deadline = System.currentTimeMillis()
+            + (retry ? Duration.ofSeconds(10) : Duration.ofMinutes(1)).toMillis();
         while (verticle.actualPort() < 0 && System.currentTimeMillis() < deadline) {
             try {
-                TimeUnit.MILLISECONDS.sleep(100);
+                TimeUnit.MILLISECONDS.sleep(50);
             } catch (final InterruptedException err) {
+                Thread.currentThread().interrupt();
                 break;
             }
         }
-        if (verticle.actualPort() < 0) {
+        if (verticle.actualPort() < 0 && !retry) {
             Assertions.fail("AsyncApiVerticle did not start listening within timeout");
         }
+        return verticle.actualPort() >= 0;
     }
 
 }
