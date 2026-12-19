@@ -30,6 +30,7 @@ import com.auto1.pantera.security.policy.Policy;
 import com.auto1.pantera.settings.PanteraSecurity;
 import com.auto1.pantera.test.TestPanteraCaches;
 import com.auto1.pantera.test.TestSettings;
+import com.auto1.pantera.test.vertxmain.TestVertxMainBuilder;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.vertx.core.Vertx;
@@ -169,7 +170,7 @@ final class CooldownHandlerHistoryTest {
         final AsyncApiVerticle verticle = new AsyncApiVerticle(
             new TestPanteraCaches(),
             storage,
-            0,
+            TestVertxMainBuilder.freePort(),
             security,
             Optional.empty(),
             null,

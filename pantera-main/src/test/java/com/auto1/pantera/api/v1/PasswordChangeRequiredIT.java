@@ -25,6 +25,7 @@ import com.auto1.pantera.db.migration.YamlToDbMigrator;
 import com.auto1.pantera.scheduling.QuartzService;
 import com.auto1.pantera.security.policy.CachedDbPolicy;
 import com.auto1.pantera.settings.YamlSettings;
+import com.auto1.pantera.test.vertxmain.TestVertxMainBuilder;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.vertx.core.Vertx;
@@ -213,7 +214,7 @@ final class PasswordChangeRequiredIT {
             ((CachedDbPolicy) this.settings.authz().policy())::isEnabled
         );
         final AsyncApiVerticle api = new AsyncApiVerticle(
-            this.settings, 0, null, server, tokens,
+            this.settings, TestVertxMainBuilder.freePort(), null, server, tokens,
             NoopCooldownService.INSTANCE, NoopCooldownMetadataService.INSTANCE,
             new AdminDiagnostics(), new StorageMetaCache()
         );
