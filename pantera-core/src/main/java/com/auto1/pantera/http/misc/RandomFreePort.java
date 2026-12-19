@@ -12,6 +12,7 @@ package com.auto1.pantera.http.misc;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 
 /**
@@ -24,7 +25,11 @@ public final class RandomFreePort {
      * @return Free port.
      */
     public static int get() {
-        try (ServerSocket socket = new ServerSocket(0)) {
+        try (ServerSocket socket = new ServerSocket()) {
+            // No address reuse: a port that another program holds on one address
+            // must not look free.
+            socket.setReuseAddress(false);
+            socket.bind(new InetSocketAddress(0));
             return socket.getLocalPort();
         } catch (final IOException exc) {
             throw new UncheckedIOException(exc);
