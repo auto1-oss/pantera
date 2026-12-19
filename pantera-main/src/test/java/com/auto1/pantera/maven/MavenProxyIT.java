@@ -15,6 +15,7 @@ import com.auto1.pantera.test.TestDeployment;
 import org.hamcrest.core.IsAnything;
 import org.hamcrest.core.IsEqual;
 import org.hamcrest.core.StringContains;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -27,6 +28,7 @@ import org.junit.jupiter.params.provider.CsvSource;
  * @since 0.11
  */
 @DisabledOnOs(OS.WINDOWS)
+@Tag("network")
 final class MavenProxyIT {
 
     /**

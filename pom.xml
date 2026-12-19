@@ -94,6 +94,9 @@ Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
     -->
     <micrometer.version>1.17.2</micrometer.version>
     <testcontainers.version>2.0.5</testcontainers.version>
+    <!-- Failsafe leaves out ITs tagged with these JUnit tags. The "network" tag marks ITs
+         that reach a public internet host; -Dit.network=true (profile "network") runs them. -->
+    <it.excludedGroups>network</it.excludedGroups>
   </properties>
   <developers>
     <!-- Required for publishing to central -->
@@ -591,6 +594,7 @@ Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
             <configuration>
               <parallel>none</parallel>
               <trimStackTrace>false</trimStackTrace>
+              <excludedGroups>${it.excludedGroups}</excludedGroups>
               <includes>
                 <include>.*IT.java</include>
                 <include>.*ITCase.java</include>
@@ -607,6 +611,18 @@ Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
           </plugin>
         </plugins>
       </build>
+    </profile>
+    <profile>
+      <id>network</id>
+      <activation>
+        <property>
+          <name>it.network</name>
+          <value>true</value>
+        </property>
+      </activation>
+      <properties>
+        <it.excludedGroups></it.excludedGroups>
+      </properties>
     </profile>
     <profile>
       <id>sonatype</id>

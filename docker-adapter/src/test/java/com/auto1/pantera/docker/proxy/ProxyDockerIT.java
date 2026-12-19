@@ -18,6 +18,7 @@ import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsAnything;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import wtf.g4s8.hamcrest.json.JsonHas;
 import wtf.g4s8.hamcrest.json.StringIsJson;
@@ -25,6 +26,7 @@ import wtf.g4s8.hamcrest.json.StringIsJson;
 /**
  * Integration tests for {@link ProxyDocker}.
  */
+@Tag("network")
 final class ProxyDockerIT {
 
     /**
