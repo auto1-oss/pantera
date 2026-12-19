@@ -75,8 +75,10 @@ final class JettyClientSlicesAndVertxITCase {
     void getsSomeContent(final boolean anonymous) throws IOException {
         final int port = this.startServer(anonymous);
         final HttpURLConnection con = (HttpURLConnection)
-            URI.create(String.format("http://localhost:%s", port)).toURL().openConnection();
+            URI.create(String.format("http://127.0.0.1:%s", port)).toURL().openConnection();
         con.setRequestMethod("GET");
+        con.setConnectTimeout(10_000);
+        con.setReadTimeout(60_000);
         MatcherAssert.assertThat(
             "Response status is 200",
             con.getResponseCode(),
