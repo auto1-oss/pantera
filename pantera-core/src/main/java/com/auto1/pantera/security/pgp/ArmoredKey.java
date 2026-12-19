@@ -51,7 +51,11 @@ import org.bouncycastle.openpgp.bc.BcPGPPublicKeyRingCollection;
  * revocations by the primary key. User ids without such a certification,
  * certifications by other keys, user attributes, and subkeys the primary key
  * neither bound nor revoked are dropped, as is every signature that does not
- * verify. So a
+ * verify. The one exception: key revocations made by a key the primary key
+ * named its designated revoker are kept as they are, at most
+ * {@value #MAX_DESIGNATED}, as GnuPG keeps them: only the revoker's key,
+ * from the same block or the same scope, tells whether one verifies
+ * ({@link Revokers}). So a
  * copy of a key can tell nothing about it that its owner did not sign, and
  * a stored key does not grow with certifications others add to a published
  * copy. A key takes at most {@value #MAX_BYTES} bytes.</p>
@@ -68,6 +72,14 @@ public final class ArmoredKey {
      * The most bytes a key takes, as given and as stored (ASCII-armored).
      */
     public static final int MAX_BYTES = 64 * 1024;
+
+    /**
+     * The most key revocations by designated revokers a key keeps
+     * ({@link #kept}). Nobody here can tell one that verifies from one that
+     * does not before the revoker's key is at hand, so a copy of the key
+     * cannot grow the stored one with more.
+     */
+    static final int MAX_DESIGNATED = 8;
 
     /**
      * Length of a v4 fingerprint in bytes; the table keeps 40 hex digits.
@@ -162,9 +174,11 @@ public final class ArmoredKey {
      * key id, with their primary keys.
      *
      * <p>A primary key that revoked itself (a {@code KEY_REVOCATION}
-     * signature that verifies), or that has no valid user id (one it
-     * certified and did not revoke, {@link SelfSignatures#self}), gives
-     * none, not even its subkeys. Otherwise: the primary key, unless its
+     * signature that verifies), that a designated revoker revoked with a
+     * revocation that verifies with the revoker's key from the same block
+     * ({@link Revokers}), or that has no valid user id (one it certified and
+     * did not revoke, {@link SelfSignatures#self}), gives none, not even its
+     * subkeys. Otherwise: the primary key, unless its
      * newest verified self-signature states key flags without
      * {@code SIGN_DATA}; and each subkey whose newest binding by the primary
      * key verifies and, when it states key flags, includes {@code SIGN_DATA},
@@ -184,11 +198,27 @@ public final class ArmoredKey {
      * @throws IllegalArgumentException When armored cannot be read
      */
     public static Map<Long, Signer> keys(final String armored) {
+        return ArmoredKey.keys(armored, Revokers.NONE);
+    }
+
+    /**
+     * The keys of stored armored keys that may verify a data signature, as
+     * {@link #keys(String)} gives them, with the keys of their scope as
+     * designated revokers beside those of the block.
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @param scope Keys of the scope
+     * @return Keys and subkeys fit to verify, by their 64-bit id
+     * @throws IllegalArgumentException When armored cannot be read
+     */
+    static Map<Long, Signer> keys(final String armored, final Revokers scope) {
         final Map<Long, Signer> keys = new HashMap<>();
         try {
-            for (final PGPPublicKeyRing ring
-                : ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8))) {
-                keys.putAll(ArmoredKey.index(ring));
+            final List<PGPPublicKeyRing> rings =
+                ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8));
+            final Revokers revokers = scope.with(rings);
+            for (final PGPPublicKeyRing ring : rings) {
+                keys.putAll(ArmoredKey.index(ring, new HashSet<>(), revokers));
             }
         } catch (final IOException | PGPException | RuntimeException err) {
             throw new IllegalArgumentException("Stored OpenPGP key cannot be read", err);
@@ -232,6 +262,21 @@ public final class ArmoredKey {
      * @throws IllegalArgumentException When armored cannot be read
      */
     public static Read read(final String armored, final String keyIdHex) {
+        return ArmoredKey.read(armored, keyIdHex, Revokers.NONE);
+    }
+
+    /**
+     * What a stored row stands for, as {@link #read(String, String)} gives
+     * it, with the keys of its scope as designated revokers beside those of
+     * the block.
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @param keyIdHex Id of the row, 16 upper-case hex digits
+     * @param scope Keys of the scope
+     * @return Keys and subkeys fit to verify, and the subkeys left out
+     * @throws IllegalArgumentException When armored cannot be read
+     */
+    static Read read(final String armored, final String keyIdHex, final Revokers scope) {
         if (!ArmoredKey.keyedById(keyIdHex)) {
             return new Read(Map.of(), List.of());
         }
@@ -242,16 +287,17 @@ public final class ArmoredKey {
             boolean own = false;
             final List<PGPPublicKeyRing> rings =
                 ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8));
+            final Revokers revokers = scope.with(rings);
             for (final PGPPublicKeyRing ring : rings) {
                 if (ring.getPublicKey().getKeyID() == id) {
                     own = true;
-                    keys.putAll(ArmoredKey.index(ring, unbacked));
+                    keys.putAll(ArmoredKey.index(ring, unbacked, revokers));
                 }
             }
             if (!own) {
                 for (final PGPPublicKeyRing ring : rings) {
                     final Set<Long> left = new HashSet<>();
-                    final Signer signer = ArmoredKey.index(ring, left).get(id);
+                    final Signer signer = ArmoredKey.index(ring, left, revokers).get(id);
                     if (signer != null) {
                         keys.put(id, signer);
                     }
@@ -406,7 +452,43 @@ public final class ArmoredKey {
      * @return Whether the key may verify
      */
     public boolean usable() {
-        return !ArmoredKey.index(this.ring).isEmpty();
+        return this.usable(Revokers.NONE);
+    }
+
+    /**
+     * Whether the key may verify a data signature, with the keys of its
+     * scope as designated revokers.
+     *
+     * @param scope Keys of the scope
+     * @return Whether the key may verify
+     */
+    boolean usable(final Revokers scope) {
+        return !ArmoredKey.index(
+            this.ring, new HashSet<>(), scope.with(List.of(this.ring))
+        ).isEmpty();
+    }
+
+    /**
+     * Whether the key carries a key revocation made by a designated revoker,
+     * whether it verifies or not: only the keys of the key's scope can tell
+     * ({@link Revokers}).
+     *
+     * @return Whether it does
+     */
+    public boolean designatedRevocation() {
+        return !Revokers.revocations(this.ring.getPublicKey()).isEmpty();
+    }
+
+    /**
+     * The designated revokers that made a key revocation of this key and
+     * whose keys neither this key nor its scope holds: the revocation cannot
+     * be verified and is ignored.
+     *
+     * @param scope Keys of the scope
+     * @return Their fingerprints
+     */
+    List<String> missingRevokers(final Revokers scope) {
+        return scope.with(List.of(this.ring)).missing(this.ring.getPublicKey());
     }
 
     /**
@@ -438,7 +520,7 @@ public final class ArmoredKey {
         // Encoded before the join: Bouncy Castle's join adds to the user id
         // certifications of its first argument.
         final byte[] was = ArmoredKey.encoded(before);
-        final PGPPublicKeyRing joined = ArmoredKey.join(before, this.ring);
+        final PGPPublicKeyRing joined = ArmoredKey.bounded(ArmoredKey.join(before, this.ring));
         final Optional<ArmoredKey> res;
         if (Arrays.equals(ArmoredKey.encoded(joined), was)) {
             res = Optional.empty();
@@ -470,7 +552,7 @@ public final class ArmoredKey {
             } catch (final IllegalStateException err) {
                 throw new IllegalArgumentException(err.getMessage(), err);
             }
-            res = new ArmoredKey(ArmoredKey.join(before, this.ring));
+            res = new ArmoredKey(ArmoredKey.bounded(ArmoredKey.join(before, this.ring)));
         } else {
             res = this;
         }
@@ -484,31 +566,22 @@ public final class ArmoredKey {
     }
 
     /**
-     * The keys of one key that may verify a data signature: see
-     * {@link #keys(String)}.
-     *
-     * @param ring The key
-     * @return Keys and subkeys fit to verify, by their 64-bit id
-     */
-    private static Map<Long, Signer> index(final PGPPublicKeyRing ring) {
-        return ArmoredKey.index(ring, new HashSet<>());
-    }
-
-    /**
      * The keys of one key that may verify a data signature, noting the
      * subkeys bound to sign that are left out for want of a back-signature.
      *
      * @param ring The key
      * @param unbacked Where the ids of those subkeys are added
+     * @param revokers Keys that may be its designated revokers
      * @return Keys and subkeys fit to verify, by their 64-bit id
      */
     private static Map<Long, Signer> index(
-        final PGPPublicKeyRing ring, final Set<Long> unbacked
+        final PGPPublicKeyRing ring, final Set<Long> unbacked, final Revokers revokers
     ) {
         final Map<Long, Signer> keys = new HashMap<>();
         final PGPPublicKey primary = ring.getPublicKey();
         final Optional<SelfSignatures.Self> self = SelfSignatures.self(primary);
-        if (self.isPresent() && !SelfSignatures.revoked(primary)) {
+        if (self.isPresent() && !SelfSignatures.revoked(primary)
+            && !revokers.revoked(primary)) {
             final long valid = self.get().validSeconds();
             if (self.get().signs()) {
                 keys.put(primary.getKeyID(), new Signer(primary, valid));
@@ -547,10 +620,25 @@ public final class ArmoredKey {
     private static PGPPublicKeyRing kept(final PGPPublicKeyRing ring) throws PGPException {
         final PGPPublicKey primary = ring.getPublicKey();
         PGPPublicKey own = primary;
+        final List<Long> revokers = new ArrayList<>(1);
+        for (final byte[] fpr : SelfSignatures.revokers(primary)) {
+            revokers.add(SelfSignatures.keyId(fpr));
+        }
+        int designated = 0;
         for (final PGPSignature sig : ArmoredKey.list(primary.getKeySignatures())) {
             final int type = sig.getSignatureType();
-            if (type != PGPSignature.KEY_REVOCATION && type != PGPSignature.DIRECT_KEY
-                || !SelfSignatures.verifies(sig, primary, null)) {
+            final boolean keep;
+            if (sig.getKeyID() == primary.getKeyID()) {
+                keep = (type == PGPSignature.KEY_REVOCATION || type == PGPSignature.DIRECT_KEY)
+                    && SelfSignatures.verifies(sig, primary, null);
+            } else {
+                keep = type == PGPSignature.KEY_REVOCATION && revokers.contains(sig.getKeyID())
+                    && designated < ArmoredKey.MAX_DESIGNATED;
+            }
+            if (keep && sig.getKeyID() != primary.getKeyID()) {
+                designated += 1;
+            }
+            if (!keep) {
                 own = PGPPublicKey.removeCertification(own, sig);
             }
         }
@@ -707,6 +795,35 @@ public final class ArmoredKey {
     }
 
     /**
+     * A joined key with at most {@value #MAX_DESIGNATED} key revocations by
+     * designated revokers: the first ones, those of the stored copy before
+     * those a copy offered later adds. Both copies hold only what
+     * {@link #kept} keeps, so every key revocation made by another key is
+     * one of a designated revoker.
+     *
+     * @param ring Joined key
+     * @return The key, bounded
+     */
+    private static PGPPublicKeyRing bounded(final PGPPublicKeyRing ring) {
+        final PGPPublicKey primary = ring.getPublicKey();
+        PGPPublicKey own = primary;
+        int designated = 0;
+        for (final PGPSignature sig : Revokers.revocations(primary)) {
+            designated += 1;
+            if (designated > ArmoredKey.MAX_DESIGNATED) {
+                own = PGPPublicKey.removeCertification(own, sig);
+            }
+        }
+        final PGPPublicKeyRing res;
+        if (designated > ArmoredKey.MAX_DESIGNATED) {
+            res = PGPPublicKeyRing.insertPublicKey(ring, own);
+        } else {
+            res = ring;
+        }
+        return res;
+    }
+
+    /**
      * Two copies of one key joined: every certification, subkey and
      * revocation of either. The first copy is changed by the join.
      *
@@ -749,7 +866,7 @@ public final class ArmoredKey {
      * @throws IOException When the data cannot be read
      * @throws PGPException When the data holds something else than public keys
      */
-    private static List<PGPPublicKeyRing> rings(final byte[] data)
+    static List<PGPPublicKeyRing> rings(final byte[] data)
         throws IOException, PGPException {
         final List<PGPPublicKeyRing> rings = new ArrayList<>(1);
         try (InputStream decoder = PGPUtil.getDecoderStream(new ByteArrayInputStream(data))) {

@@ -73,7 +73,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
         final Map<String, ScopedKey> scoped = this.keys.computeIfAbsent(name, any -> new TreeMap<>());
         ScopedKey stored = scoped.get(key.keyIdHex());
         if (stored == null) {
-            final boolean usable = key.usable();
+            final boolean usable = ScopeSnapshot.usable(key, new ArrayList<>(scoped.values()));
             final boolean pinned = scoped.values().stream()
                 .anyMatch(row -> ScopeSnapshot.TRUSTED.equals(row.state()));
             final String state;
@@ -91,6 +91,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
             if (!usable) {
                 ScopeSnapshot.unusable(name, key, requestedFor);
             }
+            ScopeSnapshot.revocations(name, key, new ArrayList<>(scoped.values()));
         } else if (key.fingerprint().equalsIgnoreCase(stored.fingerprint())) {
             final Optional<ArmoredKey> fresh = ScopeSnapshot.refresh(name, key, stored.armored());
             if (fresh.isPresent()) {
@@ -101,7 +102,9 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
                 );
                 scoped.put(key.keyIdHex(), stored);
                 this.views.remove(name);
-                ScopeSnapshot.refreshed(name, fresh.get(), stored.state());
+                final List<ScopedKey> rows = new ArrayList<>(scoped.values());
+                ScopeSnapshot.refreshed(name, fresh.get(), stored.state(), rows);
+                ScopeSnapshot.revocations(name, fresh.get(), rows);
             }
         }
         return ScopeSnapshot.offered(name, stored.state(), stored.fingerprint(), key);
@@ -168,6 +171,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
             )
         );
         this.views.remove(name);
+        ScopeSnapshot.revocations(name, key, new ArrayList<>(scoped.values()));
     }
 
     @Override

@@ -270,7 +270,7 @@ final class AdminPgpKeyringTest {
     @Test
     void addUnusable409(final Vertx vertx) throws Exception {
         final int port = this.serve(vertx, Policy.FREE);
-        for (final TestPgpKeys key : List.of(withdrawn, signless)) {
+        for (final TestPgpKeys key : List.of(withdrawn, signless, TestPgpKeys.withoutUserId())) {
             final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
                 vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
                 new JsonObject().put("scope", AdminPgpKeyringTest.SCOPE)
@@ -391,6 +391,55 @@ final class AdminPgpKeyringTest {
                 .filter(key -> key.keyIdHex().equals(withdrawn.keyIdHex()))
                 .map(ScopedKeyring.ScopedKey::state).collect(Collectors.toList()),
             new IsEqual<>(List.of("pending"))
+        );
+    }
+
+    @Test
+    void addRevokedByRevokerInScope409(final Vertx vertx) throws Exception {
+        final TestPgpKeys revoker = TestPgpKeys.generate("revoker@example.com");
+        final TestPgpKeys key = TestPgpKeys.withRevoker("revoked@example.com", revoker)
+            .revokedBy(revoker);
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, revoker.armored(), AdminPgpKeyringTest.ASKED);
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, this.serve(vertx, Policy.FREE), HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+            new JsonObject().put("scope", AdminPgpKeyringTest.SCOPE)
+                .put("public_key_armored", AdminPgpKeyringTest.text(key.armored()))
+        );
+        MatcherAssert.assertThat(
+            "a key its designated revoker in the scope revoked is not added",
+            res.statusCode(), new IsEqual<>(409)
+        );
+        MatcherAssert.assertThat(
+            "the answer says why", res.bodyAsJsonObject().getString("error"),
+            new IsEqual<>("pgp_key_unusable")
+        );
+        MatcherAssert.assertThat(
+            "only the revoker's key is stored",
+            this.keyring.all().stream().map(ScopedKeyring.ScopedKey::keyIdHex)
+                .collect(Collectors.toList()),
+            new IsEqual<>(List.of(revoker.keyIdHex()))
+        );
+    }
+
+    @Test
+    void approveRevokedByRevokerInScope409(final Vertx vertx) throws Exception {
+        final TestPgpKeys revoker = TestPgpKeys.generate("revoker@example.com");
+        final TestPgpKeys key = TestPgpKeys.withRevoker("revoked@example.com", revoker)
+            .revokedBy(revoker);
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, key.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, revoker.armored(), AdminPgpKeyringTest.ASKED);
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, this.serve(vertx, Policy.FREE), HttpMethod.POST,
+            AdminPgpKeyringTest.approve(key.keyIdHex(), AdminPgpKeyringTest.SCOPE), null
+        );
+        MatcherAssert.assertThat(
+            "a key its designated revoker in the scope revoked is not approved",
+            res.statusCode(), new IsEqual<>(409)
+        );
+        MatcherAssert.assertThat(
+            "the answer says why", res.bodyAsJsonObject().getString("error"),
+            new IsEqual<>("pgp_key_unusable")
         );
     }
 

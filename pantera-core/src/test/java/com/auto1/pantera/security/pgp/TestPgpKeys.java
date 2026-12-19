@@ -20,6 +20,7 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Locale;
 import org.bouncycastle.bcpg.ArmoredOutputStream;
 import org.bouncycastle.bcpg.BCPGOutputStream;
@@ -198,7 +199,7 @@ public final class TestPgpKeys {
         try {
             final PGPKeyPair primary = TestPgpKeys.pair(new Date());
             return new TestPgpKeys(
-                new PGPPublicKeyRing(java.util.List.of(primary.getPublicKey())),
+                new PGPPublicKeyRing(List.of(primary.getPublicKey())),
                 primary, primary.getPrivateKey()
             );
         } catch (final PGPException err) {
@@ -645,6 +646,105 @@ public final class TestPgpKeys {
     }
 
     /**
+     * A key whose primary key signs and names another key's primary key its
+     * designated revoker: a revocation-key subpacket (class {@code 0x80}) in
+     * the hashed area of a direct-key self-signature, as
+     * {@code gpg --edit-key <key> addrevoker} writes it.
+     *
+     * @param user User id
+     * @param revoker Key whose primary key may revoke the new key
+     * @return New key
+     */
+    public static TestPgpKeys withRevoker(final String user, final TestPgpKeys revoker) {
+        final TestPgpKeys key = TestPgpKeys.generate(user);
+        try {
+            final PGPSignatureSubpacketGenerator hashed = new PGPSignatureSubpacketGenerator();
+            hashed.addRevocationKey(
+                false, PublicKeyAlgorithmTags.RSA_GENERAL,
+                revoker.published.getPublicKey().getFingerprint()
+            );
+            final PGPPublicKey primary = key.published.getPublicKey();
+            return new TestPgpKeys(
+                PGPPublicKeyRing.insertPublicKey(
+                    key.published,
+                    PGPPublicKey.addCertification(
+                        primary,
+                        TestPgpKeys.certify(
+                            PGPSignature.DIRECT_KEY, key.master.getPrivateKey(), primary, null,
+                            hashed.generate()
+                        )
+                    )
+                ),
+                key.master, key.signer
+            );
+        } catch (final PGPException err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    /**
+     * This key as published again with a revocation of its primary key made
+     * by another key's primary key, now.
+     *
+     * @param revoker Key whose primary key revokes this one
+     * @return The key as published again; it signs with the same key
+     */
+    public TestPgpKeys revokedBy(final TestPgpKeys revoker) {
+        return this.revokedBy(revoker, Instant.now());
+    }
+
+    /**
+     * This key as published again with a revocation of its primary key made
+     * by another key's primary key at a given time.
+     *
+     * @param revoker Key whose primary key revokes this one
+     * @param when Creation time of the revocation
+     * @return The key as published again; it signs with the same key
+     */
+    public TestPgpKeys revokedBy(final TestPgpKeys revoker, final Instant when) {
+        try {
+            final PGPSignatureSubpacketGenerator hashed = new PGPSignatureSubpacketGenerator();
+            hashed.setSignatureCreationTime(false, Date.from(when));
+            final PGPPublicKey primary = this.published.getPublicKey();
+            return new TestPgpKeys(
+                PGPPublicKeyRing.insertPublicKey(
+                    this.published,
+                    PGPPublicKey.addCertification(
+                        primary,
+                        TestPgpKeys.certify(
+                            PGPSignature.KEY_REVOCATION, revoker.master.getPrivateKey(),
+                            primary, null, hashed.generate()
+                        )
+                    )
+                ),
+                this.master, this.signer
+            );
+        } catch (final PGPException err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    /**
+     * This key as published again with the revocations another key's primary
+     * key carries, made by any key: each names its issuer, but none verifies
+     * over this key.
+     *
+     * @param other Key whose revocations are copied
+     * @return The key as published again; it signs with the same key
+     */
+    public TestPgpKeys withRevocationsOf(final TestPgpKeys other) {
+        PGPPublicKey primary = this.published.getPublicKey();
+        final Iterator<PGPSignature> sigs =
+            other.published.getPublicKey().getSignaturesOfType(PGPSignature.KEY_REVOCATION);
+        while (sigs.hasNext()) {
+            primary = PGPPublicKey.addCertification(primary, sigs.next());
+        }
+        return new TestPgpKeys(
+            PGPPublicKeyRing.insertPublicKey(this.published, primary), this.master, this.signer
+        );
+    }
+
+    /**
      * A key whose primary key signs and has no user id: its only
      * self-signature is a direct-key signature.
      *
@@ -657,7 +757,7 @@ public final class TestPgpKeys {
             hashed.setKeyFlags(false, KeyFlags.SIGN_DATA | KeyFlags.CERTIFY_OTHER);
             return new TestPgpKeys(
                 new PGPPublicKeyRing(
-                    java.util.List.of(
+                    List.of(
                         PGPPublicKey.addCertification(
                             primary.getPublicKey(),
                             TestPgpKeys.certify(

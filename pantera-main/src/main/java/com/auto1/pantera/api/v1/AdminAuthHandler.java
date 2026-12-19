@@ -298,8 +298,14 @@ public final class AdminAuthHandler {
         CompletableFuture.supplyAsync(
             () -> {
                 final ArmoredKey key = ArmoredKey.parse(data);
+                final List<ScopedKeyring.ScopedKey> rows;
+                if (key.designatedRevocation()) {
+                    rows = this.stored(scope.get());
+                } else {
+                    rows = List.of();
+                }
                 final Optional<ArmoredKey> added;
-                if (key.usable()) {
+                if (ScopeSnapshot.usable(key, rows)) {
                     this.keyring.add(scope.get(), data, description, actor);
                     this.sync.changed(this.keyring, scope.get());
                     added = Optional.of(key);
@@ -378,13 +384,13 @@ public final class AdminAuthHandler {
         final String actor = mutation.actor();
         CompletableFuture.supplyAsync(
             () -> {
-                final Optional<ScopedKeyring.ScopedKey> row =
-                    this.stored(scope.get()).stream()
-                        .filter(key -> key.keyIdHex().equals(id.get())).findFirst();
+                final List<ScopedKeyring.ScopedKey> rows = this.stored(scope.get());
+                final Optional<ScopedKeyring.ScopedKey> row = rows.stream()
+                    .filter(key -> key.keyIdHex().equals(id.get())).findFirst();
                 final KeyChange res;
                 if (row.isEmpty() || !ScopeSnapshot.PENDING.equals(row.get().state())) {
                     res = KeyChange.NOT_FOUND;
-                } else if (!AdminAuthHandler.usable(row.get())) {
+                } else if (!AdminAuthHandler.usable(row.get(), rows)) {
                     res = KeyChange.UNUSABLE;
                 } else if (this.keyring.approve(scope.get(), id.get(), actor)) {
                     this.sync.changed(this.keyring, scope.get());
@@ -590,14 +596,19 @@ public final class AdminAuthHandler {
     }
 
     /**
-     * Whether a stored key may sign; a key that cannot be read may not.
+     * Whether a stored key may sign; a key that cannot be read may not. A
+     * key revocation by a designated revoker counts when it verifies with
+     * the revoker's key from the scope.
      * @param key Stored key
+     * @param rows Every stored key of its scope
      * @return Whether it may sign
      */
-    private static boolean usable(final ScopedKeyring.ScopedKey key) {
+    private static boolean usable(
+        final ScopedKeyring.ScopedKey key, final List<ScopedKeyring.ScopedKey> rows
+    ) {
         boolean res;
         try {
-            res = ArmoredKey.usable(key.armored());
+            res = ScopeSnapshot.usable(key.armored(), rows);
         } catch (final IllegalArgumentException ex) {
             res = false;
         }
