@@ -11,7 +11,7 @@ meta:
     refresh-token-expiry-seconds: 604800
   
   credentials:
-    # - type: pantera
+    # - type: local
     - type: keycloak
       url: "http://keycloak:8080"
       realm: pantera
@@ -44,7 +44,7 @@ meta:
         - "@auto1.local"
   
   policy:
-    type: pantera
+    type: local
     eviction_millis: 180000 # optional, default 3 min
     storage:
       type: fs
