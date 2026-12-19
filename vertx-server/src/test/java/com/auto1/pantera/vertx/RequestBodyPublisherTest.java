@@ -173,7 +173,7 @@ final class RequestBodyPublisherTest {
 
     @Test
     @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void cancelledBodyIsNotEnded() throws Exception {
+    void cancelledBodyEndsOnceItsRestIsReadAndThrownAway() throws Exception {
         final Http2LikeStream stream = this.onContext(() -> new Http2LikeStream(this.context));
         final RequestBodyPublisher body = this.onContext(
             () -> new RequestBodyPublisher(stream, this.context)
@@ -189,6 +189,110 @@ final class RequestBodyPublisherTest {
         MatcherAssert.assertThat(
             "the rest of a cancelled body may still be on the connection",
             body.ended(), new IsEqual<>(false)
+        );
+        this.onContext(() -> stream.emit("bc"));
+        this.onContext(() -> stream.end(() -> { }));
+        MatcherAssert.assertThat(
+            "the rest is read and thrown away, and its end ends the body",
+            body.ended(), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "every byte is counted, delivered or thrown away",
+            body.received(), new IsEqual<>(3L)
+        );
+        MatcherAssert.assertThat(
+            "the subscriber saw only what came before its cancel",
+            rec.signals(), new IsEqual<>(List.of("next:a"))
+        );
+    }
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void bodyWhoseDeclaredBytesAllArrivedIsEndedBeforeItsEndIsSignalled() throws Exception {
+        final Http2LikeStream stream = this.onContext(() -> new Http2LikeStream(this.context));
+        final RequestBodyPublisher body = this.onContext(
+            () -> new RequestBodyPublisher(stream, this.context, 3L)
+        );
+        final Recorder rec = new Recorder();
+        this.foreign.submit(() -> body.subscribe(rec)).get();
+        rec.subscription().request(1L);
+        stream.awaitDemand();
+        this.onContext(() -> stream.emit("ab"));
+        MatcherAssert.assertThat(
+            "two of three declared bytes: not read to its end",
+            body.ended(), new IsEqual<>(false)
+        );
+        rec.subscription().request(1L);
+        this.onContext(() -> null);
+        this.onContext(() -> stream.emit("c"));
+        rec.subscription().cancel();
+        this.onContext(() -> null);
+        MatcherAssert.assertThat(
+            "every declared byte arrived and the subscriber let go, as the S3 client"
+                + " does: the body was read to its end",
+            body.ended(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void discardedBodyIsReadToItsEndThenSaysSo() throws Exception {
+        final Http2LikeStream stream = this.onContext(() -> new Http2LikeStream(this.context));
+        final RequestBodyPublisher body = this.onContext(
+            () -> new RequestBodyPublisher(stream, this.context, 5L)
+        );
+        final CountDownLatch done = new CountDownLatch(1);
+        body.discard(done::countDown);
+        stream.awaitDemand();
+        this.onContext(() -> stream.emit("ab"));
+        MatcherAssert.assertThat(
+            "nothing runs before the end of the body",
+            done.getCount(), new IsEqual<>(1L)
+        );
+        this.onContext(() -> stream.emit("cde"));
+        this.onContext(() -> stream.end(() -> { }));
+        MatcherAssert.assertThat(
+            "the end of the thrown-away body runs what waits for it",
+            done.await(10, TimeUnit.SECONDS), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the bytes were read and counted", body.received(), new IsEqual<>(5L)
+        );
+        final Recorder late = new Recorder();
+        body.subscribe(late);
+        late.awaitTerminal();
+        MatcherAssert.assertThat(
+            "a subscriber that comes after the body was thrown away is refused",
+            late.error(), new IsInstanceOf(IllegalStateException.class)
+        );
+    }
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void subscriberThatStillHoldsADiscardedBodyGetsAnError() throws Exception {
+        final Http2LikeStream stream = this.onContext(() -> new Http2LikeStream(this.context));
+        final RequestBodyPublisher body = this.onContext(
+            () -> new RequestBodyPublisher(stream, this.context)
+        );
+        final Recorder rec = new Recorder();
+        this.foreign.submit(() -> body.subscribe(rec)).get();
+        rec.subscription().request(1L);
+        stream.awaitDemand();
+        final CountDownLatch done = new CountDownLatch(1);
+        body.discard(done::countDown);
+        rec.awaitTerminal();
+        MatcherAssert.assertThat(
+            "the request was answered without its body",
+            rec.error(), new IsInstanceOf(IllegalStateException.class)
+        );
+        this.onContext(() -> stream.emit("x"));
+        this.onContext(() -> stream.end(() -> { }));
+        MatcherAssert.assertThat(
+            "the rest goes nowhere: the subscriber saw no byte after its error",
+            rec.signals(), new IsEqual<>(List.of("error"))
+        );
+        MatcherAssert.assertThat(
+            "and the end is still seen", done.await(10, TimeUnit.SECONDS), new IsEqual<>(true)
         );
     }
 

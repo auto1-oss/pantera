@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.reactivestreams.Publisher;
 import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
@@ -51,6 +52,12 @@ import org.reactivestreams.Subscription;
  *
  * <p>Single-use: one subscriber per request body.</p>
  *
+ * <p>Once the subscriber lets go of the body (cancel, failure) or the request was
+ * answered without it ({@link #discard(Runnable)}), the rest of the body is read
+ * and thrown away, and its bytes and its end are still counted: {@link #ended()}
+ * tells whether the body was read to its end, which decides whether an HTTP/1.x
+ * connection can carry another request (see {@link UnreadBody}).</p>
+ *
  * @since 2.2.11
  */
 final class RequestBodyPublisher implements Publisher<ByteBuffer> {
@@ -76,33 +83,114 @@ final class RequestBodyPublisher implements Publisher<ByteBuffer> {
     private final AtomicBoolean subscribed;
 
     /**
-     * Whether the body was read to its end.
+     * Whether the body's end was read: delivered to the subscriber, or read
+     * while the rest of the body was thrown away.
      */
     private final AtomicBoolean ended;
+
+    /**
+     * Declared length of the body, or -1 when it is not declared (chunked).
+     */
+    private final long declared;
+
+    /**
+     * Body bytes read so far: delivered to the subscriber or thrown away.
+     */
+    private final AtomicLong received;
+
+    /**
+     * The subscription, once there is one.
+     */
+    private final AtomicReference<BodySubscription> current;
+
+    /**
+     * Whether the rest of the body is being read and thrown away
+     * (context-confined).
+     */
+    private boolean draining;
+
+    /**
+     * What to run once the body's end is read, or the stream fails, while the
+     * body is thrown away (context-confined).
+     */
+    private Runnable whenDone;
+
+    /**
+     * Ctor for a body of unknown length. Must be called on {@code context}.
+     * @param stream Request body stream
+     * @param context Context the stream delivers its events on
+     */
+    RequestBodyPublisher(final ReadStream<Buffer> stream, final Context context) {
+        this(stream, context, -1L);
+    }
 
     /**
      * Ctor. Must be called on {@code context}: the stream is paused at once
      * so no body bytes are delivered before a subscriber asks for them.
      * @param stream Request body stream
      * @param context Context the stream delivers its events on
+     * @param declared Declared length of the body, or -1 when it is not declared
      */
-    RequestBodyPublisher(final ReadStream<Buffer> stream, final Context context) {
+    RequestBodyPublisher(
+        final ReadStream<Buffer> stream, final Context context, final long declared
+    ) {
         this.stream = Objects.requireNonNull(stream, "stream must not be null");
         this.context = Objects.requireNonNull(context, "context must not be null");
         this.subscribed = new AtomicBoolean();
         this.ended = new AtomicBoolean();
+        this.declared = declared;
+        this.received = new AtomicLong();
+        this.current = new AtomicReference<>();
         stream.pause();
     }
 
     /**
-     * Whether the request body was read to its end: its end reached the
-     * subscriber. False while nobody subscribed, while the body is being read,
-     * and after the subscriber cancelled or the body failed: the rest of the
-     * body may then still be on the connection.
+     * Whether the request body was read to its end: its end was read (delivered
+     * to the subscriber, or read after the subscriber let go of the body), or
+     * every declared byte was. The second covers a subscriber that cancels once it
+     * has the declared length, before the end is signalled, as the S3 client does:
+     * the connection then holds nothing more of this request. False while nobody
+     * subscribed and while the body is still arriving.
      * @return True once the body was read to its end
      */
     boolean ended() {
-        return this.ended.get();
+        return this.ended.get()
+            || this.declared >= 0L && this.received.get() >= this.declared;
+    }
+
+    /**
+     * Body bytes read so far, delivered to the subscriber or thrown away.
+     * @return Bytes
+     */
+    long received() {
+        return this.received.get();
+    }
+
+    /**
+     * Read the rest of the body and throw it away, then run {@code done} once the
+     * body's end is read: at once when it already was, or when the stream fails
+     * (the connection closed). A subscriber that still holds the body gets an
+     * error, and a subscriber that comes later is refused: the request was
+     * answered without its body. Callable from any thread.
+     * @param done What to run once the body ended or failed
+     */
+    void discard(final Runnable done) {
+        this.onContext(
+            () -> {
+                this.whenDone = done;
+                this.subscribed.set(true);
+                final BodySubscription sub = this.current.get();
+                if (sub != null) {
+                    sub.abandon();
+                }
+                if (!this.ended.get()) {
+                    this.drain();
+                }
+                if (this.ended()) {
+                    this.finish();
+                }
+            }
+        );
     }
 
     @Override
@@ -116,8 +204,71 @@ final class RequestBodyPublisher implements Publisher<ByteBuffer> {
             return;
         }
         final BodySubscription sub = new BodySubscription(subscriber);
+        this.current.set(sub);
         subscriber.onSubscribe(sub);
-        sub.onContext(sub::install);
+        this.onContext(sub::install);
+    }
+
+    /**
+     * Run {@code task} on the request context: inline when already there,
+     * otherwise queued. Never throws on the caller's thread.
+     * @param task Context-confined task
+     */
+    private void onContext(final Runnable task) {
+        if (this.context.equals(Vertx.currentContext())) {
+            task.run();
+            return;
+        }
+        try {
+            this.context.runOnContext(ignored -> task.run());
+        } catch (final RuntimeException ex) {
+            // Event loop shut down: the connection is gone with it.
+            EcsLogger.debug(LOGGER)
+                .message("Request body signal dropped: request context no longer accepts tasks")
+                .eventCategory("web")
+                .eventAction("request_body_signal")
+                .eventOutcome("failure")
+                .error(ex)
+                .field("log.source", "application")
+                .log();
+        }
+    }
+
+    /**
+     * Read the rest of the body and throw it away, counting its bytes and marking
+     * its end, so the connection is not left paused. Runs on the context.
+     */
+    private void drain() {
+        if (this.draining) {
+            return;
+        }
+        this.draining = true;
+        try {
+            this.stream.handler(buffer -> this.received.addAndGet(buffer.length()));
+            this.stream.endHandler(
+                ignored -> {
+                    this.ended.set(true);
+                    this.finish();
+                }
+            );
+            this.stream.exceptionHandler(ignored -> this.finish());
+            this.stream.resume();
+        } catch (final IllegalStateException ignored) {
+            // The end was already read (HTTP/1.x refuses handlers then), or the
+            // HTTP/2 stream ended or was reset: nothing is left to read.
+            this.finish();
+        }
+    }
+
+    /**
+     * Run what waits for the end of a discarded body, once. Runs on the context.
+     */
+    private void finish() {
+        final Runnable task = this.whenDone;
+        this.whenDone = null;
+        if (task != null) {
+            task.run();
+        }
     }
 
     /**
@@ -192,7 +343,7 @@ final class RequestBodyPublisher implements Publisher<ByteBuffer> {
         @Override
         public void request(final long amount) {
             if (amount <= 0L) {
-                this.onContext(
+                RequestBodyPublisher.this.onContext(
                     () -> this.fail(
                         new IllegalArgumentException(
                             "Reactive Streams §3.9: request amount must be positive, got " + amount
@@ -205,7 +356,7 @@ final class RequestBodyPublisher implements Publisher<ByteBuffer> {
                 amount, (cur, add) -> cur + add < 0L ? Long.MAX_VALUE : cur + add
             );
             if (this.scheduled.compareAndSet(false, true)) {
-                this.onContext(
+                RequestBodyPublisher.this.onContext(
                     () -> {
                         this.scheduled.set(false);
                         this.forward();
@@ -216,7 +367,7 @@ final class RequestBodyPublisher implements Publisher<ByteBuffer> {
 
         @Override
         public void cancel() {
-            this.onContext(
+            RequestBodyPublisher.this.onContext(
                 () -> {
                     if (!this.done) {
                         this.done = true;
@@ -234,6 +385,12 @@ final class RequestBodyPublisher implements Publisher<ByteBuffer> {
             if (this.done) {
                 return;
             }
+            if (RequestBodyPublisher.this.draining) {
+                // The request was answered and its body thrown away before the
+                // subscriber got here.
+                this.abandon();
+                return;
+            }
             try {
                 RequestBodyPublisher.this.stream.handler(this::next);
                 RequestBodyPublisher.this.stream.endHandler(ignored -> this.complete());
@@ -246,31 +403,6 @@ final class RequestBodyPublisher implements Publisher<ByteBuffer> {
             }
             this.installed = true;
             this.forward();
-        }
-
-        /**
-         * Run {@code task} on the request context: inline when already there,
-         * otherwise queued. Never throws on the caller's thread.
-         * @param task Context-confined task
-         */
-        void onContext(final Runnable task) {
-            if (RequestBodyPublisher.this.context.equals(Vertx.currentContext())) {
-                task.run();
-                return;
-            }
-            try {
-                RequestBodyPublisher.this.context.runOnContext(ignored -> task.run());
-            } catch (final RuntimeException ex) {
-                // Event loop shut down: the connection is gone with it.
-                EcsLogger.debug(LOGGER)
-                    .message("Request body signal dropped: request context no longer accepts tasks")
-                    .eventCategory("web")
-                    .eventAction("request_body_signal")
-                    .eventOutcome("failure")
-                    .error(ex)
-                    .field("log.source", "application")
-                    .log();
-            }
         }
 
         /**
@@ -300,6 +432,7 @@ final class RequestBodyPublisher implements Publisher<ByteBuffer> {
          */
         private void next(final Buffer buffer) {
             if (!this.done) {
+                RequestBodyPublisher.this.received.addAndGet(buffer.length());
                 this.downstream.onNext(RequestBodyPublisher.copy(buffer));
             }
         }
@@ -329,19 +462,30 @@ final class RequestBodyPublisher implements Publisher<ByteBuffer> {
         }
 
         /**
-         * Detach from the stream and let any remaining body bytes drain so
-         * the connection is not left paused (cancel or failure before the
+         * Take the body from the subscriber, which gets an error: the request was
+         * answered without it. Runs on the context.
+         */
+        void abandon() {
+            if (!this.done) {
+                this.done = true;
+                if (!RequestBodyPublisher.this.draining) {
+                    // Draining has handlers of its own on the stream.
+                    this.detach();
+                }
+                this.downstream.onError(
+                    new IllegalStateException("The request was answered before its body was read")
+                );
+            }
+        }
+
+        /**
+         * Detach from the stream and read the rest of the body, throwing it away,
+         * so the connection is not left paused (cancel or failure before the
          * end). Runs on the context.
          */
-        @SuppressWarnings("PMD.EmptyCatchBlock")
         private void release() {
             this.detach();
-            try {
-                RequestBodyPublisher.this.stream.resume();
-            } catch (final IllegalStateException ignored) {
-                // HTTP/2 refuses resume once the body ended or was reset:
-                // nothing left to drain.
-            }
+            RequestBodyPublisher.this.drain();
         }
 
         /**

@@ -12,6 +12,7 @@ package com.auto1.pantera.vertx;
 
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Slice;
+import io.reactivex.Flowable;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientOptions;
 import io.vertx.core.http.HttpConnection;
@@ -21,6 +22,7 @@ import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.http.HttpVersion;
 import io.vertx.core.http.PoolOptions;
 import io.vertx.reactivex.core.Vertx;
+import com.auto1.pantera.http.Response;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -29,6 +31,7 @@ import java.io.OutputStream;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
@@ -45,14 +48,20 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.reactivestreams.Subscriber;
+import org.reactivestreams.Subscription;
 
 /**
  * An answer given while the request body is still unread, over a raw HTTP/1.1
  * socket. The server has not read the body to its end, so the next bytes on the
  * connection are the rest of that body, not a request: the answer carries
- * {@code Connection: close} and the server closes the connection after it. A body
- * the server read to its end keeps the connection open for the next request, and
- * HTTP/2, which has no such header and resets only the stream, keeps its connection.
+ * {@code Connection: close}, the server reads and throws away the rest of the body
+ * until its end or for {@link #LINGER} at most, then closes the connection, and no
+ * request sent after the body on it is served. A client that writes the whole body
+ * before it reads gets the answer. A body the server read to its end, or whose
+ * declared bytes all arrived before the slice let go of it, keeps the connection
+ * open for the next request, and HTTP/2, which has no such header and resets only
+ * the stream, keeps its connection.
  *
  * @since 2.2.21
  */
@@ -87,6 +96,11 @@ final class VertxSliceServerUnreadBodyTest {
     private static final int WAIT_MS = 10_000;
 
     /**
+     * Longest time the server under test reads the rest of a body answered unread.
+     */
+    private static final Duration LINGER = Duration.ofSeconds(2);
+
+    /**
      * Vert.x instance.
      */
     private Vertx vertx;
@@ -117,7 +131,10 @@ final class VertxSliceServerUnreadBodyTest {
                 .setCompressionSupported(true)
                 .setCompressionLevel(1),
             Duration.ZERO,
-            () -> VertxSliceServerUnreadBodyTest.LIMIT
+            Duration.ofSeconds(5),
+            VertxSliceServer.DEFAULT_BODY_BUFFER_THRESHOLD,
+            () -> VertxSliceServerUnreadBodyTest.LIMIT,
+            VertxSliceServerUnreadBodyTest.LINGER
         );
         // Ephemeral port, read back from start(): probing then binding races.
         this.port = this.server.start();
@@ -267,6 +284,152 @@ final class VertxSliceServerUnreadBodyTest {
 
     @Test
     @Timeout(60)
+    void bodyCancelledAfterItsLastByteKeepsTheConnection() throws Exception {
+        try (Socket socket = this.socket()) {
+            final OutputStream out = socket.getOutputStream();
+            out.write(VertxSliceServerUnreadBodyTest.head("/repo/take", LARGE));
+            out.write(new byte[LARGE]);
+            out.flush();
+            final InputStream in = new BufferedInputStream(socket.getInputStream());
+            final Answer answer = Answer.read(in);
+            MatcherAssert.assertThat(
+                "the slice took every declared byte, then let go of the body",
+                answer.body, new IsEqual<>(Integer.toString(LARGE))
+            );
+            MatcherAssert.assertThat(
+                "a body whose declared bytes all arrived keeps the connection",
+                answer.header("connection"), new IsEqual<>(null)
+            );
+            out.write(VertxSliceServerUnreadBodyTest.get("/repo/next"));
+            out.flush();
+            MatcherAssert.assertThat(
+                "the next request on the connection gets its own answer",
+                Answer.read(in).body, new IsEqual<>("next")
+            );
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void clientThatWritesTheWholeBodyFirstReadsTheSizeRefusal() throws Exception {
+        try (Socket socket = this.socket()) {
+            final int declared = (int) LIMIT * 2;
+            final OutputStream out = socket.getOutputStream();
+            out.write(VertxSliceServerUnreadBodyTest.head("/repo/read", declared));
+            VertxSliceServerUnreadBodyTest.send(out, declared);
+            final InputStream in = new BufferedInputStream(socket.getInputStream());
+            final Answer answer = Answer.read(in);
+            MatcherAssert.assertThat(
+                "a client that writes the whole body before it reads gets the 413",
+                answer.status, new IsEqual<>(413)
+            );
+            MatcherAssert.assertThat(
+                "the answer says that the connection closes",
+                answer.header("connection"), new IsEqual<>("close")
+            );
+            MatcherAssert.assertThat(
+                "the server closes the connection once the body ended",
+                VertxSliceServerUnreadBodyTest.closed(in), new IsEqual<>(true)
+            );
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void clientThatWritesTheWholeBodyFirstReadsTheEarlyAnswer() throws Exception {
+        try (Socket socket = this.socket()) {
+            final OutputStream out = socket.getOutputStream();
+            out.write(VertxSliceServerUnreadBodyTest.head("/repo/refuse", LARGE));
+            VertxSliceServerUnreadBodyTest.send(out, LARGE);
+            final InputStream in = new BufferedInputStream(socket.getInputStream());
+            final Answer answer = Answer.read(in);
+            MatcherAssert.assertThat(
+                "a client that writes the whole body before it reads gets the answer",
+                answer.status, new IsEqual<>(413)
+            );
+            MatcherAssert.assertThat(
+                "the server closes the connection once the body ended",
+                VertxSliceServerUnreadBodyTest.closed(in), new IsEqual<>(true)
+            );
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void clientThatStopsMidBodyIsClosedWhenTheBoundExpires() throws Exception {
+        try (Socket socket = this.socket()) {
+            final OutputStream out = socket.getOutputStream();
+            out.write(VertxSliceServerUnreadBodyTest.head("/repo/refuse", LARGE));
+            out.write(new byte[SENT]);
+            out.flush();
+            final InputStream in = new BufferedInputStream(socket.getInputStream());
+            final Answer answer = Answer.read(in);
+            final long start = System.nanoTime();
+            MatcherAssert.assertThat(
+                "the client gets the answer", answer.status, new IsEqual<>(413)
+            );
+            MatcherAssert.assertThat(
+                "the connection closes when the bound expires",
+                VertxSliceServerUnreadBodyTest.closed(in), new IsEqual<>(true)
+            );
+            MatcherAssert.assertThat(
+                "not before: the server waited for the rest of the body",
+                Duration.ofNanos(System.nanoTime() - start).compareTo(LINGER.dividedBy(2)) >= 0,
+                new IsEqual<>(true)
+            );
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void requestAfterABodyAnsweredUnreadIsNeverServed() throws Exception {
+        try (Socket socket = this.socket()) {
+            final OutputStream out = socket.getOutputStream();
+            out.write(VertxSliceServerUnreadBodyTest.head("/repo/refuse", LARGE));
+            VertxSliceServerUnreadBodyTest.send(out, LARGE);
+            out.write(VertxSliceServerUnreadBodyTest.get("/repo/next"));
+            out.flush();
+            final InputStream in = new BufferedInputStream(socket.getInputStream());
+            MatcherAssert.assertThat(
+                "the body was answered unread",
+                Answer.read(in).status, new IsEqual<>(413)
+            );
+            MatcherAssert.assertThat(
+                "the request sent after the body gets no answer: the connection ends",
+                VertxSliceServerUnreadBodyTest.closed(in), new IsEqual<>(true)
+            );
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void requestQueuedBehindAnAnswerGivenBeforeTheBodyIsNeverServed() throws Exception {
+        try (Socket socket = this.socket()) {
+            final OutputStream out = socket.getOutputStream();
+            out.write(VertxSliceServerUnreadBodyTest.head("/repo/slow", LARGE));
+            VertxSliceServerUnreadBodyTest.send(out, LARGE);
+            // Answered inline, before any slice: nothing but the guard stops it.
+            out.write(VertxSliceServerUnreadBodyTest.get("/.health"));
+            out.flush();
+            final InputStream in = new BufferedInputStream(socket.getInputStream());
+            final Answer answer = Answer.read(in);
+            MatcherAssert.assertThat(
+                "the answer began before the body was read, and ended after it",
+                answer.body, new IsEqual<>("slow")
+            );
+            MatcherAssert.assertThat(
+                "the answer says that the connection closes",
+                answer.header("connection"), new IsEqual<>("close")
+            );
+            MatcherAssert.assertThat(
+                "the request queued behind the answer gets none: the connection ends",
+                VertxSliceServerUnreadBodyTest.closed(in), new IsEqual<>(true)
+            );
+        }
+    }
+
+    @Test
+    @Timeout(60)
     void answerBeforeTheBodyIsReadKeepsAnHttp2Connection() throws Exception {
         final HttpClient h2 = this.vertx.getDelegate().createHttpClient(
             new HttpClientOptions()
@@ -324,8 +487,11 @@ final class VertxSliceServerUnreadBodyTest {
     /**
      * The slice under test: {@code /repo/refuse} answers 413 without reading the
      * body, as a slice that refuses a declared size does; {@code /repo/read} reads
-     * the body and answers 201 with its length; anything else answers 200 with the
-     * last path segment.
+     * the body and answers 201 with its length; {@code /repo/take} takes the declared
+     * bytes, cancels and answers 201, as the S3 client does with a sized body;
+     * {@code /repo/slow} lets go of the body at once and answers 200 with a body
+     * whose first byte goes out at once and whose rest comes 500 ms later;
+     * anything else answers 200 with the last path segment.
      * @return Slice
      */
     private static Slice slice() {
@@ -336,6 +502,10 @@ final class VertxSliceServerUnreadBodyTest {
                 res = CompletableFuture.completedFuture(
                     ResponseBuilder.payloadTooLarge().textBody("too large").build()
                 );
+            } else if ("/repo/slow".equals(path)) {
+                res = VertxSliceServerUnreadBodyTest.slow(body);
+            } else if ("/repo/take".equals(path)) {
+                res = VertxSliceServerUnreadBodyTest.take(body);
             } else if ("/repo/read".equals(path)) {
                 res = body.asBytesFuture().thenApply(
                     bytes -> ResponseBuilder.created()
@@ -349,6 +519,126 @@ final class VertxSliceServerUnreadBodyTest {
             }
             return res;
         };
+    }
+
+    /**
+     * Take the declared bytes of a body, then cancel it and answer 201 with their
+     * number, before the body's end is signalled: what the S3 client does with a
+     * body of known size.
+     * @param body Body
+     * @return Answer
+     */
+    private static CompletableFuture<Response> take(final com.auto1.pantera.asto.Content body) {
+        final long declared = body.size().orElseThrow();
+        final CompletableFuture<Response> res = new CompletableFuture<>();
+        body.subscribe(
+            new Subscriber<ByteBuffer>() {
+                private Subscription sub;
+
+                private long seen;
+
+                @Override
+                public void onSubscribe(final Subscription subscription) {
+                    this.sub = subscription;
+                    subscription.request(Long.MAX_VALUE);
+                }
+
+                @Override
+                public void onNext(final ByteBuffer item) {
+                    this.seen += item.remaining();
+                    if (this.seen >= declared) {
+                        this.sub.cancel();
+                        res.complete(
+                            ResponseBuilder.created().textBody(Long.toString(this.seen)).build()
+                        );
+                    }
+                }
+
+                @Override
+                public void onError(final Throwable err) {
+                    res.completeExceptionally(err);
+                }
+
+                @Override
+                public void onComplete() {
+                    res.complete(
+                        ResponseBuilder.created().textBody(Long.toString(this.seen)).build()
+                    );
+                }
+            }
+        );
+        return res;
+    }
+
+    /**
+     * Let go of the body at once, then answer 200 {@code slow}: its head and first
+     * byte go out before the rest of the request body arrives, the rest of the
+     * answer 500 ms later, after the request body ended, on the request's event
+     * loop. An answer that ends there hands a request queued behind it to the
+     * server at once, before anything else runs on the loop.
+     * @param body Body
+     * @return Answer
+     */
+    private static CompletableFuture<Response> slow(final com.auto1.pantera.asto.Content body) {
+        final io.vertx.core.Context loop = io.vertx.core.Vertx.currentContext();
+        body.subscribe(
+            new Subscriber<ByteBuffer>() {
+                @Override
+                public void onSubscribe(final Subscription subscription) {
+                    subscription.cancel();
+                }
+
+                @Override
+                public void onNext(final ByteBuffer item) {
+                    // Cancelled.
+                }
+
+                @Override
+                public void onError(final Throwable err) {
+                    // Cancelled.
+                }
+
+                @Override
+                public void onComplete() {
+                    // Cancelled.
+                }
+            }
+        );
+        return CompletableFuture.completedFuture(
+            ResponseBuilder.ok().body(
+                new com.auto1.pantera.asto.Content.From(
+                    4L,
+                    Flowable.concat(
+                        Flowable.just(ByteBuffer.wrap("s".getBytes(StandardCharsets.US_ASCII))),
+                        Flowable.timer(
+                            500L, TimeUnit.MILLISECONDS,
+                            io.vertx.reactivex.core.RxHelper.scheduler(
+                                io.vertx.reactivex.core.Context.newInstance(loop)
+                            )
+                        ).map(
+                            ignored -> ByteBuffer.wrap("low".getBytes(StandardCharsets.US_ASCII))
+                        )
+                    )
+                )
+            ).build()
+        );
+    }
+
+    /**
+     * Write a body of zero bytes, in chunks, before reading anything.
+     * @param out Stream
+     * @param size Body size
+     * @throws IOException On error, as when the server resets the connection
+     */
+    private static void send(final OutputStream out, final int size) throws IOException {
+        final byte[] chunk = new byte[SENT];
+        int left = size;
+        while (left > 0) {
+            final int len = Math.min(left, chunk.length);
+            out.write(chunk, 0, len);
+            left -= len;
+        }
+        out.flush();
     }
 
     /**
