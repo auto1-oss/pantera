@@ -153,7 +153,8 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
         final String scope, final byte[] armored, final String description, final String actor
     ) {
         final String name = ScopedKeyring.scope(scope);
-        ArmoredKey key = ArmoredKey.parse(armored);
+        final ArmoredKey copy = ArmoredKey.parse(armored);
+        ArmoredKey key = copy;
         final Map<String, ScopedKey> scoped = this.keys.computeIfAbsent(name, any -> new TreeMap<>());
         final ScopedKey before = scoped.get(key.keyIdHex());
         final String asked;
@@ -174,12 +175,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
             name, key.keyIdHex(), key.fingerprint(), key.armored(), state,
             asked, actor, Instant.now(), description
         );
-        if (!old.isEmpty()) {
-            final List<String> wider = ScopeSnapshot.widened(rows, row, old);
-            if (!wider.isEmpty()) {
-                throw new ScopedKeyring.Widening(name, key.keyIdHex(), old, wider);
-            }
-        }
+        ScopeSnapshot.keepRevoked(name, key.keyIdHex(), rows, old, row, copy);
         old.forEach(scoped::remove);
         scoped.put(key.keyIdHex(), row);
         this.views.remove(name);
@@ -227,6 +223,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
             if (keepTrusted && ScopeSnapshot.lastTrusted(rows, gone)) {
                 res = Dropped.refused();
             } else if (!gone.isEmpty()) {
+                ScopeSnapshot.keepRevoked(name, id, rows, gone, null, null);
                 gone.forEach(scoped::remove);
                 this.views.remove(name);
                 ScopeSnapshot.droppedRows(name, id, gone);

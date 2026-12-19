@@ -1294,7 +1294,10 @@ public abstract class ScopedKeyringContract {
      * A revoked copy of a key the scope holds only in an old subkey row that
      * also holds the key of its designated revoker: storing the key and
      * dropping the row would make its primary key verify, which it does not
-     * now. The add changes nothing and is refused.
+     * now. The add changes nothing and is refused, naming the old row as
+     * the row to drop first (the key has no row under its own id to drop).
+     * Dropping that row takes the key out of the scope: neither its primary
+     * key nor its subkey verifies.
      */
     @Test
     public void revokedCopyKeepsAnOldSubkeyRowThatHoldsItsRevoker() {
@@ -1302,30 +1305,53 @@ public abstract class ScopedKeyringContract {
         final TestPgpKeys revoker = TestPgpKeys.generate("revoker@example.com");
         final TestPgpKeys key =
             TestPgpKeys.withRevoker("revoked@example.com", revoker).withNewSubkey();
+        final String sub = TestPgpKeys.hex(key.signingKeyId());
         this.store(
             keyring,
             ScopedKeyringContract.handAdded(
-                TestPgpKeys.hex(key.signingKeyId()), ScopedKeyringContract.OTHER,
-                TestPgpKeys.block(key, revoker)
+                sub, ScopedKeyringContract.OTHER, TestPgpKeys.block(key, revoker)
             )
         );
         final List<ScopedKeyring.ScopedKey> before = keyring.all();
-        Assertions.assertThrows(
+        final ScopedKeyring.Widening refused = Assertions.assertThrows(
             ScopedKeyring.Widening.class,
             () -> keyring.add(
                 ScopedKeyringContract.MAVEN, key.revokedBy(revoker).armored(), "revoked", "admin"
             ),
             "the add is refused"
         );
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.MAVEN));
         MatcherAssert.assertThat(
             "the primary key does not verify",
-            new PgpVerifier(keyring.trusted(ScopedKeyringContract.MAVEN)).verify(
+            verifier.verify(
                 ScopedKeyringContract.DATA, key.signWithPrimary(ScopedKeyringContract.DATA)
             ),
             new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
         );
         MatcherAssert.assertThat(
             "nothing changed", keyring.all(), new IsEqual<>(before)
+        );
+        MatcherAssert.assertThat(
+            "the refusal names the old row to drop first",
+            List.of(refused.keys(), refused.rows()),
+            new IsEqual<>(List.of(List.of(key.keyIdHex()), List.of(sub)))
+        );
+        MatcherAssert.assertThat(
+            "the old row is dropped",
+            keyring.drop(ScopedKeyringContract.MAVEN, sub, false, "admin").removed(),
+            new IsEqual<>(List.of(sub))
+        );
+        MatcherAssert.assertThat(
+            "then neither the primary key nor the subkey verifies",
+            List.of(
+                verifier.verify(
+                    ScopedKeyringContract.DATA, key.signWithPrimary(ScopedKeyringContract.DATA)
+                ),
+                verifier.verify(ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA))
+            ),
+            new IsEqual<>(
+                List.of(PgpVerifier.Result.UNTRUSTED_KEY, PgpVerifier.Result.UNTRUSTED_KEY)
+            )
         );
     }
 
@@ -1373,6 +1399,187 @@ public abstract class ScopedKeyringContract {
         );
         MatcherAssert.assertThat(
             "nothing changed", keyring.all(), new IsEqual<>(before)
+        );
+    }
+
+    /**
+     * A drop never lets a revoked key verify again. Dropping a key takes its
+     * old subkey row along; when that row holds the only copy in the scope
+     * of another key's designated revoker, the other, revoked key would
+     * verify again. The drop changes nothing and names the other key's row
+     * to drop first. Once that row is gone, the drop goes through, and
+     * nothing verifies again.
+     */
+    @Test
+    public void dropThatWouldUnrevokeIsRefused() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys revoker = TestPgpKeys.generate("revoker@example.com");
+        final TestPgpKeys other = TestPgpKeys.withRevoker("other@example.com", revoker);
+        final TestPgpKeys key = TestPgpKeys.generate("key@example.com").withNewSubkey();
+        final String sub = TestPgpKeys.hex(key.signingKeyId());
+        keyring.add(ScopedKeyringContract.MAVEN, key.armored(), null, "admin");
+        this.store(
+            keyring,
+            ScopedKeyringContract.handAdded(
+                sub, ScopedKeyringContract.OTHER, TestPgpKeys.block(key, revoker)
+            )
+        );
+        keyring.add(ScopedKeyringContract.MAVEN, other.revokedBy(revoker).armored(), null, "admin");
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.MAVEN));
+        final List<ScopedKeyring.ScopedKey> before = keyring.all();
+        final ScopedKeyring.Widening refused = Assertions.assertThrows(
+            ScopedKeyring.Widening.class,
+            () -> keyring.drop(ScopedKeyringContract.MAVEN, key.keyIdHex(), false, "admin"),
+            "the drop is refused"
+        );
+        MatcherAssert.assertThat(
+            "nothing changed", keyring.all(), new IsEqual<>(before)
+        );
+        MatcherAssert.assertThat(
+            "the other key stays revoked",
+            verifier.verify(ScopedKeyringContract.DATA, other.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        MatcherAssert.assertThat(
+            "the refusal names the other key, and its row to drop first",
+            List.of(refused.keys(), refused.rows()),
+            new IsEqual<>(List.of(List.of(other.keyIdHex()), List.of(other.keyIdHex())))
+        );
+        MatcherAssert.assertThat(
+            "the row named is dropped",
+            keyring.drop(ScopedKeyringContract.MAVEN, other.keyIdHex(), false, "admin").removed(),
+            new IsEqual<>(List.of(other.keyIdHex()))
+        );
+        MatcherAssert.assertThat(
+            "then the key is dropped with its old row",
+            keyring.drop(ScopedKeyringContract.MAVEN, key.keyIdHex(), false, "admin").removed(),
+            new IsEqual<>(
+                List.of(key.keyIdHex(), sub).stream().sorted().collect(Collectors.toList())
+            )
+        );
+        MatcherAssert.assertThat(
+            "and nothing verifies again",
+            List.of(
+                verifier.verify(ScopedKeyringContract.DATA, other.sign(ScopedKeyringContract.DATA)),
+                verifier.verify(ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)),
+                verifier.verify(
+                    ScopedKeyringContract.DATA, key.signWithPrimary(ScopedKeyringContract.DATA)
+                )
+            ),
+            new IsEqual<>(
+                List.of(
+                    PgpVerifier.Result.UNTRUSTED_KEY, PgpVerifier.Result.UNTRUSTED_KEY,
+                    PgpVerifier.Result.UNTRUSTED_KEY
+                )
+            )
+        );
+    }
+
+    /**
+     * Adding a key again over its own row, when that row holds a whole
+     * block, keeps the key alone and so takes the other keys of the block
+     * out of the scope. When one of them is the only copy in the scope of a
+     * designated revoker, a key it revoked would verify again: the add
+     * changes nothing and names the revoked key's row to drop first. Once
+     * that row is gone, the key is added again.
+     */
+    @Test
+    public void addOverABlockHoldingAnotherKeysRevokerIsRefused() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys revoker = TestPgpKeys.generate("revoker@example.com");
+        final TestPgpKeys key = TestPgpKeys.withRevoker("key@example.com", revoker);
+        final TestPgpKeys other = TestPgpKeys.withRevoker("other@example.com", revoker);
+        this.store(
+            keyring,
+            ScopedKeyringContract.handAdded(
+                key.keyIdHex(), key.fingerprint(), TestPgpKeys.block(key, revoker)
+            )
+        );
+        keyring.add(ScopedKeyringContract.MAVEN, other.revokedBy(revoker).armored(), null, "admin");
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.MAVEN));
+        MatcherAssert.assertThat(
+            "the other key is revoked before",
+            verifier.verify(ScopedKeyringContract.DATA, other.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        final List<ScopedKeyring.ScopedKey> before = keyring.all();
+        final ScopedKeyring.Widening refused = Assertions.assertThrows(
+            ScopedKeyring.Widening.class,
+            () -> keyring.add(ScopedKeyringContract.MAVEN, key.armored(), "again", "admin"),
+            "the add is refused"
+        );
+        MatcherAssert.assertThat(
+            "the other key stays revoked",
+            verifier.verify(ScopedKeyringContract.DATA, other.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        MatcherAssert.assertThat(
+            "nothing changed", keyring.all(), new IsEqual<>(before)
+        );
+        MatcherAssert.assertThat(
+            "the refusal names the other key, and its row to drop first",
+            List.of(refused.keys(), refused.rows()),
+            new IsEqual<>(List.of(List.of(other.keyIdHex()), List.of(other.keyIdHex())))
+        );
+        keyring.drop(ScopedKeyringContract.MAVEN, other.keyIdHex(), false, "admin");
+        keyring.add(ScopedKeyringContract.MAVEN, key.armored(), "again", "admin");
+        MatcherAssert.assertThat(
+            "once that row is gone, the key is added again, alone in its row",
+            ArmoredKey.fingerprints(
+                ScopedKeyringContract.find(keyring.all(), key.keyIdHex()).armored()
+            ),
+            new IsEqual<>(Set.of(key.fingerprint()))
+        );
+    }
+
+    /**
+     * A revoked copy of a key whose own row holds a whole block with the key
+     * of its designated revoker, the only copy in the scope: the join keeps
+     * the key alone, so the revoker's key would leave the scope, the
+     * revocation could no longer be verified, and the key would verify. The
+     * add changes nothing and names the key's own row to drop first; the
+     * key verifies no more than before.
+     */
+    @Test
+    public void revokedCopyOverABlockHoldingItsRevokerIsRefused() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys revoker = TestPgpKeys.generate("revoker@example.com");
+        final TestPgpKeys key = TestPgpKeys.withRevoker("key@example.com", revoker);
+        this.store(
+            keyring,
+            ScopedKeyringContract.handAdded(
+                key.keyIdHex(), key.fingerprint(), TestPgpKeys.block(key, revoker)
+            )
+        );
+        final PgpVerifier verifier = new PgpVerifier(keyring.trusted(ScopedKeyringContract.MAVEN));
+        final PgpVerifier.Result was =
+            verifier.verify(ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA));
+        final List<ScopedKeyring.ScopedKey> before = keyring.all();
+        final ScopedKeyring.Widening refused = Assertions.assertThrows(
+            ScopedKeyring.Widening.class,
+            () -> keyring.add(
+                ScopedKeyringContract.MAVEN, key.revokedBy(revoker).armored(), "revoked", "admin"
+            ),
+            "the add is refused"
+        );
+        MatcherAssert.assertThat(
+            "nothing changed", keyring.all(), new IsEqual<>(before)
+        );
+        MatcherAssert.assertThat(
+            "the key verifies no more than before",
+            verifier.verify(ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(was)
+        );
+        MatcherAssert.assertThat(
+            "the refusal names the key, and its own row to drop first",
+            List.of(refused.keys(), refused.rows()),
+            new IsEqual<>(List.of(List.of(key.keyIdHex()), List.of(key.keyIdHex())))
+        );
+        keyring.drop(ScopedKeyringContract.MAVEN, key.keyIdHex(), false, "admin");
+        MatcherAssert.assertThat(
+            "once that row is dropped, the key verifies nothing",
+            verifier.verify(ScopedKeyringContract.DATA, key.sign(ScopedKeyringContract.DATA)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
         );
     }
 

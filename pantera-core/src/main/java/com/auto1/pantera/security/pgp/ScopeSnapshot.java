@@ -597,22 +597,6 @@ public final class ScopeSnapshot {
     }
 
     /**
-     * Whether an admin's add of a key may drop old rows ({@link #retired}):
-     * the key, as stored, verifies nothing, or it revoked a subkey. When it
-     * may not, the rows of the scope need not be read.
-     *
-     * @param key The key as it is to be stored, joined with the stored copy
-     * @param rows Stored keys of the scope; only read when the key carries a
-     *  key revocation by a designated revoker
-     * @return Whether old rows may go
-     */
-    public static boolean retires(
-        final ArmoredKey key, final List<ScopedKeyring.ScopedKey> rows
-    ) {
-        return !ScopeSnapshot.usable(key, rows) || !key.revokedSubkeys().isEmpty();
-    }
-
-    /**
      * Log that an admin's add dropped old rows of a key ({@link #retired}):
      * {@code pgp_key_drop}, as a drop that takes old rows along is logged.
      *
@@ -670,40 +654,205 @@ public final class ScopeSnapshot {
     }
 
     /**
-     * The keys and subkeys an add would let verify by dropping old rows
-     * ({@link #retired}) beyond what the scope lets verify with the added
-     * row and without the drop. Dropping rows can only do that by dropping
-     * the only copy the scope holds of a designated revoker's key
-     * ({@link Revokers}): a revocation it made no longer verifies, and the
-     * key it revoked verifies again.
+     * Refuse a change of a scope that would let a revoked key verify: a
+     * change never un-revokes. Both keyrings call it for an admin's add (the
+     * join, and the old rows it drops) and for a drop, inside the lock or
+     * the transaction of the change, before anything is changed.
      *
-     * @param rows Every stored key of the scope, trusted or pending
-     * @param row The row the add stores, in place of any row under its id
-     * @param gone Ids of the old rows the add drops
-     * @return Ids of the keys and subkeys, 16 upper-case hex digits, in
-     *  order; empty when the drop widens nothing
+     * <p>A key is revoked when a key revocation of its primary key verifies
+     * ({@link ArmoredKey#revoked(String, Revokers)}) in a row of the scope
+     * before the change, or, for an add, in the copy added, checked with
+     * the keys of the scope and of the copy. After the change, a key the
+     * copy revokes may verify nothing, and a key revoked in the scope
+     * nothing it did not verify before: neither through its primary key nor
+     * through a subkey. A key verifies through the trusted rows that hold it
+     * ({@link ArmoredKey#owners}). So, while a key a designated revoker
+     * revoked has rows, no change takes out the only copy the scope holds
+     * of the revoker's key: not a drop of its row, not an add that drops
+     * old rows, and not an add over a row that holds it beside the added
+     * key, which keeps the added key alone ({@link ArmoredKey#over}).</p>
+     *
+     * @param scope Scope, in lower case
+     * @param key Id of the key the change adds or drops
+     * @param rows Every stored key of the scope before the change
+     * @param gone Ids of the rows the change removes, as stored
+     * @param row The row an add stores, in place of any row under its id;
+     *  null for a drop
+     * @param copy The copy an add was given, before the join; null for a
+     *  drop
+     * @throws ScopedKeyring.Widening When the change would let a revoked key
+     *  verify; it names the keys, and the rows that hold them, to drop
+     *  first, in an order in which each drop goes through
      */
-    public static List<String> widened(
-        final List<ScopedKeyring.ScopedKey> rows, final ScopedKeyring.ScopedKey row,
-        final List<String> gone
+    public static void keepRevoked(
+        final String scope, final String key, final List<ScopedKeyring.ScopedKey> rows,
+        final List<String> gone, final ScopedKeyring.ScopedKey row, final ArmoredKey copy
     ) {
-        final List<ScopedKeyring.ScopedKey> joined = new ArrayList<>(rows.size());
-        rows.stream()
-            .filter(stored -> !stored.keyIdHex().equalsIgnoreCase(row.keyIdHex()))
-            .forEach(joined::add);
-        joined.add(row);
-        final ScopeSnapshot with = new ScopeSnapshot(joined, ScopedKeyring.Mark.NONE);
-        final ScopeSnapshot without = new ScopeSnapshot(
-            joined.stream()
-                .filter(stored -> gone.stream().noneMatch(stored.keyIdHex()::equalsIgnoreCase))
-                .collect(Collectors.toList()),
-            ScopedKeyring.Mark.NONE
-        );
-        return without.trusted.keySet().stream()
-            .filter(id -> !with.trusted.containsKey(id))
-            .map(ArmoredKey::hex)
+        if (!gone.isEmpty() || row != null) {
+            final List<String> keys =
+                ScopeSnapshot.unrevoked(rows, ScopeSnapshot.changed(rows, gone, row), copy);
+            if (!keys.isEmpty()) {
+                throw new ScopedKeyring.Widening(
+                    scope, key,
+                    keys.stream().map(ScopeSnapshot::keyId).sorted()
+                        .collect(Collectors.toUnmodifiableList()),
+                    ScopeSnapshot.first(rows, keys)
+                );
+            }
+        }
+    }
+
+    /**
+     * The revoked keys a change would let verify ({@link #keepRevoked}).
+     *
+     * @param before Every stored key of the scope before the change
+     * @param after Every stored key of the scope as the change leaves it
+     * @param copy The copy an add was given, or null
+     * @return Fingerprints of their primary keys, in order
+     */
+    private static List<String> unrevoked(
+        final List<ScopedKeyring.ScopedKey> before, final List<ScopedKeyring.ScopedKey> after,
+        final ArmoredKey copy
+    ) {
+        final Revokers revokers = Revokers.rows(before);
+        final Set<String> revoked = new HashSet<>();
+        before.forEach(row -> revoked.addAll(ArmoredKey.revoked(row.armored(), revokers)));
+        final Set<String> brought = new HashSet<>();
+        if (copy != null && copy.revoked(revokers)) {
+            brought.add(copy.fingerprint());
+        }
+        final List<String> res;
+        if (revoked.isEmpty() && brought.isEmpty()) {
+            res = List.of();
+        } else {
+            final Map<String, Set<Long>> was = ScopeSnapshot.verifying(before);
+            res = ScopeSnapshot.verifying(after).entrySet().stream()
+                .filter(
+                    now -> brought.contains(now.getKey())
+                        || revoked.contains(now.getKey())
+                        && !was.getOrDefault(now.getKey(), Set.of()).containsAll(now.getValue())
+                )
+                .map(Map.Entry::getKey)
+                .sorted()
+                .collect(Collectors.toUnmodifiableList());
+        }
+        return res;
+    }
+
+    /**
+     * The keys and subkeys each key of a scope lets verify, through the
+     * trusted rows that hold it ({@link ArmoredKey#owners}), read with the
+     * keys of the scope as designated revokers. A row whose block holds its
+     * id in two keys counts for both. Nothing is logged: the scope logs
+     * what it cannot read when it is read to verify.
+     *
+     * @param rows Every stored key of the scope
+     * @return Ids of the keys and subkeys, by the fingerprint of their key
+     */
+    private static Map<String, Set<Long>> verifying(final List<ScopedKeyring.ScopedKey> rows) {
+        final Revokers revokers = Revokers.rows(rows);
+        final Map<String, Set<Long>> res = new HashMap<>();
+        for (final ScopedKeyring.ScopedKey row : rows) {
+            if (ScopeSnapshot.TRUSTED.equals(row.state())) {
+                Set<Long> ids;
+                try {
+                    ids = ArmoredKey.read(row.armored(), row.keyIdHex(), revokers).keys().keySet();
+                } catch (final IllegalArgumentException err) {
+                    ids = Set.of();
+                }
+                if (!ids.isEmpty()) {
+                    for (final String owner : ArmoredKey.owners(row.armored(), row.keyIdHex())) {
+                        res.computeIfAbsent(owner, any -> new HashSet<>()).addAll(ids);
+                    }
+                }
+            }
+        }
+        return res;
+    }
+
+    /**
+     * The rows of a scope as a change leaves them.
+     *
+     * @param rows Every stored key of the scope before the change
+     * @param gone Ids of the rows the change removes, as stored
+     * @param row The row an add stores, in place of any row under its id;
+     *  null for a drop
+     * @return Every stored key of the scope after the change
+     */
+    private static List<ScopedKeyring.ScopedKey> changed(
+        final List<ScopedKeyring.ScopedKey> rows, final List<String> gone,
+        final ScopedKeyring.ScopedKey row
+    ) {
+        final List<ScopedKeyring.ScopedKey> res = rows.stream()
+            .filter(stored -> !gone.contains(stored.keyIdHex()))
+            .filter(stored -> row == null || !stored.keyIdHex().equals(row.keyIdHex()))
+            .collect(Collectors.toCollection(ArrayList::new));
+        if (row != null) {
+            res.add(row);
+        }
+        return res;
+    }
+
+    /**
+     * The rows to drop before a refused change: every row, trusted or
+     * pending, that holds one of the revoked keys ({@link ArmoredKey#owners}),
+     * less those a drop of an earlier one takes along ({@link #dropped}), in
+     * an order in which each drop goes through. A row whose drop would let
+     * a revoked key verify, such as one that holds a key's designated
+     * revoker, comes after the rows of the key it revoked.
+     *
+     * @param rows Every stored key of the scope
+     * @param keys Fingerprints of the revoked keys
+     * @return Ids of the rows, as stored, in order
+     */
+    private static List<String> first(
+        final List<ScopedKeyring.ScopedKey> rows, final List<String> keys
+    ) {
+        final List<ScopedKeyring.ScopedKey> left = new ArrayList<>(rows);
+        final List<String> todo = rows.stream()
+            .filter(
+                row -> !Collections.disjoint(
+                    ArmoredKey.owners(row.armored(), row.keyIdHex()), keys
+                )
+            )
+            .map(ScopedKeyring.ScopedKey::keyIdHex)
             .sorted()
-            .collect(Collectors.toUnmodifiableList());
+            .collect(Collectors.toCollection(ArrayList::new));
+        final List<String> res = new ArrayList<>(todo.size());
+        while (!todo.isEmpty()) {
+            final String next = todo.stream()
+                .filter(
+                    id -> ScopeSnapshot.unrevoked(
+                        left, ScopeSnapshot.changed(left, ScopeSnapshot.dropped(left, id), null),
+                        null
+                    ).isEmpty()
+                )
+                .findFirst()
+                .orElse(todo.get(0));
+            final List<String> gone = ScopeSnapshot.dropped(left, next);
+            res.add(next);
+            left.removeIf(row -> gone.contains(row.keyIdHex()));
+            todo.removeAll(gone);
+            todo.remove(next);
+        }
+        return res;
+    }
+
+    /**
+     * The id of a key from the fingerprint of its primary key: the last 16
+     * hex digits of a v4 fingerprint, the first 16 of a longer one (v5, v6).
+     *
+     * @param fingerprint Fingerprint, upper-case hex digits
+     * @return Key id, 16 upper-case hex digits
+     */
+    private static String keyId(final String fingerprint) {
+        final String res;
+        if (fingerprint.length() == 40) {
+            res = fingerprint.substring(24);
+        } else {
+            res = fingerprint.substring(0, 16);
+        }
+        return res;
     }
 
     /**

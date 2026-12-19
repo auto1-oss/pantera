@@ -281,11 +281,11 @@ public final class AdminAuthHandler {
      * nothing: a key the scope does not hold is not added, the stored copy of
      * a key it holds took the new copy and verifies nothing (the message
      * says which, and names the old rows of the key dropped with it), or
-     * nothing is changed because dropping the old rows of the key would let
-     * keys verify again ({@link ScopedKeyring.Widening}; the message tells
-     * the admin to drop the key). The
-     * key is parsed on a worker: it verifies every signature the key
-     * carries.
+     * nothing is changed because the join or its drop of old rows would let
+     * keys verify that are revoked in the scope or by this copy
+     * ({@link ScopedKeyring.Widening}; the message names them, and the rows
+     * to drop first, in order). The key is parsed on a worker: it verifies
+     * every signature the key carries.
      * @param ctx Routing context
      */
     private void addPgpKey(final RoutingContext ctx) {
@@ -322,12 +322,18 @@ public final class AdminAuthHandler {
                 ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
                     "public_key_armored is not accepted: " + cause.getMessage());
             } else if (cause instanceof ScopedKeyring.Widening widening) {
+                final String then;
+                if (widening.keys().contains(widening.key())) {
+                    then = ". Key " + widening.key() + " then verifies nothing. Do not add this"
+                        + " copy again: without its designated revoker's key in the scope, its"
+                        + " revocation cannot be verified";
+                } else {
+                    then = ", and the copy can then be added";
+                }
                 ApiResponse.sendError(ctx, 409, "pgp_key_unusable",
-                    "Key " + widening.key() + ": adding this copy would drop its old rows ("
-                        + String.join(", ", widening.old()) + "), and with them the only key"
-                        + " of a designated revoker the scope holds, so keys "
-                        + String.join(", ", widening.keys()) + " would verify again. Nothing is"
-                        + " changed. Drop the key instead: Drop removes it and its old rows");
+                    "Key " + widening.key() + ": adding this copy would let keys verify that are"
+                        + " revoked now, in the scope or by this copy: "
+                        + AdminAuthHandler.first(widening) + then);
             } else if (err != null) {
                 mutation.record(
                     "pgp_key_add", "PGP_KEY_ADD", "unknown",
@@ -466,7 +472,11 @@ public final class AdminAuthHandler {
      * scope that pins nothing on first use ({@code maven}) never
      * answers it. HashiCorp's releases read the scope of its providers
      * ({@code terraform:registry.terraform.io/hashicorp}), so that scope is
-     * guarded like any other.
+     * guarded like any other. 409 {@code CONFLICT}, in any scope and with
+     * {@code force=true} too, when the drop would let keys verify that are
+     * revoked in the scope ({@link ScopedKeyring.Widening}): nothing is
+     * removed or audited, and the message names the keys and the rows to
+     * drop first, in order.
      * @param ctx Routing context
      */
     private void dropPgpKey(final RoutingContext ctx) {
@@ -494,7 +504,9 @@ public final class AdminAuthHandler {
             },
             HandlerExecutor.get()
         ).whenComplete((dropped, err) -> {
-            if (err != null || !dropped.removed().isEmpty()) {
+            final Throwable cause = AdminAuthHandler.cause(err);
+            final boolean refused = cause instanceof ScopedKeyring.Widening;
+            if (!refused && (err != null || !dropped.removed().isEmpty())) {
                 mutation.record(
                     "pgp_key_drop", "PGP_KEY_DROP", id.get(),
                     "Admin dropped PGP key " + id.get() + " from scope " + scope.get()
@@ -506,7 +518,18 @@ public final class AdminAuthHandler {
                     err
                 );
             }
-            if (err != null) {
+            if (cause instanceof ScopedKeyring.Widening widening) {
+                final String then;
+                if (widening.keys().contains(id.get())) {
+                    then = "";
+                } else {
+                    then = ", and key " + id.get() + " can then be dropped";
+                }
+                ApiResponse.sendError(ctx, 409, "CONFLICT",
+                    "Dropping key " + id.get() + " from scope " + scope.get() + " would let keys"
+                        + " verify that are revoked now: " + AdminAuthHandler.first(widening)
+                        + then);
+            } else if (err != null) {
                 ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
             } else if (dropped.lastTrusted()) {
                 ApiResponse.sendError(ctx, 409, "last_trusted_key",
@@ -611,6 +634,19 @@ public final class AdminAuthHandler {
             res = res.getCause();
         }
         return res;
+    }
+
+    /**
+     * What a change refused because it would let revoked keys verify
+     * ({@link ScopedKeyring.Widening}) asks of the admin: the keys, that
+     * nothing is changed, and the rows to drop first, in order. They hold
+     * those keys, so dropping them takes trust away.
+     * @param refused The refusal
+     * @return Text for the answer
+     */
+    private static String first(final ScopedKeyring.Widening refused) {
+        return String.join(", ", refused.keys()) + ". Nothing is changed. Drop their rows first,"
+            + " in this order: " + String.join(", ", refused.rows()) + "; that takes trust away";
     }
 
     /**

@@ -429,6 +429,34 @@ public final class ArmoredKey {
     }
 
     /**
+     * The keys of a stored block whose primary key is revoked: a key
+     * revocation of it verifies, made by the key itself or by a designated
+     * revoker whose key is in the block or the scope ({@link Revokers}),
+     * whether the row stands for that key or not. A block that cannot be
+     * read gives none: its keys verify nothing either.
+     *
+     * @param armored ASCII-armored public keys as stored
+     * @param scope Keys of the scope
+     * @return Fingerprints of their primary keys, 40 upper-case hex digits
+     */
+    static Set<String> revoked(final String armored, final Revokers scope) {
+        final Set<String> res = new HashSet<>();
+        try {
+            final List<PGPPublicKeyRing> rings =
+                ArmoredKey.rings(armored.getBytes(StandardCharsets.UTF_8));
+            final Revokers revokers = scope.with(rings);
+            for (final PGPPublicKeyRing ring : rings) {
+                if (ArmoredKey.revoked(ring.getPublicKey(), revokers)) {
+                    res.add(ArmoredKey.fingerprint(ring));
+                }
+            }
+        } catch (final IOException | PGPException | RuntimeException err) {
+            res.clear();
+        }
+        return res;
+    }
+
+    /**
      * Whether stored armored keys hold a key that may verify a data
      * signature: {@link #keys(String)} is not empty.
      *
@@ -520,6 +548,18 @@ public final class ArmoredKey {
         return !ArmoredKey.index(
             this.ring, new HashSet<>(), scope.with(List.of(this.ring))
         ).isEmpty();
+    }
+
+    /**
+     * Whether the primary key is revoked: a key revocation of it verifies,
+     * made by the key itself or by a designated revoker whose key is in this
+     * key or the scope ({@link Revokers}).
+     *
+     * @param scope Keys of the scope
+     * @return Whether it is revoked
+     */
+    boolean revoked(final Revokers scope) {
+        return ArmoredKey.revoked(this.ring.getPublicKey(), scope.with(List.of(this.ring)));
     }
 
     /**
@@ -652,8 +692,7 @@ public final class ArmoredKey {
         final Map<Long, Signer> keys = new HashMap<>();
         final PGPPublicKey primary = ring.getPublicKey();
         final Optional<SelfSignatures.Self> self = SelfSignatures.self(primary);
-        if (self.isPresent() && !SelfSignatures.revoked(primary)
-            && !revokers.revoked(primary)) {
+        if (self.isPresent() && !ArmoredKey.revoked(primary, revokers)) {
             final long valid = self.get().validSeconds();
             if (self.get().signs()) {
                 keys.put(primary.getKeyID(), new Signer(primary, valid));
@@ -679,6 +718,18 @@ public final class ArmoredKey {
             }
         }
         return keys;
+    }
+
+    /**
+     * Whether a primary key is revoked, as {@link #index} reads it: by
+     * itself, or by a designated revoker.
+     *
+     * @param primary Primary key
+     * @param revokers Keys that may be its designated revokers
+     * @return Whether it is revoked
+     */
+    private static boolean revoked(final PGPPublicKey primary, final Revokers revokers) {
+        return SelfSignatures.revoked(primary) || revokers.revoked(primary);
     }
 
     /**
