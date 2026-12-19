@@ -58,8 +58,8 @@ import org.reactivestreams.Subscription;
  * checked: a path its route does not match, a path its filters exclude, the reserved
  * keys of an npm repository, the {@code npm audit} requests of an npm repository, proxy
  * and group, and the tag list of a docker proxy, which cooldown reads first. A request
- * with an {@code Authorization} header reaches them unchecked; the audit of a proxy and
- * of a group checks credentials, and is reached unchecked without credentials where
+ * with an {@code Authorization} header reaches them unchecked; the audit of any npm
+ * repository checks credentials, and is reached unchecked without credentials where
  * {@code anonymous_read} is on. So the body a request declares must not size any
  * buffer. Each request declares 1 GiB (the audit of a proxy or a group 1 MiB, within
  * its body cap) and sends no byte of it; the test thread hands it to the chain the
@@ -167,7 +167,9 @@ final class UncheckedBodyMemoryTest {
         MatcherAssert.assertThat(
             "no buffer is sized by the declared body",
             UncheckedBodyMemoryTest.allocated(
-                this.server("my-npm", ""), "POST", "/my-npm" + UncheckedBodyMemoryTest.AUDIT
+                this.server("my-npm", "  anonymous_read: true\n"), "POST",
+                "/my-npm" + UncheckedBodyMemoryTest.AUDIT,
+                UncheckedBodyMemoryTest.NONE, UncheckedBodyMemoryTest.DECLARED
             ),
             Matchers.lessThan(UncheckedBodyMemoryTest.BOUND)
         );
@@ -339,7 +341,8 @@ final class UncheckedBodyMemoryTest {
      * front of the repository, wired as {@code VertxMain} wires it, below the access-log
      * entry that {@link #serve} adds per request. The repositories known are an npm
      * repository on the port, a member npm repository, and an npm proxy, a docker proxy
-     * and an npm group on the port; the npm proxy and group allow anonymous reads.
+     * and an npm group on the port; the npm proxy and group allow anonymous reads, and
+     * {@code my-npm} does when {@code extra} says so.
      * @param name Repository served
      * @param extra More settings of {@code my-npm}, as YAML lines
      * @return Entry chain

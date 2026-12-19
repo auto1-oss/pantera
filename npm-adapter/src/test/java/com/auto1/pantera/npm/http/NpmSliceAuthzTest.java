@@ -26,6 +26,7 @@ import com.auto1.pantera.security.policy.Policy;
 import java.net.URL;
 import java.security.PermissionCollection;
 import java.security.Permissions;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
@@ -40,7 +41,8 @@ import org.junit.jupiter.api.Test;
  * Action.Standard#WRITE}; profile set requires {@link Action.Standard#WRITE},
  * not {@link Action.Standard#READ}. A role granting write but not delete
  * must not be able to remove versions or dist-tags -- that is the point of
- * this correction, not an oversight.
+ * this correction, not an oversight. {@code npm audit} reads in meaning and
+ * needs {@link Action.Standard#READ}, as on a proxy or a group.
  */
 final class NpmSliceAuthzTest {
 
@@ -53,6 +55,15 @@ final class NpmSliceAuthzTest {
      * Bearer token the auth double accepts.
      */
     private static final String TOKEN = "authz-test-token";
+
+    /**
+     * The requests {@code npm audit} sends.
+     */
+    private static final List<String> AUDITS = List.of(
+        "/-/npm/v1/security/advisories/bulk",
+        "/-/npm/v1/security/audits",
+        "/-/npm/v1/security/audits/quick"
+    );
 
     @Test
     void writeGrantDoesNotAllowRemovingADistTag() throws Exception {
@@ -98,6 +109,47 @@ final class NpmSliceAuthzTest {
             ),
             new IsNot<>(new IsEqual<>(RsStatus.FORBIDDEN))
         );
+    }
+
+    @Test
+    void auditNeedsTheReadPermission() throws Exception {
+        for (final String path : NpmSliceAuthzTest.AUDITS) {
+            MatcherAssert.assertThat(
+                String.format("%s: a user who may not read the repository may not audit", path),
+                this.statusFor(NpmSliceAuthzTest.none(), RqMethod.POST, path),
+                new IsEqual<>(RsStatus.FORBIDDEN)
+            );
+        }
+    }
+
+    @Test
+    void auditWithATokenThatDoesNotAuthenticateIs401() throws Exception {
+        for (final String path : NpmSliceAuthzTest.AUDITS) {
+            MatcherAssert.assertThat(
+                String.format("%s: a token that does not authenticate is refused", path),
+                new NpmSlice(
+                    new URL("http://localhost:8080"), new InMemoryStorage(),
+                    NpmSliceAuthzTest.readOnly(), NpmSliceAuthzTest.auth(),
+                    NpmSliceAuthzTest.REPO, Optional.empty()
+                ).response(
+                    new RequestLine(RqMethod.POST, path),
+                    Headers.from(new Authorization.Bearer("not-a-token")),
+                    Content.EMPTY
+                ).join().status(),
+                new IsEqual<>(RsStatus.UNAUTHORIZED)
+            );
+        }
+    }
+
+    @Test
+    void readGrantAudits() throws Exception {
+        for (final String path : NpmSliceAuthzTest.AUDITS) {
+            MatcherAssert.assertThat(
+                String.format("%s: a reader audits the repository", path),
+                this.statusFor(NpmSliceAuthzTest.readOnly(), RqMethod.POST, path),
+                new IsEqual<>(RsStatus.OK)
+            );
+        }
     }
 
     /**
@@ -155,6 +207,14 @@ final class NpmSliceAuthzTest {
             ));
             return perms;
         };
+    }
+
+    /**
+     * Policy granting nothing.
+     * @return Policy
+     */
+    private static Policy<PermissionCollection> none() {
+        return user -> new Permissions();
     }
 
     /**

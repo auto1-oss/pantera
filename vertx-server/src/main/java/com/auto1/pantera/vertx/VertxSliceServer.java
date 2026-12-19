@@ -696,19 +696,22 @@ public final class VertxSliceServer implements Closeable {
     /**
      * Refuse a request whose body exceeds the hard cap with
      * {@code 413 Payload Too Large}, logging the state transition. On
-     * HTTP/1.x the connection is marked {@code Connection: close} because an
-     * unread (declared) or partially-read (chunked) body would otherwise
-     * desync keep-alive framing; on HTTP/2 only the stream is reset.
+     * HTTP/1.x the answer is marked {@code Connection: close}, and the caller
+     * closes the connection once it is written ({@link UnreadBody#close()}),
+     * because an unread (declared) or partially-read (chunked) body would
+     * otherwise desync keep-alive framing; on HTTP/2 only the stream is reset.
      *
      * @param req The request
      * @param guarded Thread-safe response guard
      * @param declared Declared Content-Length, or -1 when the cap tripped on
      *  a metered chunked body
+     * @param unread The unread body of the request
      */
     private void rejectTooLarge(
         final HttpServerRequest req,
         final GuardedHttpServerResponse guarded,
-        final long declared
+        final long declared,
+        final UnreadBody unread
     ) {
         EcsLogger.warn("com.auto1.pantera.vertx")
             .message("Request body exceeds the hard cap; rejected with 413")
@@ -722,13 +725,12 @@ public final class VertxSliceServer implements Closeable {
             .field("log.source", "http")
             .log();
         final boolean h2 = req.version() == HttpVersion.HTTP_2;
-        if (!h2) {
-            // HTTP/1.x: the unread body would desync keep-alive framing.
-            // HTTP/2 forbids connection-specific headers (RFC 9113 8.2.2);
-            // sending one is a protocol error that kills the whole h2c
-            // connection, and every other stream multiplexed on it.
-            req.response().putHeader("Connection", "close");
-        }
+        // HTTP/1.x: the unread body would desync keep-alive framing.
+        // HTTP/2 forbids connection-specific headers (RFC 9113 8.2.2);
+        // sending one is a protocol error that kills the whole h2c
+        // connection, and every other stream multiplexed on it: refuse()
+        // does nothing there.
+        unread.refuse();
         final String detail = "request body exceeds the configured limit of "
             + this.maxRequestBodyBytes.getAsLong() + " bytes";
         final String message;
@@ -831,6 +833,11 @@ public final class VertxSliceServer implements Closeable {
             final GuardedHttpServerResponse guardedResponse = new GuardedHttpServerResponse(
                 req.response(), requestId
             );
+            // An HTTP/1.x answer given before the body was read to its end
+            // closes the connection after it (see UnreadBody). Watched on the
+            // streaming path, where the slice reads the body; a body below the
+            // buffer threshold is read in full before the slice runs.
+            final UnreadBody unread = new UnreadBody(req);
 
             try {
                 // Set transaction metadata
@@ -863,7 +870,8 @@ public final class VertxSliceServer implements Closeable {
                     // into Content.From and, on an auth-denial path, into an eager
                     // allocation of that size. Chunked bodies are metered below.
                     if (contentLength > this.maxRequestBodyBytes.getAsLong()) {
-                        this.rejectTooLarge(req, guardedResponse, contentLength);
+                        this.rejectTooLarge(req, guardedResponse, contentLength, unread);
+                        unread.close();
                         transaction.setResult("error");
                         transaction.end();
                         this.inFlightRequests.decrementAndGet();
@@ -914,13 +922,13 @@ public final class VertxSliceServer implements Closeable {
                             .field("http.request.body.bytes", contentLength)
                             .field("log.source", "application")
                             .log();
-                        this.serveWithStream(req, contentLength, guardedResponse).whenComplete((result, throwable) -> {
+                        this.serveWithStream(req, contentLength, guardedResponse, unread).whenComplete((result, throwable) -> {
                             try {
                                 if (throwable != null
                                     && com.auto1.pantera.http.RequestBodyTooLargeException.isCause(throwable)) {
                                     // A metered (chunked) body crossed the hard cap while the
                                     // slice was consuming it — a limit, not a server fault.
-                                    this.rejectTooLarge(req, guardedResponse, -1L);
+                                    this.rejectTooLarge(req, guardedResponse, -1L, unread);
                                     transaction.setResult("error");
                                 } else if (throwable != null) {
                                     // The failure is on record already: by the serve stage,
@@ -933,6 +941,8 @@ public final class VertxSliceServer implements Closeable {
                                     transaction.setResult("success");
                                 }
                             } finally {
+                                // The answer ended, whichever path wrote it.
+                                unread.close();
                                 transaction.end();
                                 this.inFlightRequests.decrementAndGet();
                             }
@@ -976,6 +986,7 @@ public final class VertxSliceServer implements Closeable {
                     HttpURLConnection.HTTP_INTERNAL_ERROR,
                     INTERNAL_ERROR_BODY
                 );
+                unread.close();
             }
         };
     }
@@ -1088,12 +1099,14 @@ public final class VertxSliceServer implements Closeable {
      * @param req HTTP request.
      * @param contentLength Known content length, or -1 if unknown (chunked transfer).
      * @param guardedResponse Thread-safe response guard.
+     * @param unread Marks an answer given before the body was read to its end.
      * @return Completion of request serving.
      */
     private CompletionStage<Void> serveWithStream(
         final HttpServerRequest req,
         final long contentLength,
-        final GuardedHttpServerResponse guardedResponse
+        final GuardedHttpServerResponse guardedResponse,
+        final UnreadBody unread
     ) {
         final Headers requestHeaders = VertxSliceServer.requestHeaders(req);
         // One trace context per request: the access slice and every record
@@ -1141,10 +1154,13 @@ public final class VertxSliceServer implements Closeable {
         // until the idle timeout. RequestBodyPublisher confines all stream access
         // to the request context.
         final io.vertx.core.Context reqContext = io.vertx.core.Vertx.currentContext();
-        final org.reactivestreams.Publisher<ByteBuffer> bodyStream = new RequestBodyPublisher(
+        final RequestBodyPublisher bodyStream = new RequestBodyPublisher(
             req.getDelegate(),
             reqContext != null ? reqContext : this.vertx.getDelegate().getOrCreateContext()
         );
+        // An answer whose head is written before the slice read the body to its
+        // end (it refused the body, or failed) closes an HTTP/1.x connection.
+        unread.watch(bodyStream::ended);
 
         // Create Content: with known size when Content-Length is present,
         // or without size for chunked transfers. Either way the ACTUAL bytes

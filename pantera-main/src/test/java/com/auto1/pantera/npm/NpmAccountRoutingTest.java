@@ -311,24 +311,26 @@ final class NpmAccountRoutingTest {
     }
 
     @Test
-    void anonymousAuditThroughFlaggedNpmGroupIsServed(@TempDir final Path tmp) throws Exception {
+    void anonymousAuditThroughFlaggedNpmGroupReachesItsMembers(@TempDir final Path tmp)
+        throws Exception {
         final RepositorySlices slices = NpmAccountRoutingTest.slices(tmp, false, true);
+        final Response response = slices.slice(new Key.From("npm-group"), 8080).response(
+            new RequestLine(RqMethod.POST, "/npm-group/-/npm/v1/security/advisories/bulk"),
+            Headers.EMPTY.copy(),
+            new Content.From("{}".getBytes(StandardCharsets.UTF_8))
+        ).get(30, TimeUnit.SECONDS);
+        // A member that refused the anonymous caller would have its 401 relayed by the
+        // group. The group's grant reaches both private members: the hosted one answers
+        // its empty report, the proxy one fails on its unreachable upstream, and with no
+        // proxy member to run the audit the group answers 502, not a clean report.
         MatcherAssert.assertThat(
-            "the group's flag serves the audit although its members are private",
-            NpmAccountRoutingTest.anonymous(
-                slices, RqMethod.POST, "npm-group", "/-/npm/v1/security/advisories/bulk"
-            ),
-            new IsEqual<>(200)
+            "the group's flag lets the audit through to its private members, none refuses it",
+            response.status().code(), new IsEqual<>(502)
         );
         MatcherAssert.assertThat(
-            "the hosted member was reached with the group's grant: its quick-audit report "
-                + "is in the answer, not the empty one a refused member leaves",
-            slices.slice(new Key.From("npm-group"), 8080).response(
-                new RequestLine(RqMethod.POST, "/npm-group/-/npm/v1/security/audits"),
-                Headers.EMPTY.copy(),
-                new Content.From("{}".getBytes(StandardCharsets.UTF_8))
-            ).get(30, TimeUnit.SECONDS).body().asString(),
-            new StringContains("vulnerabilities")
+            "the group says that no member could run the audit",
+            response.body().asString(),
+            new IsEqual<>("{\"error\":\"no member of the group could run the audit\"}")
         );
         MatcherAssert.assertThat(
             "the members stay private",
