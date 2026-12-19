@@ -66,6 +66,7 @@ import org.bouncycastle.openpgp.operator.bc.BcPGPKeyPair;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.hamcrest.core.IsNull;
+import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -559,6 +560,119 @@ final class AdminPgpKeyringTest {
             new IsEqual<>(
                 List.of(paired.keyIdHex(), lone.keyIdHex()).stream().sorted()
                     .collect(Collectors.toList())
+            )
+        );
+    }
+
+    /**
+     * A revoked copy of a key the scope holds only in an old subkey row that
+     * also holds the key of its designated revoker: dropping that row would
+     * drop the revocation with it, and the key would verify. The add changes
+     * nothing, answers 409 and tells the admin to drop the key.
+     *
+     * @param vertx Vert.x
+     * @throws Exception When the call fails
+     */
+    @Test
+    void addRefusedWhenDroppingOldRowsWouldUnrevoke(final Vertx vertx) throws Exception {
+        final TestPgpKeys revoker = TestPgpKeys.generate("revoker@example.com");
+        final TestPgpKeys key =
+            TestPgpKeys.withRevoker("revoked@example.com", revoker).withNewSubkey();
+        ScopedKeyringContract.storeAsIs(
+            (InMemoryScopedKeyring) this.keyring,
+            new ScopedKeyring.ScopedKey(
+                "maven", TestPgpKeys.hex(key.signingKeyId()),
+                "0123456789ABCDEF0123456789ABCDEF01234567",
+                AdminPgpKeyringTest.text(TestPgpKeys.block(key, revoker)), "trusted", null,
+                "admin", Instant.now(), null
+            )
+        );
+        final List<ScopedKeyring.ScopedKey> before = this.keyring.all();
+        final int port = this.serve(vertx, Policy.FREE);
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+            new JsonObject().put("scope", "maven").put(
+                "public_key_armored", AdminPgpKeyringTest.text(key.revokedBy(revoker).armored())
+            )
+        );
+        final byte[] data = "maven-metadata".getBytes(StandardCharsets.US_ASCII);
+        MatcherAssert.assertThat(
+            "the primary key does not verify",
+            new PgpVerifier(this.keyring.trusted("maven")).verify(data, key.signWithPrimary(data)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        MatcherAssert.assertThat("nothing changed", this.keyring.all(), new IsEqual<>(before));
+        MatcherAssert.assertThat("the add is refused", res.statusCode(), new IsEqual<>(409));
+        MatcherAssert.assertThat(
+            "the answer tells the admin to drop the key",
+            res.bodyAsJsonObject().getString("message"),
+            new StringContains("Nothing is changed. Drop the key instead")
+        );
+        MatcherAssert.assertThat("nothing is audited", this.audit.isEmpty(), new IsEqual<>(true));
+    }
+
+    /**
+     * A key that binds another key's public signing subkey without its
+     * back-signature does not hold the other key's old row under that
+     * subkey's id: a revoked copy of it the scope does not hold is not
+     * added, a revoked copy of it the scope holds verifies nothing, and
+     * the other key's row stays and its subkey still verifies.
+     *
+     * @param vertx Vert.x
+     * @throws Exception When the call fails
+     */
+    @Test
+    void addOfAKeyBindingAForeignSubkeyLeavesItsOldRow(final Vertx vertx) throws Exception {
+        final TestPgpKeys owner = TestPgpKeys.withSigningSubkey("owner@example.com");
+        final TestPgpKeys stranger =
+            TestPgpKeys.generate("stranger@example.com").withSubkeyOf(owner);
+        final TestPgpKeys binder = TestPgpKeys.generate("binder@example.com").withSubkeyOf(owner);
+        ScopedKeyringContract.storeAsIs(
+            (InMemoryScopedKeyring) this.keyring,
+            AdminPgpKeyringTest.handAdded(
+                TestPgpKeys.hex(owner.signingKeyId()), "0123456789ABCDEF0123456789ABCDEF01234567",
+                owner
+            )
+        );
+        this.keyring.add("maven", binder.armored(), null, "admin");
+        final int port = this.serve(vertx, Policy.FREE);
+        final byte[] data = "maven-metadata".getBytes(StandardCharsets.US_ASCII);
+        final HttpResponse<Buffer> unheld = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+            new JsonObject().put("scope", "maven")
+                .put("public_key_armored", AdminPgpKeyringTest.text(stranger.revoked().armored()))
+        );
+        MatcherAssert.assertThat(
+            "the other key's subkey still verifies after the stranger's copy",
+            new PgpVerifier(this.keyring.trusted("maven")).verify(data, owner.sign(data)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "a revoked key the scope does not hold is not added",
+            unheld.bodyAsJsonObject().getString("message"),
+            new StringContains("is not added")
+        );
+        final HttpResponse<Buffer> held = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+            new JsonObject().put("scope", "maven")
+                .put("public_key_armored", AdminPgpKeyringTest.text(binder.revoked().armored()))
+        );
+        MatcherAssert.assertThat(
+            "the other key's subkey still verifies after the binder's copy",
+            new PgpVerifier(this.keyring.trusted("maven")).verify(data, owner.sign(data)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "the binder verifies nothing: the other key's row does not count for it",
+            held.statusCode(), new IsEqual<>(409)
+        );
+        MatcherAssert.assertThat(
+            "the other key's old row stays",
+            this.keyring.all().stream().map(ScopedKeyring.ScopedKey::keyIdHex)
+                .collect(Collectors.toList()),
+            new IsEqual<>(
+                List.of(binder.keyIdHex(), TestPgpKeys.hex(owner.signingKeyId())).stream()
+                    .sorted().collect(Collectors.toList())
             )
         );
     }

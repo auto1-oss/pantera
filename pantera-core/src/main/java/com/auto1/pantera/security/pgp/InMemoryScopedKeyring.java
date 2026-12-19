@@ -168,15 +168,20 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
                 before.state(), before.fingerprint(), key, new ArrayList<>(scoped.values())
             );
         }
-        final List<String> old = ScopeSnapshot.retired(new ArrayList<>(scoped.values()), key);
-        old.forEach(scoped::remove);
-        scoped.put(
-            key.keyIdHex(),
-            new ScopedKey(
-                name, key.keyIdHex(), key.fingerprint(), key.armored(), state,
-                asked, actor, Instant.now(), description
-            )
+        final List<ScopedKey> rows = new ArrayList<>(scoped.values());
+        final List<String> old = ScopeSnapshot.retired(rows, key);
+        final ScopedKey row = new ScopedKey(
+            name, key.keyIdHex(), key.fingerprint(), key.armored(), state,
+            asked, actor, Instant.now(), description
         );
+        if (!old.isEmpty()) {
+            final List<String> wider = ScopeSnapshot.widened(rows, row, old);
+            if (!wider.isEmpty()) {
+                throw new ScopedKeyring.Widening(name, key.keyIdHex(), old, wider);
+            }
+        }
+        old.forEach(scoped::remove);
+        scoped.put(key.keyIdHex(), row);
         this.views.remove(name);
         ScopeSnapshot.retiredRows(name, key.keyIdHex(), old, actor);
         ScopeSnapshot.revocations(name, key, new ArrayList<>(scoped.values()));

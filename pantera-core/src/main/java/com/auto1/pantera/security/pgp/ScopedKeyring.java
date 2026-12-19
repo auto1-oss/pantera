@@ -98,6 +98,81 @@ public interface ScopedKeyring {
     }
 
     /**
+     * An add refused because it would widen what the scope trusts
+     * ({@link #add}): dropping the old rows of the key
+     * ({@link ScopeSnapshot#retired}) would also drop the only copy the
+     * scope holds of a designated revoker's key, so keys it revoked would
+     * verify again ({@link ScopeSnapshot#widened}). The scope is left as it
+     * was.
+     */
+    final class Widening extends IllegalStateException {
+
+        /**
+         * Id of the key added.
+         */
+        private final String key;
+
+        /**
+         * Ids of the old rows the add would drop.
+         */
+        private final List<String> old;
+
+        /**
+         * Ids of the keys and subkeys that would verify again.
+         */
+        private final List<String> keys;
+
+        /**
+         * Ctor.
+         *
+         * @param scope Scope, in lower case
+         * @param key Id of the key added
+         * @param old Ids of the old rows the add would drop
+         * @param keys Ids of the keys and subkeys that would verify again
+         */
+        public Widening(
+            final String scope, final String key, final List<String> old, final List<String> keys
+        ) {
+            super(
+                "Adding PGP key " + key + " to scope " + scope + " would drop its old rows "
+                    + String.join(", ", old) + " and with them the only copy of a designated"
+                    + " revoker's key the scope holds, so keys " + String.join(", ", keys)
+                    + " would verify again"
+            );
+            this.key = key;
+            this.old = List.copyOf(old);
+            this.keys = List.copyOf(keys);
+        }
+
+        /**
+         * Id of the key added.
+         *
+         * @return 16 upper-case hex digits
+         */
+        public String key() {
+            return this.key;
+        }
+
+        /**
+         * Ids of the old rows the add would drop.
+         *
+         * @return Ids, as stored, in order
+         */
+        public List<String> old() {
+            return this.old;
+        }
+
+        /**
+         * Ids of the keys and subkeys that would verify again.
+         *
+         * @return Ids, 16 upper-case hex digits, in order
+         */
+        public List<String> keys() {
+            return this.keys;
+        }
+    }
+
+    /**
      * What a drop did ({@link #drop}).
      *
      * @param removed Ids of the rows removed, as stored, in order
@@ -272,7 +347,11 @@ public interface ScopedKeyring {
      * subkeys' ids are dropped in the same change
      * ({@link ScopeSnapshot#retired}), so none keeps trusting a subkey of
      * it. A joined key that may sign drops in the same way the old rows
-     * under the ids of the subkeys it revoked. Only what the key's primary
+     * under the ids of the subkeys it revoked. An old row is the key's only
+     * when its block holds the key (same fingerprint). The add never widens
+     * trust by its drop: when dropping those rows would let a key of the
+     * scope verify that the scope, with the key joined, does not let
+     * verify, nothing is changed. Only what the key's primary
      * key verifiably signed is stored.
      *
      * @param scope Scope
@@ -282,6 +361,8 @@ public interface ScopedKeyring {
      * @throws IllegalArgumentException When armored is not one public key of
      *  at most {@value ArmoredKey#MAX_BYTES} bytes, or joined with the stored
      *  copy it takes more
+     * @throws Widening When dropping the old rows of the key would widen what
+     *  the scope trusts; the scope is left as it was
      */
     void add(String scope, byte[] armored, String description, String actor);
 

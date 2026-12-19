@@ -21,6 +21,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -393,7 +394,21 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                 }
                 final List<String> old;
                 if (ScopeSnapshot.retires(key, held)) {
-                    old = ScopeSnapshot.retired(JdbcScopedKeyring.rows(conn, name), key);
+                    final List<ScopedKey> all = JdbcScopedKeyring.rows(conn, name);
+                    old = ScopeSnapshot.retired(all, key);
+                    if (!old.isEmpty()) {
+                        final List<String> wider = ScopeSnapshot.widened(
+                            all,
+                            new ScopedKey(
+                                name, key.keyIdHex(), key.fingerprint(), key.armored(), state,
+                                null, actor, Instant.now(), description
+                            ),
+                            old
+                        );
+                        if (!wider.isEmpty()) {
+                            throw new ScopedKeyring.Widening(name, key.keyIdHex(), old, wider);
+                        }
+                    }
                     try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.DROP)) {
                         for (final String row : old) {
                             stmt.setString(1, name);
