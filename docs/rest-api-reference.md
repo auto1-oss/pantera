@@ -4178,7 +4178,7 @@ Trust one OpenPGP v4 public key in a scope, keeping only what its primary key si
 }
 ```
 
-When the scope holds the key, the copy was joined with the stored one all the same: the stored key took its revocations (or kept its own) and verifies nothing from then on. It keeps its state, and the change is audited (`PGP_KEY_ADD`, with `verifies: false`). A 2xx would say the key is trusted, so the answer stays `409 pgp_key_unusable`, as for any key that verifies nothing; the message says the stored copy changed:
+When the scope holds the key, the copy was joined with the stored one all the same: the stored key took its revocations (or kept its own) and verifies nothing from then on. It keeps its state, and the change is audited (`PGP_KEY_ADD`, with `verifies: false`). Rows stored before 2.2.21 under the id of one of its subkeys (see [PGP Keyring](admin-guide/pgp-keyring.md#maven-keys-added-by-hand-on-2220)) are dropped with it, as a drop takes them, so none keeps trusting a subkey; a key held only in such rows is stored under its own id. The message then ends with `The old rows of its keys are dropped: <ids>`, and the audit lists them (`dropped`). A 2xx would say the key is trusted, so the answer stays `409 pgp_key_unusable`, as for any key that verifies nothing; the message says the stored copy changed:
 
 ```json
 {

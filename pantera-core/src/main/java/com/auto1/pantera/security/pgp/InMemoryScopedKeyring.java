@@ -168,6 +168,8 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
                 before.state(), before.fingerprint(), key, new ArrayList<>(scoped.values())
             );
         }
+        final List<String> old = ScopeSnapshot.retired(new ArrayList<>(scoped.values()), key);
+        old.forEach(scoped::remove);
         scoped.put(
             key.keyIdHex(),
             new ScopedKey(
@@ -176,6 +178,7 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
             )
         );
         this.views.remove(name);
+        ScopeSnapshot.retiredRows(name, key.keyIdHex(), old, actor);
         ScopeSnapshot.revocations(name, key, new ArrayList<>(scoped.values()));
     }
 
