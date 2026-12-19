@@ -450,10 +450,10 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                 : null;
         // First-login password change (2.2.21): while the signed-in user must
         // change the password, the filter refuses the API but for the change.
+        final java.util.Optional<com.auto1.pantera.auth.CachedMustChangePassword> cached =
+            this.settings.mustChangePassword();
         final PasswordChangeGate passwordChange = new PasswordChangeGate(
-            this.settings.mustChangePassword()
-                .<com.auto1.pantera.auth.MustChangePassword>map(flags -> flags)
-                .orElse(com.auto1.pantera.auth.MustChangePassword.NONE)
+            cached.isPresent() ? cached.get() : com.auto1.pantera.auth.MustChangePassword.NONE
         );
         router.route("/api/v1/*").handler(ctx -> {
             final String path = ctx.request().path();
@@ -485,8 +485,30 @@ public final class AsyncApiVerticle extends AbstractVerticle {
             // sign-ins are counted at, or everywhere: the token is checked,
             // told apart and counted there.
             final String address = AuthHandler.clientIp(ctx);
+            final io.vertx.core.http.HttpMethod method = ctx.request().method();
+            final String route = ctx.normalizedPath();
             unifiedAuth.validatedAsync(rawToken, address).toCompletableFuture()
-                .thenAccept(validOpt -> {
+                .thenCompose(
+                    validOpt -> validOpt
+                        .filter(
+                            valid -> com.auto1.pantera.auth.ApiTokenTypeGate.allows(
+                                path, valid.type()
+                            )
+                        )
+                        .map(
+                            valid -> passwordChange.lookupAsync(method, route, valid.user().name())
+                        )
+                        .orElseGet(
+                            () -> java.util.concurrent.CompletableFuture.completedFuture(
+                                PasswordChangeGate.Lookup.NONE
+                            )
+                        )
+                        .thenApply(found -> java.util.Map.entry(validOpt, found))
+                )
+                .thenAccept(checked -> {
+                    final java.util.Optional<
+                        com.auto1.pantera.auth.UnifiedJwtAuthHandler.ValidatedToken> validOpt =
+                        checked.getKey();
                     if (validOpt.isPresent()) {
                         final com.auto1.pantera.auth.UnifiedJwtAuthHandler.ValidatedToken valid =
                             validOpt.get();
@@ -502,10 +524,11 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                         final com.auto1.pantera.http.auth.AuthUser authUser = valid.user();
                         // Every token of a user who must change the password
                         // reaches /auth/me, /auth/refresh and the own
-                        // password change only. The steady path reads memory.
+                        // password change only. The flag was read in the stage
+                        // of the token check, off the event loop.
                         if (passwordChange.refuses(
-                            ctx.request().method(), ctx.normalizedPath(), authUser.name(),
-                            new ApiAuditContext(ctx).value()
+                            method, route, authUser.name(),
+                            new ApiAuditContext(ctx).value(), checked.getValue()
                         )) {
                             ApiResponse.sendError(
                                 ctx, 403, "PASSWORD_CHANGE_REQUIRED",

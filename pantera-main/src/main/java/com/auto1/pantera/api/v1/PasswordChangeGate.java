@@ -13,10 +13,14 @@ package com.auto1.pantera.api.v1;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.auth.MustChangePassword;
 import com.auto1.pantera.http.log.EcsLogger;
+import com.auto1.pantera.http.trace.TraceContextExecutor;
 import io.vertx.core.http.HttpMethod;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ForkJoinPool;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -77,17 +81,30 @@ public final class PasswordChangeGate {
     }
 
     /**
+     * Reads the flag of the user, off the event loop: on the shared pool, as
+     * the token check that resolved the user runs. The answer goes to
+     * {@link #refuses(HttpMethod, String, String, AuditContext, PasswordChangeGate.Lookup)}.
+     * No request is looked up on an event loop thread.
+     *
+     * @param method HTTP method
+     * @param path Path as the router matches it
+     * @param user Signed-in user: the subject of the token
+     * @return What the lookup found; never fails for a flag that cannot be
+     *  read, which is part of the answer
+     */
+    public CompletionStage<Lookup> lookupAsync(final HttpMethod method, final String path,
+        final String user) {
+        return CompletableFuture.supplyAsync(
+            TraceContextExecutor.wrapSupplier(() -> this.lookup(method, path, user)),
+            ForkJoinPool.commonPool()
+        );
+    }
+
+    /**
      * Whether the filter refuses the request because its user must change the
      * password first. A refusal is logged here; the caller answers it.
-     *
-     * <p>When the flag cannot be read (the database fails), the request is
-     * let through, with a {@code WARN} ({@code event.action:
-     * password_change_check}) that names the user. Refusing would lock every
-     * user out of the API while the database is down, the flag being set for
-     * the bootstrap administrator only, and that user needs the database to
-     * sign in. A flag the cache holds stays in force: it keeps a user it read
-     * as flagged while it cannot read the flag again, until the entry is
-     * dropped (idle, restart, eviction).</p>
+     * The flag is read on the calling thread: for a caller that is not on an
+     * event loop; the filter reads it with {@link #lookupAsync}.
      *
      * @param method HTTP method
      * @param path Path as the router matches it:
@@ -99,13 +116,34 @@ public final class PasswordChangeGate {
      */
     public boolean refuses(final HttpMethod method, final String path, final String user,
         final AuditContext audit) {
-        if (PasswordChangeGate.needed(method, path, user)) {
-            return false;
-        }
-        boolean flagged;
-        try {
-            flagged = this.flags.flagged(user);
-        } catch (final RuntimeException ex) {
+        return this.refuses(method, path, user, audit, this.lookup(method, path, user));
+    }
+
+    /**
+     * Whether the filter refuses the request because its user must change the
+     * password first, by the flag {@link #lookupAsync} read. A refusal is
+     * logged here; the caller answers it.
+     *
+     * <p>When the flag cannot be read (the database fails), the request is
+     * let through, with a {@code WARN} ({@code event.action:
+     * password_change_check}) that names the user. Refusing would lock every
+     * user out of the API while the database is down, the flag being set for
+     * the bootstrap administrator only, and that user needs the database to
+     * sign in. A flag the cache holds stays in force: it keeps a user it read
+     * as flagged while it cannot read the flag again, until the entry is
+     * dropped (10 minutes without a request, restart, eviction).</p>
+     *
+     * @param method HTTP method
+     * @param path Path as the router matches it
+     * @param user Signed-in user: the subject of the token
+     * @param audit Trace id and client address of the request
+     * @param lookup What the lookup of this request found
+     * @return True when the request is refused
+     * @checkstyle ParameterNumberCheck (6 lines)
+     */
+    public boolean refuses(final HttpMethod method, final String path, final String user,
+        final AuditContext audit, final Lookup lookup) {
+        if (lookup.failure() != null) {
             EcsLogger.warn(PasswordChangeGate.LOGGER)
                 .message(
                     "Could not read whether the user must change the password;"
@@ -118,11 +156,11 @@ public final class PasswordChangeGate {
                 .traceContext(audit.traceId(), audit.clientIp())
                 .field("http.request.method", method.name())
                 .field("url.path", path)
-                .error(ex)
+                .error(lookup.failure())
                 .field("log.source", "application")
                 .log();
-            flagged = false;
         }
+        final boolean flagged = lookup.flagged();
         if (flagged) {
             EcsLogger.info(PasswordChangeGate.LOGGER)
                 .message("API request refused: the user must change the password first")
@@ -139,6 +177,26 @@ public final class PasswordChangeGate {
                 .log();
         }
         return flagged;
+    }
+
+    /**
+     * Reads the flag on the calling thread, unless the request is one the
+     * change needs.
+     * @param method HTTP method
+     * @param path Normalized path
+     * @param user Signed-in user
+     * @return What was found
+     */
+    private Lookup lookup(final HttpMethod method, final String path, final String user) {
+        Lookup res = Lookup.NONE;
+        if (!PasswordChangeGate.needed(method, path, user)) {
+            try {
+                res = new Lookup(this.flags.flagged(user), null);
+            } catch (final RuntimeException ex) {
+                res = new Lookup(false, ex);
+            }
+        }
+        return res;
     }
 
     /**
@@ -199,5 +257,22 @@ public final class PasswordChangeGate {
             route = route.substring(0, route.length() - 1);
         }
         return route;
+    }
+
+    /**
+     * What the lookup of one request found.
+     *
+     * @param flagged Whether the user must change the password; false when
+     *  the flag was not read
+     * @param failure Why the flag could not be read, or null
+     * @since 2.2.21
+     */
+    public record Lookup(boolean flagged, RuntimeException failure) {
+
+        /**
+         * Nothing was looked up: the request is one the change needs, or
+         * the token was refused before.
+         */
+        public static final Lookup NONE = new Lookup(false, null);
     }
 }

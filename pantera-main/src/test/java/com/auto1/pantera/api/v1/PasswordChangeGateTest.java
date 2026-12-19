@@ -13,9 +13,14 @@ package com.auto1.pantera.api.v1;
 import com.auto1.pantera.LogCapture;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.auth.MustChangePassword;
+import io.vertx.core.Context;
+import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpMethod;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
@@ -182,6 +187,51 @@ final class PasswordChangeGateTest {
             MatcherAssert.assertThat(
                 "and the path", refusals.get(0).get("url.path"), new IsEqual<>("/api/v1/users/x")
             );
+        }
+    }
+
+    @Test
+    void lookupDoesNotRunOnAnEventLoopThread() throws Exception {
+        final Vertx vertx = Vertx.vertx();
+        try {
+            final AtomicBoolean onLoop = new AtomicBoolean();
+            final AtomicInteger asked = new AtomicInteger();
+            final PasswordChangeGate gate = new PasswordChangeGate(
+                user -> {
+                    asked.incrementAndGet();
+                    onLoop.set(Context.isOnEventLoopThread());
+                    return true;
+                }
+            );
+            final CompletableFuture<PasswordChangeGate.Lookup> done = new CompletableFuture<>();
+            // The request of the filter arrives on an event loop.
+            vertx.runOnContext(
+                none -> gate.lookupAsync(HttpMethod.GET, "/api/v1/repositories", "admin")
+                    .whenComplete(
+                        (found, err) -> {
+                            if (err == null) {
+                                done.complete(found);
+                            } else {
+                                done.completeExceptionally(err);
+                            }
+                        }
+                    )
+            );
+            final PasswordChangeGate.Lookup found = done.get(10L, TimeUnit.SECONDS);
+            MatcherAssert.assertThat(
+                "the gate refuses by what was read",
+                gate.refuses(
+                    HttpMethod.GET, "/api/v1/repositories", "admin",
+                    PasswordChangeGateTest.AUDIT, found
+                ),
+                new IsEqual<>(true)
+            );
+            MatcherAssert.assertThat("the flag is looked up", asked.get(), new IsEqual<>(1));
+            MatcherAssert.assertThat(
+                "the lookup did not run on an event loop thread", onLoop.get(), new IsEqual<>(false)
+            );
+        } finally {
+            vertx.close().toCompletionStage().toCompletableFuture().get(10L, TimeUnit.SECONDS);
         }
     }
 }
