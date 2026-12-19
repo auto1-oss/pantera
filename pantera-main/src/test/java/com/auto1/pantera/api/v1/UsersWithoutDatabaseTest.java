@@ -177,6 +177,52 @@ final class UsersWithoutDatabaseTest {
     }
 
     @Test
+    void aPageNumberPastTheEndIsAnEmptyPageNotAnOverflow() throws Exception {
+        final HttpResponse<Buffer> rsp = this.get("/api/v1/users?page=2147483647&size=100");
+        MatcherAssert.assertThat("200", rsp.statusCode(), new IsEqual<>(200));
+        MatcherAssert.assertThat(
+            "no users on it",
+            rsp.bodyAsJsonObject().getJsonArray("items").size(), new IsEqual<>(0)
+        );
+        MatcherAssert.assertThat(
+            "of three", rsp.bodyAsJsonObject().getInteger("total"), new IsEqual<>(3)
+        );
+        MatcherAssert.assertThat(
+            "a negative page is the first",
+            UsersWithoutDatabaseTest.names(
+                this.get("/api/v1/users?page=-4&size=1").bodyAsJsonObject().getJsonArray("items")
+            ),
+            new IsEqual<>(List.of("alice"))
+        );
+    }
+
+    @Test
+    void equalSortKeysPageInTheOrderOfTheNames() throws Exception {
+        this.users.addOrUpdate(Json.createObjectBuilder().build(), "dave");
+        final List<String> paged = new ArrayList<>();
+        for (int page = 0; page < 4; page += 1) {
+            paged.addAll(
+                UsersWithoutDatabaseTest.names(
+                    this.get(String.format("/api/v1/users?sort=enabled&size=1&page=%d", page))
+                        .bodyAsJsonObject().getJsonArray("items")
+                )
+            );
+        }
+        MatcherAssert.assertThat(
+            "the disabled user first, the enabled ones by name; a user without an email "
+                + "is no problem for the sort",
+            paged, new IsEqual<>(List.of("bob", "alice", "carol", "dave"))
+        );
+        MatcherAssert.assertThat(
+            "sorting by an email some users lack",
+            UsersWithoutDatabaseTest.names(
+                this.get("/api/v1/users?sort=email").bodyAsJsonObject().getJsonArray("items")
+            ),
+            new IsEqual<>(List.of("dave", "alice", "bob", "carol"))
+        );
+    }
+
+    @Test
     void meOfAUserWithoutAFileLogsNoWarning() throws Exception {
         MatcherAssert.assertThat(
             "200", this.get("/api/v1/auth/me").statusCode(), new IsEqual<>(200)
