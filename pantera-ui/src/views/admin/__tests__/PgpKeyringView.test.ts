@@ -178,11 +178,11 @@ describe('PgpKeyringView', () => {
     expect(err!.detail, 'names a key without a valid user id').toMatch(/no valid user id/i)
   })
 
-  it('unusableKeyMessageShown: adding an unusable key shows the message in the dialog', async () => {
+  async function addRefused(message: string) {
     uploadPgpKeyMock.mockRejectedValue({
-      response: { status: 409, data: { error: 'pgp_key_unusable', message: 'raw server text' } },
+      response: { status: 409, data: { error: 'pgp_key_unusable', message } },
     })
-    await mountPage([])
+    await mountPage([TRUSTED_MAVEN])
     await click(q('pgp-add'))
     const armor = q('pgp-armor') as HTMLTextAreaElement
     armor.value = '-----BEGIN PGP PUBLIC KEY BLOCK-----'
@@ -190,7 +190,27 @@ describe('PgpKeyringView', () => {
     await flushPromises()
     await click(q('pgp-add-submit'))
     expect(uploadPgpKeyMock).toHaveBeenCalledWith('maven', '-----BEGIN PGP PUBLIC KEY BLOCK-----', '')
-    expect(q('pgp-form-error')!.textContent).toMatch(/revoked|may sign/i)
+    return q('pgp-form-error')!.textContent
+  }
+
+  it('unusableKeyMessageShown: adding an unusable key the scope does not hold says it is not added', async () => {
+    const text = await addRefused(
+      'The key has no key that may sign (revoked, no valid user id, no signing key, or signing'
+        + ' subkeys without their back-signature) and is not added',
+    )
+    expect(text).toMatch(/revoked|may sign/i)
+    expect(text).toMatch(/is not added/)
+  })
+
+  it('unusableKeyMessageShown: a revoked copy of a stored key says the stored key took it, and the list is read again', async () => {
+    const text = await addRefused(
+      'Key AAAAAAAAAAAAAAAA has no key that may sign (revoked, no valid user id, no signing key,'
+        + ' or signing subkeys without their back-signature). The scope holds it: the stored copy'
+        + ' took the signatures of this one, its revocations included, and verifies nothing',
+    )
+    expect(text).toMatch(/stored copy took the signatures of this one/)
+    expect(text, 'never claims the stored key was left alone').not.toMatch(/not trusted|not added/i)
+    expect(listPgpKeysMock, 'the changed key is read again').toHaveBeenCalledTimes(2)
   })
 
   it('markUnsignedAsksFirst: the API is called only after the user accepts', async () => {

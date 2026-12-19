@@ -1818,6 +1818,47 @@ public abstract class ScopedKeyringContract {
         );
     }
 
+    /**
+     * A copy an admin adds of a stored key, that verifies nothing once
+     * joined with the stored copy, keeps the row's state: a trusted key
+     * stays trusted and verifies nothing, a pending key stays pending.
+     */
+    @Test
+    public void addedCopyThatVerifiesNothingKeepsTheState() {
+        final ScopedKeyring keyring = this.keyring();
+        final TestPgpKeys pinned = TestPgpKeys.generate("pinned@example.com");
+        final TestPgpKeys waiting = TestPgpKeys.generate("waiting@example.com");
+        keyring.offer(ScopedKeyringContract.SCOPE, pinned.armored(), ScopedKeyringContract.ASKED);
+        keyring.offer(ScopedKeyringContract.SCOPE, waiting.armored(), ScopedKeyringContract.ASKED);
+        keyring.add(
+            ScopedKeyringContract.SCOPE, pinned.withUserIdRevoked().armored(), "revoked", "admin"
+        );
+        keyring.add(ScopedKeyringContract.SCOPE, waiting.revoked().armored(), "revoked", "admin");
+        MatcherAssert.assertThat(
+            "the trusted key stays trusted, the pending key pending",
+            List.of(pinned.keyIdHex(), waiting.keyIdHex()).stream()
+                .map(
+                    id -> keyring.all().stream().filter(row -> row.keyIdHex().equals(id))
+                        .map(ScopedKeyring.ScopedKey::state).findFirst().orElse("gone")
+                )
+                .collect(Collectors.toList()),
+            new IsEqual<>(List.of(ScopeSnapshot.TRUSTED, ScopeSnapshot.PENDING))
+        );
+        MatcherAssert.assertThat(
+            "both took the revocations of the copies added",
+            keyring.all().stream().map(row -> ArmoredKey.usable(row.armored()))
+                .collect(Collectors.toList()),
+            new IsEqual<>(List.of(false, false))
+        );
+        MatcherAssert.assertThat(
+            "the trusted key verifies nothing",
+            new PgpVerifier(keyring.trusted(ScopedKeyringContract.SCOPE)).verify(
+                ScopedKeyringContract.DATA, pinned.sign(ScopedKeyringContract.DATA)
+            ),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+    }
+
     @Test
     public void reofferWithExtendedExpiryRefreshesPin() {
         final ScopedKeyring keyring = this.keyring();

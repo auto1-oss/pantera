@@ -15,6 +15,7 @@ import com.auto1.pantera.audit.AuditEvent;
 import com.auto1.pantera.audit.AuditService;
 import com.auto1.pantera.audit.AuditServiceRegistry;
 import com.auto1.pantera.security.pgp.InMemoryScopedKeyring;
+import com.auto1.pantera.security.pgp.PgpVerifier;
 import com.auto1.pantera.security.pgp.ScopedKeyring;
 import com.auto1.pantera.security.pgp.ScopedKeyringContract;
 import com.auto1.pantera.security.pgp.TestPgpKeys;
@@ -269,6 +270,8 @@ final class AdminPgpKeyringTest {
 
     @Test
     void addUnusable409(final Vertx vertx) throws Exception {
+        this.keyring.add(AdminPgpKeyringTest.SCOPE, first.armored(), "release key", "root");
+        final List<ScopedKeyring.ScopedKey> before = this.keyring.all();
         final int port = this.serve(vertx, Policy.FREE);
         for (final TestPgpKeys key : List.of(withdrawn, signless, TestPgpKeys.withoutUserId())) {
             final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
@@ -283,9 +286,158 @@ final class AdminPgpKeyringTest {
                 "the answer says why", res.bodyAsJsonObject().getString("error"),
                 new IsEqual<>("pgp_key_unusable")
             );
+            MatcherAssert.assertThat(
+                "and that the key is not added",
+                res.bodyAsJsonObject().getString("message"),
+                new org.hamcrest.core.StringEndsWith("and is not added")
+            );
         }
-        MatcherAssert.assertThat("nothing is stored", this.keyring.all(), new IsEqual<>(List.of()));
+        MatcherAssert.assertThat(
+            "nothing is stored beside the key the scope held",
+            this.keyring.all(), new IsEqual<>(before)
+        );
         MatcherAssert.assertThat("nothing is audited", this.audit.isEmpty(), new IsEqual<>(true));
+    }
+
+    /**
+     * A copy of a key the scope trusts that carries a revocation (of its
+     * only user id, of the key, or by a designated revoker the scope holds)
+     * is joined with the stored copy: the stored key takes the revocation
+     * and verifies nothing from then on, and the answer says so.
+     *
+     * @param vertx Vert.x
+     * @throws Exception When the call fails
+     */
+    @Test
+    void addRevokedCopyOfStoredKeyRevokesIt(final Vertx vertx) throws Exception {
+        final TestPgpKeys user = TestPgpKeys.generate("user@example.com");
+        final TestPgpKeys self = TestPgpKeys.generate("self@example.com");
+        final TestPgpKeys revoker = TestPgpKeys.generate("revoker@example.com");
+        final TestPgpKeys named = TestPgpKeys.withRevoker("named@example.com", revoker);
+        for (final TestPgpKeys key : List.of(user, self, revoker, named)) {
+            this.keyring.add(AdminPgpKeyringTest.SCOPE, key.armored(), "release key", "root");
+        }
+        final int port = this.serve(vertx, Policy.FREE);
+        final byte[] data = "SHA256SUMS".getBytes(StandardCharsets.US_ASCII);
+        final List<List<TestPgpKeys>> copies = List.of(
+            List.of(user, user.withUserIdRevoked()), List.of(self, self.revoked()),
+            List.of(named, named.revokedBy(revoker))
+        );
+        for (final List<TestPgpKeys> pair : copies) {
+            final TestPgpKeys stored = pair.get(0);
+            MatcherAssert.assertThat(
+                "the stored key verifies before",
+                new PgpVerifier(this.keyring.trusted(AdminPgpKeyringTest.SCOPE))
+                    .verify(data, stored.sign(data)),
+                new IsEqual<>(PgpVerifier.Result.VERIFIED)
+            );
+            final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+                new JsonObject().put("scope", AdminPgpKeyringTest.SCOPE)
+                    .put("public_key_armored", AdminPgpKeyringTest.text(pair.get(1).armored()))
+            );
+            MatcherAssert.assertThat(
+                "a revoked copy is no key to trust", res.statusCode(), new IsEqual<>(409)
+            );
+            MatcherAssert.assertThat(
+                "the answer names the reason", res.bodyAsJsonObject().getString("error"),
+                new IsEqual<>("pgp_key_unusable")
+            );
+            MatcherAssert.assertThat(
+                "and says the stored key took the revocation",
+                res.bodyAsJsonObject().getString("message"),
+                new org.hamcrest.core.StringContains(
+                    "The scope holds it: the stored copy took the signatures of this one,"
+                        + " its revocations included, and verifies nothing"
+                )
+            );
+            MatcherAssert.assertThat(
+                "the stored key stays trusted",
+                this.keyring.trustedKeys(AdminPgpKeyringTest.SCOPE).stream()
+                    .anyMatch(row -> row.keyIdHex().equals(stored.keyIdHex())),
+                new IsEqual<>(true)
+            );
+            MatcherAssert.assertThat(
+                "and verifies nothing any more",
+                new PgpVerifier(this.keyring.trusted(AdminPgpKeyringTest.SCOPE))
+                    .verify(data, stored.sign(data)),
+                new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+            );
+        }
+        MatcherAssert.assertThat(
+            "every change of a stored key is audited",
+            this.audit.stream().map(AuditEvent::target).collect(Collectors.toList()),
+            new IsEqual<>(List.of(user.keyIdHex(), self.keyIdHex(), named.keyIdHex()))
+        );
+        MatcherAssert.assertThat(
+            "as an add", this.audit.stream().map(AuditEvent::action).distinct()
+                .collect(Collectors.toList()),
+            new IsEqual<>(List.of("PGP_KEY_ADD"))
+        );
+    }
+
+    /**
+     * A revoked copy of a pending key is joined with the stored copy, which
+     * stays pending and can no longer be approved.
+     *
+     * @param vertx Vert.x
+     * @throws Exception When the call fails
+     */
+    @Test
+    void addRevokedCopyOfPendingKeyKeepsItPending(final Vertx vertx) throws Exception {
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, first.armored(), AdminPgpKeyringTest.ASKED);
+        this.keyring.offer(AdminPgpKeyringTest.SCOPE, second.armored(), AdminPgpKeyringTest.ASKED);
+        final int port = this.serve(vertx, Policy.FREE);
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+            new JsonObject().put("scope", AdminPgpKeyringTest.SCOPE)
+                .put("public_key_armored", AdminPgpKeyringTest.text(second.revoked().armored()))
+        );
+        MatcherAssert.assertThat(
+            "a revoked copy of a pending key is refused", res.statusCode(), new IsEqual<>(409)
+        );
+        MatcherAssert.assertThat(
+            "the stored key stays pending",
+            this.keyring.all().stream()
+                .filter(row -> row.keyIdHex().equals(second.keyIdHex()))
+                .map(ScopedKeyring.ScopedKey::state).collect(Collectors.toList()),
+            new IsEqual<>(List.of("pending"))
+        );
+        MatcherAssert.assertThat(
+            "and took the revocation: it cannot be approved",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.POST,
+                AdminPgpKeyringTest.approve(second.keyIdHex(), AdminPgpKeyringTest.SCOPE), null
+            ).statusCode(),
+            new IsEqual<>(409)
+        );
+    }
+
+    /**
+     * A copy that may sign, of a key whose stored copy is revoked, leaves
+     * the key revoked: the answer says it verifies nothing, not that it is
+     * trusted.
+     *
+     * @param vertx Vert.x
+     * @throws Exception When the call fails
+     */
+    @Test
+    void addCopyOfRevokedStoredKey409(final Vertx vertx) throws Exception {
+        this.keyring.add(AdminPgpKeyringTest.SCOPE, first.revoked().armored(), "old", "root");
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, this.serve(vertx, Policy.FREE), HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+            new JsonObject().put("scope", AdminPgpKeyringTest.SCOPE)
+                .put("public_key_armored", AdminPgpKeyringTest.text(first.armored()))
+        );
+        MatcherAssert.assertThat(
+            "the stored revocation is kept, so the key is not trusted",
+            res.statusCode(), new IsEqual<>(409)
+        );
+        MatcherAssert.assertThat(
+            "the answer says the stored key verifies nothing",
+            res.bodyAsJsonObject().getString("message"),
+            new org.hamcrest.core.StringContains("The scope holds it")
+        );
     }
 
     @Test

@@ -38,13 +38,16 @@ Approve only after you have checked the key with the publisher. A publisher that
 
 ## When a key is offered again
 
-A key Pantera already stores is refreshed when it is offered again, by a fetch or by an admin. It keeps its state (a `pending` key stays pending) and takes what the new copy adds that its **primary key** signed: a later expiry, a new signing subkey, a new user id, a revocation of a user id, or a revocation of the key. Revocations of the key made by its designated revokers are taken too (see [Key validity](#key-validity-as-gnupg-applies-it)). Everything else is dropped: certifications made by other keys, user attributes, and anything the primary key did not sign. A key takes at most **64 KiB** as given and as stored; an offer that would make the stored key larger is not joined, the stored copy is kept and the event is logged. Export a large key without other people's certifications:
+A key Pantera already stores is refreshed when it is offered again, by a fetch or by an admin. A fetch leaves its state as it is (a `pending` key stays pending); **Add key** trusts it, unless the refreshed key verifies nothing, when it too keeps its state. The stored copy takes what the new copy adds that its **primary key** signed: a later expiry, a new signing subkey, a new user id, a revocation of a user id, or a revocation of the key. Revocations of the key made by its designated revokers are taken too (see [Key validity](#key-validity-as-gnupg-applies-it)). Everything else is dropped: certifications made by other keys, user attributes, and anything the primary key did not sign. A key takes at most **64 KiB** as given and as stored; an offer that would make the stored key larger is not joined, the stored copy is kept and the event is logged. Export a large key without other people's certifications:
 
 ```bash
 gpg --export --armor --export-options export-minimal <key id>
 ```
 
-A revocation therefore reaches Pantera as soon as the publisher's updated key is offered, or you add it again.
+How a revocation reaches a key Pantera stores:
+
+- **Add key** (or `POST /api/v1/admin/pgp-keys`) with the publisher's current copy. When the scope holds the key (same fingerprint), the copy is joined with the stored one even when the copy verifies nothing: the stored key takes the revocation, keeps its state and verifies nothing from then on. The answer is `409 pgp_key_unusable`, with a message that the scope holds the key and its stored copy took the revocations; the page shows it, and the change is audited (`PGP_KEY_ADD`, `verifies: false`) and logged (`INFO`, `event.action: pgp_key_refresh`). A copy that may sign gets the same answer when the stored copy carries a revocation: the revocation is kept. A copy that verifies nothing of a key the scope does not hold is not added (`409 pgp_key_unusable`, "is not added").
+- **A fetch** (a `terraform:` scope) offers the registry's copy of a key only when no trusted key of the scope verifies the package's signature: the stored copy had expired when the signature was made, or the package is signed with a subkey the stored copy lacks. The registry's copy of a trusted key is then offered even when it is revoked, the stored key takes the revocation, and the package is refused. While the stored key verifies the signature, a fetch does not read the registry's copy, so a revocation the publisher made since reaches Pantera only when you add the key again.
 
 ## Key validity, as GnuPG applies it
 
@@ -60,11 +63,11 @@ A revocation by a designated revoker whose key the scope does not hold cannot be
 
 Pantera is stricter than GnuPG in one place: GnuPG still checks the signatures of a key whose every user id is revoked (it shows the key with no validity), Pantera refuses them. A key you trust explicitly is the only trust Pantera has, so a key whose owner withdrew every identity is not trusted.
 
-Keys stored before these rules keep what they were stored with. Rows added by hand on 2.2.20 kept every signature and are read with these rules as they are. A key stored by a build that dropped the revocations of its user ids, or those of its designated revokers, stays as stored and verifies as it did; offering or adding the key again brings the revocations back and applies the rules. None of these rules makes a key valid that was refused before.
+Keys stored before these rules keep what they were stored with. Rows added by hand on 2.2.20 kept every signature and are read with these rules as they are. A key stored by a build that dropped the revocations of its user ids, or those of its designated revokers, stays as stored and verifies as it did. Adding the publisher's current copy with **Add key** brings the revocations back and applies the rules, even when that copy verifies nothing (see [When a key is offered again](#when-a-key-is-offered-again)). A fetch does so only when the stored key no longer verifies the package's signature, so do not wait for one. None of these rules makes a key valid that was refused before.
 
 ## Unusable keys
 
-A key is **unusable** when its primary key is revoked (by itself, or by a designated revoker whose key the scope holds), when it has no valid user id, or when neither the primary key nor any subkey may sign data. An unusable key is never pinned on first use: it is stored `pending` and logged. Approving it, or adding it with **Add key**, is refused with `409 pgp_key_unusable`, and the page says so. Ask the publisher for a current key.
+A key is **unusable** when its primary key is revoked (by itself, or by a designated revoker whose key the scope holds), when it has no valid user id, or when neither the primary key nor any subkey may sign data. An unusable key is never pinned on first use: it is stored `pending` and logged. Approving it is refused with `409 pgp_key_unusable`, and so is adding it with **Add key** to a scope that does not hold it; the page says so. Adding an unusable copy of a key the scope holds joins it with the stored copy, which then verifies nothing (see [When a key is offered again](#when-a-key-is-offered-again)). Ask the publisher for a current key.
 
 ## Signing subkeys need their back-signature
 

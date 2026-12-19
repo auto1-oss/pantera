@@ -193,6 +193,13 @@ public final class AdminAuthHandler {
     private static final String MAVEN = "maven";
 
     /**
+     * Why a key may verify nothing, as the answers of the keyring routes
+     * name it.
+     */
+    private static final String UNUSABLE = "revoked, no valid user id, no signing key, or"
+        + " signing subkeys without their back-signature";
+
+    /**
      * Prefix of the scopes that pin a key on first use: the providers of a
      * registry namespace.
      */
@@ -262,12 +269,17 @@ public final class AdminAuthHandler {
      * POST /api/v1/admin/pgp-keys — body {@code {"scope": "maven",
      * "public_key_armored": "...", "description": "..."}}: trust one OpenPGP
      * v4 public key in a scope ({@code maven} when none is given), as kept by
-     * {@link ArmoredKey#parse(byte[])}. A key the scope holds becomes trusted
-     * and is joined with the stored copy. Answers 201 with the scope, id and
-     * fingerprint of the key; 400 when the body is not one v4 public key of
-     * at most 64 KiB or the keyring refuses it; 409 {@code pgp_key_unusable}
-     * when the key verifies nothing. The key is parsed on a worker: it
-     * verifies every signature the key carries.
+     * {@link ArmoredKey#parse(byte[])}. A key the scope holds (same
+     * fingerprint) is joined with the stored copy, whatever the new copy
+     * carries, so a revocation in either copy is kept: it becomes trusted
+     * when the joined key may sign, and keeps its state when it verifies
+     * nothing. Answers 201 with the scope, id and fingerprint of the key;
+     * 400 when the body is not one v4 public key of at most 64 KiB or the
+     * keyring refuses it; 409 {@code pgp_key_unusable} when the key verifies
+     * nothing: a key the scope does not hold is not added, the stored copy of
+     * a key it holds took the new copy and verifies nothing (the message
+     * says which). The key is parsed on a worker: it verifies every
+     * signature the key carries.
      * @param ctx Routing context
      */
     private void addPgpKey(final RoutingContext ctx) {
@@ -296,24 +308,7 @@ public final class AdminAuthHandler {
         final AdminMutation mutation = new AdminMutation(ctx);
         final String actor = mutation.actor();
         CompletableFuture.supplyAsync(
-            () -> {
-                final ArmoredKey key = ArmoredKey.parse(data);
-                final List<ScopedKeyring.ScopedKey> rows;
-                if (key.designatedRevocation()) {
-                    rows = this.stored(scope.get());
-                } else {
-                    rows = List.of();
-                }
-                final Optional<ArmoredKey> added;
-                if (ScopeSnapshot.usable(key, rows)) {
-                    this.keyring.add(scope.get(), data, description, actor);
-                    this.sync.changed(this.keyring, scope.get());
-                    added = Optional.of(key);
-                } else {
-                    added = Optional.empty();
-                }
-                return added;
-            },
+            () -> this.add(scope.get(), data, description, actor),
             HandlerExecutor.get()
         ).whenComplete((added, err) -> {
             final Throwable cause = AdminAuthHandler.cause(err);
@@ -327,24 +322,32 @@ public final class AdminAuthHandler {
                     Map.of("scope", scope.get()), err
                 );
                 ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
-            } else if (added.isEmpty()) {
+            } else if (!added.stored()) {
                 ApiResponse.sendError(ctx, 409, "pgp_key_unusable",
-                    "The key has no key that may sign (revoked, no valid user id, no signing"
-                        + " key, or signing subkeys without their back-signature) and is not"
-                        + " added");
+                    "The key has no key that may sign (" + AdminAuthHandler.UNUSABLE
+                        + ") and is not added");
+            } else if (!added.verifies()) {
+                final ArmoredKey key = added.key();
+                final Map<String, Object> details =
+                    AdminAuthHandler.added(scope.get(), key, description);
+                details.put("verifies", false);
+                mutation.record(
+                    "pgp_key_add", "PGP_KEY_ADD", key.keyIdHex(),
+                    "Admin added a copy of PGP key " + key.keyIdHex() + " to scope "
+                        + scope.get() + "; joined with the stored copy, it verifies nothing",
+                    details, null
+                );
+                ApiResponse.sendError(ctx, 409, "pgp_key_unusable",
+                    "Key " + key.keyIdHex() + " has no key that may sign ("
+                        + AdminAuthHandler.UNUSABLE + "). The scope holds it: the stored copy"
+                        + " took the signatures of this one, its revocations included, and"
+                        + " verifies nothing");
             } else {
-                final ArmoredKey key = added.get();
-                final Map<String, Object> details = new LinkedHashMap<>();
-                details.put("scope", scope.get());
-                details.put("key_id_hex", key.keyIdHex());
-                details.put("fingerprint", key.fingerprint());
-                if (description != null) {
-                    details.put("description", description);
-                }
+                final ArmoredKey key = added.key();
                 mutation.record(
                     "pgp_key_add", "PGP_KEY_ADD", key.keyIdHex(),
                     "Admin added PGP key " + key.keyIdHex() + " to scope " + scope.get(),
-                    details, null
+                    AdminAuthHandler.added(scope.get(), key, description), null
                 );
                 ctx.response()
                     .setStatusCode(201)
@@ -413,9 +416,8 @@ public final class AdminAuthHandler {
                 ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
             } else if (change == KeyChange.UNUSABLE) {
                 ApiResponse.sendError(ctx, 409, "pgp_key_unusable",
-                    "Key " + id.get() + " has no key that may sign (revoked, no valid user"
-                        + " id, no signing key, or signing subkeys without their back-signature)"
-                        + " and is not approved");
+                    "Key " + id.get() + " has no key that may sign ("
+                        + AdminAuthHandler.UNUSABLE + ") and is not approved");
             } else if (change == KeyChange.NOT_FOUND) {
                 ApiResponse.sendError(ctx, 404, "NOT_FOUND",
                     "No pending key " + id.get() + " in scope " + scope.get());
@@ -582,6 +584,80 @@ public final class AdminAuthHandler {
             res = res.getCause();
         }
         return res;
+    }
+
+    /**
+     * Add a key for an admin. A key the scope holds (same fingerprint) is
+     * joined with the stored copy, whatever the new copy carries, so the
+     * revocations of either copy count; a key the scope does not hold is
+     * stored only when it may sign.
+     * @param scope Scope, in lower case
+     * @param data The key as the admin gave it
+     * @param description Description, or null
+     * @param actor Admin
+     * @return What came of it
+     */
+    private Added add(
+        final String scope, final byte[] data, final String description, final String actor
+    ) {
+        final ArmoredKey key = ArmoredKey.parse(data);
+        final List<ScopedKeyring.ScopedKey> rows = this.stored(scope);
+        final Optional<ScopedKeyring.ScopedKey> held = AdminAuthHandler.held(rows, key);
+        final Added res;
+        if (held.isPresent()) {
+            this.keyring.add(scope, data, description, actor);
+            this.sync.changed(this.keyring, scope);
+            final List<ScopedKeyring.ScopedKey> after = this.stored(scope);
+            final Optional<ScopedKeyring.ScopedKey> row = AdminAuthHandler.held(after, key);
+            final boolean verifies = row.isPresent() && AdminAuthHandler.usable(row.get(), after);
+            if (!verifies && row.isPresent() && AdminAuthHandler.usable(held.get(), rows)) {
+                ScopeSnapshot.stopped(scope, key.keyIdHex(), row.get().state(), actor);
+            }
+            res = new Added(key, true, verifies);
+        } else if (ScopeSnapshot.usable(key, rows)) {
+            this.keyring.add(scope, data, description, actor);
+            this.sync.changed(this.keyring, scope);
+            res = new Added(key, true, true);
+        } else {
+            res = new Added(key, false, false);
+        }
+        return res;
+    }
+
+    /**
+     * Audit details of an add.
+     * @param scope Scope
+     * @param key The key
+     * @param description Description, or null
+     * @return Details, to add to
+     */
+    private static Map<String, Object> added(
+        final String scope, final ArmoredKey key, final String description
+    ) {
+        final Map<String, Object> details = new LinkedHashMap<>();
+        details.put("scope", scope);
+        details.put("key_id_hex", key.keyIdHex());
+        details.put("fingerprint", key.fingerprint());
+        if (description != null) {
+            details.put("description", description);
+        }
+        return details;
+    }
+
+    /**
+     * The row of a scope that holds a key: under its primary key id, with
+     * its fingerprint.
+     * @param rows Stored keys of the scope
+     * @param key The key
+     * @return The row, if the scope holds the key
+     */
+    private static Optional<ScopedKeyring.ScopedKey> held(
+        final List<ScopedKeyring.ScopedKey> rows, final ArmoredKey key
+    ) {
+        return rows.stream()
+            .filter(row -> row.keyIdHex().equals(key.keyIdHex()))
+            .filter(row -> key.fingerprint().equalsIgnoreCase(row.fingerprint()))
+            .findFirst();
     }
 
     /**
@@ -1476,5 +1552,15 @@ public final class AdminAuthHandler {
             }
         }
         return false;
+    }
+
+    /**
+     * What an add came to.
+     * @param key The key the admin gave
+     * @param stored Whether the keyring stored it or joined it with a
+     *  stored copy
+     * @param verifies Whether the key, as the scope holds it now, may sign
+     */
+    private record Added(ArmoredKey key, boolean stored, boolean verifies) {
     }
 }

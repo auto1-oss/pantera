@@ -4131,7 +4131,7 @@ curl "http://localhost:8086/api/v1/admin/pgp-keys?scope=terraform:registry.examp
 
 ### POST /api/v1/admin/pgp-keys
 
-Trust one OpenPGP v4 public key in a scope, keeping only what its primary key signed (see above). A key the scope already holds becomes `trusted` and is joined with the stored copy, so a revocation the stored copy carries is kept.
+Trust one OpenPGP v4 public key in a scope, keeping only what its primary key signed (see above). A key the scope already holds (same fingerprint) is joined with the stored copy, whatever the new copy carries, so a revocation in either copy is kept: the key becomes `trusted` when the joined key may sign, and keeps its state when it verifies nothing.
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_admin_permissions:admin`
@@ -4168,12 +4168,22 @@ Trust one OpenPGP v4 public key in a scope, keeping only what its primary key si
 
 **Response (400):** `public_key_armored` is missing, takes more than 64 KiB, or is not exactly one OpenPGP v4 public key (two keys in one block, a v3 or v6 key, anything else); the key joined with the stored copy of the same key would take more than 64 KiB, or that stored copy cannot be read (the stored row is left as it is); the scope is blank; or the body is not a JSON object. Export a large key without the certifications of other keys (`gpg --export --armor --export-options export-minimal <key id>`).
 
-**Response (409):** the key verifies nothing (its primary key is revoked, or neither the primary key nor any subkey may sign data), so it is not added:
+**Response (409):** the key verifies nothing (its primary key is revoked or has no valid user id, or neither the primary key nor any subkey may sign data). A key the scope does not hold is not added:
 
 ```json
 {
   "error": "pgp_key_unusable",
   "message": "The key has no key that may sign (revoked, no valid user id, no signing key, or signing subkeys without their back-signature) and is not added",
+  "status": 409
+}
+```
+
+When the scope holds the key, the copy was joined with the stored one all the same: the stored key took its revocations (or kept its own) and verifies nothing from then on. It keeps its state, and the change is audited (`PGP_KEY_ADD`, with `verifies: false`). A 2xx would say the key is trusted, so the answer stays `409 pgp_key_unusable`, as for any key that verifies nothing; the message says the stored copy changed:
+
+```json
+{
+  "error": "pgp_key_unusable",
+  "message": "Key DEADBEEF12345678 has no key that may sign (revoked, no valid user id, no signing key, or signing subkeys without their back-signature). The scope holds it: the stored copy took the signatures of this one, its revocations included, and verifies nothing",
   "status": 409
 }
 ```

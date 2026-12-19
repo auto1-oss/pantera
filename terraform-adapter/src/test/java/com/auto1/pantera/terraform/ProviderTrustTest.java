@@ -216,6 +216,42 @@ final class ProviderTrustTest {
         );
     }
 
+    /**
+     * A copy of the pinned key that carries a revocation is offered when
+     * the pinned copy does not verify the signature, though the copy may
+     * not sign: the pin takes the revocation and verifies nothing from then
+     * on.
+     */
+    @Test
+    void revokedCopyOfPinnedKeyRevokesThePin() {
+        this.keyring.offer(SCOPE, ephemeral.armored(), ASKED);
+        final byte[] early = ephemeral.sign(SUMS, CREATED.plus(Duration.ofHours(1)));
+        final byte[] late = ephemeral.sign(SUMS, CREATED.plus(Duration.ofDays(2)));
+        MatcherAssert.assertThat(
+            "the pin verifies a signature made while it was valid",
+            this.verify(early, List.of()),
+            new IsEqual<>(new ProviderTrust.Verified(ephemeral.keyIdHex()))
+        );
+        MatcherAssert.assertThat(
+            "a renewed copy that is revoked verifies nothing",
+            this.verify(
+                late,
+                List.of(
+                    ProviderTrustTest.offered(ephemeral.renewed(Duration.ofDays(10)).revoked())
+                )
+            ),
+            new IsEqual<>(new ProviderTrust.Refused("untrusted_key"))
+        );
+        MatcherAssert.assertThat(
+            "the pin took the revocation of the copy offered",
+            this.verify(early, List.of()),
+            new IsEqual<>(new ProviderTrust.Refused("untrusted_key"))
+        );
+        MatcherAssert.assertThat(
+            "a refresh is no new pin", this.audits.size(), new IsEqual<>(0)
+        );
+    }
+
     @Test
     void verifiedWithoutOffer() {
         this.keyring.offer(SCOPE, first.armored(), ASKED);
