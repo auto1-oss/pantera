@@ -59,15 +59,21 @@ const description = ref('')
 const formValid = computed(() => armoredKey.value.trim().length > 0 && scope.value.trim().length > 0)
 
 const UNUSABLE = 'The key cannot sign anything: its primary key is revoked or has no valid user id, or neither it nor any subkey may sign data. It was not trusted.'
+// An add the server refuses as unusable says itself what came of it: a key the scope
+// does not hold is not added, the stored copy of a key it holds took the copy's revocations.
+const UNUSABLE_ADD = 'The key cannot sign anything: its primary key is revoked or has no valid user id, or neither it nor any subkey may sign data.'
 
 function errorCode(err: unknown): string | undefined {
   return (err as { response?: { data?: { error?: string } } }).response?.data?.error
 }
 
+function serverMessage(err: unknown): string | undefined {
+  return (err as { response?: { data?: { message?: string } } }).response?.data?.message
+}
+
 function extractErrorMessage(err: unknown): string {
   if (errorCode(err) === 'pgp_key_unusable') return UNUSABLE
-  const e = err as { response?: { data?: { message?: string } }; message?: string }
-  return e.response?.data?.message ?? e.message ?? 'Unknown error'
+  return serverMessage(err) ?? (err as { message?: string }).message ?? 'Unknown error'
 }
 
 function formatTime(iso: string): string {
@@ -106,7 +112,13 @@ async function handleUpload() {
     formVisible.value = false
     await load()
   } catch (err: unknown) {
-    formError.value = extractErrorMessage(err)
+    if (errorCode(err) === 'pgp_key_unusable') {
+      formError.value = serverMessage(err) ?? UNUSABLE_ADD
+      // The scope may have held the key: its stored copy changed.
+      await load()
+    } else {
+      formError.value = extractErrorMessage(err)
+    }
   } finally {
     formSaving.value = false
   }

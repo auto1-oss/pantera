@@ -157,16 +157,21 @@ public final class InMemoryScopedKeyring implements ScopedKeyring {
         final Map<String, ScopedKey> scoped = this.keys.computeIfAbsent(name, any -> new TreeMap<>());
         final ScopedKey before = scoped.get(key.keyIdHex());
         final String asked;
+        final String state;
         if (before == null) {
             asked = null;
+            state = ScopeSnapshot.TRUSTED;
         } else {
             asked = before.requestedFor();
             key = key.over(before.fingerprint(), before.armored());
+            state = ScopeSnapshot.added(
+                before.state(), before.fingerprint(), key, new ArrayList<>(scoped.values())
+            );
         }
         scoped.put(
             key.keyIdHex(),
             new ScopedKey(
-                name, key.keyIdHex(), key.fingerprint(), key.armored(), ScopeSnapshot.TRUSTED,
+                name, key.keyIdHex(), key.fingerprint(), key.armored(), state,
                 asked, actor, Instant.now(), description
             )
         );

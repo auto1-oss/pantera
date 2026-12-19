@@ -327,6 +327,33 @@ public final class ScopeSnapshot {
     }
 
     /**
+     * The state a key an admin adds is stored with: trusted, unless the
+     * scope holds the same key (same fingerprint) and the key, joined with
+     * the stored copy, verifies nothing; then the row keeps its state, so a
+     * pending key does not become trusted by taking a revocation.
+     *
+     * @param state State of the stored row, or null when there is none
+     * @param fingerprint Fingerprint of the stored row, or null
+     * @param key The key as it is to be stored, joined with the stored copy
+     * @param rows Every stored key of the scope; only read when the key
+     *  carries a key revocation by a designated revoker
+     * @return State to store
+     */
+    public static String added(
+        final String state, final String fingerprint, final ArmoredKey key,
+        final List<ScopedKeyring.ScopedKey> rows
+    ) {
+        final String res;
+        if (state != null && key.fingerprint().equalsIgnoreCase(fingerprint)
+            && !ScopeSnapshot.usable(key, rows)) {
+            res = state;
+        } else {
+            res = ScopeSnapshot.TRUSTED;
+        }
+        return res;
+    }
+
+    /**
      * Whether stored armored keys hold a key that may verify a data
      * signature in a scope ({@link ArmoredKey#usable(String)}), a key
      * revocation by a designated revoker counting when it verifies with the
@@ -417,6 +444,35 @@ public final class ScopeSnapshot {
                 .field("log.source", "application")
                 .log();
         }
+    }
+
+    /**
+     * Log that a stored key verifies nothing any more because an admin
+     * added a copy of it: the copy, joined with the stored one, brought a
+     * revocation (of the key, of its user ids, or by a designated revoker)
+     * or newer self-signatures that let no key sign. Logged
+     * {@code pgp_key_refresh} at INFO, as an admin asked for it.
+     *
+     * @param scope Scope, in lower case
+     * @param keyIdHex Id of the key
+     * @param state State of its row
+     * @param actor Admin who added the copy
+     */
+    public static void stopped(
+        final String scope, final String keyIdHex, final String state, final String actor
+    ) {
+        EcsLogger.info("com.auto1.pantera.security.pgp")
+            .message(
+                "A stored PGP key took the signatures of a copy an admin added and verifies"
+                    + " nothing any more (revoked, no valid user id, or no key that may sign):"
+                    + " scope " + scope + ", key " + keyIdHex + ", state " + state
+            )
+            .eventCategory("configuration")
+            .eventAction("pgp_key_refresh")
+            .eventOutcome("success")
+            .field("user.name", actor)
+            .field("log.source", "application")
+            .log();
     }
 
     /**

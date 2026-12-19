@@ -227,7 +227,7 @@ public final class ProviderTrust {
         final PgpVerifier.Result first = verifier.verify(shasums, signature);
         final Verdict res;
         if (first == PgpVerifier.Result.UNTRUSTED_KEY) {
-            final Optional<ArmoredKey> match = ProviderTrust.match(offered, signer);
+            final Optional<ArmoredKey> match = this.match(scope, offered, signer);
             if (match.isPresent()) {
                 final Offered offer = this.offer(scope, match.get(), signer, requestedFor);
                 final Verdict again;
@@ -268,8 +268,7 @@ public final class ProviderTrust {
     private Offered offer(
         final String scope, final ArmoredKey key, final long signer, final String requestedFor
     ) {
-        final boolean held = this.keyring.trustedKeys(scope).stream()
-            .anyMatch(row -> row.fingerprint().equalsIgnoreCase(key.fingerprint()));
+        final boolean held = this.holds(scope, key);
         final boolean waiting = this.keyring.trust(scope, signer) == ScopedKeyring.Trust.PENDING;
         ScopedKeyring.Trust trust;
         try {
@@ -412,15 +411,21 @@ public final class ProviderTrust {
     }
 
     /**
-     * The registry's key that holds a key fit to have made a signature.
-     * Keys that cannot be read are skipped; only the first
-     * {@value #MAX_OFFERED} are looked at.
+     * The registry's key that holds a key fit to have made a signature; or
+     * a copy of a key the scope trusts that holds the signature's key,
+     * though it may not sign: offered, it is joined with the stored copy,
+     * so a revocation it carries reaches the stored key. Keys that cannot
+     * be read are skipped; only the first {@value #MAX_OFFERED} are looked
+     * at.
      *
+     * @param scope Scope, in lower case
      * @param offered Keys the registry names
      * @param signer Id of the key that made the signature
      * @return The key, as kept from what its primary key signed
      */
-    private static Optional<ArmoredKey> match(final List<SigningKey> offered, final long signer) {
+    private Optional<ArmoredKey> match(
+        final String scope, final List<SigningKey> offered, final long signer
+    ) {
         Optional<ArmoredKey> res = Optional.empty();
         for (final SigningKey key : offered.subList(
             0, Math.min(offered.size(), ProviderTrust.MAX_OFFERED)
@@ -429,7 +434,9 @@ public final class ProviderTrust {
                 final ArmoredKey parsed = ArmoredKey.parse(
                     key.asciiArmor().getBytes(StandardCharsets.UTF_8)
                 );
-                if (ArmoredKey.keys(parsed.armored()).containsKey(signer)) {
+                if (ArmoredKey.keys(parsed.armored()).containsKey(signer)
+                    || (ArmoredKey.ids(parsed.armored(), parsed.keyIdHex())
+                        .contains(ArmoredKey.hex(signer)) && this.holds(scope, parsed))) {
                     res = Optional.of(parsed);
                     break;
                 }
@@ -445,6 +452,18 @@ public final class ProviderTrust {
             }
         }
         return res;
+    }
+
+    /**
+     * Whether the scope trusts a key: a trusted row holds its fingerprint.
+     *
+     * @param scope Scope, in lower case
+     * @param key The key
+     * @return Whether it does
+     */
+    private boolean holds(final String scope, final ArmoredKey key) {
+        return this.keyring.trustedKeys(scope).stream()
+            .anyMatch(row -> row.fingerprint().equalsIgnoreCase(key.fingerprint()));
     }
 
     /**

@@ -265,8 +265,11 @@ public interface ScopedKeyring {
      * Store a key as trusted, whatever else the scope holds. A key the scope
      * already holds becomes trusted and takes the new data; when the stored
      * copy is the same key, the two copies are joined, so a revocation the
-     * stored copy carries is kept ({@link ArmoredKey#over(String)}). Only
-     * what the key's primary key verifiably signed is stored.
+     * stored copy carries is kept ({@link ArmoredKey#over(String)}), and a
+     * revocation the new copy carries is taken. A joined key that verifies
+     * nothing keeps the state of its row ({@link ScopeSnapshot#added}): a
+     * pending key is not trusted that way. Only what the key's primary key
+     * verifiably signed is stored.
      *
      * @param scope Scope
      * @param armored One OpenPGP public key, ASCII-armored or binary

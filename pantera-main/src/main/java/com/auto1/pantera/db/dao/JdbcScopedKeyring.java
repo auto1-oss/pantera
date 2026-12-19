@@ -107,13 +107,15 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
     );
 
     /**
-     * Stores a key an admin adds, as trusted.
+     * Stores a key an admin adds, as trusted, or with the state of its row
+     * when, joined with the stored copy, it verifies nothing
+     * ({@link ScopeSnapshot#added}).
      */
     private static final String ADD = String.join(
         " ",
         "INSERT INTO pgp_keyring (scope, key_id_hex, fingerprint, public_key_armored,",
-        "uploaded_by, description, state) VALUES (?, ?, ?, ?, ?, ?, 'trusted')",
-        "ON CONFLICT (scope, key_id_hex) DO UPDATE SET state = 'trusted',",
+        "uploaded_by, description, state) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "ON CONFLICT (scope, key_id_hex) DO UPDATE SET state = EXCLUDED.state,",
         "fingerprint = EXCLUDED.fingerprint, public_key_armored = EXCLUDED.public_key_armored,",
         "uploaded_by = EXCLUDED.uploaded_by, uploaded_at = NOW(),",
         "description = EXCLUDED.description"
@@ -378,10 +380,16 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
             conn -> {
                 final Stored stored = JdbcScopedKeyring.stored(conn, name, offered.keyIdHex());
                 final ArmoredKey key;
+                final List<ScopedKey> held;
+                final String state;
                 if (stored == null) {
                     key = offered;
+                    held = JdbcScopedKeyring.scoped(conn, name, key);
+                    state = ScopeSnapshot.TRUSTED;
                 } else {
                     key = offered.over(stored.fingerprint(), stored.armored());
+                    held = JdbcScopedKeyring.scoped(conn, name, key);
+                    state = ScopeSnapshot.added(stored.state(), stored.fingerprint(), key, held);
                 }
                 final int rows;
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.ADD)) {
@@ -391,9 +399,10 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                     stmt.setString(4, key.armored());
                     stmt.setString(5, actor);
                     stmt.setString(6, description);
+                    stmt.setString(7, state);
                     rows = stmt.executeUpdate();
                 }
-                return new Added(rows > 0, key, JdbcScopedKeyring.scoped(conn, name, key));
+                return new Added(rows > 0, key, held);
             },
             "Failed to add a PGP key"
         );
