@@ -1341,7 +1341,7 @@ public final class AuthHandler {
                         )
                     );
                 }
-            } else {
+            } else if (this.users instanceof com.auto1.pantera.db.dao.UserDao) {
                 // Authenticated JWT but no matching DB row — this is the
                 // root cause of "/me returns empty permissions". Most
                 // likely a username case/format mismatch between the
@@ -1354,6 +1354,16 @@ public final class AuthHandler {
                     .eventCategory("authentication")
                     .eventAction("me_user_lookup")
                     .eventOutcome("failure")
+                    .field("user.name", sub)
+                    .field("log.source", "application")
+                    .log();
+            } else {
+                // Without a database the users are the files of the policy
+                // storage, and a user without a file (the env user) is usual.
+                EcsLogger.debug("com.auto1.pantera.api.v1")
+                    .message("/me: authenticated user has no user file in the policy storage")
+                    .eventCategory("authentication")
+                    .eventAction("me_user_lookup")
                     .field("user.name", sub)
                     .field("log.source", "application")
                     .log();
