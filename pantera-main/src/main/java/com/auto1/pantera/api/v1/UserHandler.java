@@ -255,8 +255,9 @@ public final class UserHandler {
      * @param ctx Routing context
      */
     private void listUsers(final RoutingContext ctx) {
-        final int page = ApiResponse.intParam(
-            ctx.queryParam("page").stream().findFirst().orElse(null), 0
+        final int page = Math.max(
+            0,
+            ApiResponse.intParam(ctx.queryParam("page").stream().findFirst().orElse(null), 0)
         );
         final int size = ApiResponse.clampSize(
             ApiResponse.intParam(
@@ -269,13 +270,16 @@ public final class UserHandler {
         final String sortField = userSortFields.contains(rawSort) ? rawSort : "username";
         final String sortDir = ctx.queryParam("sort_dir").stream().findFirst().orElse("asc");
         final boolean ascending = !"desc".equalsIgnoreCase(sortDir);
+        // size is at most 100, and a page number past the end of the
+        // users is an empty page, not an overflow.
+        final int offset = (int) Math.min((long) page * size, Integer.MAX_VALUE);
         if (!(this.users instanceof UserDao)) {
             // Without a database the users are the files of the policy
             // storage, which cannot page: list them and page in memory.
             CompletableFuture.supplyAsync(
                 (java.util.function.Supplier<PagedResult<JsonObject>>)
                     () -> UserHandler.pageOf(
-                        this.users.list(), query, sortField, ascending, size, page * size
+                        this.users.list(), query, sortField, ascending, size, offset
                     ),
                 HandlerExecutor.get()
             ).whenComplete((result, err) -> UserHandler.sendPage(ctx, result, err, page, size));
@@ -284,7 +288,7 @@ public final class UserHandler {
         final UserDao dao = (UserDao) this.users;
         CompletableFuture.supplyAsync(
             (java.util.function.Supplier<PagedResult<JsonObject>>)
-                () -> dao.listPaged(query, sortField, ascending, size, page * size),
+                () -> dao.listPaged(query, sortField, ascending, size, offset),
             HandlerExecutor.get()
         ).whenComplete((result, err) -> UserHandler.sendPage(ctx, result, err, page, size));
     }
@@ -341,23 +345,35 @@ public final class UserHandler {
                 found.add(UserHandler.withDefaults(user));
             }
         }
-        final java.util.Comparator<JsonObject> order = java.util.Comparator.comparing(
-            user -> {
-                final javax.json.JsonValue value = user.get(key);
-                final String text;
-                if (value instanceof javax.json.JsonString) {
-                    text = ((javax.json.JsonString) value).getString();
-                } else {
-                    text = String.valueOf(value);
-                }
-                return text.toLowerCase(java.util.Locale.ROOT);
-            }
-        );
+        // Equal sort keys (every user has the same enabled flag, say) fall
+        // back on the name, so a page is the same on every request.
+        final java.util.Comparator<JsonObject> order = java.util.Comparator
+            .comparing((JsonObject user) -> UserHandler.sortKey(user, key))
+            .thenComparing(user -> UserHandler.sortKey(user, "name"));
         found.sort(ascending ? order : order.reversed());
         final int from = Math.min(offset, found.size());
         return new PagedResult<>(
-            found.subList(from, Math.min(from + size, found.size())), found.size()
+            found.subList(from, (int) Math.min((long) from + size, found.size())), found.size()
         );
+    }
+
+    /**
+     * Value a user is sorted by.
+     * @param user User
+     * @param key Field
+     * @return Lower-case text of the field, empty when the user has none
+     */
+    private static String sortKey(final JsonObject user, final String key) {
+        final javax.json.JsonValue value = user.get(key);
+        final String text;
+        if (value == null || value == javax.json.JsonValue.NULL) {
+            text = "";
+        } else if (value instanceof javax.json.JsonString) {
+            text = ((javax.json.JsonString) value).getString();
+        } else {
+            text = value.toString();
+        }
+        return text.toLowerCase(java.util.Locale.ROOT);
     }
 
     /**

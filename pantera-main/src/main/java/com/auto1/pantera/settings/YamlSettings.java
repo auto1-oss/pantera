@@ -992,14 +992,20 @@ public final class YamlSettings implements Settings {
      * @param type Provider type
      * @param settings Settings ({@code meta}) YAML
      * @param dataSource Database (nullable)
+     * @param env Environment of the {@code env} provider
      * @return Authentication
+     * @checkstyle ParameterNumberCheck (5 lines)
      */
     private static Authentication newProvider(
         final AuthLoader loader, final String type,
-        final YamlMapping settings, final DataSource dataSource
+        final YamlMapping settings, final DataSource dataSource,
+        final java.util.Map<String, String> env
     ) {
         Authentication auth;
-        if (dataSource != null && "okta".equals(type)) {
+        if ("env".equals(type)) {
+            auth = new com.auto1.pantera.auth.AuthFromEnvFactory()
+                .getAuthentication(settings, env);
+        } else if (dataSource != null && "okta".equals(type)) {
             auth = new com.auto1.pantera.auth.AuthFromOktaFactory()
                 .getAuthentication(settings, dataSource);
         } else {
@@ -1026,14 +1032,14 @@ public final class YamlSettings implements Settings {
      * @param dataSource Database (nullable)
      * @return True when the entry is ignored
      */
-    static boolean envIgnored(final String type, final DataSource dataSource) {
+    private static boolean envIgnored(final String type, final DataSource dataSource) {
         return dataSource != null && "env".equals(type);
     }
 
     /**
      * Say once at start that the env provider is not used.
      */
-    static void logEnvIgnored() {
+    private static void logEnvIgnored() {
         EcsLogger.warn("com.auto1.pantera.settings")
             .message(
                 "The credentials entry of type env is ignored because a database is "
@@ -1043,7 +1049,6 @@ public final class YamlSettings implements Settings {
             )
             .eventCategory("authentication")
             .eventAction("auth_init")
-            .eventOutcome("failure")
             .field("event.provider", "env")
             .field("event.reason", "env_ignored_with_database")
             .field("log.source", "application")
@@ -1142,6 +1147,7 @@ public final class YamlSettings implements Settings {
      * @param dataSource Database (nullable)
      * @param enabledCache Enabled provider types (nullable without a database)
      * @param logins Failed logins behind the login delay and the account lock
+     * @param env Environment of the {@code env} provider
      * @return The chain
      */
     static Authentication withProviders(
@@ -1149,7 +1155,8 @@ public final class YamlSettings implements Settings {
         final YamlMapping settings,
         final DataSource dataSource,
         final com.auto1.pantera.auth.DbGatedAuth.EnabledTypesCache enabledCache,
-        final FailedLogins logins
+        final FailedLogins logins,
+        final java.util.Map<String, String> env
     ) {
         Authentication passwords = primary;
         Authentication keys = null;
@@ -1174,7 +1181,7 @@ public final class YamlSettings implements Settings {
                 }
                 try {
                     final Authentication auth = YamlSettings.newProvider(
-                        loader, type, settings, dataSource
+                        loader, type, settings, dataSource, env
                     );
                     // Wrap in DbGatedAuth so disable/delete via the UI
                     // actually takes effect on the running chain.
@@ -1283,7 +1290,9 @@ public final class YamlSettings implements Settings {
                 com.auto1.pantera.settings.policy.SignInReportSettingsLoader.activeSupplier()
             )
         );
-        res = YamlSettings.withProviders(res, settings, dataSource, enabledCache, logins);
+        res = YamlSettings.withProviders(
+            res, settings, dataSource, enabledCache, logins, System.getenv()
+        );
         // Final enabled-state gate on the whole chain. Rejects any
         // successful authentication whose local user row is disabled.
         // This closes the hole where a user disabled in Pantera is

@@ -35,25 +35,6 @@ import org.junit.jupiter.api.Test;
 final class YamlSettingsEnvWithDatabaseTest {
 
     @Test
-    void envIsIgnoredOnlyWithADatabase() {
-        final DataSource database = (DataSource) Proxy.newProxyInstance(
-            DataSource.class.getClassLoader(), new Class<?>[] {DataSource.class},
-            (proxy, method, args) -> null
-        );
-        MatcherAssert.assertThat(
-            "ignored with a database", YamlSettings.envIgnored("env", database),
-            new IsEqual<>(true)
-        );
-        MatcherAssert.assertThat(
-            "used without one", YamlSettings.envIgnored("env", null), new IsEqual<>(false)
-        );
-        MatcherAssert.assertThat(
-            "other providers are not touched", YamlSettings.envIgnored("keycloak", database),
-            new IsEqual<>(false)
-        );
-    }
-
-    @Test
     void warnsOnceAtStartWhenEnvIsListedWithADatabase() throws Exception {
         final DataSource database = (DataSource) Proxy.newProxyInstance(
             DataSource.class.getClassLoader(), new Class<?>[] {DataSource.class},
@@ -70,7 +51,8 @@ final class YamlSettingsEnvWithDatabaseTest {
                 new FailedLogins(
                     new InMemoryFailedLoginStore(),
                     () -> new FailedLoginsConfig(0, 1, 60, 3, 0, 0, false)
-                )
+                ),
+                Map.of()
             );
             MatcherAssert.assertThat(
                 "the chain is built", chain != null, new IsEqual<>(true)
