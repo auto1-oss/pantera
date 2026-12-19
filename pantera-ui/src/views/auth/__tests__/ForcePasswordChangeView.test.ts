@@ -6,6 +6,8 @@ import PrimeVue from 'primevue/config'
 import Aura from '@primeuix/themes/aura'
 import ForcePasswordChangeView from '../ForcePasswordChangeView.vue'
 import * as authApi from '@/api/auth'
+import * as usersApi from '@/api/users'
+import PasswordComplexityForm from '@/components/auth/PasswordComplexityForm.vue'
 import {
   PASSWORD_CHANGE_APPLYING_MESSAGE,
   rememberPasswordChangeRedirect,
@@ -18,6 +20,10 @@ vi.mock('@/api/auth', () => ({
   getProviderRedirect: vi.fn(),
   login: vi.fn(),
   getMe: vi.fn(),
+}))
+
+vi.mock('@/api/users', () => ({
+  changePassword: vi.fn(),
 }))
 
 let wrapper: VueWrapper | null = null
@@ -116,5 +122,43 @@ describe('ForcePasswordChangeView: a password that is already changed', () => {
     expect(router.currentRoute.value.name, 'the page must stay').toBe('force-change-password')
     expect(view.find('form').exists(), 'the form must be shown').toBe(true)
     expect(applying(view), 'no note for a user who must change the password').toBe('')
+  })
+})
+
+describe('ForcePasswordChangeView: the change itself', () => {
+  beforeEach(() => {
+    sessionStorage.clear()
+    localStorage.clear()
+    localStorage.setItem('access_token', 'access-1')
+    setActivePinia(createPinia())
+    vi.mocked(usersApi.changePassword).mockReset().mockResolvedValue(undefined as never)
+  })
+
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
+  })
+
+  it('forgets the redirect note once the password is changed', async () => {
+    // The note was left by a refused API call before the person changed the password.
+    rememberPasswordChangeRedirect()
+    vi.mocked(authApi.getMe)
+      .mockReset()
+      .mockResolvedValueOnce(me(true))
+      .mockResolvedValue(me(false))
+    const { router, view } = await openChangePage()
+    expect(view.find('form').exists(), 'the form must be shown').toBe(true)
+
+    const form = view.findComponent(PasswordComplexityForm)
+    form.vm.$emit('update:oldPassword', 'Old-Pass-2026!')
+    form.vm.$emit('update:password', 'New-Pass-2026!x')
+    form.vm.$emit('valid', true)
+    await flushPromises()
+    await view.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(usersApi.changePassword, 'the change must be sent').toHaveBeenCalledTimes(1)
+    expect(router.currentRoute.value.name, 'the dashboard must be opened').toBe('dashboard')
+    expect(sentToPasswordChange(), 'the note must be gone after the change').toBe(false)
   })
 })
