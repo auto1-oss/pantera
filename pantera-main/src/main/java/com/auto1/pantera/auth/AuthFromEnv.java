@@ -23,6 +23,11 @@ import java.util.Optional;
 public final class AuthFromEnv implements Authentication {
 
     /**
+     * Auth context of the user this provider signs in.
+     */
+    public static final String CONTEXT = "env";
+
+    /**
      * Environment name for user.
      */
     public static final String ENV_NAME = "PANTERA_USER_NAME";
@@ -58,7 +63,7 @@ public final class AuthFromEnv implements Authentication {
         if (username != null && password != null
             && Objects.equals(username, this.env.get(AuthFromEnv.ENV_NAME))
             && Objects.equals(password, this.env.get(AuthFromEnv.ENV_PASS))) {
-            result = Optional.of(new AuthUser(username, "env"));
+            result = Optional.of(new AuthUser(username, AuthFromEnv.CONTEXT));
         } else {
             result = Optional.empty();
         }

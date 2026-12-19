@@ -149,6 +149,45 @@ class LocalEnabledFilterTest {
     }
 
     @Test
+    void refusesEnvUserWithoutDatabaseUser() {
+        final Authentication env = (name, pass) -> Optional.of(new AuthUser(name, "env"));
+        final LocalEnabledFilter filter = new LocalEnabledFilter(env, ds);
+
+        assertTrue(filter.user("ci-bot", "pwd").isEmpty(),
+            "with a database, the env user signs in only with a database user: "
+                + "a missing row is refused as a disabled one is");
+    }
+
+    @Test
+    void refusesEnvUserWithDisabledDatabaseUser() throws Exception {
+        insertUser("ci-bot", false);
+        final Authentication env = (name, pass) -> Optional.of(new AuthUser(name, "env"));
+        final LocalEnabledFilter filter = new LocalEnabledFilter(env, ds);
+
+        assertTrue(filter.user("ci-bot", "pwd").isEmpty(),
+            "a disabled database user stops the env sign-in");
+    }
+
+    @Test
+    void passesEnvUserWithPasswordlessDatabaseUser() throws Exception {
+        try (var conn = ds.getConnection();
+            var ps = conn.prepareStatement(
+                "INSERT INTO users (username, password_hash, auth_provider, enabled) "
+                    + "VALUES ('ci-bot', '', 'local', true)"
+            )) {
+            ps.executeUpdate();
+        }
+        final Authentication env = (name, pass) -> Optional.of(new AuthUser(name, "env"));
+        final LocalEnabledFilter filter = new LocalEnabledFilter(env, ds);
+
+        final Optional<AuthUser> result = filter.user("ci-bot", "pwd");
+
+        assertTrue(result.isPresent(),
+            "an enabled passwordless database user lets the env user sign in");
+        assertEquals("env", result.get().authContext(), "as the env user");
+    }
+
+    @Test
     void propagatesFailureFromInner() throws Exception {
         insertUser("alice", true);
         final LocalEnabledFilter filter = new LocalEnabledFilter(new AlwaysFail(), ds);

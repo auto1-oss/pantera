@@ -161,8 +161,8 @@ It has no additional configuration keys.
 
 With `artifacts_database` set, the database is the policy, whatever `meta.policy` says:
 
-- **No user of that name in the database** (the default): the user signs in but has no permissions. Repository requests are answered `403`. The sign-in form and `POST /api/v1/auth/token` issue a token, but every API call with it is answered `401`, so the UI cannot be used. The log shows `event.action: user_lookup` ("User not found in DB for policy lookup") and `token_validate` ("Token rejected: user is disabled").
-- **To give it permissions**, create a database user of the same name **without a password** and give it roles. The UI's **Create User** dialog asks for a password, so an administrator uses the API:
+- **The env user signs in only as a database user.** With no enabled user of that name in the database (the default), the env sign-in is refused exactly as for a disabled user: the sign-in form and `POST /api/v1/auth/token` answer `401` without a token, and repository requests are answered `401`. Pantera logs one `WARN` per refused sign-in (`event.action: login`, "the env user has no database user"; the password is not logged) that says how to create the user (v2.2.21+; before, the sign-in succeeded and the token was then refused on every API call).
+- **To allow it, and give it permissions**, create a database user of the same name **without a password** and give it roles. The UI's **Create User** dialog asks for a password, so an administrator uses the API:
 
   ```bash
   curl -X PUT http://pantera-host:8086/api/v1/users/<PANTERA_USER_NAME> \
