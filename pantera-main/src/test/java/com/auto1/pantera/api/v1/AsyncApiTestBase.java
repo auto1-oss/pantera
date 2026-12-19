@@ -84,7 +84,7 @@ public class AsyncApiTestBase {
     /**
      * Service host.
      */
-    static final String HOST = "localhost";
+    static final String HOST = "127.0.0.1";
 
     /**
      * RS256 test token, generated dynamically in setUp.

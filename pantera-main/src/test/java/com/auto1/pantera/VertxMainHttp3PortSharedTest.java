@@ -15,9 +15,6 @@ import com.auto1.pantera.test.vertxmain.TestVertxMain;
 import com.auto1.pantera.test.vertxmain.TestVertxMainBuilder;
 import java.io.IOException;
 import java.net.ConnectException;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
-import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -75,8 +72,8 @@ final class VertxMainHttp3PortSharedTest {
 
     @Test
     void repositoryOnTheMainPortIsNotStarted() throws Exception {
-        final int main = VertxMainHttp3PortSharedTest.freePort();
-        final int api = VertxMainHttp3PortSharedTest.freePort();
+        final int main = TestVertxMainBuilder.freePort();
+        final int api = TestVertxMainBuilder.freePort();
         final TestVertxMainBuilder builder = this.builder();
         this.repo("h3-main", "  port: " + main + "\n  http3: true\n");
         this.repo("plain-files", "");
@@ -105,9 +102,9 @@ final class VertxMainHttp3PortSharedTest {
 
     @Test
     void repositoryOnTheApiPortIsNotStarted() throws Exception {
-        final int main = VertxMainHttp3PortSharedTest.freePort();
-        final int api = VertxMainHttp3PortSharedTest.freePort();
-        final int plain = VertxMainHttp3PortSharedTest.freePort();
+        final int main = TestVertxMainBuilder.freePort();
+        final int api = TestVertxMainBuilder.freePort();
+        final int plain = TestVertxMainBuilder.freePort();
         final TestVertxMainBuilder builder = this.builder();
         this.repo("h3-api", "  port: " + api + "\n  http3: true\n");
         this.repo("plain-files", "  port: " + plain + "\n");
@@ -132,13 +129,13 @@ final class VertxMainHttp3PortSharedTest {
 
     @Test
     void repositoryOnThePortOfAnotherRepositoryIsNotStarted() throws Exception {
-        final int main = VertxMainHttp3PortSharedTest.freePort();
-        final int shared = VertxMainHttp3PortSharedTest.freePort();
+        final int main = TestVertxMainBuilder.freePort();
+        final int shared = TestVertxMainBuilder.freePort();
         final TestVertxMainBuilder builder = this.builder();
         this.repo("a-h3", "  port: " + shared + "\n  http3: true\n");
         this.repo("b-plain", "  port: " + shared + "\n");
         try (LogCapture capture = LogCapture.of("com.auto1.pantera");
-            TestVertxMain server = builder.build(main, VertxMainHttp3PortSharedTest.freePort())) {
+            TestVertxMain server = builder.build(main, TestVertxMainBuilder.freePort())) {
             MatcherAssert.assertThat(
                 "the port serves the repository that does not ask for HTTP/3",
                 this.roundTrip(shared, "b-plain"), new IsEqual<>(VertxMainHttp3PortSharedTest.BODY)
@@ -159,10 +156,10 @@ final class VertxMainHttp3PortSharedTest {
 
     @Test
     void twoRepositoriesAskingForHttp3OnOnePortAreNotStarted() throws Exception {
-        final int main = VertxMainHttp3PortSharedTest.freePort();
-        final int api = VertxMainHttp3PortSharedTest.freePort();
-        final int shared = VertxMainHttp3PortSharedTest.freePort();
-        final int plain = VertxMainHttp3PortSharedTest.freePort();
+        final int main = TestVertxMainBuilder.freePort();
+        final int api = TestVertxMainBuilder.freePort();
+        final int shared = TestVertxMainBuilder.freePort();
+        final int plain = TestVertxMainBuilder.freePort();
         final TestVertxMainBuilder builder = this.builder();
         this.repo("h3-one", "  port: " + shared + "\n  http3: true\n");
         this.repo("h3-two", "  port: " + shared + "\n  http3: true\n");
@@ -201,12 +198,12 @@ final class VertxMainHttp3PortSharedTest {
 
     @Test
     void repositoryAddedAtRuntimeOnATakenPortIsNotReportedAsStarted() throws Exception {
-        final int main = VertxMainHttp3PortSharedTest.freePort();
-        final int shared = VertxMainHttp3PortSharedTest.freePort();
+        final int main = TestVertxMainBuilder.freePort();
+        final int shared = TestVertxMainBuilder.freePort();
         final TestVertxMainBuilder builder = this.builder();
         this.repo("plain-files", "  port: " + shared + "\n");
         try (LogCapture capture = LogCapture.of("com.auto1.pantera");
-            TestVertxMain server = builder.build(main, VertxMainHttp3PortSharedTest.freePort())) {
+            TestVertxMain server = builder.build(main, TestVertxMainBuilder.freePort())) {
             this.repo("h3-late", "  port: " + shared + "\n  http3: true\n");
             server.server().eventBus().publish(
                 RepositoryEvents.ADDRESS, RepositoryEvents.upsert("h3-late")
@@ -233,22 +230,6 @@ final class VertxMainHttp3PortSharedTest {
                 "the repository added at runtime is not reported as started",
                 VertxMainHttp3PortSharedTest.started(capture, "h3-late"), new IsEqual<>(0)
             );
-        }
-    }
-
-    /**
-     * A port nothing listens on, not even on the loopback address alone: a
-     * port taken on the wildcard address with address reuse can be one that
-     * another program listens on at {@code 127.0.0.1}, which then answers
-     * the requests of the test.
-     * @return Port
-     * @throws IOException On error
-     */
-    private static int freePort() throws IOException {
-        try (ServerSocket socket = new ServerSocket()) {
-            socket.setReuseAddress(false);
-            socket.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
-            return socket.getLocalPort();
         }
     }
 

@@ -279,7 +279,7 @@ final class AdminAuthHandlerFileProxyMetadataSettingsTest {
         );
         new AdminAuthHandler(this.table.dao(), null, null, policy).register(router);
         final HttpServer server = vertx.createHttpServer().requestHandler(router)
-            .listen(0).toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            .listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
         return server.actualPort();
     }
 
@@ -287,7 +287,7 @@ final class AdminAuthHandlerFileProxyMetadataSettingsTest {
         final Vertx vertx, final int port, final HttpMethod method, final JsonObject body
     ) throws Exception {
         final HttpRequest<Buffer> req = WebClient.create(vertx)
-            .request(method, port, "localhost", AdminAuthHandlerFileProxyMetadataSettingsTest.PATH);
+            .request(method, port, "127.0.0.1", AdminAuthHandlerFileProxyMetadataSettingsTest.PATH);
         final var future = body == null ? req.send() : req.sendJsonObject(body);
         return future.toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
     }

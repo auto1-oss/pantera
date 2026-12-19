@@ -78,7 +78,7 @@ final class JettyClientSlicesTest {
         // localhost bypasses the rate limiter and the breaker: only the
         // transport, with its retry of a connection closed unanswered.
         MatcherAssert.assertThat(
-            new JettyClientSlices().http("localhost", custom),
+            new JettyClientSlices().http("127.0.0.1", custom),
             new IsInstanceOf(RetryingClientSlice.class)
         );
     }
@@ -110,7 +110,7 @@ final class JettyClientSlicesTest {
         );
         final JettyClientSlices client = new JettyClientSlices(
             new HttpClientSettings().addProxy(
-                new ProxySettings("http", "localhost", this.server.port())
+                new ProxySettings("http", "127.0.0.1", this.server.port())
             )
         );
         try {
@@ -143,7 +143,7 @@ final class JettyClientSlicesTest {
             client.start();
 
             Assertions.assertEquals(status,
-                client.http("localhost", this.server.port()).response(
+                client.http("127.0.0.1", this.server.port()).response(
                     new RequestLine(RqMethod.GET, "/some/path"),
                     Headers.EMPTY, Content.EMPTY
                 ).join().status()
@@ -175,7 +175,7 @@ final class JettyClientSlicesTest {
             client.start();
             MatcherAssert.assertThat(
                 "the redirect is handed back to the caller",
-                client.http("localhost", this.server.port()).response(
+                client.http("127.0.0.1", this.server.port()).response(
                     new RequestLine(RqMethod.GET, "/some/path"),
                     Headers.from(com.auto1.pantera.http.client.ClientSlices.NO_REDIRECTS, "true"),
                     Content.EMPTY
@@ -217,7 +217,7 @@ final class JettyClientSlicesTest {
             client.start();
             MatcherAssert.assertThat(
                 "another value leaves the client's setting in force",
-                client.http("localhost", this.server.port()).response(
+                client.http("127.0.0.1", this.server.port()).response(
                     new RequestLine(RqMethod.GET, "/some/path"),
                     Headers.from(com.auto1.pantera.http.client.ClientSlices.NO_REDIRECTS, "false"),
                     Content.EMPTY
@@ -257,7 +257,7 @@ final class JettyClientSlicesTest {
         try {
             client.start();
             Assertions.assertEquals(RsStatus.OK,
-                client.http("localhost", this.server.port()).response(
+                client.http("127.0.0.1", this.server.port()).response(
                     new RequestLine(RqMethod.GET, "/some/path"),
                     Headers.EMPTY, Content.EMPTY).join().status()
             );
@@ -302,7 +302,7 @@ final class JettyClientSlicesTest {
         final int jettyTimeoutMs = 500;
         
         // Create a server that accepts connections but never sends response
-        final java.net.ServerSocket blackhole = new java.net.ServerSocket(0);
+        final java.net.ServerSocket blackhole = new java.net.ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress());
         final int port = blackhole.getLocalPort();
         
         final JettyClientSlices client = new JettyClientSlices(
@@ -314,7 +314,7 @@ final class JettyClientSlicesTest {
         try {
             client.start();
             // Connect to black hole server - TCP connects but HTTP response never arrives
-            final CompletionStage<Response> received = client.http("localhost", port).response(
+            final CompletionStage<Response> received = client.http("127.0.0.1", port).response(
                 new RequestLine(RqMethod.GET, "/idle-timeout"),
                 Headers.EMPTY,
                 Content.EMPTY
@@ -353,7 +353,7 @@ final class JettyClientSlicesTest {
         try {
             client.start();
             final CompletionStage<Response> received = client.http(
-                "localhost",
+                "127.0.0.1",
                 this.server.port()
             ).response(
                 new RequestLine(RqMethod.GET, "/idle-timeout"),
@@ -378,7 +378,7 @@ final class JettyClientSlicesTest {
         try {
             client.start();
             final CompletionStage<Response> received = client.http(
-                "localhost",
+                "127.0.0.1",
                 this.server.port()
             ).response(
                 new RequestLine(RqMethod.GET, "/idle-timeout"),

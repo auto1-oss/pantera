@@ -73,7 +73,7 @@ final class CooldownFileProxyUnblockTest {
         final Recording svc = new Recording();
         final HttpResponse<Buffer> res = WebClient.create(vertx)
             .post(
-                CooldownFileProxyUnblockTest.serve(vertx, svc), "localhost",
+                CooldownFileProxyUnblockTest.serve(vertx, svc), "127.0.0.1",
                 "/api/v1/repositories/files/cooldown/unblock"
             )
             .sendJsonObject(
@@ -93,7 +93,7 @@ final class CooldownFileProxyUnblockTest {
         final Recording svc = new Recording();
         final HttpResponse<Buffer> res = WebClient.create(vertx)
             .post(
-                CooldownFileProxyUnblockTest.serve(vertx, svc), "localhost",
+                CooldownFileProxyUnblockTest.serve(vertx, svc), "127.0.0.1",
                 "/api/v1/cooldown/unblock"
             )
             .sendJsonObject(
@@ -146,7 +146,7 @@ final class CooldownFileProxyUnblockTest {
             new CooldownSettings(true, Duration.ofDays(7)), null, Policy.FREE
         ).register(router);
         final HttpServer server = vertx.createHttpServer().requestHandler(router)
-            .listen(0).toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            .listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
         return server.actualPort();
     }
 

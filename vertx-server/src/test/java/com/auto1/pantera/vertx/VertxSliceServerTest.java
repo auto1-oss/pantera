@@ -19,6 +19,7 @@ import io.vertx.core.http.HttpServerOptions;
 import io.vertx.reactivex.core.Vertx;
 import io.vertx.reactivex.core.buffer.Buffer;
 import io.vertx.reactivex.ext.web.client.HttpResponse;
+import io.vertx.ext.web.client.WebClientOptions;
 import io.vertx.reactivex.ext.web.client.WebClient;
 import org.hamcrest.Description;
 import org.hamcrest.Matcher;
@@ -33,9 +34,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.io.IOException;
 import java.net.HttpURLConnection;
-import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.util.Random;
@@ -49,7 +48,7 @@ public final class VertxSliceServerTest {
     /**
      * The host to send http requests to.
      */
-    private static final String HOST = "localhost";
+    private static final String HOST = "127.0.0.1";
 
     /**
      * Server port.
@@ -73,9 +72,11 @@ public final class VertxSliceServerTest {
 
     @BeforeEach
     public void setUp() throws Exception {
-        this.port = this.rndPort();
         this.vertx = Vertx.vertx();
-        this.client = WebClient.create(this.vertx);
+        this.client = WebClient.create(
+            this.vertx,
+            new WebClientOptions().setConnectTimeout(10_000).setIdleTimeout(60)
+        );
     }
 
     @Test
@@ -356,16 +357,18 @@ public final class VertxSliceServerTest {
 
     @Test
     public void serverStartsWithHttpServerOptions() throws Exception {
-        this.port = this.rndPort();
         final VertxSliceServer srv = this.startServer(() -> new VertxSliceServer(
             this.vertx,
             (line, headers, body) -> CompletableFuture.completedFuture(
                 ResponseBuilder.ok().headers(headers).body(body).build()
             ),
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0)
         ));
         this.server = srv;
-        MatcherAssert.assertThat(srv.actualPort(), new IsEqual<>(this.port));
+        MatcherAssert.assertThat(
+            "the server reports the port the operating system gave it",
+            srv.actualPort(), new IsNot<>(new IsEqual<>(0))
+        );
     }
 
     @Test
@@ -444,11 +447,12 @@ public final class VertxSliceServerTest {
                 .build()
         );
         this.server = this.startServer(() -> new VertxSliceServer(
-            this.vertx, slice, this.port,
+            this.vertx, slice, 0,
             java.time.Duration.ofMinutes(1)
         ));
         final HttpResponse<Buffer> response = this.client
             .get(this.port, VertxSliceServerTest.HOST, "/artifact.jar")
+            .timeout(30_000L)
             .putHeader("Accept-Encoding", "gzip")
             .rxSend()
             .blockingGet();
@@ -480,7 +484,7 @@ public final class VertxSliceServerTest {
                 .build()
         );
         this.server = this.startServer(() -> new VertxSliceServer(
-            this.vertx, slice, this.port,
+            this.vertx, slice, 0,
             java.time.Duration.ofMinutes(1)
         ));
         final HttpResponse<Buffer> response = this.client
@@ -515,7 +519,7 @@ public final class VertxSliceServerTest {
             );
         };
         final VertxSliceServer srv = this.startServer(() -> new VertxSliceServer(
-            this.vertx, slowSlice, this.port,
+            this.vertx, slowSlice, 0,
             java.time.Duration.ofMinutes(1)
         ));
         this.server = srv;
@@ -563,7 +567,7 @@ public final class VertxSliceServerTest {
             );
         };
         final VertxSliceServer srv = this.startServer(() -> new VertxSliceServer(
-            this.vertx, slowSlice, this.port,
+            this.vertx, slowSlice, 0,
             java.time.Duration.ofMinutes(1)
         ));
         this.server = srv;
@@ -677,7 +681,7 @@ public final class VertxSliceServerTest {
         this.server = this.startServer(() -> new VertxSliceServer(
             this.vertx,
             echoSlice,
-            new HttpServerOptions().setPort(this.port),
+            new HttpServerOptions().setPort(0),
             java.time.Duration.ofMinutes(1),
             java.time.Duration.ofSeconds(30),
             customThreshold
@@ -782,7 +786,7 @@ public final class VertxSliceServerTest {
             return future;
         };
         this.server = this.startServer(() -> new VertxSliceServer(
-            this.vertx, captureSlice, this.port,
+            this.vertx, captureSlice, 0,
             java.time.Duration.ofMinutes(1)
         ));
         // Send a chunked request (no Content-Length) using sendStream
@@ -865,75 +869,29 @@ public final class VertxSliceServerTest {
     }
 
     private void start(final Slice slice) {
-        this.server = this.startServer(() -> new VertxSliceServer(this.vertx, slice, this.port));
+        this.server = this.startServer(() -> new VertxSliceServer(this.vertx, slice, 0));
     }
 
     /**
-     * Find a random port.
+     * Build and start a server via {@code factory}, which binds port {@code 0}:
+     * the operating system picks a port nothing else holds, so there is no
+     * probe-then-bind race. The bound port is read from the started server into
+     * {@link #port}.
      *
-     * @return The free port.
-     * @throws IOException If fails.
-     */
-    private int rndPort() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            return socket.getLocalPort();
-        }
-    }
-
-    /**
-     * Build and start a server via {@code factory}, retrying with a freshly
-     * picked {@link #port} on a transient bind failure.
-     *
-     * <p>{@code rndPort()} has an inherent probe-then-release race: the port
-     * it returns can be grabbed by ANOTHER test's server in the same JVM
-     * before this test binds to it. {@link VertxSliceServer#start()} already
-     * retries a few times on the SAME port (absorbs the OS-level TIME_WAIT
-     * window), but that cannot help if a live peer test is actually holding
-     * the port for its own duration — only a fresh port re-roll can. This is
-     * the "belt" on top of that "suspenders".
-     *
-     * @param factory Builds a server bound to the current {@link #port}
+     * @param factory Builds a server for port {@code 0}
      * @return The started server
      */
     private VertxSliceServer startServer(
         final java.util.function.Supplier<VertxSliceServer> factory
     ) {
-        final int maxAttempts = 3;
-        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-            final VertxSliceServer candidate = factory.get();
-            try {
-                candidate.start();
-                return candidate;
-            } catch (final RuntimeException ex) {
-                candidate.close();
-                if (attempt == maxAttempts || !isBindException(ex)) {
-                    throw ex;
-                }
-                try {
-                    this.port = this.rndPort();
-                } catch (final IOException ioe) {
-                    throw new java.io.UncheckedIOException(ioe);
-                }
-            }
+        final VertxSliceServer candidate = factory.get();
+        try {
+            this.port = candidate.start();
+        } catch (final RuntimeException ex) {
+            candidate.close();
+            throw ex;
         }
-        throw new IllegalStateException("unreachable");
-    }
-
-    /**
-     * Whether {@code ex} (or a cause in its chain) is a {@link java.net.BindException}.
-     *
-     * @param ex Exception thrown by {@link VertxSliceServer#start()}
-     * @return True if a {@link java.net.BindException} is anywhere in the cause chain
-     */
-    private static boolean isBindException(final Throwable ex) {
-        Throwable cause = ex;
-        while (cause != null) {
-            if (cause instanceof java.net.BindException) {
-                return true;
-            }
-            cause = cause.getCause();
-        }
-        return false;
+        return candidate;
     }
 
     /**

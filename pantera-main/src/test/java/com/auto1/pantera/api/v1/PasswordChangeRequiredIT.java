@@ -472,7 +472,7 @@ final class PasswordChangeRequiredIT {
     private HttpResponse<String> call(final String method, final String path,
         final String token, final JsonObject body) throws Exception {
         final HttpRequest.Builder req = HttpRequest.newBuilder(
-            URI.create("http://localhost:" + this.port + path)
+            URI.create("http://127.0.0.1:" + this.port + path)
         ).timeout(Duration.ofSeconds(30L));
         if (token != null) {
             req.header("Authorization", "Bearer " + token);
