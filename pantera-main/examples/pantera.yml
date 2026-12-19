@@ -58,27 +58,3 @@ meta:
     endpoint: /metrics/vertx
     port: 8087
     types: [jvm, storage, http]
-
-# Cache profiles at the top level of this file are not read by Pantera.
-# Set the metadata and negative cache of a proxy in its own repo/<name>.yaml
-# (cache.*): see "Per-repository cache keys" in
-# docs/admin-guide/cache-configuration.md
-cache:
-  profiles:
-    # Default profile
-    default:
-      metadata:
-        ttl: PT24H
-        maxSize: 10000
-      negative:
-        enabled: true
-        ttl: PT24H
-        maxSize: 50000
-    
-    # Snapshot/pre-release repositories
-    snapshots:
-      metadata:
-        ttl: PT5M
-        maxSize: 25000
-      negative:
-        enabled: false

@@ -100,6 +100,7 @@
 ### 📚 Documentation
 
 - **The `env` credential provider grants no permissions of its own, and the docs now say so.** They said it created a user with full admin permissions. With a database that user has none: repository requests are answered `403` and its API tokens `401`, until a database user of the same name, without a password, gives it roles. Without a database the policy files give them (`users/<name>.yaml`, or `roles/default/env.yaml` for every `env` sign-in), and without a `policy` section every request is denied. See [Environment Variables Provider](docs/admin-guide/authentication.md#environment-variables-provider-type-env). ([@aydasraf](https://github.com/aydasraf))
+- **The sample configurations of the local stack name the policy `local`.** `pantera-main/docker-compose/pantera/pantera.yml` and `pantera-performance-tuned.yaml` had `policy: type: pantera`, a name Pantera no longer has, and the commented credential entry in the first used it too. Both now say `local`, and the unused `cache.profiles` block is gone from `pantera-main/examples/pantera.yml`: set a proxy's cache in its own `repo/<name>.yaml` ([@aydasraf](https://github.com/aydasraf))
 
 ## Version 2.2.20
 
