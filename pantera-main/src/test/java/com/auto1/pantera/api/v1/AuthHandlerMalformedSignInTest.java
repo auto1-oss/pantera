@@ -45,11 +45,13 @@ import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
+import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -174,6 +176,28 @@ final class AuthHandlerMalformedSignInTest {
             "the right password still signs in",
             this.signIn("{\"name\":\"alice\",\"pass\":\"secret\"}").statusCode(),
             new IsEqual<>(200)
+        );
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+        delimiter = '|',
+        value = {
+            "{\"name\":\"alice\"}|pass",
+            "{\"name\":\"alice\",\"pass\":null}|pass",
+            "{\"name\":\"alice\",\"pass\":42}|pass",
+            "{\"pass\":\"secret\"}|name",
+            "{\"name\":null,\"pass\":\"secret\"}|name"
+        }
+    )
+    void messageNamesTheMissingField(final String body, final String field) throws Exception {
+        final String message = this.signIn(body).bodyAsJsonObject().getString("message");
+        MatcherAssert.assertThat(
+            "the message names the field", message, new StringContains("'" + field + "'")
+        );
+        MatcherAssert.assertThat(
+            "and only that one", message.contains(field.equals("pass") ? "'name'" : "'pass'"),
+            new IsEqual<>(false)
         );
     }
 
