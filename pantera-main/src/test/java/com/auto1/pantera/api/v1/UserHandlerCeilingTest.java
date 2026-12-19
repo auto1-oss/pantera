@@ -120,7 +120,7 @@ final class UserHandlerCeilingTest {
             ctx.next();
         });
         new UserHandler(this.users, new TestPanteraCaches(), security).register(router);
-        this.server = vertx.createHttpServer().requestHandler(router).listen(0)
+        this.server = vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
             .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
         this.client = WebClient.create(vertx);
     }
@@ -258,7 +258,7 @@ final class UserHandlerCeilingTest {
 
     private HttpResponse<Buffer> call(final String caller, final HttpMethod method,
         final String path, final JsonObject body) throws Exception {
-        return this.client.request(method, this.server.actualPort(), "localhost", path)
+        return this.client.request(method, this.server.actualPort(), "127.0.0.1", path)
             .putHeader("X-Test-User", caller)
             .sendJsonObject(body)
             .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);

@@ -20,6 +20,9 @@ import com.auto1.pantera.http.client.RemoteConfig;
 import org.junit.jupiter.api.Assertions;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.BindException;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.nio.file.Files;
@@ -32,11 +35,22 @@ import java.util.Objects;
  */
 public class TestVertxMainBuilder {
 
+    /**
+     * A port that nothing listens on, on the wildcard address or on the loopback
+     * address alone. The probe socket does not reuse the address: with reuse, a
+     * port bound by another program at {@code 127.0.0.1} still looks free, and
+     * that program then answers the requests of the test. The port is free only
+     * for the moment of the call; use {@link #build()} to retry a lost race.
+     *
+     * @return Port
+     */
     public static int freePort() {
-        try (ServerSocket socket = new ServerSocket(0)) {
+        try (ServerSocket socket = new ServerSocket()) {
+            socket.setReuseAddress(false);
+            socket.bind(new InetSocketAddress(0));
             return socket.getLocalPort();
         } catch (IOException e) {
-            throw new RuntimeException(e);
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -61,6 +75,11 @@ public class TestVertxMainBuilder {
             throw new RuntimeException(e);
         }
     }
+
+    /**
+     * Attempts to start on a fresh port when the port was taken meanwhile.
+     */
+    private static final int BIND_ATTEMPTS = 5;
 
     private final Path base;
     private final Path repos;
@@ -260,7 +279,17 @@ public class TestVertxMainBuilder {
      * @throws IOException If failed
      */
     public TestVertxMain build() throws IOException {
-        return build(freePort());
+        TestVertxMain res = null;
+        for (int attempt = 1; res == null; attempt++) {
+            try {
+                res = build(freePort());
+            } catch (final RuntimeException | AssertionError err) {
+                if (attempt >= BIND_ATTEMPTS || !lostPort(err)) {
+                    throw err;
+                }
+            }
+        }
+        return res;
     }
 
     /**
@@ -271,7 +300,17 @@ public class TestVertxMainBuilder {
      * @throws IOException If failed
      */
     public TestVertxMain build(int port) throws IOException {
-        return build(port, freePort());
+        TestVertxMain res = null;
+        for (int attempt = 1; res == null; attempt++) {
+            try {
+                res = build(port, freePort());
+            } catch (final RuntimeException | AssertionError err) {
+                if (attempt >= BIND_ATTEMPTS || !lostPort(err)) {
+                    throw err;
+                }
+            }
+        }
+        return res;
     }
 
     public TestVertxMain build(int port, int api) throws IOException {
@@ -280,9 +319,30 @@ public class TestVertxMainBuilder {
                 .withSecurityDir(this.security)
                 .build(this.base);
         VertxMain server = new VertxMain(cfg, port);
-        Assertions.assertEquals(port, server.start(api));
-
+        try {
+            Assertions.assertEquals(port, server.start(api));
+        } catch (final RuntimeException | AssertionError err) {
+            server.stop();
+            throw err;
+        }
         return new TestVertxMain(port, server);
+    }
+
+    /**
+     * Whether the start failed because a port was taken by another program.
+     *
+     * @param err Failure
+     * @return True if a {@link BindException} is in the cause chain
+     */
+    private static boolean lostPort(final Throwable err) {
+        Throwable cur = err;
+        for (int depth = 0; cur != null && depth < 10; depth++) {
+            if (cur instanceof BindException) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     private void saveRepoConfig(String name, YamlMapping cfg) throws IOException {

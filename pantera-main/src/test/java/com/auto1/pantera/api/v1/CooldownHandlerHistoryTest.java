@@ -90,7 +90,7 @@ final class CooldownHandlerHistoryTest {
     @Container
     static final PostgreSQLContainer<?> PG = PostgreSQLTestConfig.createContainer();
 
-    private static final String HOST = "localhost";
+    private static final String HOST = "127.0.0.1";
 
     private static final long TEST_TIMEOUT = Duration.ofSeconds(10).toSeconds();
 
