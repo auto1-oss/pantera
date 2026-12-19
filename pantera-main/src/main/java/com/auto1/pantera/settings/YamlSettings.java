@@ -1020,6 +1020,37 @@ public final class YamlSettings implements Settings {
     }
 
     /**
+     * Whether a credentials entry is the env provider on a server with a
+     * database, where it is not used.
+     * @param type Provider type
+     * @param dataSource Database (nullable)
+     * @return True when the entry is ignored
+     */
+    static boolean envIgnored(final String type, final DataSource dataSource) {
+        return dataSource != null && "env".equals(type);
+    }
+
+    /**
+     * Say once at start that the env provider is not used.
+     */
+    static void logEnvIgnored() {
+        EcsLogger.warn("com.auto1.pantera.settings")
+            .message(
+                "The credentials entry of type env is ignored because a database is "
+                    + "configured: PANTERA_USER_NAME and PANTERA_USER_PASS sign nobody in. "
+                    + "Remove the entry and sign in as a database user, such as the "
+                    + "bootstrap administrator"
+            )
+            .eventCategory("authentication")
+            .eventAction("auth_init")
+            .eventOutcome("failure")
+            .field("event.provider", "env")
+            .field("event.reason", "env_ignored_with_database")
+            .field("log.source", "application")
+            .log();
+    }
+
+    /**
      * Report an auth provider that is configured but could not be built.
      * The chain runs without it until the next start, so every login that
      * relies on it fails: an ERROR that says so and what to fix.
@@ -1113,7 +1144,7 @@ public final class YamlSettings implements Settings {
      * @param logins Failed logins behind the login delay and the account lock
      * @return The chain
      */
-    private static Authentication withProviders(
+    static Authentication withProviders(
         final Authentication primary,
         final YamlMapping settings,
         final DataSource dataSource,
@@ -1125,10 +1156,20 @@ public final class YamlSettings implements Settings {
         final YamlSequence creds = settings.yamlSequence(YamlSettings.NODE_CREDENTIALS);
         if (creds != null && !creds.isEmpty()) {
             final AuthLoader loader = new AuthLoader();
+            boolean warned = false;
             for (final YamlNode node : creds.values()) {
                 final String type = node.asMapping().string(YamlSettings.NODE_TYPE);
                 // Skip "local" file-based auth when DB is primary
                 if (dataSource != null && "local".equals(type)) {
+                    continue;
+                }
+                // With a database the env provider is off: users are
+                // database users.
+                if (YamlSettings.envIgnored(type, dataSource)) {
+                    if (!warned) {
+                        YamlSettings.logEnvIgnored();
+                        warned = true;
+                    }
                     continue;
                 }
                 try {

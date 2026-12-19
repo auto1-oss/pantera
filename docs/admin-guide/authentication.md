@@ -53,7 +53,7 @@ The routes that take no token (sign-in, the provider list, SSO, `GET /api/v1/hea
 
 The change clears the flag and, as every password change does, revokes every token of the user: sign in again with the new password and make new API tokens. On the node that made the change the next request passes at once; the other nodes of a cluster drop the flag when the Valkey invalidation reaches them. Otherwise a node keeps the flag it read: once that is 10 seconds old, the user's next request starts a new read and still gets the old answer, and so does any request that arrives while the read runs. So a flag set in the database by hand is in force on every node about 10 seconds later, once that user has made one more request.
 
-When the flag cannot be read (the database fails), the request is let through and a `WARN` record (`event.action: password_change_check`) names the user. A node keeps refusing a user it read as flagged for as long as it holds that answer; after 10 minutes without a request from that user, a restart or an eviction it holds none, and a database error then lets that user through too, with the same `WARN`. A server without a database has no flag and refuses nothing for it. Users of the `env` provider without a row in the database are never flagged, and SSO sign-in creates users without the flag. See [Logging](logging.md#management-api-refusals-for-a-password-change) for the records.
+When the flag cannot be read (the database fails), the request is let through and a `WARN` record (`event.action: password_change_check`) names the user. A node keeps refusing a user it read as flagged for as long as it holds that answer; after 10 minutes without a request from that user, a restart or an eviction it holds none, and a database error then lets that user through too, with the same `WARN`. A server without a database has no flag and refuses nothing for it. SSO sign-in creates users without the flag. See [Logging](logging.md#management-api-refusals-for-a-password-change) for the records.
 
 ---
 
@@ -84,7 +84,7 @@ meta:
     - type: keycloak       # Checked first
     - type: jwt-password   # Checked second
     - type: okta           # Checked third
-    - type: env            # Checked fourth
+    - type: env            # Checked fourth (without a database only)
     - type: local          # Checked last
 ```
 
@@ -92,7 +92,7 @@ Recommended ordering for production:
 
 1. **SSO providers** (keycloak, okta) -- Handle interactive users first.
 2. **jwt-password** -- Handle programmatic clients using JWT tokens as passwords.
-3. **env** -- One user name and password from the environment. It grants no permissions itself: see [Environment Variables Provider](#environment-variables-provider-type-env).
+3. **env** -- One user name and password from the environment, without a database only (ignored with one). It grants no permissions itself: see [Environment Variables Provider](#environment-variables-provider-type-env).
 4. **local** -- The user files, without a database. With a database, its users are checked before this list and a `local` entry is skipped.
 
 ### API keys are checked apart from passwords
@@ -143,7 +143,7 @@ What to expect:
 
 ## Environment Variables Provider (type: env)
 
-The simplest provider. Reads one user name and password from environment variables (`PANTERA_USER_NAME` / `PANTERA_USER_PASS`). It only signs that user in, with the auth context `env`: it grants no permissions of its own. What the user may do comes from the policy, as for any other user, and that depends on whether Pantera has a database. It is separate from the database bootstrap administrator (user `admin`, whose initial password comes from `PANTERA_BOOTSTRAP_ADMIN_PASSWORD`).
+The simplest provider, for a server without a database. Reads one user name and password from environment variables (`PANTERA_USER_NAME` / `PANTERA_USER_PASS`). It only signs that user in, with the auth context `env`: it grants no permissions of its own. With a database it is ignored: see [The env user with a database](#the-env-user-with-a-database). What the user may do comes from the policy, as for any other user, and that depends on whether Pantera has a database. It is separate from the database bootstrap administrator (user `admin`, whose initial password comes from `PANTERA_BOOTSTRAP_ADMIN_PASSWORD`).
 
 ```yaml
 credentials:
@@ -159,20 +159,9 @@ It has no additional configuration keys.
 
 ### The env user with a database
 
-With `artifacts_database` set, the database is the policy, whatever `meta.policy` says:
+With `artifacts_database` set, the env provider is off: the database is the policy, and users are database users. A `type: env` entry in `credentials` is ignored, Pantera logs one `WARN` at start (`event.action: auth_init`, `event.reason: env_ignored_with_database`, no secrets) that says to remove it, and `PANTERA_USER_NAME` / `PANTERA_USER_PASS` sign nobody in: a sign-in with them is answered as for any unknown name and password (the sign-in form and `POST /api/v1/auth/token` answer `401` with no token, repository requests `401`) and counts as a failed login in the same way. No setting turns the provider back on (v2.2.21+; 2.2.20 signed the env user in, and a database user of that name without a password gave it roles).
 
-- **No user of that name in the database** (the default): the user signs in but has no permissions. Repository requests are answered `403`. The sign-in form and `POST /api/v1/auth/token` issue a token, but every API call with it is answered `401`, so the UI cannot be used. The log shows `event.action: user_lookup` ("User not found in DB for policy lookup") and `token_validate` ("Token rejected: user is disabled").
-- **To give it permissions**, create a database user of the same name **without a password** and give it roles. The UI's **Create User** dialog asks for a password, so an administrator uses the API:
-
-  ```bash
-  curl -X PUT http://pantera-host:8086/api/v1/users/<PANTERA_USER_NAME> \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d '{"type": "plain", "roles": ["admin"]}'
-  ```
-
-  The env user then has the roles of that user, on repositories, in the API and in the UI. Disabling that user stops the env sign-in.
-- **Do not give that user a password**, and do not set `PANTERA_USER_NAME` to the name of a user who has one (the bootstrap user `admin`, for one). A database user with a password owns its name: the env password is then refused (`event.action: provider_reject_authoritative`), and only the database password signs in.
+A database user without a password (`password_hash` empty or unset) signs in with no password at all, the empty one included. Users created by SSO have no password either and sign in through their identity provider, which this does not change. Sign in as a database user, such as the bootstrap administrator (`PANTERA_BOOTSTRAP_ADMIN_PASSWORD`, see [Installation](installation.md)), and create the users you need.
 
 ### The env user without a database
 

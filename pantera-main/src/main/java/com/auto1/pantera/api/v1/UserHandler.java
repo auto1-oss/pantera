@@ -270,7 +270,15 @@ public final class UserHandler {
         final String sortDir = ctx.queryParam("sort_dir").stream().findFirst().orElse("asc");
         final boolean ascending = !"desc".equalsIgnoreCase(sortDir);
         if (!(this.users instanceof UserDao)) {
-            ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", "Paged listing not supported");
+            // Without a database the users are the files of the policy
+            // storage, which cannot page: list them and page in memory.
+            CompletableFuture.supplyAsync(
+                (java.util.function.Supplier<PagedResult<JsonObject>>)
+                    () -> UserHandler.pageOf(
+                        this.users.list(), query, sortField, ascending, size, page * size
+                    ),
+                HandlerExecutor.get()
+            ).whenComplete((result, err) -> UserHandler.sendPage(ctx, result, err, page, size));
             return;
         }
         final UserDao dao = (UserDao) this.users;
@@ -278,20 +286,96 @@ public final class UserHandler {
             (java.util.function.Supplier<PagedResult<JsonObject>>)
                 () -> dao.listPaged(query, sortField, ascending, size, page * size),
             HandlerExecutor.get()
-        ).whenComplete((result, err) -> {
-            if (err != null) {
-                ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
-            } else {
-                final JsonArray items = new JsonArray();
-                for (final JsonObject obj : result.items()) {
-                    items.add(new io.vertx.core.json.JsonObject(obj.toString()));
-                }
-                ctx.response()
-                    .setStatusCode(200)
-                    .putHeader("Content-Type", "application/json")
-                    .end(ApiResponse.paginated(items, page, size, result.total()).encode());
+        ).whenComplete((result, err) -> UserHandler.sendPage(ctx, result, err, page, size));
+    }
+
+    /**
+     * Answer a page of users.
+     * @param ctx Routing context
+     * @param result Page
+     * @param err Failure of reading it, or null
+     * @param page Page number
+     * @param size Page size
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    private static void sendPage(final RoutingContext ctx, final PagedResult<JsonObject> result,
+        final Throwable err, final int page, final int size) {
+        if (err != null) {
+            ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
+        } else {
+            final JsonArray items = new JsonArray();
+            for (final JsonObject obj : result.items()) {
+                items.add(new io.vertx.core.json.JsonObject(obj.toString()));
             }
-        });
+            ctx.response()
+                .setStatusCode(200)
+                .putHeader("Content-Type", "application/json")
+                .end(ApiResponse.paginated(items, page, size, result.total()).encode());
+        }
+    }
+
+    /**
+     * A page of users read from the policy storage, as the database lists
+     * them: filtered by a case-insensitive part of the name or the email,
+     * sorted by one of the listed fields and cut at the offset.
+     * @param all Every user
+     * @param query Part of the name or the email, or null
+     * @param field Sort field: {@code username}, {@code email}, {@code enabled}
+     *  or {@code auth_provider}
+     * @param ascending Sort direction
+     * @param size Page size
+     * @param offset Users to skip
+     * @return The page and the number of users that match
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    private static PagedResult<JsonObject> pageOf(final javax.json.JsonArray all,
+        final String query, final String field, final boolean ascending,
+        final int size, final int offset) {
+        final String part = query == null ? null : query.toLowerCase(java.util.Locale.ROOT);
+        final String key = "username".equals(field) ? "name" : field;
+        final java.util.List<JsonObject> found = new java.util.ArrayList<>(all.size());
+        for (final JsonObject user : all.getValuesAs(JsonObject.class)) {
+            final String name = user.getString("name", "").toLowerCase(java.util.Locale.ROOT);
+            final String email = user.getString("email", "").toLowerCase(java.util.Locale.ROOT);
+            if (part == null || name.contains(part) || email.contains(part)) {
+                found.add(UserHandler.withDefaults(user));
+            }
+        }
+        final java.util.Comparator<JsonObject> order = java.util.Comparator.comparing(
+            user -> {
+                final javax.json.JsonValue value = user.get(key);
+                final String text;
+                if (value instanceof javax.json.JsonString) {
+                    text = ((javax.json.JsonString) value).getString();
+                } else {
+                    text = String.valueOf(value);
+                }
+                return text.toLowerCase(java.util.Locale.ROOT);
+            }
+        );
+        found.sort(ascending ? order : order.reversed());
+        final int from = Math.min(offset, found.size());
+        return new PagedResult<>(
+            found.subList(from, Math.min(from + size, found.size())), found.size()
+        );
+    }
+
+    /**
+     * A user of the policy storage with the fields every listed user has.
+     * A user file without {@code enabled} is enabled; the file provider
+     * signs the user in.
+     * @param user User as stored
+     * @return User with {@code enabled} and {@code auth_provider}
+     */
+    private static JsonObject withDefaults(final JsonObject user) {
+        final javax.json.JsonObjectBuilder bld = javax.json.Json.createObjectBuilder(user);
+        if (!user.containsKey("enabled")) {
+            bld.add("enabled", true);
+        }
+        if (!user.containsKey("auth_provider")) {
+            bld.add("auth_provider", "local");
+        }
+        return bld.build();
     }
 
     /**

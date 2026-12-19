@@ -81,6 +81,11 @@ public final class AuthHandler {
     private static final String PAUSED = "sign_in_paused";
 
     /**
+     * Reason of a token request without a usable user name or password.
+     */
+    private static final String MISSING_FIELD = "sign_in_field_missing";
+
+    /**
      * Status of a sign-in that could not be checked.
      */
     private static final int UNAVAILABLE = 503;
@@ -220,14 +225,32 @@ public final class AuthHandler {
         }
         final Object rawname = body.getValue("name");
         final Object rawpass = body.getValue("pass");
-        if (!(rawname instanceof String) || ((String) rawname).isEmpty()
-            || !(rawpass instanceof String) || ((String) rawpass).isEmpty()) {
+        final boolean noname = !(rawname instanceof String) || ((String) rawname).isEmpty();
+        final boolean nopass = !(rawpass instanceof String) || ((String) rawpass).isEmpty();
+        if (noname || nopass) {
             // A request without both fields is malformed (a client that
             // sends "password", say): it is not a failed login, is not
             // counted and never reaches the chain.
-            ApiResponse.sendError(
-                ctx, 400, "BAD_REQUEST", "Fields 'name' and 'pass' are required"
-            );
+            final String message;
+            if (noname && nopass) {
+                message = "Fields 'name' and 'pass' are required";
+            } else if (noname) {
+                message = "Field 'name' is required and must be a non-empty string";
+            } else {
+                message = "Field 'pass' is required and must be a non-empty string";
+            }
+            EcsLogger.info("com.auto1.pantera.api.v1")
+                .message("Sign-in request refused: " + message)
+                .eventCategory("authentication")
+                .eventAction("api_request")
+                .eventOutcome("failure")
+                .field("event.reason", AuthHandler.MISSING_FIELD)
+                .field("http.request.method", "POST")
+                .field("url.path", ctx.request().path())
+                .field("http.response.status_code", 400)
+                .field("log.source", "application")
+                .log();
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST", message);
             return;
         }
         final String name = (String) rawname;
@@ -1361,7 +1384,7 @@ public final class AuthHandler {
                         )
                     );
                 }
-            } else {
+            } else if (this.users instanceof com.auto1.pantera.db.dao.UserDao) {
                 // Authenticated JWT but no matching DB row — this is the
                 // root cause of "/me returns empty permissions". Most
                 // likely a username case/format mismatch between the
@@ -1374,6 +1397,16 @@ public final class AuthHandler {
                     .eventCategory("authentication")
                     .eventAction("me_user_lookup")
                     .eventOutcome("failure")
+                    .field("user.name", sub)
+                    .field("log.source", "application")
+                    .log();
+            } else {
+                // Without a database the users are the files of the policy
+                // storage, and a user without a file (the env user) is usual.
+                EcsLogger.debug("com.auto1.pantera.api.v1")
+                    .message("/me: authenticated user has no user file in the policy storage")
+                    .eventCategory("authentication")
+                    .eventAction("me_user_lookup")
                     .field("user.name", sub)
                     .field("log.source", "application")
                     .log();
