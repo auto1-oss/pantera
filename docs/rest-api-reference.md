@@ -4190,12 +4190,12 @@ When the scope holds the key, the copy was joined with the stored one all the sa
 }
 ```
 
-An add never widens trust by dropping old rows. When an old row the add would drop holds the only key of a designated revoker the scope holds, dropping it would let a key that revoker revoked verify again: nothing is changed, nothing is audited, and the answer is `409 pgp_key_unusable`, telling you to drop the key instead:
+An add never lets a revoked key verify (see [PGP Keyring](admin-guide/pgp-keyring.md#a-change-never-lets-a-revoked-key-verify)). When the old rows it would drop, or the other keys of a block the key's own row holds (the add keeps the key alone), include the only key of a designated revoker the scope holds, a key revoked in the scope, or by this copy, would verify: nothing is changed, nothing is audited, and the answer is `409 pgp_key_unusable`. The message names those keys and the rows to drop first, in an order in which each drop goes through. The rows hold those keys, so dropping them takes trust away, and the copy can be added after that. When the copy itself revokes the key, as here, the message says instead that the key then verifies nothing and not to add the copy again: with its designated revoker's key gone from the scope, the revocation could not be verified and the copy would be added `trusted`. Here the scope holds the key only in an old row under its subkey's id, beside its revoker's key:
 
 ```json
 {
   "error": "pgp_key_unusable",
-  "message": "Key DEADBEEF12345678: adding this copy would drop its old rows (0123456789ABCDEF), and with them the only key of a designated revoker the scope holds, so keys DEADBEEF12345678 would verify again. Nothing is changed. Drop the key instead: Drop removes it and its old rows",
+  "message": "Key DEADBEEF12345678: adding this copy would let keys verify that are revoked now, in the scope or by this copy: DEADBEEF12345678. Nothing is changed. Drop their rows first, in this order: 0123456789ABCDEF; that takes trust away. Key DEADBEEF12345678 then verifies nothing. Do not add this copy again: without its designated revoker's key in the scope, its revocation cannot be verified",
   "status": 409
 }
 ```
@@ -4273,12 +4273,22 @@ A drop also removes the old rows that share a key or subkey with the dropped key
 
 **Response (404):** the scope holds no key with this id.
 
-**Response (409):** the key is the last trusted key of a `terraform:` scope (`maven` pins nothing on first use and never answers 409; rows a drop takes along exist only in `maven`, so a drop in a `terraform:` scope removes only the named key). Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same. The check and the drop run under one lock of the scope, so two drops sent at the same moment cannot both pass it.
+**Response (409):** the key is the last trusted key of a `terraform:` scope (`maven` pins nothing on first use and never answers `last_trusted_key`; rows a drop takes along exist only in `maven`, so a drop in a `terraform:` scope removes only the named key). Without a trusted key, the next key offered for the scope would be pinned on first use; `force=true` drops it all the same. The check and the drop run under one lock of the scope, so two drops sent at the same moment cannot both pass it.
 
 ```json
 {
   "error": "last_trusted_key",
   "message": "Dropping key DEADBEEF12345678 would remove the last trusted key of scope terraform:registry.example.com/example: without a trusted key the next key offered for the scope is pinned on first use. Add force=true to drop it",
+  "status": 409
+}
+```
+
+**Response (409):** the drop would let a revoked key verify (see [PGP Keyring](admin-guide/pgp-keyring.md#a-change-never-lets-a-revoked-key-verify)): the rows it removes hold the only key of a designated revoker the scope holds, and a key that revoker revoked still has rows. This is checked in every scope, under the same lock, and `force=true` does not bypass it. Nothing is removed or audited. The message names the revoked keys and the rows to drop first, in an order in which each drop goes through; they hold those keys, so dropping them takes trust away, and the key can be dropped after that:
+
+```json
+{
+  "error": "CONFLICT",
+  "message": "Dropping key DEADBEEF12345678 from scope maven would let keys verify that are revoked now: 89ABCDEF01234567. Nothing is changed. Drop their rows first, in this order: 89ABCDEF01234567; that takes trust away, and key DEADBEEF12345678 can then be dropped",
   "status": 409
 }
 ```

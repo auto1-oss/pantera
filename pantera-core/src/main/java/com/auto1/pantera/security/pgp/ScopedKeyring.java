@@ -98,54 +98,53 @@ public interface ScopedKeyring {
     }
 
     /**
-     * An add refused because it would widen what the scope trusts
-     * ({@link #add}): dropping the old rows of the key
-     * ({@link ScopeSnapshot#retired}) would also drop the only copy the
-     * scope holds of a designated revoker's key, so keys it revoked would
-     * verify again ({@link ScopeSnapshot#widened}). The scope is left as it
-     * was.
+     * A change refused because it would let a revoked key verify
+     * ({@link #add}, {@link #drop}): a change never un-revokes
+     * ({@link ScopeSnapshot#keepRevoked}). The scope is left as it was. The
+     * refusal names the revoked keys and the rows to drop first, in order:
+     * rows that hold those keys, so dropping them takes trust away; with
+     * them gone, the change is no longer refused for those keys.
      */
     final class Widening extends IllegalStateException {
 
         /**
-         * Id of the key added.
+         * Id of the key the change adds or drops.
          */
         private final String key;
 
         /**
-         * Ids of the old rows the add would drop.
-         */
-        private final List<String> old;
-
-        /**
-         * Ids of the keys and subkeys that would verify again.
+         * Ids of the revoked keys that would verify.
          */
         private final List<String> keys;
+
+        /**
+         * Ids of the rows to drop first, in order.
+         */
+        private final List<String> rows;
 
         /**
          * Ctor.
          *
          * @param scope Scope, in lower case
-         * @param key Id of the key added
-         * @param old Ids of the old rows the add would drop
-         * @param keys Ids of the keys and subkeys that would verify again
+         * @param key Id of the key the change adds or drops
+         * @param keys Ids of the revoked keys that would verify
+         * @param rows Ids of the rows to drop first, in order
          */
         public Widening(
-            final String scope, final String key, final List<String> old, final List<String> keys
+            final String scope, final String key, final List<String> keys, final List<String> rows
         ) {
             super(
-                "Adding PGP key " + key + " to scope " + scope + " would drop its old rows "
-                    + String.join(", ", old) + " and with them the only copy of a designated"
-                    + " revoker's key the scope holds, so keys " + String.join(", ", keys)
-                    + " would verify again"
+                "Changing PGP key " + key + " in scope " + scope + " would let keys verify that"
+                    + " are revoked now: " + String.join(", ", keys) + "; drop their rows first,"
+                    + " in this order: " + String.join(", ", rows)
             );
             this.key = key;
-            this.old = List.copyOf(old);
             this.keys = List.copyOf(keys);
+            this.rows = List.copyOf(rows);
         }
 
         /**
-         * Id of the key added.
+         * Id of the key the change adds or drops.
          *
          * @return 16 upper-case hex digits
          */
@@ -154,21 +153,22 @@ public interface ScopedKeyring {
         }
 
         /**
-         * Ids of the old rows the add would drop.
-         *
-         * @return Ids, as stored, in order
-         */
-        public List<String> old() {
-            return this.old;
-        }
-
-        /**
-         * Ids of the keys and subkeys that would verify again.
+         * Ids of the revoked keys that would verify: their primary keys.
          *
          * @return Ids, 16 upper-case hex digits, in order
          */
         public List<String> keys() {
             return this.keys;
+        }
+
+        /**
+         * Ids of the rows to drop first, in the order that lets each drop
+         * go through: rows that hold the revoked keys.
+         *
+         * @return Ids, as stored
+         */
+        public List<String> rows() {
+            return this.rows;
         }
     }
 
@@ -348,11 +348,11 @@ public interface ScopedKeyring {
      * ({@link ScopeSnapshot#retired}), so none keeps trusting a subkey of
      * it. A joined key that may sign drops in the same way the old rows
      * under the ids of the subkeys it revoked. An old row is the key's only
-     * when its block holds the key (same fingerprint). The add never widens
-     * trust by its drop: when dropping those rows would let a key of the
-     * scope verify that the scope, with the key joined, does not let
-     * verify, nothing is changed. Only what the key's primary
-     * key verifiably signed is stored.
+     * when its block holds the key (same fingerprint). The add never
+     * un-revokes ({@link ScopeSnapshot#keepRevoked}): when the join or the
+     * drop would let a key verify that is revoked in the scope or by this
+     * copy, nothing is changed. Only what the key's primary key verifiably
+     * signed is stored.
      *
      * @param scope Scope
      * @param armored One OpenPGP public key, ASCII-armored or binary
@@ -361,8 +361,8 @@ public interface ScopedKeyring {
      * @throws IllegalArgumentException When armored is not one public key of
      *  at most {@value ArmoredKey#MAX_BYTES} bytes, or joined with the stored
      *  copy it takes more
-     * @throws Widening When dropping the old rows of the key would widen what
-     *  the scope trusts; the scope is left as it was
+     * @throws Widening When the add would let a revoked key verify; the
+     *  scope is left as it was
      */
     void add(String scope, byte[] armored, String description, String actor);
 
@@ -382,7 +382,10 @@ public interface ScopedKeyring {
      * subkey with it ({@link ScopeSnapshot#dropped}). The rows to remove, and whether they
      * hold the last trusted keys of the scope, are read under the lock of the
      * scope that the removal holds, so two drops at the same moment cannot
-     * both pass the check.
+     * both pass the check. The drop never un-revokes
+     * ({@link ScopeSnapshot#keepRevoked}): when it would let a key verify
+     * that is revoked in the scope, as dropping the only copy the scope
+     * holds of a designated revoker's key would, nothing is removed.
      *
      * @param scope Scope
      * @param keyIdHex Id of the key, 16 hex digits
@@ -392,6 +395,8 @@ public interface ScopedKeyring {
      * @param actor Admin who drops the key
      * @return The rows removed: none when the scope does not hold the key or
      *  keepTrusted refused the drop
+     * @throws Widening When the drop would let a revoked key verify; the
+     *  scope is left as it was
      */
     Dropped drop(String scope, String keyIdHex, boolean keepTrusted, String actor);
 

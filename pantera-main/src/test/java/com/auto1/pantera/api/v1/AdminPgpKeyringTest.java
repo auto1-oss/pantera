@@ -568,7 +568,10 @@ final class AdminPgpKeyringTest {
      * A revoked copy of a key the scope holds only in an old subkey row that
      * also holds the key of its designated revoker: dropping that row would
      * drop the revocation with it, and the key would verify. The add changes
-     * nothing, answers 409 and tells the admin to drop the key.
+     * nothing, answers 409 and names that old row as the row to drop first:
+     * the key has no row under its own id, so dropping the key by its id
+     * would find nothing. Dropping the row named answers 204, and then
+     * neither the key nor its subkey verifies.
      *
      * @param vertx Vert.x
      * @throws Exception When the call fails
@@ -578,11 +581,11 @@ final class AdminPgpKeyringTest {
         final TestPgpKeys revoker = TestPgpKeys.generate("revoker@example.com");
         final TestPgpKeys key =
             TestPgpKeys.withRevoker("revoked@example.com", revoker).withNewSubkey();
+        final String sub = TestPgpKeys.hex(key.signingKeyId());
         ScopedKeyringContract.storeAsIs(
             (InMemoryScopedKeyring) this.keyring,
             new ScopedKeyring.ScopedKey(
-                "maven", TestPgpKeys.hex(key.signingKeyId()),
-                "0123456789ABCDEF0123456789ABCDEF01234567",
+                "maven", sub, "0123456789ABCDEF0123456789ABCDEF01234567",
                 AdminPgpKeyringTest.text(TestPgpKeys.block(key, revoker)), "trusted", null,
                 "admin", Instant.now(), null
             )
@@ -596,19 +599,246 @@ final class AdminPgpKeyringTest {
             )
         );
         final byte[] data = "maven-metadata".getBytes(StandardCharsets.US_ASCII);
+        final PgpVerifier verifier = new PgpVerifier(this.keyring.trusted("maven"));
         MatcherAssert.assertThat(
             "the primary key does not verify",
-            new PgpVerifier(this.keyring.trusted("maven")).verify(data, key.signWithPrimary(data)),
+            verifier.verify(data, key.signWithPrimary(data)),
             new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
         );
         MatcherAssert.assertThat("nothing changed", this.keyring.all(), new IsEqual<>(before));
         MatcherAssert.assertThat("the add is refused", res.statusCode(), new IsEqual<>(409));
         MatcherAssert.assertThat(
-            "the answer tells the admin to drop the key",
+            "the answer names the key and the old row to drop first",
             res.bodyAsJsonObject().getString("message"),
-            new StringContains("Nothing is changed. Drop the key instead")
+            new StringContains(
+                "or by this copy: " + key.keyIdHex() + ". Nothing is changed. Drop their rows"
+                    + " first, in this order: " + sub + "; that takes trust away. Key "
+                    + key.keyIdHex() + " then verifies nothing. Do not add this copy again"
+            )
         );
         MatcherAssert.assertThat("nothing is audited", this.audit.isEmpty(), new IsEqual<>(true));
+        MatcherAssert.assertThat(
+            "the old row named is dropped",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.DELETE, AdminPgpKeyringTest.key(sub, "maven"), null
+            ).statusCode(),
+            new IsEqual<>(204)
+        );
+        MatcherAssert.assertThat(
+            "then neither the primary key nor the subkey verifies",
+            List.of(
+                verifier.verify(data, key.signWithPrimary(data)),
+                verifier.verify(data, key.sign(data))
+            ),
+            new IsEqual<>(
+                List.of(PgpVerifier.Result.UNTRUSTED_KEY, PgpVerifier.Result.UNTRUSTED_KEY)
+            )
+        );
+    }
+
+    /**
+     * A drop never lets a revoked key verify again. Dropping a key takes its
+     * old subkey row along; when that row holds the only copy in the scope
+     * of another key's designated revoker, the other, revoked key would
+     * verify again: the drop answers 409 {@code CONFLICT}, changes nothing,
+     * audits nothing and names the other key's row to drop first. With that
+     * row gone, the drop answers 204. A plain add and a plain drop in the
+     * same scope answer 201 and 204 as before.
+     *
+     * @param vertx Vert.x
+     * @throws Exception When the call fails
+     */
+    @Test
+    void dropRefusedWhenItWouldUnrevoke(final Vertx vertx) throws Exception {
+        final TestPgpKeys revoker = TestPgpKeys.generate("revoker@example.com");
+        final TestPgpKeys other = TestPgpKeys.withRevoker("other@example.com", revoker);
+        final TestPgpKeys key = TestPgpKeys.generate("key@example.com").withNewSubkey();
+        final String sub = TestPgpKeys.hex(key.signingKeyId());
+        this.keyring.add("maven", key.armored(), null, "admin");
+        ScopedKeyringContract.storeAsIs(
+            (InMemoryScopedKeyring) this.keyring,
+            new ScopedKeyring.ScopedKey(
+                "maven", sub, "0123456789ABCDEF0123456789ABCDEF01234567",
+                AdminPgpKeyringTest.text(TestPgpKeys.block(key, revoker)), "trusted", null,
+                "admin", Instant.now(), null
+            )
+        );
+        this.keyring.add("maven", other.revokedBy(revoker).armored(), null, "admin");
+        final int port = this.serve(vertx, Policy.FREE);
+        MatcherAssert.assertThat(
+            "a plain add answers 201",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+                new JsonObject().put("scope", "maven")
+                    .put("public_key_armored", AdminPgpKeyringTest.text(first.armored()))
+            ).statusCode(),
+            new IsEqual<>(201)
+        );
+        MatcherAssert.assertThat(
+            "a plain drop answers 204",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.DELETE,
+                AdminPgpKeyringTest.key(first.keyIdHex(), "maven"), null
+            ).statusCode(),
+            new IsEqual<>(204)
+        );
+        final List<ScopedKeyring.ScopedKey> before = this.keyring.all();
+        final int audited = this.audit.size();
+        final HttpResponse<Buffer> res = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.DELETE, AdminPgpKeyringTest.key(key.keyIdHex(), "maven"), null
+        );
+        final byte[] data = "maven-metadata".getBytes(StandardCharsets.US_ASCII);
+        final PgpVerifier verifier = new PgpVerifier(this.keyring.trusted("maven"));
+        MatcherAssert.assertThat(
+            "the other key stays revoked",
+            verifier.verify(data, other.sign(data)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        MatcherAssert.assertThat("nothing changed", this.keyring.all(), new IsEqual<>(before));
+        MatcherAssert.assertThat("the drop is refused", res.statusCode(), new IsEqual<>(409));
+        MatcherAssert.assertThat(
+            "as a delete that something depends on",
+            res.bodyAsJsonObject().getString("error"), new IsEqual<>("CONFLICT")
+        );
+        MatcherAssert.assertThat(
+            "the answer names the revoked key and its row to drop first",
+            res.bodyAsJsonObject().getString("message"),
+            new StringContains(
+                "revoked now: " + other.keyIdHex() + ". Nothing is changed. Drop their rows"
+                    + " first, in this order: " + other.keyIdHex() + "; that takes trust away,"
+                    + " and key " + key.keyIdHex() + " can then be dropped"
+            )
+        );
+        MatcherAssert.assertThat(
+            "nothing is audited", this.audit.size(), new IsEqual<>(audited)
+        );
+        MatcherAssert.assertThat(
+            "the row named is dropped",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.DELETE,
+                AdminPgpKeyringTest.key(other.keyIdHex(), "maven"), null
+            ).statusCode(),
+            new IsEqual<>(204)
+        );
+        MatcherAssert.assertThat(
+            "then the key is dropped",
+            AdminPgpKeyringTest.call(
+                vertx, port, HttpMethod.DELETE,
+                AdminPgpKeyringTest.key(key.keyIdHex(), "maven"), null
+            ).statusCode(),
+            new IsEqual<>(204)
+        );
+        MatcherAssert.assertThat(
+            "and nothing verifies again",
+            List.of(
+                verifier.verify(data, other.sign(data)), verifier.verify(data, key.sign(data)),
+                verifier.verify(data, key.signWithPrimary(data))
+            ),
+            new IsEqual<>(
+                List.of(
+                    PgpVerifier.Result.UNTRUSTED_KEY, PgpVerifier.Result.UNTRUSTED_KEY,
+                    PgpVerifier.Result.UNTRUSTED_KEY
+                )
+            )
+        );
+    }
+
+    /**
+     * Adding a key again over its own row, when that row holds a whole block
+     * with the key of a designated revoker, keeps the key alone, so the
+     * revoker's key would leave the scope. A plain copy would let another
+     * key the revoker revoked verify again; a copy the revoker revoked would
+     * let the key itself verify. Each add answers 409 and changes nothing;
+     * never 201 with the key verifying. The second names both keys, and
+     * their rows in the order they can be dropped: the other key's first,
+     * as dropping the key's row first would let the other key verify.
+     *
+     * @param vertx Vert.x
+     * @throws Exception When the call fails
+     */
+    @Test
+    void addRefusedWhenTheJoinWouldUnrevoke(final Vertx vertx) throws Exception {
+        final TestPgpKeys revoker = TestPgpKeys.generate("revoker@example.com");
+        final TestPgpKeys key = TestPgpKeys.withRevoker("key@example.com", revoker);
+        final TestPgpKeys other = TestPgpKeys.withRevoker("other@example.com", revoker);
+        ScopedKeyringContract.storeAsIs(
+            (InMemoryScopedKeyring) this.keyring,
+            new ScopedKeyring.ScopedKey(
+                "maven", key.keyIdHex(), key.fingerprint(),
+                AdminPgpKeyringTest.text(TestPgpKeys.block(key, revoker)), "trusted", null,
+                "admin", Instant.now(), null
+            )
+        );
+        this.keyring.add("maven", other.revokedBy(revoker).armored(), null, "admin");
+        final List<ScopedKeyring.ScopedKey> before = this.keyring.all();
+        final int port = this.serve(vertx, Policy.FREE);
+        final byte[] data = "maven-metadata".getBytes(StandardCharsets.US_ASCII);
+        final PgpVerifier verifier = new PgpVerifier(this.keyring.trusted("maven"));
+        final HttpResponse<Buffer> plain = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+            new JsonObject().put("scope", "maven")
+                .put("public_key_armored", AdminPgpKeyringTest.text(key.armored()))
+        );
+        MatcherAssert.assertThat(
+            "the other key stays revoked", verifier.verify(data, other.sign(data)),
+            new IsEqual<>(PgpVerifier.Result.UNTRUSTED_KEY)
+        );
+        MatcherAssert.assertThat(
+            "a plain copy is refused",
+            List.of(plain.statusCode(), plain.bodyAsJsonObject().getString("error")),
+            new IsEqual<>(List.of(409, "pgp_key_unusable"))
+        );
+        MatcherAssert.assertThat(
+            "naming the other key and its row",
+            plain.bodyAsJsonObject().getString("message"),
+            new StringContains(
+                "or by this copy: " + other.keyIdHex() + ". Nothing is changed. Drop their rows"
+                    + " first, in this order: " + other.keyIdHex() + "; that takes trust away,"
+                    + " and the copy can then be added"
+            )
+        );
+        final HttpResponse<Buffer> revoked = AdminPgpKeyringTest.call(
+            vertx, port, HttpMethod.POST, AdminPgpKeyringTest.KEYS,
+            new JsonObject().put("scope", "maven").put(
+                "public_key_armored", AdminPgpKeyringTest.text(key.revokedBy(revoker).armored())
+            )
+        );
+        MatcherAssert.assertThat(
+            "the key verifies no more than before", verifier.verify(data, key.sign(data)),
+            new IsEqual<>(PgpVerifier.Result.VERIFIED)
+        );
+        MatcherAssert.assertThat(
+            "a revoked copy is refused, not trusted",
+            List.of(revoked.statusCode(), revoked.bodyAsJsonObject().getString("error")),
+            new IsEqual<>(List.of(409, "pgp_key_unusable"))
+        );
+        MatcherAssert.assertThat(
+            "naming both keys, and their rows, the other key's first",
+            revoked.bodyAsJsonObject().getString("message"),
+            new StringContains(
+                "or by this copy: "
+                    + List.of(key.keyIdHex(), other.keyIdHex()).stream().sorted()
+                        .collect(Collectors.joining(", "))
+                    + ". Nothing is changed. Drop their rows first, in this order: "
+                    + other.keyIdHex() + ", " + key.keyIdHex() + "; that takes trust away. Key "
+                    + key.keyIdHex() + " then verifies nothing. Do not add this copy again"
+            )
+        );
+        MatcherAssert.assertThat("nothing changed", this.keyring.all(), new IsEqual<>(before));
+        MatcherAssert.assertThat(
+            "the rows named are dropped in that order",
+            List.of(
+                AdminPgpKeyringTest.call(
+                    vertx, port, HttpMethod.DELETE,
+                    AdminPgpKeyringTest.key(other.keyIdHex(), "maven"), null
+                ).statusCode(),
+                AdminPgpKeyringTest.call(
+                    vertx, port, HttpMethod.DELETE,
+                    AdminPgpKeyringTest.key(key.keyIdHex(), "maven"), null
+                ).statusCode()
+            ),
+            new IsEqual<>(List.of(204, 204))
+        );
     }
 
     /**

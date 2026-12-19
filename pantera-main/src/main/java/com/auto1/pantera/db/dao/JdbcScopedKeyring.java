@@ -379,45 +379,32 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
         final Added res = this.transaction(
             name,
             conn -> {
+                final List<ScopedKey> all = JdbcScopedKeyring.rows(conn, name);
                 final Stored stored = JdbcScopedKeyring.stored(conn, name, offered.keyIdHex());
                 final ArmoredKey key;
-                final List<ScopedKey> held;
                 final String state;
                 if (stored == null) {
                     key = offered;
-                    held = JdbcScopedKeyring.scoped(conn, name, key);
                     state = ScopeSnapshot.TRUSTED;
                 } else {
                     key = offered.over(stored.fingerprint(), stored.armored());
-                    held = JdbcScopedKeyring.scoped(conn, name, key);
-                    state = ScopeSnapshot.added(stored.state(), stored.fingerprint(), key, held);
+                    state = ScopeSnapshot.added(stored.state(), stored.fingerprint(), key, all);
                 }
-                final List<String> old;
-                if (ScopeSnapshot.retires(key, held)) {
-                    final List<ScopedKey> all = JdbcScopedKeyring.rows(conn, name);
-                    old = ScopeSnapshot.retired(all, key);
-                    if (!old.isEmpty()) {
-                        final List<String> wider = ScopeSnapshot.widened(
-                            all,
-                            new ScopedKey(
-                                name, key.keyIdHex(), key.fingerprint(), key.armored(), state,
-                                null, actor, Instant.now(), description
-                            ),
-                            old
-                        );
-                        if (!wider.isEmpty()) {
-                            throw new ScopedKeyring.Widening(name, key.keyIdHex(), old, wider);
-                        }
+                final List<String> old = ScopeSnapshot.retired(all, key);
+                ScopeSnapshot.keepRevoked(
+                    name, key.keyIdHex(), all, old,
+                    new ScopedKey(
+                        name, key.keyIdHex(), key.fingerprint(), key.armored(), state,
+                        null, actor, Instant.now(), description
+                    ),
+                    offered
+                );
+                try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.DROP)) {
+                    for (final String row : old) {
+                        stmt.setString(1, name);
+                        stmt.setString(2, row);
+                        stmt.executeUpdate();
                     }
-                    try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.DROP)) {
-                        for (final String row : old) {
-                            stmt.setString(1, name);
-                            stmt.setString(2, row);
-                            stmt.executeUpdate();
-                        }
-                    }
-                } else {
-                    old = List.of();
                 }
                 final int rows;
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.ADD)) {
@@ -430,7 +417,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                     stmt.setString(7, state);
                     rows = stmt.executeUpdate();
                 }
-                return new Added(rows > 0 || !old.isEmpty(), key, held, old);
+                return new Added(rows > 0 || !old.isEmpty(), key, all, old);
             },
             "Failed to add a PGP key"
         );
@@ -466,6 +453,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
                 if (keepTrusted && ScopeSnapshot.lastTrusted(stored, gone)) {
                     return Dropped.refused();
                 }
+                ScopeSnapshot.keepRevoked(name, id, stored, gone, null, null);
                 try (PreparedStatement stmt = conn.prepareStatement(JdbcScopedKeyring.DROP)) {
                     for (final String row : gone) {
                         stmt.setString(1, name);
@@ -852,8 +840,7 @@ public final class JdbcScopedKeyring implements ScopedKeyring {
      *
      * @param changed Whether the add stored, changed or dropped a row
      * @param key The key as stored
-     * @param rows Stored keys of the scope, read when the key carries a key
-     *  revocation by a designated revoker
+     * @param rows Stored keys of the scope before the add
      * @param old Ids of the old rows of the key, or of its revoked subkeys,
      *  dropped with it ({@link ScopeSnapshot#retired})
      */
