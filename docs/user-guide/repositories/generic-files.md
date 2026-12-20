@@ -105,7 +105,7 @@ curl -fL --netrc -o tool.tar.gz \
 
 Every file the upstream answers with 2xx is cached, with or without a `Last-Modified` header (the header only feeds the cooldown check).
 
-A path ending with `/` is a listing, and a file proxy listing shows what the cache holds: it never asks the upstream, so a directory that was not fetched yet is not listed. A browser gets the HTML directory index, any other client the plain-text list described under [Directory Browsing](#directory-browsing). A listing of the upstream that an earlier version stored as a file (for example `consul` for `/consul/`) blocked the files below it; it is removed when a file below it is stored.
+A path ending with `/` is a listing, and a file proxy listing shows what the cache holds: it never asks the upstream, so a directory that was not fetched yet is not listed. The `Accept` header selects the format, media ranges and q-values read: `application/json` gets the JSON array of the cached paths, `text/html` the HTML directory index (what a browser asks for), anything else, no header and `*/*` included, the plain-text list described under [Directory Browsing](#directory-browsing). A range with `q=0` is not asked for; when both `application/json` and `text/html` are acceptable the higher q-value wins, and on a tie HTML does. A listing of the upstream that an earlier version stored as a file (for example `consul` for `/consul/`) blocked the files below it; it is removed when a file below it is stored.
 
 A file proxy without `storage` caches nothing, so it has no cache to list: a listing is passed to the upstream and its answer is returned as is, stored nowhere, as before 2.2.21.
 

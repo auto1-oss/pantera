@@ -1020,7 +1020,14 @@ final class JdbcCooldownService implements CooldownService {
                 .ifPresent(rec -> this.release(rec, actor, Instant.now()));
             return;
         }
-        this.repository.archiveAndRelease(created.id(), ArchiveReason.MANUAL_UNBLOCK, actor);
+        if ("file-proxy".equals(source.repoType())) {
+            // The row exists only to hold the release under the file's other
+            // name; the unblock is in the history under the name that was
+            // blocked, and a second entry would list it twice.
+            this.repository.release(created.id(), actor);
+        } else {
+            this.repository.archiveAndRelease(created.id(), ArchiveReason.MANUAL_UNBLOCK, actor);
+        }
         EcsLogger.info("com.auto1.pantera.cooldown")
             .message("Released linked cooldown version with its unblocked parent "
                 + source.version() + " (kept INACTIVE until blocked_until=" + source.blockedUntil()

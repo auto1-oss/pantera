@@ -1336,6 +1336,51 @@ final class JdbcCooldownServiceTest {
     }
 
     @Test
+    void unblockingAFileProxyFileLeavesOneHistoryRow() {
+        final String repo = "files_unblock_history";
+        final String path = "/tools/cli-4.0.tar.gz";
+        final CooldownInspector fresh = JdbcCooldownServiceTest.releasedAt(
+            Instant.now().minus(Duration.ofHours(1))
+        );
+        this.service.evaluate(fileRequest(repo, path, "cli-4.0.tar.gz"), fresh).join();
+        this.service.unblock("file-proxy", repo, path, "cli-4.0.tar.gz", "alice").join();
+        this.service.unblock("file-proxy", repo, path, "latest", "alice").join();
+        MatcherAssert.assertThat(
+            "one history row, the file's own; none for the latest row the unblock wrote",
+            this.historyOf(repo, path),
+            new IsEqual<>(java.util.List.of("cli-4.0.tar.gz MANUAL_UNBLOCK alice"))
+        );
+        MatcherAssert.assertThat(
+            "the released latest row is still there for a 2.2.20 node",
+            this.statusOf(repo, path, "latest"), new IsEqual<>(Optional.of("INACTIVE"))
+        );
+        MatcherAssert.assertThat(
+            "and it records who released it",
+            this.releasedBy(repo, path, "latest"), new IsEqual<>(Optional.of("alice"))
+        );
+    }
+
+    @Test
+    void unblockingTheLatestBlockLeavesOneHistoryRow() {
+        final String repo = "files_unblock_history_old";
+        final String path = "/tools/cli-5.0.tar.gz";
+        final CooldownInspector fresh = JdbcCooldownServiceTest.releasedAt(
+            Instant.now().minus(Duration.ofHours(1))
+        );
+        this.service.evaluate(fileRequest(repo, path, "latest"), fresh).join();
+        this.service.unblock("file-proxy", repo, path, "latest", "alice").join();
+        MatcherAssert.assertThat(
+            "one history row, the block's own; none for the file row the unblock wrote",
+            this.historyOf(repo, path),
+            new IsEqual<>(java.util.List.of("latest MANUAL_UNBLOCK alice"))
+        );
+        MatcherAssert.assertThat(
+            "the released file row is still there for a 2.2.21 node",
+            this.statusOf(repo, path, "cli-5.0.tar.gz"), new IsEqual<>(Optional.of("INACTIVE"))
+        );
+    }
+
+    @Test
     void unblockingAFileProxyFileThatIsNotBlockedWritesNothing() {
         final String repo = "files_never_blocked";
         final String path = "/tools/cli-3.0.tar.gz";
@@ -1498,6 +1543,45 @@ final class JdbcCooldownServiceTest {
                     return Optional.of(rs.getString(1));
                 }
                 return Optional.empty();
+            }
+        } catch (final SQLException err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    private java.util.List<String> historyOf(final String repo, final String artifact) {
+        final java.util.List<String> res = new java.util.ArrayList<>(2);
+        try (Connection conn = this.dataSource.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(
+                "SELECT version, archive_reason, archived_by FROM artifact_cooldowns_history"
+                    + " WHERE repo_name = ? AND artifact = ? ORDER BY id"
+            )) {
+            stmt.setString(1, repo);
+            stmt.setString(2, artifact);
+            try (ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) {
+                    res.add(rs.getString(1) + " " + rs.getString(2) + " " + rs.getString(3));
+                }
+            }
+        } catch (final SQLException err) {
+            throw new IllegalStateException(err);
+        }
+        return res;
+    }
+
+    private Optional<String> releasedBy(
+        final String repo, final String artifact, final String version
+    ) {
+        try (Connection conn = this.dataSource.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(
+                "SELECT unblocked_by FROM artifact_cooldowns"
+                    + " WHERE repo_name = ? AND artifact = ? AND version = ?"
+            )) {
+            stmt.setString(1, repo);
+            stmt.setString(2, artifact);
+            stmt.setString(3, version);
+            try (ResultSet rs = stmt.executeQuery()) {
+                return rs.next() ? Optional.ofNullable(rs.getString(1)) : Optional.empty();
             }
         } catch (final SQLException err) {
             throw new IllegalStateException(err);

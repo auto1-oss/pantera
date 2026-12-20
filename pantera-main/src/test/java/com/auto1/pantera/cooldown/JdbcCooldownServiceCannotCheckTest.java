@@ -154,6 +154,49 @@ final class JdbcCooldownServiceCannotCheckTest {
     }
 
     @Test
+    void fileProxyHeadThatNeverAnswersIsRefusedAsUnchecked() {
+        PublishDateRegistries.installDefault(
+            (type, name, version) -> CompletableFuture.completedFuture(Optional.empty())
+        );
+        final AtomicInteger gets = new AtomicInteger();
+        final AtomicInteger heads = new AtomicInteger();
+        final com.auto1.pantera.http.Slice silent = (line, headers, body) -> {
+            if (line.method() == com.auto1.pantera.http.rq.RqMethod.GET) {
+                gets.incrementAndGet();
+            } else {
+                heads.incrementAndGet();
+            }
+            return new CompletableFuture<>();
+        };
+        com.auto1.pantera.cooldown.response.CooldownResponseRegistry.instance()
+            .register(new com.auto1.pantera.files.FileProxyCooldownResponseFactory());
+        final long start = System.nanoTime();
+        final com.auto1.pantera.http.Response resp = new com.auto1.pantera.files.FileProxySlice(
+            silent, com.auto1.pantera.asto.cache.Cache.NOP, Optional.empty(), "files",
+            "file-proxy", JdbcCooldownServiceCannotCheckTest.service(new Jdbc(false, false)),
+            "http://upstream.invalid/", Optional.of(new com.auto1.pantera.asto.memory.InMemoryStorage())
+        ).response(
+            new com.auto1.pantera.http.rq.RequestLine(
+                com.auto1.pantera.http.rq.RqMethod.GET, "/tools/cli-1.0.tar.gz"
+            ),
+            com.auto1.pantera.http.Headers.EMPTY, com.auto1.pantera.asto.Content.EMPTY
+        ).orTimeout(30, java.util.concurrent.TimeUnit.SECONDS).join();
+        final long millis = (System.nanoTime() - start) / 1_000_000L;
+        MatcherAssert.assertThat("refused", resp.status().code(), new IsEqual<>(403));
+        MatcherAssert.assertThat(
+            "as cooldown_unavailable, the H2 policy",
+            resp.headers().values("X-Pantera-Cooldown"),
+            new IsEqual<>(List.of(CooldownVerdicts.UNAVAILABLE))
+        );
+        MatcherAssert.assertThat("the date was asked for", heads.get(), new IsEqual<>(1));
+        MatcherAssert.assertThat("the file is never fetched", gets.get(), new IsEqual<>(0));
+        MatcherAssert.assertThat(
+            "the inspector gave up at the service's timeout, not later: " + millis + " ms",
+            millis < 10_000L, new IsEqual<>(true)
+        );
+    }
+
+    @Test
     void failedLookupIsNotRememberedAsAllowed() {
         final JdbcCooldownService service = JdbcCooldownServiceCannotCheckTest.service(
             new Jdbc(false, true)

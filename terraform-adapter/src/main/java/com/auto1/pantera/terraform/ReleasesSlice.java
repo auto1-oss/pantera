@@ -11,6 +11,7 @@
 package com.auto1.pantera.terraform;
 
 import com.auto1.pantera.asto.Content;
+import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
@@ -50,7 +51,9 @@ import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
@@ -60,6 +63,7 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Signed HashiCorp releases under {@code /releases/}, fetched from
@@ -71,7 +75,8 @@ import java.util.function.Supplier;
  *   holds under the path and never asks releases.hashicorp.com: a client
  *   that did not ask for HTML gets the plain listing; a browser gets 404, so
  *   that the repository's browse page renders its HTML index of the same
- *   storage.</li>
+ *   storage. The sums the cache writer keeps beside a stored file
+ *   ({@code <file>.sha256}) answer 404, so they are not listed.</li>
  *   <li><b>{@code index.json}</b>, at any level, is metadata: cached as
  *   fetched, never blocked by cooldown, and a stored copy older than the
  *   global metadata period is served at once and refreshed in the
@@ -280,7 +285,8 @@ public final class ReleasesSlice implements Slice {
         final String path = line.uri().getPath();
         final CompletableFuture<Response> res;
         if (path.endsWith("/")) {
-            res = new PlainDirectorySlice(this.storage).response(line, headers, body);
+            res = new PlainDirectorySlice(new Unsided(this.storage))
+                .response(line, headers, body);
         } else {
             final Optional<ReleasePath> file = ReleasePath.parse(path);
             if (file.isPresent()) {
@@ -1179,6 +1185,36 @@ public final class ReleasesSlice implements Slice {
             return new Fill(
                 response, CompletableFuture.completedFuture(null),
                 CompletableFuture.completedFuture(null)
+            );
+        }
+    }
+
+    /**
+     * The storage as a listing shows it: without the sums the cache writer
+     * keeps beside a stored file ({@code <file>.sha256}), which are not files
+     * of a release and answer 404 when fetched.
+     *
+     * @since 2.2.21
+     */
+    private static final class Unsided extends Storage.Wrap {
+
+        /**
+         * Ctor.
+         *
+         * @param origin Storage of the repository
+         */
+        Unsided(final Storage origin) {
+            super(origin);
+        }
+
+        @Override
+        public CompletableFuture<Collection<Key>> list(final Key prefix) {
+            return super.list(prefix).thenApply(
+                keys -> keys.stream()
+                    .filter(
+                        key -> !key.string().toLowerCase(Locale.ROOT).endsWith(".sha256")
+                    )
+                    .collect(Collectors.toList())
             );
         }
     }
