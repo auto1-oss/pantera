@@ -6,8 +6,18 @@ name: Release
 # of truth), so there is no tag to prepare up front: the workflow creates
 # the v<version> tag, the GitHub release (artifacts + SHA256SUMS +
 # provenance attestations), and publishes the multi-arch image to GHCR.
+#
+# dry_run: true runs every build and test step, builds both images for amd64
+# and arm64 and checks the changelog and the tag, but creates no tag and no
+# GitHub release, pushes no image and writes no attestation: each publishing
+# step carries `if: ${{ !inputs.dry_run }}`. Use it to rehearse a release.
 on:
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and test everything, publish nothing (no tag, release, image push or attestation)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -52,6 +62,17 @@ jobs:
             exit 1
           fi
           echo "Tag v${VERSION} is free"
+
+      - name: Say what this run publishes
+        env:
+          VERSION: ${{ steps.pom.outputs.VERSION }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "### Dry run of v${VERSION}: nothing is published (no tag, release, image push or attestation)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Release v${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   build-backend:
     name: Build Backend
@@ -227,6 +248,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Attest release binaries (build provenance)
+        if: ${{ !inputs.dry_run }}
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
@@ -238,6 +260,7 @@ jobs:
       # release action — org Actions policy allows GitHub-owned only.
       # --target creates the v<version> tag at the dispatched commit.
       - name: Create GitHub Release
+        if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -288,6 +311,7 @@ jobs:
           docker buildx create --use --name release-builder
 
       - name: Log in to GHCR
+        if: ${{ !inputs.dry_run }}
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       # The base images come from Docker Hardened Images (dhi.io), which
@@ -299,8 +323,14 @@ jobs:
           DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
         run: printf '%s' "$DHI_TOKEN" | docker login dhi.io -u "$DHI_USERNAME" --password-stdin
 
+      # A dry run builds both architectures and keeps the result in the build
+      # cache only (--output type=cacheonly): nothing reaches a registry. The
+      # build takes as long as the real one, and its duration goes to the job
+      # summary either way.
       - name: Build and push (amd64 + arm64)
         id: push
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           VERSION="${{ needs.version.outputs.version }}"
           IMAGE="ghcr.io/${{ github.repository }}"
@@ -310,16 +340,27 @@ jobs:
             *RC*|*beta*|*alpha*) ;;
             *) TAG_ARGS="${TAG_ARGS} -t ${IMAGE}:latest" ;;
           esac
+          if [ "$DRY_RUN" = "true" ]; then
+            PUBLISH_ARGS="--output type=cacheonly"
+          else
+            PUBLISH_ARGS="--push --metadata-file /tmp/build-metadata.json"
+          fi
+          START=$(date +%s)
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
-            --push ${TAG_ARGS} \
+            ${PUBLISH_ARGS} ${TAG_ARGS} \
             --build-arg JAR_FILE=pantera-main-${VERSION}.jar \
-            --metadata-file /tmp/build-metadata.json \
             -f pantera-main/Dockerfile pantera-main
-          DIGEST=$(python3 -c "import json;print(json.load(open('/tmp/build-metadata.json'))['containerimage.digest'])")
-          echo "digest=${DIGEST}" >> $GITHUB_OUTPUT
+          SECONDS_TAKEN=$(( $(date +%s) - START ))
+          echo "Image build (amd64 + arm64) took ${SECONDS_TAKEN} s"
+          echo "- Pantera image build (linux/amd64 + linux/arm64, DRY_RUN=${DRY_RUN}): ${SECONDS_TAKEN} s" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$DRY_RUN" != "true" ]; then
+            DIGEST=$(python3 -c "import json;print(json.load(open('/tmp/build-metadata.json'))['containerimage.digest'])")
+            echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Attest image provenance
+        if: ${{ !inputs.dry_run }}
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-name: ghcr.io/${{ github.repository }}
@@ -348,10 +389,13 @@ jobs:
           docker buildx create --use --name release-ui-builder
 
       - name: Log in to GHCR
+        if: ${{ !inputs.dry_run }}
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Build and push UI image (amd64 + arm64)
         id: push
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           VERSION="${{ needs.version.outputs.version }}"
           IMAGE="ghcr.io/${{ github.repository }}-ui"
@@ -361,15 +405,26 @@ jobs:
             *RC*|*beta*|*alpha*) ;;
             *) TAG_ARGS="${TAG_ARGS} -t ${IMAGE}:latest" ;;
           esac
+          if [ "$DRY_RUN" = "true" ]; then
+            PUBLISH_ARGS="--output type=cacheonly"
+          else
+            PUBLISH_ARGS="--push --metadata-file /tmp/ui-build-metadata.json"
+          fi
+          START=$(date +%s)
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
-            --push ${TAG_ARGS} \
-            --metadata-file /tmp/ui-build-metadata.json \
+            ${PUBLISH_ARGS} ${TAG_ARGS} \
             -f pantera-ui/Dockerfile pantera-ui
-          DIGEST=$(python3 -c "import json;print(json.load(open('/tmp/ui-build-metadata.json'))['containerimage.digest'])")
-          echo "digest=${DIGEST}" >> $GITHUB_OUTPUT
+          SECONDS_TAKEN=$(( $(date +%s) - START ))
+          echo "UI image build (amd64 + arm64) took ${SECONDS_TAKEN} s"
+          echo "- UI image build (linux/amd64 + linux/arm64, DRY_RUN=${DRY_RUN}): ${SECONDS_TAKEN} s" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$DRY_RUN" != "true" ]; then
+            DIGEST=$(python3 -c "import json;print(json.load(open('/tmp/ui-build-metadata.json'))['containerimage.digest'])")
+            echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Attest UI image provenance
+        if: ${{ !inputs.dry_run }}
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-name: ghcr.io/${{ github.repository }}-ui
