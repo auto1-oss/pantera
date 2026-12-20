@@ -5,22 +5,45 @@
 #
 # The JDK is pinned to a release that carries the fix for CVE-2026-114938
 # (21.0.13.1 or later), by tag and digest; scripts/check-jvm-cve-2026-114938.sh
-# fails an older or an unpinned one. Raise all three FROM lines together for
+# fails an older or an unpinned one. Raise all four FROM lines together for
 # every JDK security release.
 
 # The runtime base, read by the build stage for its user and group files.
 FROM dhi.io/eclipse-temurin:21.0.13.1-debian13@sha256:8142e83a54809cefbfa06bc75e3b5e5f374bbb273b105f70a5cf98d754daf35c AS runtime-base
 
+# jattach (jmap + jstack + jcmd + jinfo for a JRE), built from source: the
+# release tag and the SHA-256 of its source archive (github.com/jattach/jattach,
+# the "Source code (tar.gz)" of the v2.2 release, which publishes no checksum:
+# the hash was computed from one download of that archive). The binary is
+# linked statically, for the architecture this stage runs on, and is the only
+# file the runtime image takes from this stage.
+FROM dhi.io/eclipse-temurin:21.0.13.1-jdk-debian13-dev@sha256:6ed16118772b11d9a377316db0a204b2526a4538eb02bf7f64643c24b89d9954 AS jattach
+ARG TARGETARCH
+ARG JATTACH_VERSION=2.2
+ARG JATTACH_SHA256=dc29ebb4fe795a026698fd77d04072cfb39295276a541cfc5e77d20b1509a1cf
+ENV LC_ALL=C
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl gcc gzip libc6-dev make && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN case "${TARGETARCH}" in \
+        amd64) machine=x86_64 ;; \
+        arm64) machine=aarch64 ;; \
+        *) echo "No jattach build for ${TARGETARCH}" && exit 1 ;; \
+    esac && \
+    test "$(uname -m)" = "${machine}" && \
+    curl -fsSL -o jattach.tar.gz \
+      "https://github.com/jattach/jattach/archive/refs/tags/v${JATTACH_VERSION}.tar.gz" && \
+    echo "${JATTACH_SHA256}  jattach.tar.gz" | sha256sum -c - && \
+    tar -xzf jattach.tar.gz --strip-components=1 --no-same-owner && \
+    make JATTACH_VERSION="${JATTACH_VERSION}" CFLAGS="-O2 -static" && \
+    ./build/jattach 2>&1 | grep -q "jattach ${JATTACH_VERSION} " && \
+    install -D -m 0755 build/jattach /out/jattach
+
 FROM dhi.io/eclipse-temurin:21.0.13.1-jdk-debian13-dev@sha256:6ed16118772b11d9a377316db0a204b2526a4538eb02bf7f64643c24b89d9954 AS build
 ARG APM_VERSION=1.57.1
 # Maven Central's elastic-apm-agent-${APM_VERSION}.jar.sha256
 ARG APM_SHA256=5f8a297e015fc4e225a35f6f65f4ec46d716bbabb0b33c780e9173db621deb93
-# jattach (jmap + jstack + jcmd + jinfo for a JRE): the statically linked
-# release archives. The release publishes no checksum; these are the SHA-256
-# of the archives when they were pinned.
-ARG JATTACH_VERSION=2.2
-ARG JATTACH_SHA256_X64=acd9e17f15749306be843df392063893e97bfecc5260eef73ee98f06e5cfe02f
-ARG JATTACH_SHA256_ARM64=288ae5ed87ee7fe0e608c06db5a23a096a6217c9878ede53c4e33710bdcaab51
 
 # The image sets a locale this stage does not have; its tools need none.
 ENV LC_ALL=C
@@ -44,18 +67,9 @@ RUN mkdir -p /rootfs/etc /rootfs/usr/local/bin /rootfs/opt/apm \
     ln -s pantera-start /rootfs/usr/local/bin/pantera-health && \
     curl -fsSL -o /rootfs/opt/apm/elastic-apm-agent.jar \
       "https://repo1.maven.org/maven2/co/elastic/apm/elastic-apm-agent/${APM_VERSION}/elastic-apm-agent-${APM_VERSION}.jar" && \
-    echo "${APM_SHA256}  /rootfs/opt/apm/elastic-apm-agent.jar" | sha256sum -c - && \
-    case "$(uname -m)" in \
-        x86_64) arch=x64; sum="$JATTACH_SHA256_X64" ;; \
-        aarch64) arch=arm64; sum="$JATTACH_SHA256_ARM64" ;; \
-        *) echo "No jattach build for $(uname -m)" && exit 1 ;; \
-    esac && \
-    curl -fsSL -o /tmp/jattach.tgz \
-      "https://github.com/jattach/jattach/releases/download/v${JATTACH_VERSION}/jattach-linux-${arch}.tgz" && \
-    echo "${sum}  /tmp/jattach.tgz" | sha256sum -c - && \
-    tar -xzf /tmp/jattach.tgz --no-same-owner -C /tmp jattach && \
-    install -m 0755 /tmp/jattach /rootfs/usr/local/bin/jattach && \
-    rm -f /tmp/jattach.tgz /tmp/jattach
+    echo "${APM_SHA256}  /rootfs/opt/apm/elastic-apm-agent.jar" | sha256sum -c -
+
+COPY --from=jattach /out/jattach /rootfs/usr/local/bin/jattach
 
 # The image's user and group, pantera (2021:2020), as in the earlier images.
 COPY --from=runtime-base /etc/passwd /etc/group /rootfs/etc/
