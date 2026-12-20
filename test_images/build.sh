@@ -30,6 +30,37 @@ JAR_FILE="$(cd ../pantera-main/target && ls pantera-main-*.jar | grep -v -e sour
 docker build --progress=plain --build-arg JAR_FILE="$JAR_FILE" \
   -t "pantera/pantera-tests:1.0-SNAPSHOT" ../pantera-main -f ../pantera-main/Dockerfile
 
+# AppCDS for the test server, as the image Dockerfile-tests built until 2.2.20:
+# run Pantera once for a moment so the JVM writes an archive of the classes it
+# loaded, then commit the archive into the image and make the start command
+# use it. The published image has none (the Dockerfile has no shell to run
+# the JVM in); the archive only speeds up the start of each test container.
+# Without the archive the JVM starts as before, so a failure here is a
+# warning only. Both the archive and the image are for this machine's
+# architecture.
+PANTERA_TESTS_IMAGE="${PANTERA_TESTS_IMAGE:-pantera/pantera-tests:1.0-SNAPSHOT}"
+CDS_CONT="pantera-tests-appcds-$$"
+CDS_FILE="/usr/lib/pantera/pantera-d.jsa"
+docker rm -f "$CDS_CONT" > /dev/null 2>&1 || :
+docker create --name "$CDS_CONT" "$PANTERA_TESTS_IMAGE" \
+  java "-XX:ArchiveClassesAtExit=$CDS_FILE" -Dorg.bouncycastle.native.cpu_variant=java \
+  --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.security=ALL-UNNAMED \
+  -cp "/usr/lib/pantera/pantera.jar:/usr/lib/pantera/lib/*" com.auto1.pantera.VertxMain \
+  --config-file=/etc/pantera/pantera.yml --port=8080 --api-port=8086 > /dev/null
+(sleep 30; docker stop -t 30 "$CDS_CONT" > /dev/null 2>&1) &
+cds_timer=$!
+docker start -a "$CDS_CONT" > /dev/null 2>&1 || :
+kill "$cds_timer" > /dev/null 2>&1 || :
+wait "$cds_timer" > /dev/null 2>&1 || :
+if docker cp "$CDS_CONT:$CDS_FILE" - > /dev/null 2>&1; then
+  docker commit \
+    --change 'CMD ["java", "-XX:SharedArchiveFile='"$CDS_FILE"'", "-javaagent:/opt/apm/elastic-apm-agent.jar", "$JVM_ARGS", "-Dorg.bouncycastle.native.cpu_variant=java", "--add-opens", "java.base/java.util=ALL-UNNAMED", "--add-opens", "java.base/java.security=ALL-UNNAMED", "-cp", "/usr/lib/pantera/pantera.jar:/usr/lib/pantera/lib/*", "com.auto1.pantera.VertxMain", "--config-file=/etc/pantera/pantera.yml", "--port=8080", "--api-port=8086"]' \
+    "$CDS_CONT" "$PANTERA_TESTS_IMAGE" > /dev/null
+else
+  echo "WARNING: no AppCDS archive was written; $PANTERA_TESTS_IMAGE starts without it"
+fi
+docker rm -f "$CDS_CONT" > /dev/null 2>&1 || :
+
 rm -rf ./_context
 
 mkdir -p ./_context/projects

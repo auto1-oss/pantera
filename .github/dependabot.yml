@@ -59,8 +59,8 @@ updates:
       day: monday
     open-pull-requests-limit: 5
     groups:
-      # One pull request for the three FROM lines: the runtime tag and the
-      # -dev tag of the build stage move together.
+      # One pull request for the four FROM lines: the runtime tag and the
+      # -dev tag of the build and jattach stages move together.
       eclipse-temurin:
         patterns:
           - "*eclipse-temurin*"

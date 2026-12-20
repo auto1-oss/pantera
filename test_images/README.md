@@ -7,7 +7,9 @@ clients of each repository type in containers. This folder builds those images.
   the current source with `pantera-main/Dockerfile`, the definition of the published image. Its
   base images come from Docker Hardened Images: run `docker login dhi.io` (any Docker account)
   once before `build.sh`. The image has no shell; `TestDeployment` waits for Pantera's start
-  message instead of running commands in it.
+  message instead of running commands in it. `build.sh` then runs the server once for a moment,
+  commits the AppCDS archive of the classes it loaded into the image and starts the JVM with
+  it (the published image has no archive).
 - One client image per repository type (`pantera/maven-tests:1.0`, `pantera/conda-tests:1.0`,
   ...). They hold the client and the packages the tests need, so a test run downloads little.
   For the maven client, an AppCDS cache and tier-1 JIT shorten the start of every test.
