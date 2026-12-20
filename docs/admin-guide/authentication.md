@@ -161,7 +161,7 @@ It has no additional configuration keys.
 
 With `artifacts_database` set, the env provider is off: the database is the policy, and users are database users. A `type: env` entry in `credentials` is ignored, Pantera logs one `WARN` at start (`event.action: auth_init`, `event.reason: env_ignored_with_database`, no secrets) that says to remove it, and `PANTERA_USER_NAME` / `PANTERA_USER_PASS` sign nobody in: a sign-in with them is answered as for any unknown name and password (the sign-in form and `POST /api/v1/auth/token` answer `401` with no token, repository requests `401`) and counts as a failed login in the same way. No setting turns the provider back on (v2.2.21+; 2.2.20 signed the env user in, and a database user of that name without a password gave it roles).
 
-A database user without a password (`password_hash` empty or unset) signs in with no password at all, the empty one included. Users created by SSO have no password either and sign in through their identity provider, which this does not change. Sign in as a database user, such as the bootstrap administrator (`PANTERA_BOOTSTRAP_ADMIN_PASSWORD`, see [Installation](installation.md)), and create the users you need.
+A database user without a password (`password_hash` empty or unset) cannot sign in with a password: no password signs it in, the empty one included. Users created by SSO have no password either and sign in through their identity provider, which this does not change. Sign in as a database user, such as the bootstrap administrator (`PANTERA_BOOTSTRAP_ADMIN_PASSWORD`, see [Installation](installation.md)), and create the users you need.
 
 ### The env user without a database
 

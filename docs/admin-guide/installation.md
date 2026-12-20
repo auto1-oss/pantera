@@ -304,7 +304,7 @@ docker run -d --name pantera \
   ... ghcr.io/auto1-oss/pantera:<version>
 ```
 
-The JVM logs `Picked up JAVA_TOOL_OPTIONS: ...` when it starts. On Kubernetes, put the store in a Secret, mount it and set the same variable. A file mounted with `subPath` does not receive updates when its Secret changes (see the Kubernetes documentation on `subPath`), so after a new store the pods need a restart. The two flags can go into `JVM_ARGS` instead only together with its defaults (the `JVM_ARGS` that `docker image inspect` shows): a `JVM_ARGS` of your own replaces them, G1, the heap dump path and the GC log included. Build the store again from each new image, since a JDK release can add or remove certificate authorities.
+The JVM logs `Picked up JAVA_TOOL_OPTIONS: ...` when it starts. On Kubernetes, put the store in a Secret, mount it and set the same variable. A file mounted with `subPath` does not receive updates when its Secret changes (see the Kubernetes documentation on `subPath`). The JVM reads the trust store only when it starts, so after a new store the pods need a restart either way. The two flags can go into `JVM_ARGS` instead only together with its defaults (the `JVM_ARGS` that `docker image inspect` shows): a `JVM_ARGS` of your own replaces them, G1, the heap dump path and the GC log included. Build the store again from each new image, since a JDK release can add or remove certificate authorities.
 
 ### Building the Image
 
