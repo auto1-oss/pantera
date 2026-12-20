@@ -92,6 +92,11 @@ public class TestVertxMainBuilder {
      */
     private int metrics;
 
+    /**
+     * Crontab of the server; none when null.
+     */
+    private YamlSequence crontab;
+
     private final Path base;
     private final Path repos;
     private final Path security;
@@ -134,6 +139,17 @@ public class TestVertxMainBuilder {
      */
     public TestVertxMainBuilder withMetrics(final int port) {
         this.metrics = port;
+        return this;
+    }
+
+    /**
+     * Sets the crontab of the server ({@code meta.crontab}).
+     *
+     * @param entries Crontab entries
+     * @return TestVertxMainBuilder
+     */
+    public TestVertxMainBuilder withCrontab(final YamlSequence entries) {
+        this.crontab = entries;
         return this;
     }
 
@@ -350,6 +366,7 @@ public class TestVertxMainBuilder {
                 .withRepoDir(this.repos)
                 .withSecurityDir(this.security)
                 .withMetrics(this.metrics)
+                .withCrontab(this.crontab)
                 .build(this.base);
         VertxMain server = new VertxMain(cfg, port);
         try {

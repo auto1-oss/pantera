@@ -12,6 +12,7 @@ package com.auto1.pantera.test.vertxmain;
 
 import com.amihaiemil.eoyaml.Yaml;
 import com.amihaiemil.eoyaml.YamlMappingBuilder;
+import com.amihaiemil.eoyaml.YamlSequence;
 import com.auto1.pantera.test.TestJwtKeys;
 import org.apache.hc.core5.net.URIBuilder;
 
@@ -37,6 +38,11 @@ public class MetaBuilder {
      * Port of the metrics endpoint; 0 when metrics are off.
      */
     private int metrics;
+
+    /**
+     * Crontab of the server; none when null.
+     */
+    private YamlSequence crontab;
 
     public MetaBuilder withBaseUrl(URI baseUrl) {
         this.baseUrl = baseUrl;
@@ -74,6 +80,17 @@ public class MetaBuilder {
      */
     public MetaBuilder withMetrics(final int port) {
         this.metrics = port;
+        return this;
+    }
+
+    /**
+     * Sets the crontab of the server ({@code meta.crontab}).
+     *
+     * @param entries Crontab entries
+     * @return MetaBuilder
+     */
+    public MetaBuilder withCrontab(final YamlSequence entries) {
+        this.crontab = entries;
         return this;
     }
 
@@ -117,6 +134,9 @@ public class MetaBuilder {
                             .add("endpoint", "/metrics")
                             .add("port", String.valueOf(this.metrics))
                             .build());
+        }
+        if (this.crontab != null) {
+            meta = meta.add("crontab", this.crontab);
         }
         String data = Yaml.createYamlMappingBuilder()
                 .add("meta", meta.build())

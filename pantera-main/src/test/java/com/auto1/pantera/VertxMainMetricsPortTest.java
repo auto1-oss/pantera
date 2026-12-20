@@ -28,7 +28,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * With metrics on, the bind of the metrics endpoint decides whether Pantera
- * starts, as the bind of the main port and of the API port do.
+ * starts, as the bind of the main port and of the API port do, and it does so
+ * before the scheduler and its crontab start.
  *
  * @since 2.2.21
  */
@@ -71,6 +72,36 @@ final class VertxMainMetricsPortTest {
                 .collect(Collectors.toList());
             MatcherAssert.assertThat(
                 "an ERROR record names the port", named.size(), new IsEqual<>(1)
+            );
+            final List<Map<String, Object>> own = capture.action("metrics_server_start").stream()
+                .filter(event -> "ERROR".equals(event.get("log.level")))
+                .collect(Collectors.toList());
+            MatcherAssert.assertThat(
+                "the metrics endpoint logs its own failure once", own.size(), new IsEqual<>(1)
+            );
+            MatcherAssert.assertThat(
+                "with its port",
+                own.get(0).get("destination.port"), new IsEqual<>(held.port())
+            );
+        }
+    }
+
+    @Test
+    void aTakenMetricsPortFailsTheStartBeforeTheSchedulerAndItsCrontab() throws Exception {
+        try (HeldPort held = new HeldPort()) {
+            final TestVertxMainBuilder builder = new TestVertxMainBuilder(this.temp)
+                .withMetrics(held.port())
+                .withCrontab(VertxMainAfterMainPortTest.broken());
+            final int main = TestVertxMainBuilder.freePort();
+            final int api = TestVertxMainBuilder.freePort();
+            final RuntimeException err = Assertions.assertThrows(
+                RuntimeException.class,
+                () -> builder.build(main, api),
+                "a taken metrics port fails the start"
+            );
+            MatcherAssert.assertThat(
+                "the start fails on the metrics port, before the crontab, which does not load, is read",
+                err.getMessage(), Matchers.containsString("port " + held.port())
             );
         }
     }
