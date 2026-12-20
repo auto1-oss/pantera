@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
@@ -27,8 +28,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * The server builder starts on another port when one of its own was taken meanwhile,
- * and fails at once when a port the caller chose is taken.
+ * The server builder starts on other ports when one of its own, the main port or the
+ * API port, was taken meanwhile, and fails at once when a port the caller chose is taken.
  *
  * @since 2.2.21
  */
@@ -40,8 +41,8 @@ final class TestVertxMainBuilderTest {
     @Test
     void picksAnotherPairWhenTheMainPortIsTaken() throws Exception {
         final long before = TestVertxMainBuilderTest.eventLoops();
-        try (ServerSocket held = TestVertxMainBuilderTest.hold()) {
-            final int taken = held.getLocalPort();
+        try (HeldPort held = new HeldPort()) {
+            final int taken = held.port();
             final Deque<Integer> queue = new ArrayDeque<>(
                 List.of(taken, TestVertxMainBuilder.freePort())
             );
@@ -79,7 +80,7 @@ final class TestVertxMainBuilderTest {
 
     @Test
     void failsAtOnceWhenThePortOfTheCallerIsTaken() throws Exception {
-        try (ServerSocket held = TestVertxMainBuilderTest.hold()) {
+        try (HeldPort held = new HeldPort()) {
             final AtomicInteger asked = new AtomicInteger();
             final TestVertxMainBuilder builder = new TestVertxMainBuilder(this.temp)
                 .withPortSource(
@@ -90,7 +91,7 @@ final class TestVertxMainBuilderTest {
                 );
             Assertions.assertThrows(
                 RuntimeException.class,
-                () -> builder.build(held.getLocalPort()),
+                () -> builder.build(held.port()),
                 "a taken port of the caller fails the build"
             );
             MatcherAssert.assertThat(
@@ -100,17 +101,40 @@ final class TestVertxMainBuilderTest {
         }
     }
 
-    /**
-     * Takes a port on the wildcard address, without address reuse, so that a
-     * server binding it fails.
-     * @return The held socket
-     * @throws IOException On error
-     */
-    private static ServerSocket hold() throws IOException {
-        final ServerSocket socket = new ServerSocket();
-        socket.setReuseAddress(false);
-        socket.bind(new InetSocketAddress(0));
-        return socket;
+    @Test
+    void picksAnotherPairWhenTheApiPortIsTaken() throws Exception {
+        try (HeldPort held = new HeldPort()) {
+            final Deque<Integer> queue = new ArrayDeque<>(
+                List.of(TestVertxMainBuilder.freePort(), held.port())
+            );
+            final List<Integer> given = new CopyOnWriteArrayList<>();
+            final TestVertxMainBuilder builder = new TestVertxMainBuilder(this.temp)
+                .withPortSource(
+                    () -> {
+                        final Integer next = queue.poll();
+                        final int port = next == null ? TestVertxMainBuilder.freePort() : next;
+                        given.add(port);
+                        return port;
+                    }
+                );
+            try (TestVertxMain server = builder.build()) {
+                MatcherAssert.assertThat(
+                    "the pair with the taken API port was dropped and another one picked",
+                    given.size(), Matchers.greaterThanOrEqualTo(4)
+                );
+                final int api = given.get(given.size() - 1);
+                MatcherAssert.assertThat(
+                    "the server runs on the ports picked last",
+                    server.port(), new IsEqual<>(given.get(given.size() - 2))
+                );
+                MatcherAssert.assertThat(
+                    "its API runs on another port than the taken one",
+                    api, Matchers.not(new IsEqual<>(held.port()))
+                );
+                TestVertxMainBuilderTest.connect(api);
+            }
+            TestVertxMainBuilderTest.assertHeld(held.port());
+        }
     }
 
     private static long eventLoops() {

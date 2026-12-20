@@ -45,11 +45,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -179,8 +179,8 @@ public class AsyncApiTestBase {
         // picks for a wildcard bind with address reuse can be one that another
         // program listens on at 127.0.0.1, which then answers the requests of the
         // test. So the port comes from a probe without address reuse, and a lost
-        // race (the verticle logs the failed bind and never reports a port) is
-        // answered with a fresh port.
+        // race (the deployment fails with the failed bind) is answered with a
+        // fresh port. The deployment is done once the verticle listens.
         AsyncApiVerticle verticle = null;
         for (int attempt = 1; verticle == null; attempt++) {
             // AsyncApiVerticle still takes a JWTAuth parameter for backward compat,
@@ -201,13 +201,15 @@ public class AsyncApiTestBase {
                 sharedDs,
                 jwtTokens
             );
-            final String id = vertx.deployVerticle(candidate)
-                .toCompletionStage().toCompletableFuture().get(TEST_TIMEOUT, TimeUnit.SECONDS);
-            if (this.waitForActualPort(candidate, attempt < AsyncApiTestBase.BIND_ATTEMPTS)) {
+            try {
+                vertx.deployVerticle(candidate)
+                    .toCompletionStage().toCompletableFuture().get(TEST_TIMEOUT, TimeUnit.SECONDS);
                 verticle = candidate;
-            } else {
-                vertx.undeploy(id).toCompletionStage().toCompletableFuture()
-                    .get(TEST_TIMEOUT, TimeUnit.SECONDS);
+            } catch (final ExecutionException err) {
+                if (attempt >= AsyncApiTestBase.BIND_ATTEMPTS
+                    || !TestVertxMainBuilder.lostPort(err)) {
+                    throw err;
+                }
             }
         }
         this.port = verticle.actualPort();
@@ -305,29 +307,6 @@ public class AsyncApiTestBase {
             .onFailure(ctx::failNow)
             .toCompletionStage().toCompletableFuture()
             .get(TEST_TIMEOUT, TimeUnit.SECONDS);
-    }
-
-    /**
-     * Waits until the verticle has started listening and the actual port is known.
-     * @param verticle The deployed AsyncApiVerticle instance
-     * @param retry Whether the caller starts another verticle when this one did not listen
-     * @return True when it listens, false when it did not within the wait and a retry follows
-     */
-    private boolean waitForActualPort(final AsyncApiVerticle verticle, final boolean retry) {
-        final long deadline = System.currentTimeMillis()
-            + (retry ? Duration.ofSeconds(10) : Duration.ofMinutes(1)).toMillis();
-        while (verticle.actualPort() < 0 && System.currentTimeMillis() < deadline) {
-            try {
-                TimeUnit.MILLISECONDS.sleep(50);
-            } catch (final InterruptedException err) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-        }
-        if (verticle.actualPort() < 0 && !retry) {
-            Assertions.fail("AsyncApiVerticle did not start listening within timeout");
-        }
-        return verticle.actualPort() >= 0;
     }
 
 }

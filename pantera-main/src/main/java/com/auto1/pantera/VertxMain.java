@@ -91,6 +91,13 @@ public final class VertxMain {
     private static final String DEF_API_PORT = "8086";
 
     /**
+     * Longest wait of the start for a listener that runs as a verticle (the
+     * management API, the metrics endpoint) to bind its port. The start fails
+     * when the wait runs out.
+     */
+    static final Duration LISTENER_START_TIMEOUT = Duration.ofMinutes(1);
+
+    /**
      * {@code event.action} of the warning that a configuration asks for HTTP/3.
      */
     private static final String HTTP3_UNAVAILABLE = "http3_unavailable";
@@ -1048,14 +1055,21 @@ public final class VertxMain {
         // the first request per repo does not block its Vert.x event-loop thread
         // on SharedClient.startFuture.join() during Jetty client initialisation.
         slices.warmUp(java.time.Duration.ofSeconds(30));
-        final int main = this.listenOn(
-            new MainSlice(settings, slices),
-            this.port,
-            this.vertx,
-            settings.metrics(),
-            settings.httpServerRequestTimeout(),
-            settings.proxyProtocol()
-        );
+        final int main;
+        try {
+            main = this.listenOn(
+                new MainSlice(settings, slices),
+                this.port,
+                this.vertx,
+                settings.metrics(),
+                settings.httpServerRequestTimeout(),
+                settings.proxyProtocol()
+            );
+        } catch (final RuntimeException err) {
+            throw VertxMain.startFailure(
+                String.format("Pantera failed to start on port %d", this.port), this.port, err
+            );
+        }
         EcsLogger.info("com.auto1.pantera")
             .message("Pantera was started on port")
             .eventCategory("web")
@@ -1094,36 +1108,46 @@ public final class VertxMain {
             );
         final DeploymentOptions deployOpts = new DeploymentOptions()
             .setInstances(apiInstances);
-        this.vertx.deployVerticle(
-            // Every API instance shares the slices' cooldown stack: a
-            // per-verticle stack made unblocks invisible to the serving path.
-            () -> new AsyncApiVerticle(
-                settings, apiPort, null, sharedDs.orElse(null), jwtTokens,
-                slices.cooldownService(), slices.cooldownMetadataService(), diagnostics,
-                slices.storageMetaCache()
+        final List<AsyncApiVerticle> apis = new java.util.concurrent.CopyOnWriteArrayList<>();
+        // The start waits for the API to listen, as it waits for the main
+        // port: a port that cannot be bound fails the start. Each instance
+        // binds; when one fails, the deployment fails. Vert.x rolls back only
+        // the failed instance: the others listen until Vert.x closes (stop(),
+        // or the shutdown hook when main exits).
+        VertxMain.awaitListener(
+            "AsyncApiVerticle", apiPort,
+            this.vertx.getDelegate().deployVerticle(
+                () -> {
+                    // Every API instance shares the slices' cooldown stack: a
+                    // per-verticle stack made unblocks invisible to the serving path.
+                    final AsyncApiVerticle api = new AsyncApiVerticle(
+                        settings, apiPort, null, sharedDs.orElse(null), jwtTokens,
+                        slices.cooldownService(), slices.cooldownMetadataService(), diagnostics,
+                        slices.storageMetaCache()
+                    );
+                    apis.add(api);
+                    return api;
+                },
+                deployOpts
             ),
-            deployOpts,
-            result -> {
-                if (result.succeeded()) {
-                    EcsLogger.info("com.auto1.pantera.api")
-                        .message("AsyncApiVerticle deployed with " + apiInstances + " instances")
-                        .eventCategory("api")
-                        .eventAction("api_deploy")
-                        .eventOutcome("success")
-                        .field("log.source", "application")
-                        .log();
-                } else {
-                    EcsLogger.error("com.auto1.pantera.api")
-                        .message("Failed to deploy AsyncApiVerticle")
-                        .eventCategory("api")
-                        .eventAction("api_deploy")
-                        .eventOutcome("failure")
-                        .error(result.cause())
-                        .field("log.source", "application")
-                        .log();
-                }
-            }
+            VertxMain.LISTENER_START_TIMEOUT
         );
+        EcsLogger.info("com.auto1.pantera.api.v1")
+            .message("AsyncApiVerticle started")
+            .eventCategory("api")
+            .eventAction("server_start")
+            .eventOutcome("success")
+            .field("url.port", apis.get(0).actualPort())
+            .field("url.scheme", apis.get(0).scheme())
+            .field("log.source", "application")
+            .log();
+        EcsLogger.info("com.auto1.pantera.api")
+            .message("AsyncApiVerticle deployed with " + apiInstances + " instances")
+            .eventCategory("api")
+            .eventAction("api_deploy")
+            .eventOutcome("success")
+            .field("log.source", "application")
+            .log();
 
         quartz.start();
         new ScriptScheduler(quartz).loadCrontab(settings, repos);
@@ -1197,34 +1221,27 @@ public final class VertxMain {
                     .setWorkerPoolName("metrics-scraper")
                     .setWorkerPoolSize(2);
                 
-                this.vertx.deployVerticle(
-                    () -> new com.auto1.pantera.metrics.AsyncMetricsVerticle(
-                        metricsRegistry, metricsPort, metricsPath, metricsCacheTtlMs
+                // The start waits for the metrics endpoint to listen, as for
+                // the API: a port that cannot be bound fails the start.
+                VertxMain.awaitListener(
+                    "AsyncMetricsVerticle", metricsPort,
+                    this.vertx.getDelegate().deployVerticle(
+                        () -> new com.auto1.pantera.metrics.AsyncMetricsVerticle(
+                            metricsRegistry, metricsPort, metricsPath, metricsCacheTtlMs
+                        ),
+                        metricsOpts
                     ),
-                    metricsOpts,
-                    metricsResult -> {
-                        if (metricsResult.succeeded()) {
-                            EcsLogger.info("com.auto1.pantera.metrics")
-                                .message(String.format("AsyncMetricsVerticle deployed as worker verticle with cache TTL %dms", metricsCacheTtlMs))
-                                .eventCategory("process")
-                                .eventAction("metrics_verticle_deploy")
-                                .eventOutcome("success")
-                                .field("destination.port", metricsPort)
-                                .field("url.path", metricsPath)
-                                .field("log.source", "application")
-                                .log();
-                        } else {
-                            EcsLogger.error("com.auto1.pantera.metrics")
-                                .message("Failed to deploy AsyncMetricsVerticle")
-                                .eventCategory("process")
-                                .eventAction("metrics_verticle_deploy")
-                                .eventOutcome("failure")
-                                .error(metricsResult.cause())
-                                .field("log.source", "application")
-                                .log();
-                        }
-                    }
+                    VertxMain.LISTENER_START_TIMEOUT
                 );
+                EcsLogger.info("com.auto1.pantera.metrics")
+                    .message(String.format("AsyncMetricsVerticle deployed as worker verticle with cache TTL %dms", metricsCacheTtlMs))
+                    .eventCategory("process")
+                    .eventAction("metrics_verticle_deploy")
+                    .eventOutcome("success")
+                    .field("destination.port", metricsPort)
+                    .field("url.path", metricsPath)
+                    .field("log.source", "application")
+                    .log();
             }
         }
 
@@ -1591,7 +1608,26 @@ public final class VertxMain {
             }
         }, "pantera-shutdown-hook"));
 
-        app.start(Integer.parseInt(cmd.getOptionValue(apiport, VertxMain.DEF_API_PORT)));
+        final int api = Integer.parseInt(cmd.getOptionValue(apiport, VertxMain.DEF_API_PORT));
+        try {
+            app.start(api);
+        } catch (final Throwable err) {
+            EcsLogger.error("com.auto1.pantera")
+                .message(
+                    "Pantera did not start and exits with status 1: "
+                        + java.util.Objects.toString(err.getMessage(), err.getClass().getName())
+                )
+                .eventCategory("process")
+                .eventAction("server_start")
+                .eventOutcome("failure")
+                .error(err)
+                .field("log.source", "application")
+                .log();
+            // Vert.x threads are not daemon threads: a start that only threw
+            // left the process running with nothing listening. The exit runs
+            // the shutdown hook above, which stops what the start opened.
+            System.exit(1); // NOPMD DoNotTerminateVM - a failed start ends the process
+        }
         EcsLogger.info("com.auto1.pantera")
             .message("Pantera started successfully. Press Ctrl+C to shutdown.")
             .eventCategory("web")
@@ -1787,6 +1823,73 @@ public final class VertxMain {
                 }
             }
         );
+    }
+
+    /**
+     * Waits, at most {@code timeout}, until a listener deployed as a verticle
+     * listens on its port: the start waits for it as it waits for the bind of
+     * the main port. A deployment that fails, or that is not done in time,
+     * fails the start with one {@code ERROR} that names the verticle and the
+     * port. The caller stops what the start opened ({@link #stop()}; for the
+     * process, {@link #main} exits and its shutdown hook stops it).
+     *
+     * @param verticle Name of the verticle, for the log and the failure
+     * @param port Port the verticle listens on
+     * @param deployment Its deployment, done once every instance listens
+     * @param timeout Longest wait
+     * @return Deployment id
+     * @throws IllegalStateException When the deployment failed or the wait ran out
+     */
+    static String awaitListener(
+        final String verticle, final int port,
+        final io.vertx.core.Future<String> deployment, final Duration timeout
+    ) {
+        try {
+            return deployment.toCompletionStage().toCompletableFuture()
+                .get(timeout.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (final java.util.concurrent.ExecutionException err) {
+            throw VertxMain.startFailure( // NOPMD PreserveStackTrace - the cause is the failure of the deployment; ExecutionException only wraps it
+                String.format("%s failed to start on port %d", verticle, port), port,
+                err.getCause()
+            );
+        } catch (final java.util.concurrent.TimeoutException err) {
+            throw VertxMain.startFailure(
+                String.format(
+                    "%s did not listen on port %d within %d s", verticle, port,
+                    timeout.toSeconds()
+                ),
+                port, err
+            );
+        } catch (final InterruptedException err) {
+            Thread.currentThread().interrupt();
+            throw VertxMain.startFailure(
+                String.format("The start was interrupted while %s bound port %d", verticle, port),
+                port, err
+            );
+        }
+    }
+
+    /**
+     * Logs a listener that could not start and gives the failure of the start.
+     *
+     * @param message What failed, naming the port
+     * @param port Port
+     * @param cause Cause
+     * @return Failure to throw, with the cause kept
+     */
+    private static IllegalStateException startFailure(
+        final String message, final int port, final Throwable cause
+    ) {
+        EcsLogger.error("com.auto1.pantera")
+            .message(message)
+            .eventCategory("web")
+            .eventAction("server_start")
+            .eventOutcome("failure")
+            .field("url.port", port)
+            .error(cause)
+            .field("log.source", "application")
+            .log();
+        return new IllegalStateException(message, cause);
     }
 
     /**

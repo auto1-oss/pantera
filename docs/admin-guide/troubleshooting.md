@@ -131,7 +131,7 @@ curl -s http://localhost:8087/metrics/vertx | grep jvm_memory
 |-------|----------|
 | Container is not running | `docker start pantera` or check why it exited: `docker logs pantera` |
 | pantera.yml is missing or invalid | Verify the file is mounted correctly at `/etc/pantera/pantera.yml` |
-| Port conflict | Another process is using port 8080. Check with `lsof -i :8080` |
+| Port conflict | Another process holds the main, API or metrics port: Pantera logs an `ERROR` naming the port and exits with status 1. Check with `lsof -i :<port>` |
 | Volume permission error | All volumes must be owned by UID 2021, GID 2020: `chown -R 2021:2020 /path/to/data` |
 | Startup failure (migration error) | Check logs for Flyway or database errors |
 
