@@ -29,6 +29,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.OptionalInt;
 import java.util.function.IntSupplier;
 
 /**
@@ -92,6 +93,11 @@ public class TestVertxMainBuilder {
      */
     private int metrics;
 
+    /**
+     * Crontab of the server; none when null.
+     */
+    private YamlSequence crontab;
+
     private final Path base;
     private final Path repos;
     private final Path security;
@@ -126,14 +132,26 @@ public class TestVertxMainBuilder {
     /**
      * Turns metrics on, served at {@code /metrics} on the given port. The port is
      * the caller's choice and never picked anew: when it is taken,
-     * {@link #build(int, int)} fails at once and {@link #build()} fails once its
-     * attempts with other main and API ports are spent.
+     * {@link #build(int, int)} and {@link #build(int)} fail at once and
+     * {@link #build()} fails once its attempts with other main and API ports
+     * are spent.
      *
      * @param port Metrics port
      * @return TestVertxMainBuilder
      */
     public TestVertxMainBuilder withMetrics(final int port) {
         this.metrics = port;
+        return this;
+    }
+
+    /**
+     * Sets the crontab of the server ({@code meta.crontab}).
+     *
+     * @param entries Crontab entries
+     * @return TestVertxMainBuilder
+     */
+    public TestVertxMainBuilder withCrontab(final YamlSequence entries) {
+        this.crontab = entries;
         return this;
     }
 
@@ -319,30 +337,23 @@ public class TestVertxMainBuilder {
      * @throws IOException If failed
      */
     public TestVertxMain build() throws IOException {
-        TestVertxMain res = null;
-        for (int attempt = 1; res == null; attempt++) {
-            try {
-                res = build(this.ports.getAsInt(), this.ports.getAsInt());
-            } catch (final RuntimeException | AssertionError err) {
-                if (attempt >= BIND_ATTEMPTS || !lostPort(err)) {
-                    throw err;
-                }
-            }
-        }
-        return res;
+        return this.start(OptionalInt.empty());
     }
 
     /**
      * Builds and starts Pantera server on the given port. The port is the
      * caller's choice, often written into a repository config already, so a
-     * port that is taken fails the build at once.
+     * port that is taken fails the build at once. The API port is the
+     * builder's own: when it was taken meanwhile, the builder picks another one
+     * and starts anew on the same main port, up to {@code BIND_ATTEMPTS}
+     * attempts in total.
      *
      * @param port Pantera http server port
      * @return TestVertxMain
      * @throws IOException If failed
      */
     public TestVertxMain build(int port) throws IOException {
-        return build(port, this.ports.getAsInt());
+        return this.start(OptionalInt.of(port));
     }
 
     public TestVertxMain build(int port, int api) throws IOException {
@@ -350,6 +361,7 @@ public class TestVertxMainBuilder {
                 .withRepoDir(this.repos)
                 .withSecurityDir(this.security)
                 .withMetrics(this.metrics)
+                .withCrontab(this.crontab)
                 .build(this.base);
         VertxMain server = new VertxMain(cfg, port);
         try {
@@ -359,6 +371,52 @@ public class TestVertxMainBuilder {
             throw err;
         }
         return new TestVertxMain(port, server);
+    }
+
+    /**
+     * Starts the server on the main port of the caller or, without one, on a
+     * main port of its own, and on an API port of its own. A port of its own
+     * that was taken meanwhile is picked anew: the main port and the API port
+     * without a main port of the caller, the API port only with one.
+     *
+     * @param main Main port of the caller, if any
+     * @return TestVertxMain
+     * @throws IOException If failed
+     */
+    private TestVertxMain start(final OptionalInt main) throws IOException {
+        TestVertxMain res = null;
+        for (int attempt = 1; res == null; attempt++) {
+            final int port = main.isPresent() ? main.getAsInt() : this.ports.getAsInt();
+            final int api = this.ports.getAsInt();
+            try {
+                res = build(port, api);
+            } catch (final RuntimeException | AssertionError err) {
+                if (attempt >= BIND_ATTEMPTS || !lostPort(err)
+                    || main.isPresent() && !TestVertxMainBuilder.failedOn(err, api)) {
+                    throw err;
+                }
+            }
+        }
+        return res;
+    }
+
+    /**
+     * Whether the start failed on the given port: a listener of the server
+     * could not bind it or did not listen on it.
+     *
+     * @param err Failure
+     * @param port Port
+     * @return True if a {@link VertxMain.ListenerFailure} of that port is in the cause chain
+     */
+    private static boolean failedOn(final Throwable err, final int port) {
+        Throwable cur = err;
+        for (int depth = 0; cur != null && depth < 10; depth++) {
+            if (cur instanceof VertxMain.ListenerFailure failure && failure.port() == port) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     /**

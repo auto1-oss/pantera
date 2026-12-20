@@ -30,6 +30,7 @@ import org.junit.jupiter.api.io.TempDir;
 /**
  * The server builder starts on other ports when one of its own, the main port or the
  * API port, was taken meanwhile, and fails at once when a port the caller chose is taken.
+ * With the main port of the caller, it picks the API port, its own, anew.
  *
  * @since 2.2.21
  */
@@ -127,6 +128,41 @@ final class TestVertxMainBuilderTest {
                     "the server runs on the ports picked last",
                     server.port(), new IsEqual<>(given.get(given.size() - 2))
                 );
+                MatcherAssert.assertThat(
+                    "its API runs on another port than the taken one",
+                    api, Matchers.not(new IsEqual<>(held.port()))
+                );
+                TestVertxMainBuilderTest.connect(api);
+            }
+            TestVertxMainBuilderTest.assertHeld(held.port());
+        }
+    }
+
+    @Test
+    void picksAnotherApiPortOfItsOwnWhenItIsTakenAndTheMainPortIsTheCallers() throws Exception {
+        try (HeldPort held = new HeldPort()) {
+            final int main = TestVertxMainBuilder.freePort();
+            final Deque<Integer> queue = new ArrayDeque<>(List.of(held.port()));
+            final List<Integer> given = new CopyOnWriteArrayList<>();
+            final TestVertxMainBuilder builder = new TestVertxMainBuilder(this.temp)
+                .withPortSource(
+                    () -> {
+                        final Integer next = queue.poll();
+                        final int port = next == null ? TestVertxMainBuilder.freePort() : next;
+                        given.add(port);
+                        return port;
+                    }
+                );
+            try (TestVertxMain server = builder.build(main)) {
+                MatcherAssert.assertThat(
+                    "the server runs on the main port of the caller",
+                    server.port(), new IsEqual<>(main)
+                );
+                MatcherAssert.assertThat(
+                    "the taken API port was dropped and another one picked",
+                    given.size(), Matchers.greaterThanOrEqualTo(2)
+                );
+                final int api = given.get(given.size() - 1);
                 MatcherAssert.assertThat(
                     "its API runs on another port than the taken one",
                     api, Matchers.not(new IsEqual<>(held.port()))

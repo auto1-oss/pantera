@@ -12,10 +12,13 @@ package com.auto1.pantera;
 
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
 import java.net.BindException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
@@ -38,8 +41,8 @@ final class VertxMainAwaitListenerTest {
     @Test
     void aListenerNotDoneInTimeFailsTheStartNamingTheVerticleAndThePort() {
         try (LogCapture capture = LogCapture.of("com.auto1.pantera")) {
-            final IllegalStateException err = Assertions.assertThrows(
-                IllegalStateException.class,
+            final VertxMain.ListenerFailure err = Assertions.assertThrows(
+                VertxMain.ListenerFailure.class,
                 () -> VertxMain.awaitListener(
                     "SlowVerticle", 4242, Promise.<String>promise().future(),
                     Duration.ofSeconds(1)
@@ -54,6 +57,7 @@ final class VertxMainAwaitListenerTest {
             MatcherAssert.assertThat(
                 "the cause is the timeout", err.getCause(), new IsInstanceOf(TimeoutException.class)
             );
+            MatcherAssert.assertThat("it names the port", err.port(), new IsEqual<>(4242));
             final List<Map<String, Object>> errors = capture.action("server_start");
             MatcherAssert.assertThat("one record", errors.size(), new IsEqual<>(1));
             MatcherAssert.assertThat(
@@ -70,10 +74,46 @@ final class VertxMainAwaitListenerTest {
     }
 
     @Test
+    void aWaitOnAnEventLoopFailsAtOnce() throws Exception {
+        final Vertx vertx = Vertx.vertx();
+        try {
+            final CompletableFuture<Throwable> failure = new CompletableFuture<>();
+            final long start = System.nanoTime();
+            vertx.runOnContext(
+                ignored -> {
+                    try {
+                        VertxMain.awaitListener(
+                            "SomeVerticle", 4244, Promise.<String>promise().future(),
+                            Duration.ofSeconds(20)
+                        );
+                        failure.complete(null);
+                    } catch (final RuntimeException err) {
+                        failure.complete(err);
+                    }
+                }
+            );
+            final Throwable err = failure.get(40L, TimeUnit.SECONDS);
+            final long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            MatcherAssert.assertThat(
+                "a wait on an event loop fails", err, new IsInstanceOf(IllegalStateException.class)
+            );
+            MatcherAssert.assertThat(
+                "at once, without blocking the event loop until the bound", took,
+                Matchers.lessThan(5_000L)
+            );
+            MatcherAssert.assertThat(
+                "and says why", err.getMessage(), Matchers.containsString("event-loop thread")
+            );
+        } finally {
+            vertx.close().toCompletionStage().toCompletableFuture().get(30L, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     void aFailedDeploymentFailsTheStartWithItsCause() {
         final BindException bind = new BindException("Address already in use");
-        final IllegalStateException err = Assertions.assertThrows(
-            IllegalStateException.class,
+        final VertxMain.ListenerFailure err = Assertions.assertThrows(
+            VertxMain.ListenerFailure.class,
             () -> VertxMain.awaitListener(
                 "SomeVerticle", 4243, Future.failedFuture(bind), Duration.ofSeconds(5)
             ),
@@ -84,7 +124,7 @@ final class VertxMainAwaitListenerTest {
             err.getMessage(), new IsEqual<>("SomeVerticle failed to start on port 4243")
         );
         MatcherAssert.assertThat(
-            "the cause is the failed bind", err.getCause(), new IsEqual<>(bind)
+            "the root cause is the failed bind", VertxMain.rootCause(err), new IsEqual<>(bind)
         );
     }
 }
