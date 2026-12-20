@@ -353,14 +353,11 @@ a 2.2.20 node looks it up by, and an unblock of `latest` also releases the
 file name (see the [upgrade notes](upgrade-procedures.md)). When the other name
 has no block, the unblock writes one already released, so a node of either
 version finds the unblock. Every install does this, also one that never ran
-2.2.20, so one unblock of a file leaves two rows under `latest`:
-
-- a released row in the blocks table (`INACTIVE`, `blocked_by` `system`),
-  which the blocked list does not show and which is removed when the
-  file's cooldown window would have ended;
-- a second `MANUAL_UNBLOCK` entry in the cooldown history, by the same
-  administrator, with the version `latest`, the block reason of the file and
-  the time of the unblock as its block time, next to the entry of the file.
+2.2.20, so one unblock of a file leaves a released row under `latest` in the
+blocks table (`INACTIVE`, `blocked_by` `system`), which the blocked list does
+not show and which is removed when the file's cooldown window would have
+ended. The row is not archived: the cooldown history holds one
+`MANUAL_UNBLOCK` entry for the unblock, the file's own.
 
 ### Exempt Packages from Cooldown
 

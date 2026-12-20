@@ -296,6 +296,34 @@ final class ReleasesSliceTest {
     }
 
     @Test
+    void openTofuRemoteReadsTheTerraformRegistryScope() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.registry = URI.create("https://registry.opentofu.org");
+        fix.keyring.add(
+            "terraform:registry.opentofu.org/hashicorp", ReleasesSliceTest.hashicorp.armored(),
+            "HashiCorp", "admin"
+        );
+        final ProviderPackageSliceTest.Answer other = fix.ask(ZIP);
+        MatcherAssert.assertThat(
+            "a key in the scope of the repository's own remote does not verify a release",
+            other.reason(), new IsEqual<>(Optional.of("untrusted_key"))
+        );
+        MatcherAssert.assertThat(
+            "refused", other.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        fix.preseed();
+        final ProviderPackageSliceTest.Answer res = fix.ask(ZIP);
+        MatcherAssert.assertThat(
+            "the key of " + SCOPE + " verifies a release of an OpenTofu-remote repository",
+            res.status(), new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat(
+            "the package's bytes", res.text(), new IsEqual<>(Fixture.content(ZIP))
+        );
+        fix.awaitStored(ZIP);
+    }
+
+    @Test
     void noPreseededKey403() throws Exception {
         final Fixture fix = this.fixture();
         for (final String file : List.of(ZIP, SUMS, SIG, KEYED)) {
@@ -755,6 +783,33 @@ final class ReleasesSliceTest {
             new IsEqual<>(RsStatus.NOT_FOUND)
         );
         MatcherAssert.assertThat("upstream never asked", fix.hosts.asked(), new IsEqual<>(List.of()));
+    }
+
+    @Test
+    void listingHidesTheSumsTheCacheWriterKeeps() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.put(DIR + ZIP, "zip");
+        fix.put(DIR + ZIP + ".sha256", "abc");
+        fix.put(DIR + SUMS, "sums");
+        fix.put("releases/consul/1.17.0/consul_1.17.0_linux_amd64.ZIP.SHA256", "abc");
+        for (final String path : List.of("/releases/terraform/", "/releases/", "/" + DIR)) {
+            final String text = fix.askPath(path).text();
+            MatcherAssert.assertThat(
+                "the files are listed under " + path, text, new StringContains(DIR + ZIP)
+            );
+            MatcherAssert.assertThat(
+                "the sums are listed under " + path, text, new StringContains(DIR + SUMS)
+            );
+            MatcherAssert.assertThat(
+                "the sidecars, which answer 404, are not under " + path,
+                text.toLowerCase(java.util.Locale.ROOT).contains(".sha256"),
+                new IsEqual<>(false)
+            );
+        }
+        MatcherAssert.assertThat(
+            "and they do answer 404",
+            fix.ask(ZIP + ".sha256").status(), new IsEqual<>(RsStatus.NOT_FOUND)
+        );
     }
 
     @Test

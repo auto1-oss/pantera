@@ -39,6 +39,7 @@ import com.auto1.pantera.http.client.ClientSlices;
 import com.auto1.pantera.http.client.UriClientSlice;
 import com.auto1.pantera.http.client.auth.AuthClientSlice;
 import com.auto1.pantera.http.client.auth.Authenticator;
+import com.auto1.pantera.http.headers.ContentType;
 import com.auto1.pantera.http.headers.Login;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
@@ -53,6 +54,7 @@ import io.reactivex.Flowable;
 
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
@@ -361,9 +363,10 @@ public final class FileProxySlice implements Slice {
 
     /**
      * A listing shows what the cache holds and never asks the upstream: a
-     * client that did not ask for HTML gets the plain listing of the
-     * storage; a browser gets 404, so that the wrapping browse slice renders
-     * its HTML index of the same storage.
+     * client gets the listing of the storage that its {@code Accept} asks
+     * for ({@code application/json}: a JSON array of keys, otherwise plain
+     * text, see {@link ListingAccept}); a browser gets 404, so that the
+     * wrapping browse slice renders its HTML index of the same storage.
      *
      * @param line Request line
      * @param headers Request headers
@@ -373,7 +376,30 @@ public final class FileProxySlice implements Slice {
     private CompletableFuture<Response> listing(
         final RequestLine line, final Headers headers, final Content body
     ) {
-        return new PlainDirectorySlice(this.storage.orElseThrow()).response(line, headers, body);
+        final CompletableFuture<Response> res;
+        switch (ListingAccept.of(headers)) {
+            case JSON:
+                res = this.storage.orElseThrow()
+                    .list(new KeyFromPath(line.uri().getPath()))
+                    .thenApply(
+                        keys -> ResponseBuilder.ok()
+                            .header(ContentType.mime("application/json"))
+                            .body(
+                                BlobListFormat.Standard.JSON.apply(keys)
+                                    .getBytes(StandardCharsets.UTF_8)
+                            )
+                            .build()
+                    );
+                break;
+            case HTML:
+                res = CompletableFuture.completedFuture(ResponseBuilder.notFound().build());
+                break;
+            default:
+                res = new PlainDirectorySlice(this.storage.orElseThrow())
+                    .response(line, Headers.EMPTY, body);
+                break;
+        }
+        return res;
     }
 
     /**
