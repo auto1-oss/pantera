@@ -121,7 +121,7 @@ final class DockerProxyCooldownCacheTest {
      * Image manifest.
      */
     private static final byte[] MANIFEST = DockerProxyCooldownCacheTest.manifest(
-        DockerProxyCooldownCacheTest.LAYER
+        DockerProxyCooldownCacheTest.CONFIG, DockerProxyCooldownCacheTest.LAYER
     );
 
     /**
@@ -294,6 +294,121 @@ final class DockerProxyCooldownCacheTest {
             new IsEqual<>("unavailable")
         );
         fixture.leftNoManifest();
+    }
+
+    @Test
+    @Timeout(120)
+    void configThatCannotBeReadCannotBeChecked() throws Exception {
+        // The upstream answers, but the image config is no JSON, its created
+        // time is no time, or it is not held: cooldown cannot check the
+        // image. Up to 2.2.20 each read as an image without a date, allowed.
+        final Map<String, byte[]> configs = Map.of(
+            "not-json", "not json".getBytes(StandardCharsets.UTF_8),
+            "bad-time", "{\"created\":\"yesterday\"}".getBytes(StandardCharsets.UTF_8),
+            "number", "{\"created\":1580702706}".getBytes(StandardCharsets.UTF_8),
+            "missing", "{\"created\":\"2020-02-03T04:05:06Z\",\"x\":1}"
+                .getBytes(StandardCharsets.UTF_8)
+        );
+        for (final Map.Entry<String, byte[]> config : configs.entrySet()) {
+            final Fixture fixture = new Fixture(false);
+            fixture.cooldown.dates.set(true);
+            fixture.image(config.getKey(), config.getValue(), !"missing".equals(config.getKey()));
+            final Response res = fixture.ask(RqMethod.GET, "/manifests/" + config.getKey());
+            MatcherAssert.assertThat(
+                config.getKey() + ": the release date could not be read: refused",
+                res.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+            );
+            MatcherAssert.assertThat(
+                config.getKey() + ": as cooldown unavailable",
+                DockerProxyCooldownCacheTest.header(res, "X-Pantera-Cooldown"),
+                new IsEqual<>("unavailable")
+            );
+            fixture.leftNo(config.getKey());
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    void digestWhoseConfigCannotBeReadCannotBeChecked() throws Exception {
+        final Fixture fixture = new Fixture(false);
+        fixture.cooldown.dates.set(true);
+        final String digest = fixture.image(
+            "not-json", "not json".getBytes(StandardCharsets.UTF_8), true
+        );
+        final Response res = fixture.ask(RqMethod.GET, "/manifests/" + digest);
+        MatcherAssert.assertThat(
+            "the release date could not be read: refused",
+            res.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "as cooldown unavailable",
+            DockerProxyCooldownCacheTest.header(res, "X-Pantera-Cooldown"),
+            new IsEqual<>("unavailable")
+        );
+        fixture.leftNo(digest);
+    }
+
+    @Test
+    @Timeout(120)
+    void imageWithoutACreatedTimeIsAllowedAsUndated() throws Exception {
+        // The config was read and has no created time: the image has no
+        // date, which cooldown allows.
+        final Fixture fixture = new Fixture(false);
+        fixture.cooldown.dates.set(true);
+        fixture.image(
+            "undated", "{\"architecture\":\"amd64\"}".getBytes(StandardCharsets.UTF_8), true
+        );
+        MatcherAssert.assertThat(
+            fixture.get("/manifests/undated"), new IsEqual<>(RsStatus.OK)
+        );
+        final ManifestReference ref = ManifestReference.from("undated");
+        DockerProxyCooldownCacheTest.eventually(
+            () -> fixture.cached().manifests().get(ref).join().isPresent()
+        );
+        MatcherAssert.assertThat(
+            "stored",
+            fixture.cached().manifests().get(ref).join().isPresent(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    @Timeout(120)
+    void headOfImageWhoseConfigCannotBeReadStoresNothing() throws Exception {
+        // A HEAD is answered as before; the copy the cache would store is
+        // decided with the release date, which cannot be read.
+        final Fixture fixture = new Fixture(false);
+        fixture.cooldown.dates.set(true);
+        final String digest = fixture.image(
+            "not-json", "not json".getBytes(StandardCharsets.UTF_8), true
+        );
+        MatcherAssert.assertThat(
+            "answered as before",
+            fixture.ask(RqMethod.HEAD, "/manifests/not-json").status(),
+            new IsEqual<>(RsStatus.OK)
+        );
+        fixture.decided(digest);
+        fixture.leftNo("not-json");
+    }
+
+    @Test
+    @Timeout(120)
+    void headOfImageWithoutACreatedTimeIsStored() throws Exception {
+        final Fixture fixture = new Fixture(false);
+        fixture.cooldown.dates.set(true);
+        fixture.image(
+            "undated", "{\"architecture\":\"amd64\"}".getBytes(StandardCharsets.UTF_8), true
+        );
+        MatcherAssert.assertThat(
+            fixture.ask(RqMethod.HEAD, "/manifests/undated").status(),
+            new IsEqual<>(RsStatus.OK)
+        );
+        final ManifestReference ref = ManifestReference.from("undated");
+        DockerProxyCooldownCacheTest.eventually(
+            () -> fixture.cached().manifests().get(ref).join().isPresent()
+        );
+        MatcherAssert.assertThat(
+            fixture.cached().manifests().get(ref).join().isPresent(), new IsEqual<>(true)
+        );
     }
 
     @Test
@@ -495,18 +610,19 @@ final class DockerProxyCooldownCacheTest {
     }
 
     /**
-     * Image manifest of the image config and one layer.
+     * Image manifest of an image config and one layer.
      *
+     * @param config Image config bytes
      * @param layer Layer bytes
      * @return Manifest JSON
      */
-    private static byte[] manifest(final byte[] layer) {
+    private static byte[] manifest(final byte[] config, final byte[] layer) {
         return String.join(
             "",
             "{\"schemaVersion\":2,\"mediaType\":\"", DockerProxyCooldownCacheTest.MEDIA, "\",",
             "\"config\":{\"mediaType\":\"application/vnd.docker.container.image.v1+json\",",
-            "\"size\":", String.valueOf(DockerProxyCooldownCacheTest.CONFIG.length), ",",
-            "\"digest\":\"", new Digest.Sha256(DockerProxyCooldownCacheTest.CONFIG).string(),
+            "\"size\":", String.valueOf(config.length), ",",
+            "\"digest\":\"", new Digest.Sha256(config).string(),
             "\"},",
             "\"layers\":[{\"mediaType\":\"application/vnd.docker.image.rootfs.diff.tar.gzip\",",
             "\"size\":", String.valueOf(layer.length), ",",
@@ -686,6 +802,49 @@ final class DockerProxyCooldownCacheTest {
             }
             MatcherAssert.assertThat(
                 "and no event for the search index is queued",
+                this.events.size(), new IsEqual<>(0)
+            );
+        }
+
+        /**
+         * An image of its own config at the upstream, under a tag.
+         *
+         * @param tag Tag
+         * @param config Image config
+         * @param held Whether the upstream holds the config
+         * @return Digest of the image manifest
+         */
+        String image(final String tag, final byte[] config, final boolean held) {
+            final byte[] doc = DockerProxyCooldownCacheTest.manifest(
+                config, DockerProxyCooldownCacheTest.LAYER
+            );
+            this.upstream.tag(tag, DockerProxyCooldownCacheTest.MEDIA, doc);
+            if (held) {
+                this.upstream.blob(config);
+            }
+            return new Digest.Sha256(doc).string();
+        }
+
+        /**
+         * The cache holds no manifest under the tag, and no event for the
+         * search index was queued. A write would come after the answer:
+         * one that should not exist gets the time to show itself.
+         *
+         * @param tag Tag
+         * @throws Exception On error
+         */
+        void leftNo(final String tag) throws Exception {
+            final ManifestReference ref = ManifestReference.from(tag);
+            for (int idx = 0; idx < 20; idx += 1) {
+                MatcherAssert.assertThat(
+                    tag + ": not stored",
+                    this.cached().manifests().get(ref).join().isPresent(),
+                    new IsEqual<>(false)
+                );
+                TimeUnit.MILLISECONDS.sleep(15L);
+            }
+            MatcherAssert.assertThat(
+                tag + ": not queued for the search index",
                 this.events.size(), new IsEqual<>(0)
             );
         }

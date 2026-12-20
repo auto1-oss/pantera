@@ -242,6 +242,26 @@ final class MetadataFilterServiceUncheckedTest {
     }
 
     @Test
+    void failedDateLookupIsToldToCooldown() throws Exception {
+        // The date backfill of the list could not look 4.0.0 up. Cooldown is
+        // told, so a failed read of the publish-date table counts against its
+        // circuit breaker as its own lookups do.
+        final Allowing cooldown = new Allowing();
+        MetadataFilterServiceUncheckedTest.service(cooldown).filterMetadata(
+            "npm-proxy", "npm", "left-pad", "raw".getBytes(StandardCharsets.UTF_8),
+            MetadataFilterServiceUncheckedTest.failedDateList(), new Filter(), new Rewriter()
+        ).get();
+        MatcherAssert.assertThat(
+            "told of the failed lookup of 4.0.0 only",
+            cooldown.told, new IsEqual<>(List.of("npm-proxy npm left-pad 4.0.0"))
+        );
+        MatcherAssert.assertThat(
+            "with the failure of the lookup",
+            cooldown.failures.get(0).getMessage(), new IsEqual<>("source down")
+        );
+    }
+
+    @Test
     void allHiddenWhileCooldownCannotCheckSaysSo() {
         final java.util.concurrent.CompletionException err = org.junit.jupiter.api.Assertions
             .assertThrows(
@@ -377,6 +397,18 @@ final class MetadataFilterServiceUncheckedTest {
          */
         private final CompletableFuture<Optional<CooldownResult>> row;
 
+        /**
+         * Failed date lookups cooldown was told of: type, repository,
+         * artifact and version.
+         */
+        private final List<String> told = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        /**
+         * Their failures, past completion wrappers.
+         */
+        private final List<Throwable> failures =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+
         Allowing() {
             this(CompletableFuture.completedFuture(Optional.empty()));
         }
@@ -390,6 +422,22 @@ final class MetadataFilterServiceUncheckedTest {
             final CooldownRequest request
         ) {
             return this.row;
+        }
+
+        @Override
+        public void releaseDateFailed(final CooldownRequest request, final Throwable error) {
+            this.told.add(
+                String.join(
+                    " ", request.repoType(), request.repoName(), request.artifact(),
+                    request.version()
+                )
+            );
+            Throwable cause = error;
+            while (cause instanceof java.util.concurrent.CompletionException
+                && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            this.failures.add(cause);
         }
 
         @Override

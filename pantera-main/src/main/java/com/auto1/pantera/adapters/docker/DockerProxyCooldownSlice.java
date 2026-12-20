@@ -21,9 +21,9 @@ import com.auto1.pantera.docker.cooldown.DockerManifestByTagMetadataRequestDetec
 import com.auto1.pantera.docker.cooldown.DockerMetadataRequestDetector;
 import com.auto1.pantera.docker.cooldown.DockerTagsListHandler;
 import com.auto1.pantera.docker.cooldown.StoredManifests;
-import com.auto1.pantera.docker.http.DigestHeader;
 import com.auto1.pantera.docker.http.PathPatterns;
 import com.auto1.pantera.docker.http.manifest.ManifestRequest;
+import com.auto1.pantera.docker.manifest.ImageReleaseDate;
 import com.auto1.pantera.docker.manifest.Manifest;
 import com.auto1.pantera.docker.misc.OfficialImageName;
 import com.auto1.pantera.http.Headers;
@@ -37,11 +37,6 @@ import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.log.RequestContextHeaders;
 
-import javax.json.Json;
-import javax.json.JsonException;
-import javax.json.JsonObject;
-import javax.json.JsonReader;
-import java.io.ByteArrayInputStream;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -555,8 +550,10 @@ public final class DockerProxyCooldownSlice implements Slice {
      * @param version Version/digest
      * @param digest Optional digest
      * @return CompletableFuture with optional release date (empty when the
-     *  manifest or its config has none); fails when the config could not be
-     *  fetched, which the inspector then answers as a failed lookup
+     *  image has none: its config has no created time); fails when the date
+     *  cannot be read (the manifest or its config cannot be read or fetched,
+     *  see {@link ImageReleaseDate}), which the inspector then answers as a
+     *  failed lookup
      */
     private CompletableFuture<Optional<Instant>> determineReleaseSync(
         final String name,
@@ -566,11 +563,14 @@ public final class DockerProxyCooldownSlice implements Slice {
         final String version,
         final Optional<String> digest
     ) {
-        final Optional<Manifest> manifest = this.manifestFrom(headers, manifestBytes);
-        if (manifest.isEmpty()) {
-            return CompletableFuture.completedFuture(Optional.empty());
+        CompletableFuture<Optional<Instant>> created;
+        try {
+            created = new ImageReleaseDate(this.docker.repo(name))
+                .of(DockerProxyCooldownSlice.manifestOf(headers, manifestBytes));
+        } catch (final RuntimeException ex) {
+            created = CompletableFuture.failedFuture(ex);
         }
-        return this.configCreated(name, manifest.get()).whenComplete((release, error) -> {
+        return created.whenComplete((release, error) -> {
             if (error != null) {
                 EcsLogger.warn("com.auto1.pantera.adapters.docker")
                     .field("repository.name", this.repoName)
@@ -608,132 +608,24 @@ public final class DockerProxyCooldownSlice implements Slice {
     }
 
     /**
-     * The image config's {@code created} timestamp. For a manifest list /
-     * OCI index (multi-arch tags) there is no config, so the first child's is
-     * used — all children of one tag come from one build, the same rule
-     * {@code CacheManifests} applies when it records release dates.
+     * The manifest of an upstream answer. Its digest is the one the upstream
+     * names in {@code Docker-Content-Digest}, or that of the bytes when it
+     * names none.
      *
-     * @param name Image name as in the request path
-     * @param doc Manifest
-     * @return Created timestamp, empty when unavailable
+     * @param headers Upstream response headers
+     * @param bytes Manifest bytes
+     * @return Manifest
+     * @throws com.auto1.pantera.docker.error.InvalidManifestException When
+     *  the bytes are no manifest
      */
-    private CompletableFuture<Optional<Instant>> configCreated(final String name, final Manifest doc) {
-        if (doc.isManifestList()) {
-            final java.util.Collection<Digest> children = doc.manifestListChildren();
-            if (children.isEmpty()) {
-                return CompletableFuture.completedFuture(Optional.empty());
-            }
-            return this.docker.repo(name).manifests()
-                .get(com.auto1.pantera.docker.ManifestReference.from(children.iterator().next()))
-                .thenCompose(child -> {
-                    if (child.isEmpty() || child.get().isManifestList()) {
-                        return CompletableFuture.completedFuture(Optional.<Instant>empty());
-                    }
-                    return this.configCreated(name, child.get());
-                });
-        }
-        return this.docker.repo(name).layers().get(doc.config()).thenCompose(blob -> {
-            if (blob.isEmpty()) {
-                return CompletableFuture.completedFuture(Optional.<Instant>empty());
-            }
-            return blob.get().content()
-                .thenCompose(Content::asBytesFuture)
-                .thenApply(this::extractCreatedInstant);
-        });
-    }
-
-    /**
-     * Extract release date from manifest config in background.
-     * This is async and doesn't block the response - it updates the inspector when done.
-     */
-    private void determineReleaseBackground(
-        final ManifestRequest request,
-        final Headers headers,
-        final byte[] manifestBytes,
-        final String artifact,
-        final String version,
-        final Optional<String> digest
-    ) {
-        final Optional<Manifest> manifest = this.manifestFrom(headers, manifestBytes);
-        if (manifest.isEmpty() || manifest.get().isManifestList()) {
-            return;
-        }
-        final Manifest doc = manifest.get();
-        
-        // Async extraction - runs in background, doesn't block response
-        this.docker.repo(request.name()).layers().get(doc.config()).thenCompose(blob -> {
-            if (blob.isEmpty()) {
-                return CompletableFuture.completedFuture(Optional.<Instant>empty());
-            }
-            return blob.get().content()
-                .thenCompose(Content::asBytesFuture)
-                .thenApply(this::extractCreatedInstant);
-        }).thenAccept(release -> {
-            if (release.isPresent()) {
-                EcsLogger.debug("com.auto1.pantera.adapters.docker")
-                    .message("Extracted release date from config")
-                    .eventCategory("web")
-                    .eventAction("release_date_extract")
-                    .eventOutcome("success")
-                    .field("package.name", artifact)
-                    .field("package.version", version)
-                    .field("package.release_date", release.get().toString())
-                    .field("log.source", "application")
-                    .log();
-                this.inspector.recordRelease(artifact, version, release.get());
-                digest.ifPresent(d -> this.inspector.recordRelease(artifact, d, release.get()));
-            }
-        }).exceptionally(ex -> {
-            EcsLogger.debug("com.auto1.pantera.adapters.docker")
-                .message("Failed to extract release date from config")
-                .eventCategory("web")
-                .eventAction("release_date_extract")
-                .eventOutcome("failure")
-                .field("package.name", artifact)
-                .field("package.version", version)
-                .error(ex)
-                .field("log.source", "application")
-                .log();
-            return null;
-        });
-    }
-
-    private Optional<Manifest> manifestFrom(final Headers headers, final byte[] bytes) {
-        try {
-            final Digest digest = new DigestHeader(headers).value();
-            return Optional.of(new Manifest(digest, bytes));
-        } catch (final IllegalArgumentException ex) {
-            EcsLogger.warn("com.auto1.pantera.adapters.docker")
-                .field("repository.name", this.repoName)
-                .message("Failed to build manifest from response headers")
-                .eventCategory("web")
-                .eventAction("manifest_build")
-                .eventOutcome("failure")
-                .error(ex)
-                .field("log.source", "application")
-                .log();
-            return Optional.empty();
-        }
-    }
-
-    private Optional<Instant> extractCreatedInstant(final byte[] config) {
-        try (JsonReader reader = Json.createReader(new ByteArrayInputStream(config))) {
-            final JsonObject json = reader.readObject();
-            final String created = json.getString("created", null);
-            if (created != null && !created.isEmpty()) {
-                return Optional.of(Instant.parse(created));
-            }
-        } catch (final DateTimeParseException | JsonException ex) {
-            EcsLogger.debug("com.auto1.pantera.adapters.docker")
-                .message("Unable to parse manifest config created field")
-                .eventCategory("web")
-                .eventAction("manifest_parse")
-                .eventOutcome("failure")
-                .error(ex)
-                .field("log.source", "application")
-                .log();
-        }
-        return Optional.empty();
+    private static Manifest manifestOf(final Headers headers, final byte[] bytes) {
+        final Digest digest = StreamSupport.stream(headers.spliterator(), false)
+            .filter(header -> DIGEST_HEADER.equalsIgnoreCase(header.getKey()))
+            .map(Header::getValue)
+            .findFirst()
+            .<Digest>map(Digest.FromString::new)
+            .orElseGet(() -> new Digest.Sha256(bytes));
+        return new Manifest(digest, bytes);
     }
 
     private boolean shouldInspect(final RequestLine line) {

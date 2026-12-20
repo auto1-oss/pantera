@@ -22,6 +22,13 @@ import java.util.concurrent.CompletableFuture;
  */
 public final class DockerProxyCooldownInspector implements CooldownInspector {
 
+    /**
+     * How long the proxy remembers a tag or digest it has seen: fetched
+     * through it, its image config read. After that the next fetch reads its
+     * release date again.
+     */
+    public static final Duration SEEN = Duration.ofHours(1);
+
     @FunctionalInterface
     public interface ReleaseDateCallback {
         void onRelease(String artifact, String version, Instant release);
@@ -42,8 +49,8 @@ public final class DockerProxyCooldownInspector implements CooldownInspector {
     private final com.github.benmanes.caffeine.cache.Cache<String, String> digestOwners;
 
     /**
-     * Bounded cache of seen digests (for deduplication).
-     * Max 50,000 entries, expire after 1 hour.
+     * Bounded cache of seen tags and digests (for deduplication).
+     * Max 50,000 entries, expire after {@link #SEEN}.
      */
     private final com.github.benmanes.caffeine.cache.Cache<String, Boolean> seen;
 
@@ -107,7 +114,7 @@ public final class DockerProxyCooldownInspector implements CooldownInspector {
             .build();
         this.seen = com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
             .maximumSize(50_000)
-            .expireAfterWrite(Duration.ofHours(1))  // Shorter TTL for seen cache
+            .expireAfterWrite(DockerProxyCooldownInspector.SEEN)
             .recordStats()
             .build();
         this.failed = com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
@@ -131,6 +138,28 @@ public final class DockerProxyCooldownInspector implements CooldownInspector {
             );
         } else {
             res = CompletableFuture.completedFuture(date);
+        }
+        return res;
+    }
+
+    /**
+     * The proxy reads the release date of a tag when the tag is fetched
+     * through it. A tag it has not seen (listed, never pulled) has no date
+     * yet, and the allowed verdict on it is remembered no longer than a seen
+     * tag is ({@link #SEEN}). A tag it has seen without a date (an image
+     * config with no created time) has no date: that is final.
+     *
+     * @param artifact Image name
+     * @param version Tag or digest
+     * @return {@link #SEEN} for a tag not seen yet; empty once seen
+     */
+    @Override
+    public Optional<Duration> undatedFor(final String artifact, final String version) {
+        final Optional<Duration> res;
+        if (this.known(artifact, version)) {
+            res = Optional.empty();
+        } else {
+            res = Optional.of(DockerProxyCooldownInspector.SEEN);
         }
         return res;
     }

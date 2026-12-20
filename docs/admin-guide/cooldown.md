@@ -75,7 +75,10 @@ or another `4xx` is a failure too. A lookup that answers "no date" is not a
 failure. A source that failed is not asked again for 60 seconds (a
 60-second in-memory cache on each node remembers the failure), so a failing source is not asked on
 every request. A failed read of the publish-date table itself counts against
-the circuit breaker like any database failure; a date source that fails does
+the circuit breaker like any database failure, wherever the date is looked
+up: also when a Maven proxy looks up the date of an artifact it fetches, and
+when a version list looks up the dates of its versions (up to 2.2.20 these
+two did not count). A date source that fails does
 not, so an outage of Maven Central or of the Go module proxy refuses only the
 versions it cannot date, never every version not cached yet. Since 2.2.21 every repository type
 follows one rule: **versions already in the cache keep being served; versions
@@ -99,7 +102,27 @@ were let through).
   decided this way is cached for 30 seconds only. An npm packument whose
   filtering fails outside the evaluation (database error, timeout) is decided
   the same way, by the release dates it carries (up to 2.2.20 it was served
-  unfiltered).
+  unfiltered). So is a `maven-metadata.xml` whose filtering fails (database
+  error, timeout, a document the filter cannot read); one that cannot be
+  decided by release date either is refused with `403`,
+  `X-Pantera-Cooldown: unavailable`, `Retry-After: 30` and reason
+  `cooldown_unavailable` (up to 2.2.20 it was served unfiltered).
+- A `docker-proxy` reads the release date of an image from its image config,
+  and only a config it read without a `created` time means "no date". A
+  config it cannot read (the upstream does not hold it or fails, it is not
+  JSON, its `created` is not a time, the manifest names no config, or the
+  first image of a multi-arch index is not found) means cooldown cannot
+  check the image: a manifest the cache does not hold is refused, and a
+  `HEAD` does not copy it into the cache (up to 2.2.20 each was read as an
+  image without a date and allowed). An index that lists no image, or lists
+  an index in place of an image, is not followed and has no date.
+- A `docker-proxy` reads the release date of a tag when the tag is fetched
+  through it, not when it is listed. A tag of `/v2/{name}/tags/list` that
+  nobody pulled through the proxy yet has no date, so the list shows it, but
+  remembers that for at most one hour (as long as the proxy remembers a tag
+  it has fetched), then decides it again; up to 2.2.20 it was remembered as
+  allowed for 24 hours. A pull of the tag reads its date, and refuses its
+  manifest while the image is inside the window.
 - A version allowed because its date source answered that it has no release
   date is a verdict like any other and is remembered for the full verdict
   cache time. A version whose date lookup failed is never allowed that way:

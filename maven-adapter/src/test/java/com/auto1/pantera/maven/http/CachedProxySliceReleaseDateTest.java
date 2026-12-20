@@ -113,6 +113,36 @@ final class CachedProxySliceReleaseDateTest {
     }
 
     @Test
+    void lookupThatFailsIsToldToCooldown() throws Exception {
+        // A failed read of the publish-date table counts against the
+        // cooldown circuit breaker like any cooldown database failure: the
+        // service is told of the failed lookup, and decides what it counts.
+        final Recorded recorded = new Recorded(null);
+        recorded.slice("https://groovy.jfrog.io/artifactory/plugins-release").cooldownAtHeaders(
+            Headers.EMPTY, CachedProxySliceReleaseDateTest.PATH,
+            CachedProxySliceReleaseDateTest.CACHED_TODAY
+        ).get(30, TimeUnit.SECONDS);
+        MatcherAssert.assertThat(
+            "told for the artifact and version of the request",
+            recorded.told.get(), new IsEqual<>("org.jline.jline 3.30.9")
+        );
+        MatcherAssert.assertThat(
+            "with the failure of the lookup",
+            recorded.failure.get().getMessage(), new IsEqual<>("no network")
+        );
+    }
+
+    @Test
+    void lookupThatAnswersIsNotToldToCooldown() throws Exception {
+        final Recorded recorded = new Recorded(Optional.of(CachedProxySliceReleaseDateTest.RELEASED));
+        recorded.slice("https://groovy.jfrog.io/artifactory/plugins-release").cooldownAtHeaders(
+            Headers.EMPTY, CachedProxySliceReleaseDateTest.PATH,
+            CachedProxySliceReleaseDateTest.CACHED_TODAY
+        ).get(30, TimeUnit.SECONDS);
+        MatcherAssert.assertThat(recorded.told.get(), new IsEqual<>(""));
+    }
+
+    @Test
     void centralItselfIsNotAskedTwice() throws Exception {
         for (final String central : List.of(
             "https://repo1.maven.org/maven2", "https://repo.maven.apache.org/maven2/"
@@ -247,6 +277,16 @@ final class CachedProxySliceReleaseDateTest {
         private final AtomicInteger lookups = new AtomicInteger();
 
         /**
+         * Artifact and version cooldown was told a failed lookup of.
+         */
+        private final AtomicReference<String> told = new AtomicReference<>("");
+
+        /**
+         * Failure cooldown was told of, past completion wrappers.
+         */
+        private final AtomicReference<Throwable> failure = new AtomicReference<>();
+
+        /**
          * What the lookup answers; null to fail.
          */
         private final Optional<Instant> central;
@@ -288,6 +328,17 @@ final class CachedProxySliceReleaseDateTest {
         ) {
             this.date.set(known);
             return CompletableFuture.completedFuture(CooldownResult.allowed());
+        }
+
+        @Override
+        public void releaseDateFailed(final CooldownRequest request, final Throwable error) {
+            this.told.set(request.artifact() + ' ' + request.version());
+            Throwable cause = error;
+            while (cause instanceof java.util.concurrent.CompletionException
+                && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            this.failure.set(cause);
         }
 
         @Override

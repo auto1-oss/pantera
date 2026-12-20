@@ -97,6 +97,23 @@ public interface CooldownService {
     }
 
     /**
+     * A release-date lookup for the request, made outside the service,
+     * failed: a caller looked the date up itself (a Maven proxy that fetches
+     * an artifact, the date backfill of a version list) and could not get it.
+     * It is counted as the service counts its own lookups: a failed read of
+     * the publish-date table
+     * ({@link com.auto1.pantera.publishdate.PublishDateUnavailable#database()})
+     * counts against the cooldown circuit breaker like any cooldown database
+     * failure; a date source that failed or timed out does not.
+     *
+     * @param request Request whose date could not be looked up
+     * @param error Why the lookup failed
+     */
+    default void releaseDateFailed(final CooldownRequest request, final Throwable error) {
+        // Counted by a service with a circuit breaker only.
+    }
+
+    /**
      * Manually unblock specific artifact version.
      *
      * @param repoType Repository type
