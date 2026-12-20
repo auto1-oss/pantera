@@ -2693,6 +2693,20 @@ public class RepositorySlices {
      * @return BrowsableSlice(origin)
      */
     private Slice browsable(final Slice origin, final RepoConfig cfg) {
+        return this.browsable(origin, cfg, cfg.storage());
+    }
+
+    /**
+     * The browse page over a given view of the storage.
+     *
+     * @param origin Origin slice (the adapter slice)
+     * @param cfg Repository config: its name
+     * @param listed Storage the page lists
+     * @return BrowsableSlice(origin)
+     */
+    private Slice browsable(
+        final Slice origin, final RepoConfig cfg, final com.auto1.pantera.asto.Storage listed
+    ) {
         // SECURITY (2.2.9): the directory listing is a repository READ and
         // must be served only after credential VALIDATION — BrowsableSlice
         // used to infer "auth passed" from an origin 404, which an
@@ -2707,7 +2721,7 @@ public class RepositorySlices {
                     new AdapterBasicPermission(cfg.name(), Action.Standard.READ)
                 )
             );
-        return new com.auto1.pantera.http.slice.BrowsableSlice(origin, cfg.storage(), gate);
+        return new com.auto1.pantera.http.slice.BrowsableSlice(origin, listed, gate);
     }
 
     /**
@@ -2721,7 +2735,12 @@ public class RepositorySlices {
      * @return Slice
      */
     private Slice releasesBrowsable(final Slice terraform, final RepoConfig cfg) {
-        final Slice browse = this.browsable(terraform, cfg);
+        // The page lists what a client can fetch: not the sums the cache
+        // keeps beside a stored file, which answer 404.
+        final Slice browse = this.browsable(
+            terraform, cfg,
+            new com.auto1.pantera.terraform.ReleasesListingStorage(cfg.storage())
+        );
         return (line, headers, body) -> {
             final String path = line.uri().getPath();
             final Slice target;

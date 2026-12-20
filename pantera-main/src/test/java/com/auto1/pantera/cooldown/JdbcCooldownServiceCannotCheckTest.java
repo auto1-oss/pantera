@@ -170,6 +170,7 @@ final class JdbcCooldownServiceCannotCheckTest {
         };
         com.auto1.pantera.cooldown.response.CooldownResponseRegistry.instance()
             .register(new com.auto1.pantera.files.FileProxyCooldownResponseFactory());
+        // The publish-date registry installed above is put back by restore().
         final long start = System.nanoTime();
         final com.auto1.pantera.http.Response resp = new com.auto1.pantera.files.FileProxySlice(
             silent, com.auto1.pantera.asto.cache.Cache.NOP, Optional.empty(), "files",
