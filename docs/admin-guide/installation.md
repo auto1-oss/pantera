@@ -230,6 +230,8 @@ The bootstrap only runs when no `admin` user and no holder of the `admin` role e
 | `8087` | Prometheus metrics |
 | `8090` | Management UI (separate container) |
 
+Pantera does not start when another process holds the main port, the API port or (with metrics on) the metrics port, or when the API or the metrics endpoint is not listening within one minute: it logs an `ERROR` that names the port (`event.action: server_start`, `url.port`) and exits with status 1.
+
 > **Keep `8087` off the public network.** The metrics endpoint is
 > unauthenticated by design (Prometheus scrapes it) and exposes repository
 > names, upstream hosts and request rates. It binds to all interfaces by

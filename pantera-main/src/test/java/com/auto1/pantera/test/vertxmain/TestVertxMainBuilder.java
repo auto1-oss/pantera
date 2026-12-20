@@ -87,6 +87,11 @@ public class TestVertxMainBuilder {
      */
     private IntSupplier ports = TestVertxMainBuilder::freePort;
 
+    /**
+     * Port of the metrics endpoint; 0 when metrics are off.
+     */
+    private int metrics;
+
     private final Path base;
     private final Path repos;
     private final Path security;
@@ -115,6 +120,20 @@ public class TestVertxMainBuilder {
      */
     public TestVertxMainBuilder withPortSource(final IntSupplier source) {
         this.ports = source;
+        return this;
+    }
+
+    /**
+     * Turns metrics on, served at {@code /metrics} on the given port. The port is
+     * the caller's choice and never picked anew: when it is taken,
+     * {@link #build(int, int)} fails at once and {@link #build()} fails once its
+     * attempts with other main and API ports are spent.
+     *
+     * @param port Metrics port
+     * @return TestVertxMainBuilder
+     */
+    public TestVertxMainBuilder withMetrics(final int port) {
+        this.metrics = port;
         return this;
     }
 
@@ -330,6 +349,7 @@ public class TestVertxMainBuilder {
         Path cfg = new MetaBuilder()
                 .withRepoDir(this.repos)
                 .withSecurityDir(this.security)
+                .withMetrics(this.metrics)
                 .build(this.base);
         VertxMain server = new VertxMain(cfg, port);
         try {
@@ -347,7 +367,7 @@ public class TestVertxMainBuilder {
      * @param err Failure
      * @return True if a {@link BindException} is in the cause chain
      */
-    private static boolean lostPort(final Throwable err) {
+    public static boolean lostPort(final Throwable err) {
         Throwable cur = err;
         for (int depth = 0; cur != null && depth < 10; depth++) {
             if (cur instanceof BindException) {

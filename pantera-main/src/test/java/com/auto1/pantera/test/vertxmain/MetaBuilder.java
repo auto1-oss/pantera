@@ -33,6 +33,11 @@ public class MetaBuilder {
 
     private Path security;
 
+    /**
+     * Port of the metrics endpoint; 0 when metrics are off.
+     */
+    private int metrics;
+
     public MetaBuilder withBaseUrl(URI baseUrl) {
         this.baseUrl = baseUrl;
         return this;
@@ -58,6 +63,17 @@ public class MetaBuilder {
 
     public MetaBuilder withSecurityDir(Path dir) {
         this.security = Objects.requireNonNull(dir, "Directory cannot be null");
+        return this;
+    }
+
+    /**
+     * Turns metrics on, served at {@code /metrics} on the given port.
+     *
+     * @param port Metrics port
+     * @return MetaBuilder
+     */
+    public MetaBuilder withMetrics(final int port) {
+        this.metrics = port;
         return this;
     }
 
@@ -95,6 +111,13 @@ public class MetaBuilder {
                         .add("private-key-path", keys.privateKey().toString())
                         .add("public-key-path", keys.publicKey().toString())
                         .build());
+        if (this.metrics > 0) {
+            meta = meta.add("metrics",
+                    Yaml.createYamlMappingBuilder()
+                            .add("endpoint", "/metrics")
+                            .add("port", String.valueOf(this.metrics))
+                            .build());
+        }
         String data = Yaml.createYamlMappingBuilder()
                 .add("meta", meta.build())
                 .build()

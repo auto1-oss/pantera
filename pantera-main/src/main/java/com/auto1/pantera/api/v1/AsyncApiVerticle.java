@@ -28,7 +28,6 @@ import com.auto1.pantera.db.dao.RepositoryDao;
 import com.auto1.pantera.db.dao.StorageAliasDao;
 import com.auto1.pantera.db.dao.UserDao;
 import com.auto1.pantera.db.dao.UserTokenDao;
-import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.index.ArtifactIndex;
 import com.auto1.pantera.index.reindex.CrudReindexRepos;
 import com.auto1.pantera.index.reindex.IndexReindex;
@@ -43,6 +42,7 @@ import com.auto1.pantera.settings.repo.CrudRepoSettings;
 import com.auto1.pantera.settings.users.CrudRoles;
 import com.auto1.pantera.settings.users.CrudUsers;
 import io.vertx.core.AbstractVerticle;
+import io.vertx.core.Promise;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.json.JsonObject;
@@ -79,6 +79,11 @@ public final class AsyncApiVerticle extends AbstractVerticle {
      * Actual port the server is listening on (set after listen succeeds).
      */
     private volatile int actualPort = -1;
+
+    /**
+     * Scheme the server answers on (set after listen succeeds).
+     */
+    private volatile String scheme;
 
     /**
      * Pantera security.
@@ -276,15 +281,33 @@ public final class AsyncApiVerticle extends AbstractVerticle {
 
     /**
      * Returns the actual port the server is listening on.
-     * Returns -1 if the server has not started yet.
+     * Returns -1 if the server has not started yet. A deployment of the verticle
+     * completes only once the server listens, so it is set by then.
      * @return Actual port or -1
      */
     public int actualPort() {
         return this.actualPort;
     }
 
+    /**
+     * Returns the scheme the server answers on: {@code https} with an enabled
+     * key store, else {@code http}. Null until the server listens.
+     * @return Scheme or null
+     */
+    public String scheme() {
+        return this.scheme;
+    }
+
+    /**
+     * Starts the API server. Its bind decides the start: the promise completes
+     * once the server listens and fails with the cause when the port cannot be
+     * bound, so the deployment of the verticle fails with it. Vert.x runs several
+     * instances of this verticle on one port, so the deployer logs the outcome
+     * once ({@code VertxMain}), not each instance.
+     * @param started Completed once the server listens
+     */
     @Override
-    public void start() {
+    public void start(final Promise<Void> started) {
         // T-S04: install the shared AuditService at boot. Admin handlers
         // pick it up via AuditServiceRegistry.instance().sharedService()
         // without taking a direct dependency on the concrete impl.
@@ -757,28 +780,12 @@ public final class AsyncApiVerticle extends AbstractVerticle {
             .onComplete(res -> {
                 if (res.succeeded()) {
                     this.actualPort = res.result().actualPort();
+                    this.scheme = schema;
+                    started.complete();
+                } else {
+                    started.fail(res.cause());
                 }
-                EcsLogger.info("com.auto1.pantera.api.v1")
-                    .message("AsyncApiVerticle started")
-                    .eventCategory("api")
-                    .eventAction("server_start")
-                    .eventOutcome("success")
-                    .field("url.port", this.actualPort)
-                    .field("url.scheme", schema)
-                    .field("log.source", "application")
-                    .log();
-            })
-            .onFailure(
-                err -> EcsLogger.error("com.auto1.pantera.api.v1")
-                    .message("Failed to start AsyncApiVerticle")
-                    .eventCategory("api")
-                    .eventAction("server_start")
-                    .eventOutcome("failure")
-                    .field("url.port", this.port)
-                    .error(err)
-                    .field("log.source", "application")
-                    .log()
-            );
+            });
     }
 
     /**
