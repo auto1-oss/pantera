@@ -127,6 +127,8 @@ final class TerraformReleasesListingWiringTest {
         this.registry.start();
         for (final String key : List.of(
             TerraformReleasesListingWiringTest.SUMS,
+            "releases/terraform/1.6.6/terraform_1.6.6_linux_amd64.zip",
+            "releases/terraform/1.6.6/terraform_1.6.6_linux_amd64.zip.sha256",
             "providers/hashicorp/aws/5.0.0/terraform-provider-aws_5.0.0_SHA256SUMS",
             "modules/hashicorp/consul/aws/0.1.0.tar.gz"
         )) {
@@ -156,6 +158,71 @@ final class TerraformReleasesListingWiringTest {
             new StringContains("1.6.6")
         );
         MatcherAssert.assertThat("upstream not asked", this.asked.get(), new IsEqual<>(0));
+    }
+
+    @Test
+    void browsePageHidesTheSumsTheCacheKeeps() throws Exception {
+        final Response rsp = this.get(
+            "/my-tf/releases/terraform/1.6.6/", TerraformReleasesListingWiringTest.BROWSER
+        );
+        MatcherAssert.assertThat("status", rsp.status(), new IsEqual<>(RsStatus.OK));
+        final String html = new String(
+            rsp.body().asBytesFuture().get(30, TimeUnit.SECONDS), StandardCharsets.UTF_8
+        );
+        MatcherAssert.assertThat(
+            "the cached file is listed", html, new StringContains("terraform_1.6.6_linux_amd64.zip")
+        );
+        MatcherAssert.assertThat(
+            "its sum, which answers 404, is not",
+            html.toLowerCase(java.util.Locale.ROOT).contains(".sha256"), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void plainListingHidesTheSumsToo() throws Exception {
+        final String text = new String(
+            this.get("/my-tf/releases/", null).body().asBytesFuture()
+                .get(30, TimeUnit.SECONDS),
+            StandardCharsets.UTF_8
+        );
+        MatcherAssert.assertThat(
+            "no sum in the plain listing",
+            text.toLowerCase(java.util.Locale.ROOT).contains(".sha256"), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void browsePageOfAFileRepositoryStillListsEverything() throws Exception {
+        new FileStorage(this.tmp).save(
+            new Key.From("plain-files", "tool.zip.sha256"),
+            new Content.From("x".getBytes(StandardCharsets.UTF_8))
+        ).get(30, TimeUnit.SECONDS);
+        final YamlMappingBuilder repo = Yaml.createYamlMappingBuilder()
+            .add("type", "file")
+            .add(
+                "storage",
+                Yaml.createYamlMappingBuilder()
+                    .add("type", "fs").add("path", this.tmp.toString()).build()
+            );
+        final RepoConfig cfg = RepoConfig.from(
+            Yaml.createYamlMappingBuilder().add("repo", repo.build()).build(),
+            new StorageByAlias(Yaml.createYamlMappingBuilder().build()),
+            new Key.From("plain-files"), new StoragesCache(), false
+        );
+        final Response rsp = new RepositorySlices(
+            new TestSettings(), new Single(cfg), this.tokens
+        ).slice(new Key.From("plain-files"), 8080).response(
+            new RequestLine(RqMethod.GET, "/plain-files/"),
+            Headers.from(new Authorization.Bearer(this.jwt))
+                .add("Accept", TerraformReleasesListingWiringTest.BROWSER),
+            Content.EMPTY
+        ).get(30, TimeUnit.SECONDS);
+        MatcherAssert.assertThat("status", rsp.status(), new IsEqual<>(RsStatus.OK));
+        MatcherAssert.assertThat(
+            "another repository lists its .sha256 file as before",
+            new String(rsp.body().asBytesFuture().get(30, TimeUnit.SECONDS), StandardCharsets.UTF_8),
+            new StringContains("tool.zip.sha256")
+        );
     }
 
     @ParameterizedTest

@@ -39,7 +39,8 @@ import java.util.stream.StreamSupport;
  * so an existing block answers without an upstream round trip. When the
  * upstream answers "not found" ({@code 404}, {@code 410}) or a success
  * without a usable date it falls back to the given inspector. A
- * {@code HEAD} that fails or times out, or that the upstream answers with
+ * {@code HEAD} that fails (a request that never answers is cut off by the
+ * cooldown service's own timeout), or that the upstream answers with
  * anything else ({@code 429}, another {@code 4xx}, a {@code 5xx}, a
  * redirect; {@link SourceStatus}), is a failed lookup: the future fails,
  * and cooldown cannot check the file.</p>

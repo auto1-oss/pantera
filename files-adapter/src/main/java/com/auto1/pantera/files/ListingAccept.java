@@ -85,7 +85,8 @@ enum ListingAccept {
             final String param = parts[idx].trim().toLowerCase(Locale.ROOT);
             if (param.startsWith("q=")) {
                 try {
-                    res = Math.max(0.0, Math.min(1.0, Double.parseDouble(param.substring(2).trim())));
+                    final double parsed = Double.parseDouble(param.substring(2).trim());
+                    res = Double.isFinite(parsed) ? Math.max(0.0, Math.min(1.0, parsed)) : 1.0;
                 } catch (final NumberFormatException ex) {
                     res = 1.0;
                 }
