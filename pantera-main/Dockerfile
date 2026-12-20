@@ -13,7 +13,8 @@ FROM dhi.io/eclipse-temurin:21.0.13.1-debian13@sha256:8142e83a54809cefbfa06bc75e
 
 # jattach (jmap + jstack + jcmd + jinfo for a JRE), built from source: the
 # release tag and the SHA-256 of its source archive (github.com/jattach/jattach,
-# the "Source code (tar.gz)" of the v2.2 release, which publishes no checksum:
+# the "Source code (tar.gz)" of the v2.2 release, tag commit
+# 030d74328bd6b04114f804ba1b4de2ddfa031b55; the release publishes no checksum:
 # the hash was computed from one download of that archive). The binary is
 # linked statically, for the architecture this stage runs on, and is the only
 # file the runtime image takes from this stage.
@@ -36,7 +37,7 @@ RUN case "${TARGETARCH}" in \
       "https://github.com/jattach/jattach/archive/refs/tags/v${JATTACH_VERSION}.tar.gz" && \
     echo "${JATTACH_SHA256}  jattach.tar.gz" | sha256sum -c - && \
     tar -xzf jattach.tar.gz --strip-components=1 --no-same-owner && \
-    make JATTACH_VERSION="${JATTACH_VERSION}" CFLAGS="-O2 -static" && \
+    make CFLAGS="-O2 -static" && \
     ./build/jattach 2>&1 | grep -q "jattach ${JATTACH_VERSION} " && \
     install -D -m 0755 build/jattach /out/jattach
 
