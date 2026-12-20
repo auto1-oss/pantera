@@ -1026,6 +1026,222 @@ abstract class FailedLoginStoreContract {
         );
     }
 
+    @Test
+    void purgeRemovesTheRowsWhoseFailuresAreForgotten() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.forgetful(0);
+        store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        this.elapse(Duration.ofMinutes(31L));
+        store.fail("bob", "B", policy, FailedLoginStoreContract.ORIGIN);
+        MatcherAssert.assertThat(
+            "the row of the forgotten failure goes, then the row of its user; a recent one stays",
+            List.of(
+                store.purge(policy, 1000).rows(), store.total("alice").failures(),
+                store.total("bob").failures()
+            ),
+            new IsEqual<>(List.of(2, 0, 1))
+        );
+        MatcherAssert.assertThat(
+            "nothing is left to remove", store.purge(policy, 1000).rows(), new IsEqual<>(0)
+        );
+    }
+
+    @Test
+    void purgeKeepsEveryFailureWithoutAForgetTime() {
+        final FailedLoginStore store = this.store();
+        store.fail("alice", "A", FailedLoginStoreContract.POLICY, FailedLoginStoreContract.ORIGIN);
+        this.elapse(Duration.ofDays(3650L));
+        MatcherAssert.assertThat(
+            "with forget time 0 a failure is never forgotten, so its row stays",
+            List.of(
+                store.purge(FailedLoginStoreContract.POLICY, 1000).rows(),
+                store.total("alice").failures()
+            ),
+            new IsEqual<>(List.of(0, 1))
+        );
+    }
+
+    @Test
+    void purgeNeverRemovesAPermanentLock() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.forgetful(0);
+        for (int idx = 0; idx < 3; idx += 1) {
+            store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        }
+        this.elapse(Duration.ofDays(3650L));
+        MatcherAssert.assertThat(
+            "a lock only an admin ends stays, however old its failures",
+            List.of(
+                String.valueOf(store.purge(policy, 1000).rows()),
+                store.locked().stream().map(one -> one.name() + " " + one.address()).toList()
+                    .toString()
+            ),
+            new IsEqual<>(List.of("0", "[alice A]"))
+        );
+    }
+
+    @Test
+    void purgeRemovesALockOnlyOnceItHasEnded() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.forgetful(60);
+        for (int idx = 0; idx < 3; idx += 1) {
+            store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        }
+        this.elapse(Duration.ofMinutes(59L));
+        MatcherAssert.assertThat(
+            "the lock is in force though the failures are older than the forget time",
+            store.purge(policy, 1000).rows(), new IsEqual<>(0)
+        );
+        this.elapse(Duration.ofMinutes(1L));
+        final FailedLoginStore.Purged purged = store.purge(policy, 1000);
+        MatcherAssert.assertThat(
+            "once the lock has ended by time the row goes, and the row of its user",
+            purged.rows(), new IsEqual<>(2)
+        );
+        MatcherAssert.assertThat(
+            "the ended lock is reported, so that its unlock is recorded",
+            purged.ended(),
+            new IsEqual<>(List.of(new FailedLoginStore.Purged.Ended("alice", "A")))
+        );
+    }
+
+    @Test
+    void purgeWithoutAForgetTimeRemovesAnEndedLockOnceTheFullLockNoLongerCountsIt() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy =
+            new FailedLoginsConfig(2, 1, 60, 3, 60, 0, false, true, 5, 15, true, 3);
+        for (int idx = 0; idx < 3; idx += 1) {
+            store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        }
+        store.fail("bob", "A", policy, FailedLoginStoreContract.ORIGIN);
+        this.elapse(Duration.ofHours(24L).minusSeconds(1L));
+        MatcherAssert.assertThat(
+            "within the day the ended lock still counts towards the lock of every address",
+            store.purge(policy, 1000).rows(), new IsEqual<>(0)
+        );
+        this.elapse(Duration.ofSeconds(1L));
+        final FailedLoginStore.Purged purged = store.purge(policy, 1000);
+        MatcherAssert.assertThat(
+            "then it goes with the row of its user; a failure without a lock stays",
+            List.of(
+                String.valueOf(purged.rows()), purged.ended().toString(),
+                String.valueOf(store.total("bob").failures())
+            ),
+            new IsEqual<>(
+                List.of(
+                    "2", List.of(new FailedLoginStore.Purged.Ended("alice", "A")).toString(), "1"
+                )
+            )
+        );
+    }
+
+    @Test
+    void purgeReportsTheEndedLockOfEveryAddress() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy =
+            new FailedLoginsConfig(2, 1, 60, 3, 60, 30, false, true, 5, 15, true, 2);
+        store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "B", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("bob", "A", policy, FailedLoginStoreContract.ORIGIN);
+        this.elapse(Duration.ofMinutes(60L));
+        final FailedLoginStore.Purged purged = store.purge(policy, 1000);
+        MatcherAssert.assertThat(
+            "the rows of both names go, and only the lock is reported",
+            List.of(String.valueOf(purged.rows()), purged.ended().toString()),
+            new IsEqual<>(
+                List.of(
+                    "5",
+                    List.of(
+                        new FailedLoginStore.Purged.Ended("alice", FailedLoginStore.USER_WIDE)
+                    ).toString()
+                )
+            )
+        );
+    }
+
+    @Test
+    void purgeKeepsTheRowOfTheUserWhileAnotherRowOfTheNameIsLeft() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.forgetful(0);
+        store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        this.elapse(Duration.ofMinutes(31L));
+        store.fail("alice", "B", policy, FailedLoginStoreContract.ORIGIN);
+        this.elapse(Duration.ofSeconds(1L));
+        store.succeeded("alice", "C");
+        MatcherAssert.assertThat(
+            "the forgotten address goes; the user keeps the start of its count beside B",
+            List.of(
+                String.valueOf(store.purge(policy, 1000).rows()),
+                String.valueOf(
+                    store.read("alice", FailedLoginStore.USER_WIDE).state().fullLockCountStart()
+                        != null
+                ),
+                String.valueOf(store.read("alice", "B").state().failures())
+            ),
+            new IsEqual<>(List.of("1", "true", "1"))
+        );
+        this.elapse(Duration.ofMinutes(31L));
+        MatcherAssert.assertThat(
+            "once B is forgotten too, both rows go",
+            store.purge(policy, 1000).rows(), new IsEqual<>(2)
+        );
+    }
+
+    @Test
+    void purgeKeepsTheRowOfTheUserWhileItsLockOrPauseHolds() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy =
+            new FailedLoginsConfig(2, 1, 60, 3, 0, 30, false, true, 5, 15, true, 2);
+        store.fail("alice", "A", policy, FailedLoginStoreContract.ORIGIN);
+        store.fail("alice", "B", policy, FailedLoginStoreContract.ORIGIN);
+        // An admin clears both addresses: the lock of every address stays.
+        store.forget("alice", "A");
+        store.forget("alice", "B");
+        store.unconfirmed("bob", policy);
+        this.elapse(Duration.ofMinutes(14L));
+        MatcherAssert.assertThat(
+            "a full lock in force and a running count of second factors keep their rows",
+            store.purge(policy, 1000).rows(), new IsEqual<>(0)
+        );
+        this.elapse(Duration.ofMinutes(1L));
+        MatcherAssert.assertThat(
+            "the second factors end with the pause time; the full lock stays",
+            List.of(
+                String.valueOf(store.purge(policy, 1000).rows()),
+                store.locked().stream().map(one -> one.name() + " " + one.address()).toList()
+                    .toString()
+            ),
+            new IsEqual<>(List.of("1", "[alice *]"))
+        );
+    }
+
+    @Test
+    void purgeRemovesAtMostTheRowsItIsAllowed() {
+        final FailedLoginStore store = this.store();
+        final FailedLoginsConfig policy = FailedLoginStoreContract.forgetful(0);
+        for (int idx = 0; idx < 5; idx += 1) {
+            store.fail("user" + idx, "A", policy, FailedLoginStoreContract.ORIGIN);
+        }
+        this.elapse(Duration.ofMinutes(31L));
+        MatcherAssert.assertThat(
+            "three rows of addresses, then the two others with the five rows of the users",
+            List.of(
+                store.purge(policy, 3).rows(), store.purge(policy, 100).rows(),
+                store.purge(policy, 100).rows()
+            ),
+            new IsEqual<>(List.of(3, 7, 0))
+        );
+    }
+
+    /**
+     * Policy that forgets failures after 30 minutes.
+     * @param unlock Minutes after which a lock ends by itself, 0 for never
+     * @return Policy
+     */
+    private static FailedLoginsConfig forgetful(final int unlock) {
+        return new FailedLoginsConfig(2, 1, 60, 3, unlock, 30, false, true, 5, 15, true, 3);
+    }
+
     private static FailedLoginsConfig policy(final boolean full, final int addresses) {
         return new FailedLoginsConfig(2, 1, 60, 3, 0, 0, false, true, 5, 15, full, addresses);
     }

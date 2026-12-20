@@ -134,7 +134,9 @@ An unlock, and **Clear failed logins**, set the user's counts back to zero and e
 
 The counts, the pauses and the locks are in the database (`login_failures`), so all nodes count the same failures and a restart forgets none. Password logins read the database on every attempt. The check that stops a locked user's API key or session answers from memory; a node learns of a lock or an unlock made elsewhere within 15 seconds.
 
-Without a database the counts are kept in memory, per node, and do not survive a restart.
+Every 5 minutes at most, each node removes rows that hold nothing that counts any more, up to 1000 a time, the oldest failure first: the row of an address without a lock whose last failure is older than *Forget failures after*; the row of an address whose lock has ended by time, once its last failure no longer counts towards the [full lock](#the-lock-per-address) (older than *Forget failures after*, or than a day with 0), since the next login from that address would remove it anyway; then the row of a user that has no other row left, no lock in force and no unconfirmed second factor within the pause time. A lock in force is never removed, whether it ends by time or only when an admin unlocks it, and a name that fails again starts with the count it would have had anyway. A lock that has ended by time and goes this way is logged and counted as an automatic unlock (`account_unlock`), as when a login finds it ended. With *Forget failures after* at 0 a failure without a lock is never forgotten, so its row stays until a successful login from that address or an unlock: set a time, such as the recommended `1440`, to keep the table to the names that failed recently. A run that removes rows logs one `INFO` record (`event.action: failed_logins_purge`); a run that fails logs a `WARN` with the same action, and the next one tries again.
+
+Without a database the counts are kept in memory, per node, and do not survive a restart; the same removal keeps them small.
 
 ---
 

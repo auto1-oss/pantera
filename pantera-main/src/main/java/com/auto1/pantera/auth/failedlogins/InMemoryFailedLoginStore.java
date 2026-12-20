@@ -326,6 +326,63 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
     }
 
     @Override
+    public Purged purge(final FailedLoginsConfig policy, final int limit) {
+        final Instant now = this.clock.get();
+        final List<Purged.Ended> ended = new ArrayList<>(0);
+        int removed = 0;
+        synchronized (this.lock) {
+            // Rows of addresses with failures first, the oldest failure first.
+            final List<Spent> spent = new ArrayList<>(16);
+            for (final Map.Entry<String, Map<String, Entry>> name : this.entries.entrySet()) {
+                for (final Map.Entry<String, Entry> row : name.getValue().entrySet()) {
+                    final LoginState state = row.getValue().state();
+                    if (!FailedLoginStore.USER_WIDE.equals(row.getKey()) && state.failures() > 0
+                        && state.purgeable(now, policy)) {
+                        spent.add(new Spent(name.getKey(), row.getKey(), state));
+                    }
+                }
+            }
+            spent.sort(
+                Comparator.comparing(
+                    row -> row.state().lastFailure(),
+                    Comparator.nullsFirst(Comparator.<Instant>naturalOrder())
+                )
+            );
+            final int most = Math.min(spent.size(), Math.max(limit, 0));
+            for (final Spent row : spent.subList(0, most)) {
+                final Map<String, Entry> rows = this.entries.get(row.name());
+                rows.remove(row.address());
+                if (rows.isEmpty()) {
+                    this.entries.remove(row.name());
+                }
+                if (row.state().locked()) {
+                    ended.add(new Purged.Ended(row.name(), row.address()));
+                }
+                removed += 1;
+            }
+            // Then the row of a user that is left alone and holds nothing.
+            final List<Spent> alone = new ArrayList<>(16);
+            for (final Map.Entry<String, Map<String, Entry>> name : this.entries.entrySet()) {
+                final Entry wide = name.getValue().get(FailedLoginStore.USER_WIDE);
+                if (name.getValue().size() == 1 && wide != null
+                    && wide.state().purgeable(now, policy)) {
+                    alone.add(new Spent(name.getKey(), FailedLoginStore.USER_WIDE, wide.state()));
+                }
+            }
+            alone.sort(Comparator.comparing(Spent::name));
+            final int room = Math.min(alone.size(), Math.max(limit - removed, 0));
+            for (final Spent row : alone.subList(0, room)) {
+                this.entries.remove(row.name());
+                if (row.state().locked()) {
+                    ended.add(new Purged.Ended(row.name(), row.address()));
+                }
+                removed += 1;
+            }
+        }
+        return new Purged(removed, ended);
+    }
+
+    @Override
     public List<String> unlockAll() {
         final List<String> res = new ArrayList<>(16);
         synchronized (this.lock) {
@@ -446,5 +503,16 @@ public final class InMemoryFailedLoginStore implements FailedLoginStore {
      * @since 2.2.15
      */
     private record Entry(LoginState state, LoginOrigin origin) {
+    }
+
+    /**
+     * A row that holds nothing that counts any more.
+     *
+     * @param name Counted name
+     * @param address Counted address
+     * @param state What it holds
+     * @since 2.2.21
+     */
+    private record Spent(String name, String address, LoginState state) {
     }
 }

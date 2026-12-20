@@ -1038,7 +1038,9 @@ public final class YamlSettings implements Settings {
      * this method returns, so a lock set before a restart is in force from
      * the first request, and then every {@link #LOCK_REFRESH_SECONDS}
      * seconds: that picks up a lock or an unlock made on another node, and
-     * a lock an operator removed in the database.
+     * a lock an operator removed in the database. The same run removes, at
+     * most every 5 minutes, the failed logins that no longer count
+     * ({@link FailedLogins#refresh()}).
      * @param logins Failed logins
      * @return The scheduler that reloads, to shut down on close
      */

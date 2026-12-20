@@ -313,6 +313,47 @@ public record LoginState(
     }
 
     /**
+     * Whether nothing in this row counts any more, so that a store may
+     * remove it ({@link FailedLoginStore#purge(FailedLoginsConfig, int)}):
+     * no lock in force (a lock that has ended by time, or under a policy
+     * without a lock, is none), no failure that counts, and no unconfirmed
+     * second factor within the pause time. Failures without a lock count
+     * until they are forgotten by time; without a forget time they never
+     * are, so their row is kept until a success at its address or an
+     * unlock. The failures of a lock that has ended count only towards the
+     * lock of every address, for {@link #countingWindow(FailedLoginsConfig)}:
+     * the next login at their address removes them
+     * ({@link FailedLogins#admission(String, String)}). Of the row of the
+     * user the store also asks that no other row of the name is left: it
+     * holds the start of the count towards the lock of every address.
+     *
+     * @param now Current time
+     * @param policy Policy
+     * @return True when the row can go without changing any answer
+     */
+    public boolean purgeable(final Instant now, final FailedLoginsConfig policy) {
+        final boolean unlocked = !this.locked() || this.lockExpired(now, policy);
+        final boolean forgotten;
+        if (this.failures == 0) {
+            forgotten = true;
+        } else if (this.locked()) {
+            forgotten = this.lastFailure == null || !now.isBefore(
+                this.lastFailure.plus(LoginState.countingWindow(policy))
+            );
+        } else {
+            forgotten = policy.forgetAfterMinutes() > 0 && this.lastFailure != null
+                && !now.isBefore(
+                    this.lastFailure.plus(Duration.ofMinutes(policy.forgetAfterMinutes()))
+                );
+        }
+        final boolean unpaused = this.lastUnconfirmed == null
+            || !now.isBefore(
+                this.lastUnconfirmed.plus(Duration.ofMinutes(policy.secondFactorPauseMinutes()))
+            );
+        return unlocked && forgotten && unpaused;
+    }
+
+    /**
      * Whether this address counts towards the lock of every address,
      * {@code user} being the state of the user as a whole. An address whose
      * lock is in force always counts: a guesser who moves on after each

@@ -651,4 +651,88 @@ final class LoginStateTest {
             )
         );
     }
+
+    @Test
+    void rowWithFailuresForgottenByTimeHoldsNothing() {
+        final FailedLoginsConfig forget = new FailedLoginsConfig(2, 1, 60, 3, 0, 30, false);
+        final LoginState state = LoginState.NONE.failed(LoginStateTest.NOW, forget);
+        MatcherAssert.assertThat(
+            "a failure counts until the forget time has passed, then nothing does",
+            java.util.List.of(
+                state.purgeable(LoginStateTest.NOW.plusSeconds(30L * 60L - 1L), forget),
+                state.purgeable(LoginStateTest.NOW.plusSeconds(30L * 60L), forget),
+                LoginState.NONE.purgeable(LoginStateTest.NOW, forget)
+            ),
+            new IsEqual<>(java.util.List.of(false, true, true))
+        );
+    }
+
+    @Test
+    void failureWithoutAForgetTimeAlwaysCounts() {
+        final LoginState state =
+            LoginState.NONE.failed(LoginStateTest.NOW, LoginStateTest.POLICY);
+        MatcherAssert.assertThat(
+            "with forget time 0 a failure is never forgotten by time",
+            state.purgeable(
+                LoginStateTest.NOW.plus(java.time.Duration.ofDays(3650L)), LoginStateTest.POLICY
+            ),
+            new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void lockInForceHoldsItsRowWhileAnEndedOneDoesNot() {
+        final FailedLoginsConfig permanent = new FailedLoginsConfig(2, 1, 60, 3, 0, 30, false);
+        final FailedLoginsConfig automatic = new FailedLoginsConfig(2, 1, 60, 3, 60, 30, false);
+        final LoginState locked = new LoginState(3, LoginStateTest.NOW, LoginStateTest.NOW);
+        MatcherAssert.assertThat(
+            "a permanent lock holds however old, an automatic one until its time has passed,"
+                + " and a lock switched off holds nothing",
+            java.util.List.of(
+                locked.purgeable(
+                    LoginStateTest.NOW.plus(java.time.Duration.ofDays(3650L)), permanent
+                ),
+                locked.purgeable(LoginStateTest.NOW.plusSeconds(60L * 60L - 1L), automatic),
+                locked.purgeable(LoginStateTest.NOW.plusSeconds(60L * 60L), automatic),
+                locked.purgeable(
+                    LoginStateTest.NOW.plusSeconds(30L * 60L),
+                    new FailedLoginsConfig(2, 1, 60, 0, 0, 30, false)
+                )
+            ),
+            new IsEqual<>(java.util.List.of(false, false, true, true))
+        );
+    }
+
+    @Test
+    void unconfirmedSecondFactorHoldsItsRowForThePauseTime() {
+        final FailedLoginsConfig pause = LoginStateTest.POLICY.withSecondFactor(5, 15);
+        final LoginState state = LoginState.NONE.unconfirmed(LoginStateTest.NOW, pause);
+        MatcherAssert.assertThat(
+            "an unconfirmed second factor counts until the pause time has passed",
+            java.util.List.of(
+                state.purgeable(LoginStateTest.NOW.plusSeconds(15L * 60L - 1L), pause),
+                state.purgeable(LoginStateTest.NOW.plusSeconds(15L * 60L), pause)
+            ),
+            new IsEqual<>(java.util.List.of(false, true))
+        );
+    }
+
+    @Test
+    void endedLockWithoutAForgetTimeHoldsItsRowWhileItCountsTowardsTheFullLock() {
+        // A login at the address removes an ended lock; until then the row
+        // counts towards the lock of every address for a day.
+        final FailedLoginsConfig automatic = new FailedLoginsConfig(2, 1, 60, 3, 60, 0, false);
+        final LoginState locked = new LoginState(3, LoginStateTest.NOW, LoginStateTest.NOW);
+        MatcherAssert.assertThat(
+            "kept for the day the full lock counts it, then free to go",
+            java.util.List.of(
+                locked.purgeable(LoginStateTest.NOW.plus(Duration.ofHours(24L)).minusSeconds(1L),
+                    automatic),
+                locked.purgeable(LoginStateTest.NOW.plus(Duration.ofHours(24L)), automatic),
+                new LoginState(3, LoginStateTest.NOW, null)
+                    .purgeable(LoginStateTest.NOW.plus(Duration.ofDays(3650L)), automatic)
+            ),
+            new IsEqual<>(java.util.List.of(false, true, false))
+        );
+    }
 }
