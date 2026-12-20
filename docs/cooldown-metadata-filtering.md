@@ -118,7 +118,7 @@ Two metadata code paths are supported, with separate SPI implementations.
 
 **ETag / Last-Modified contract.** Responses emit a Pantera-computed weak ETag (`W/"<sha256-base64-of-filtered-body>"`) and a fresh `Last-Modified` (HTTP-date now). Upstream `X-Checksum-*`, `CF-*`, `Age`, `X-Amz-*` are stripped — they would advertise checksums of the unfiltered upstream bytes that Pantera does not serve. Inbound `If-None-Match` matching the computed ETag returns `304` with empty body.
 
-**Filtered-output cache.** The proxy keeps no private filtered-bytes cache: the filtered result is cached only in the shared envelope cache (`FilteredMetadataCache`), which every block, unblock, expiry, upstream refresh and upload invalidates. Both metadata levels are keyed by the dotted artifact package (`com.example.my-lib`) — the same name snapshot downloads record block rows under — and the snapshot-level envelope uses its own variant (`snapshot-1.0-SNAPSHOT`) so it never collides with the artifact-level envelope. When every version is blocked the proxy answers `403` with `X-Pantera-Cooldown: all-blocked`.
+**Filtered-output cache.** The proxy keeps no private filtered-bytes cache: the filtered result is cached only in the shared envelope cache (`FilteredMetadataCache`), which every block, unblock, expiry, upstream refresh and upload invalidates. Both metadata levels are keyed by the dotted artifact package (`com.example.my-lib`) — the same name snapshot downloads record block rows under — and the snapshot-level envelope uses its own variant (`snapshot-1.0-SNAPSHOT`) so it never collides with the artifact-level envelope. When every version is blocked the proxy answers `403` with `X-Pantera-Cooldown: all-blocked`. When the filtering fails (database error, timeout, a document the parser cannot read), the document is decided by the release dates of its versions alone (`CooldownMetadataService.filterByReleaseDates`), as any list cooldown cannot check; one that cannot be decided that way either is refused with `403` and `X-Pantera-Cooldown: unavailable`. It is never served unfiltered (up to 2.2.20 it was).
 
 **Groups.** A Maven/Gradle group relays the winning member's already-filtered `maven-metadata.xml` and caches it per node for 10 minutes. The cache listens for cooldown package-change events (delivered on every node) and drops that package's artifact- and snapshot-level entries, and everything on a policy change; there is no distributed primary tier. A `maven-metadata.xml` that no member has is remembered the same way (per node, 10 minutes, answered `404` with `event.reason` `negative_cache` and no member walk), but only when every member answered a plain `404`: a member that failed (5xx, 429, exception) makes the group answer `502`, a member whose upstream circuit is open or whose bulkhead is full makes it `503` with `Retry-After`, and any other member answer makes it a `404` that is not remembered. The remembered miss is dropped by the same package-change events, which a hosted member also sends when a `maven-metadata.xml` is uploaded to it and a proxy member when new metadata lands in its cache, so a `mvn deploy` is visible through every group, nested groups included, at once. A member answer carrying `X-Pantera-Cooldown` (any status) ends the walk and is relayed verbatim — never cached, never replaced by the stale fallback — and the `.sha1` / `.md5` of such metadata relays the same answer. Gradle uses the same components; Gradle Module Metadata (`.module`) files are admission-gated like any other primary artifact — they carry no version list of their own, so no filter rewriting applies.
 
@@ -222,7 +222,15 @@ Precedence (highest first): per-repo-name SNAPSHOT → per-repo-name (non-SNAPSH
 ### Docker
 
 - **Tags list (`/v2/{name}/tags/list`):** Jackson parses the `tags` array; blocked
-  tags are removed.
+  tags are removed. A tag the proxy has not fetched yet has no release date
+  (`DockerProxyCooldownInspector.undatedFor`): it is allowed, and the verdict
+  is remembered for at most `DockerProxyCooldownInspector.SEEN` (one hour),
+  then the tag is evaluated again.
+- **Release date:** the `created` time of the image config
+  (`ImageReleaseDate`; for a multi-arch index, that of its first image). A
+  config read without `created` is "no date"; a config that cannot be read
+  (not held, upstream failure, not JSON, `created` not a time) fails the date
+  lookup, so cooldown cannot check the image.
 - **Manifest by tag (`/v2/{name}/manifests/{tag}`):** When the tag resolves to a
   blocked digest, or the tag itself is blocked, returns a registry-spec
   `MANIFEST_UNKNOWN` 404 so `docker pull` behaves as if the tag does not exist.

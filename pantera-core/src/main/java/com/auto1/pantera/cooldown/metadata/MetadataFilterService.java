@@ -405,7 +405,8 @@ public final class MetadataFilterService implements CooldownMetadataService {
             final Map<String, Instant> extracted = parser.extractReleaseDates(parsed);
             final Set<String> datesFailed = java.util.concurrent.ConcurrentHashMap.newKeySet();
             final Map<String, Instant> releaseDates = this.resolveReleaseDates(
-                repoType, packageName, parser, parsed, extracted, allVersions, datesFailed
+                repoType, repoName, packageName, parser, parsed, extracted, allVersions,
+                datesFailed
             );
 
             // Step 2c: Pre-warm CooldownCache L1 with release dates from metadata.
@@ -526,6 +527,7 @@ public final class MetadataFilterService implements CooldownMetadataService {
      * with {@code Optional.empty()} ("no date").
      *
      * @param repoType Repository type
+     * @param repoName Repository name
      * @param packageName Package / artifact name
      * @param parser Metadata parser (may also implement {@link ReleaseDateProvider})
      * @param parsed Parsed metadata
@@ -536,8 +538,10 @@ public final class MetadataFilterService implements CooldownMetadataService {
      * @param <T> Parsed metadata type
      * @return Effective release-date map for evaluation
      */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
     private <T> Map<String, Instant> resolveReleaseDates(
         final String repoType,
+        final String repoName,
         final String packageName,
         final MetadataParser<T> parser,
         final T parsed,
@@ -560,7 +564,7 @@ public final class MetadataFilterService implements CooldownMetadataService {
                 }
             }
         }
-        this.backfillFromRegistry(repoType, packageName, allVersions, mutable, failed);
+        this.backfillFromRegistry(repoType, repoName, packageName, allVersions, mutable, failed);
         // A snapshot: a lookup that answers after the backfill gave up on
         // it stays a failed one for this list.
         return Map.copyOf(mutable);
@@ -576,10 +580,14 @@ public final class MetadataFilterService implements CooldownMetadataService {
      * {@link com.auto1.pantera.publishdate.PublishDateRegistry.Mode#NETWORK_FALLBACK}
      * because the registry's L1/L2 caches plus the gradle-proxy → maven-proxy
      * alias fallback keep steady-state cost negligible; the timeout is the
-     * cold-cache safety net.
+     * cold-cache safety net. A lookup that fails is told to the cooldown
+     * service ({@link CooldownService#releaseDateFailed}): a failed read of
+     * the publish-date table counts against its circuit breaker as its own
+     * lookups do.
      */
     private void backfillFromRegistry(
         final String repoType,
+        final String repoName,
         final String packageName,
         final List<String> allVersions,
         final Map<String, Instant> mutable,
@@ -625,6 +633,13 @@ public final class MetadataFilterService implements CooldownMetadataService {
                 .exceptionally(
                     err -> {
                         failed.add(version);
+                        this.cooldown.releaseDateFailed(
+                            new CooldownRequest(
+                                repoType, repoName, packageName, version,
+                                MetadataFilterService.DEFAULT_OWNER, Instant.now()
+                            ),
+                            err
+                        );
                         return null;
                     }
                 )

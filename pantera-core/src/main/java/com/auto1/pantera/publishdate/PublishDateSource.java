@@ -16,7 +16,7 @@ import java.util.concurrent.CompletableFuture;
 
 /**
  * One implementation per ecosystem. Each source knows how to query its
- * canonical registry (Maven Central Solr, npm registry, PyPI JSON, etc.)
+ * canonical registry (Maven Central, npm registry, PyPI JSON, etc.)
  * for the immutable publish date of a given (name, version).
  *
  * <p>Implementations MUST:

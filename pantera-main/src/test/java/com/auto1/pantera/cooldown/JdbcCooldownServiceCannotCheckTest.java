@@ -27,6 +27,7 @@ import com.auto1.pantera.publishdate.DbPublishDateRegistry;
 import com.auto1.pantera.publishdate.PublishDateRegistries;
 import com.auto1.pantera.publishdate.PublishDateRegistry;
 import com.auto1.pantera.publishdate.PublishDateSource;
+import com.auto1.pantera.publishdate.PublishDateUnavailable;
 import com.auto1.pantera.publishdate.RegistryBackedInspector;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
@@ -210,6 +211,111 @@ final class JdbcCooldownServiceCannotCheckTest {
             "remembered for the full time",
             cache.expiresIn(request.repoName(), request.artifact(), request.version())
                 .orElseThrow().compareTo(Duration.ofHours(23)) > 0,
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void tagNotSeenYetIsRememberedAsAllowedOnlyWhileTagsSeenAre() {
+        // A Docker proxy reads the date of a tag only when the tag is
+        // fetched: a tag in a list that nobody pulled through it has no date
+        // yet. Allowed, but not for the full time: no longer than the proxy
+        // remembers the tags it has seen.
+        PublishDateRegistries.installDefault(
+            (type, name, version) -> CompletableFuture.completedFuture(Optional.empty())
+        );
+        final CooldownCache cache = new CooldownCache(100, Duration.ofHours(24), null);
+        final CooldownRequest request = new CooldownRequest(
+            "docker-proxy", "docker", "library/busybox", "1.37", "alice", Instant.now()
+        );
+        final CooldownResult res = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, false), cache, JdbcCooldownServiceCannotCheckTest.closed()
+        ).evaluate(request, new com.auto1.pantera.docker.cache.DockerProxyCooldownInspector())
+            .join();
+        MatcherAssert.assertThat("allowed", res.blocked(), new IsEqual<>(false));
+        MatcherAssert.assertThat(
+            "remembered no longer than a seen tag",
+            cache.expiresIn(request.repoName(), request.artifact(), request.version())
+                .orElseThrow().compareTo(
+                    com.auto1.pantera.docker.cache.DockerProxyCooldownInspector.SEEN
+                ) <= 0,
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void tagSeenWithoutADateIsRememberedLikeAnyAllowedVersion() {
+        // The proxy read the image config of the tag and it has no created
+        // time: "no date" is final.
+        PublishDateRegistries.installDefault(
+            (type, name, version) -> CompletableFuture.completedFuture(Optional.empty())
+        );
+        final CooldownCache cache = new CooldownCache(100, Duration.ofHours(24), null);
+        final CooldownRequest request = new CooldownRequest(
+            "docker-proxy", "docker", "library/busybox", "1.37", "alice", Instant.now()
+        );
+        final com.auto1.pantera.docker.cache.DockerProxyCooldownInspector inspector =
+            new com.auto1.pantera.docker.cache.DockerProxyCooldownInspector();
+        inspector.register(
+            "library/busybox", "1.37", Optional.empty(), "alice", "docker", Optional.empty()
+        );
+        JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, false), cache, JdbcCooldownServiceCannotCheckTest.closed()
+        ).evaluate(request, inspector).join();
+        MatcherAssert.assertThat(
+            cache.expiresIn(request.repoName(), request.artifact(), request.version())
+                .orElseThrow().compareTo(Duration.ofHours(23)) > 0,
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void dateNotKnownYetIsReevaluatedOnceItsTimeIsUp() throws Exception {
+        PublishDateRegistries.installDefault(
+            (type, name, version) -> CompletableFuture.completedFuture(Optional.empty())
+        );
+        final CooldownCache cache = new CooldownCache(100, Duration.ofHours(24), null);
+        final JdbcCooldownService service = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, false), cache, JdbcCooldownServiceCannotCheckTest.closed()
+        );
+        final CooldownRequest request = JdbcCooldownServiceCannotCheckTest.request();
+        final Learning inspector = new Learning(Duration.ofMillis(300L));
+        MatcherAssert.assertThat(
+            "no date yet: allowed",
+            service.evaluate(request, inspector).join().blocked(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "remembered for the time the inspector gives only",
+            cache.expiresIn(request.repoName(), request.artifact(), request.version())
+                .orElseThrow().compareTo(Duration.ofMillis(300L)) <= 0,
+            new IsEqual<>(true)
+        );
+        // The inspector learns the date: the version was released an hour ago.
+        inspector.date = Instant.now().minus(Duration.ofHours(1));
+        final long end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10L);
+        while (cache.expiresIn(request.repoName(), request.artifact(), request.version())
+            .isPresent() && System.nanoTime() < end) {
+            java.util.concurrent.TimeUnit.MILLISECONDS.sleep(50L);
+        }
+        MatcherAssert.assertThat(
+            "evaluated again, with the date: blocked",
+            service.evaluate(request, inspector).join().blocked(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void dateNotKnownYetIsNeverRememberedLongerThanAnAllowedVersion() {
+        PublishDateRegistries.installDefault(
+            (type, name, version) -> CompletableFuture.completedFuture(Optional.empty())
+        );
+        final CooldownCache cache = new CooldownCache(100, Duration.ofMinutes(5), null);
+        final CooldownRequest request = JdbcCooldownServiceCannotCheckTest.request();
+        JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, false), cache, JdbcCooldownServiceCannotCheckTest.closed()
+        ).evaluate(request, new Learning(Duration.ofHours(1))).join();
+        MatcherAssert.assertThat(
+            cache.expiresIn(request.repoName(), request.artifact(), request.version())
+                .orElseThrow().compareTo(Duration.ofMinutes(5)) <= 0,
             new IsEqual<>(true)
         );
     }
@@ -465,6 +571,75 @@ final class JdbcCooldownServiceCannotCheckTest {
     }
 
     @Test
+    void tableFailureOfALookupOutsideTheServiceCountsAgainstTheBreaker() {
+        // A Maven proxy looks the date of an artifact up itself, before it
+        // asks for the verdict; the publish-date table cannot be read.
+        final JdbcCooldownService service = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, false), new CooldownCache(100, Duration.ofHours(24), null),
+            new CooldownCircuitBreaker(1, Duration.ofHours(1), 1)
+        );
+        service.releaseDateFailed(
+            JdbcCooldownServiceCannotCheckTest.request(),
+            new java.util.concurrent.CompletionException(
+                PublishDateUnavailable.ofDatabase(
+                    "npm-proxy left-pad 1.3.0", new SQLException("database unavailable")
+                )
+            )
+        );
+        MatcherAssert.assertThat(
+            "the database failed: the breaker opened",
+            JdbcCooldownServiceCannotCheckTest.closedFor(service), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void sourceFailureOfALookupOutsideTheServiceDoesNotCount() {
+        final JdbcCooldownService service = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, false), new CooldownCache(100, Duration.ofHours(24), null),
+            new CooldownCircuitBreaker(1, Duration.ofHours(1), 1)
+        );
+        service.releaseDateFailed(
+            JdbcCooldownServiceCannotCheckTest.request(),
+            new PublishDateUnavailable(
+                "npm-proxy left-pad 1.3.0", new IllegalStateException("429 Too Many Requests")
+            )
+        );
+        service.releaseDateFailed(
+            JdbcCooldownServiceCannotCheckTest.request(),
+            new java.util.concurrent.TimeoutException()
+        );
+        MatcherAssert.assertThat(
+            "a date source that failed is no database failure: the breaker stays closed",
+            JdbcCooldownServiceCannotCheckTest.closedFor(service), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void listBackfillThatCannotReadTheTableCountsAgainstTheBreaker() throws Exception {
+        // The list asks the table for the dates of its versions (the date
+        // backfill); the table cannot be read. The cooldown table works.
+        PublishDateRegistries.installDefault(
+            new DbPublishDateRegistry(new Jdbc(true, false).source(), Map.of())
+        );
+        final CooldownCache cache = new CooldownCache(100, Duration.ofHours(24), null);
+        final JdbcCooldownService service = JdbcCooldownServiceCannotCheckTest.service(
+            new Jdbc(false, false), cache, new CooldownCircuitBreaker(1, Duration.ofHours(1), 1)
+        );
+        new MetadataFilterService(
+            service, new CooldownSettings(true, JdbcCooldownServiceCannotCheckTest.WINDOW), cache,
+            new FilteredMetadataCache(), ForkJoinPool.commonPool(), 50
+        ).filterMetadata(
+            "npm-proxy", "npm", "left-pad", new byte[0],
+            new Versions(Map.of("1.0.0", Instant.now().minus(Duration.ofDays(30)))),
+            new Versions(Map.of()), new Versions(Map.of())
+        ).get();
+        MatcherAssert.assertThat(
+            "the database failed: the breaker opened",
+            JdbcCooldownServiceCannotCheckTest.closedFor(service), new IsEqual<>(false)
+        );
+    }
+
+    @Test
     void storedVerdictWithoutARowIsEmpty() {
         MatcherAssert.assertThat(
             JdbcCooldownServiceCannotCheckTest.service(new Jdbc(false, false))
@@ -690,6 +865,52 @@ final class JdbcCooldownServiceCannotCheckTest {
             final String artifact, final String version
         ) {
             return CompletableFuture.completedFuture(Optional.ofNullable(this.date));
+        }
+
+        @Override
+        public CompletableFuture<List<CooldownDependency>> dependencies(
+            final String artifact, final String version
+        ) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+    }
+
+    /**
+     * Inspector that has no date for a version yet and may learn it later:
+     * its "no date" is not final.
+     */
+    private static final class Learning implements CooldownInspector {
+
+        /**
+         * How long its "no date" may be remembered.
+         */
+        private final Duration until;
+
+        /**
+         * Release date once learnt, null before.
+         */
+        private volatile Instant date;
+
+        Learning(final Duration until) {
+            this.until = until;
+        }
+
+        @Override
+        public CompletableFuture<Optional<Instant>> releaseDate(
+            final String artifact, final String version
+        ) {
+            return CompletableFuture.completedFuture(Optional.ofNullable(this.date));
+        }
+
+        @Override
+        public Optional<Duration> undatedFor(final String artifact, final String version) {
+            final Optional<Duration> res;
+            if (this.date == null) {
+                res = Optional.of(this.until);
+            } else {
+                res = Optional.empty();
+            }
+            return res;
         }
 
         @Override

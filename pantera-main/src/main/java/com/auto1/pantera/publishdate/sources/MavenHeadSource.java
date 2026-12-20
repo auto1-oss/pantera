@@ -27,8 +27,8 @@ import java.util.concurrent.CompletableFuture;
  * <p>Pantera's name field for Maven is dot-joined {@code groupId.artifactId};
  * we split on the LAST dot to separate the two components.</p>
  *
- * <p>This source has near-zero indexing lag compared to the Solr API approach
- * ({@link MavenCentralSource}), returning accurate dates in ~67ms.</p>
+ * <p>A file of Maven Central has no indexing lag, unlike its search API:
+ * the date of a version is known as soon as the version is published.</p>
  */
 public final class MavenHeadSource implements PublishDateSource {
 

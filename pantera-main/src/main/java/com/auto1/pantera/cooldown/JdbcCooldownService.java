@@ -624,6 +624,16 @@ final class JdbcCooldownService implements CooldownService {
     }
 
     @Override
+    public void releaseDateFailed(final CooldownRequest request, final Throwable error) {
+        // As for the service's own lookups (checkNewArtifactAndCache,
+        // shouldBlockNewArtifact): only a publish-date table that could not
+        // be read is a database failure.
+        if (JdbcCooldownService.databaseFailed(error)) {
+            this.circuitBreaker.recordFailure();
+        }
+    }
+
+    @Override
     public boolean applies(final CooldownRequest request) {
         return this.effectiveEnabled(request)
             && !this.settings.exempt(request.repoName(), request.artifact());
@@ -1431,7 +1441,12 @@ final class JdbcCooldownService implements CooldownService {
                 }
                 return release;
             })
-            .thenCompose(release -> this.shouldBlockNewArtifact(request, release));
+            .thenCompose(
+                release -> this.shouldBlockNewArtifact(
+                    request, release,
+                    inspector.undatedFor(request.artifact(), request.version())
+                )
+            );
     }
 
     /**
@@ -1444,6 +1459,23 @@ final class JdbcCooldownService implements CooldownService {
     private CompletableFuture<Boolean> shouldBlockNewArtifact(
         final CooldownRequest request,
         final Optional<Instant> release
+    ) {
+        return this.shouldBlockNewArtifact(request, release, Optional.empty());
+    }
+
+    /**
+     * Check if new artifact should be blocked given a known release date.
+     * Returns boolean and creates database record if blocking.
+     * @param request Cooldown request
+     * @param release Release date (may be empty)
+     * @param undated How long to remember "no date" at most, when it is not
+     *  final ({@link CooldownInspector#undatedFor}); empty for the usual time
+     * @return CompletableFuture with boolean (true=blocked, false=allowed)
+     */
+    private CompletableFuture<Boolean> shouldBlockNewArtifact(
+        final CooldownRequest request,
+        final Optional<Instant> release,
+        final Optional<Duration> undated
     ) {
         if (release.isEmpty()) {
             // RCA-pypi-B (v2.2.0): when the caller couldn't supply an inline
@@ -1493,7 +1525,22 @@ final class JdbcCooldownService implements CooldownService {
                         .log();
                     // "No date" is an answer, not a failure (a failed lookup
                     // fails the future above): allowed, and remembered like
-                    // any allowed version.
+                    // any allowed version. When the inspector may learn the
+                    // date later (a Docker tag nobody pulled through the
+                    // proxy yet), it is remembered no longer than the
+                    // inspector says, then evaluated again.
+                    if (undated.isPresent()) {
+                        this.cache.putAllowedFor(
+                            request.repoName(), request.artifact(), request.version(),
+                            undated.get()
+                        );
+                        this.recordVersionAllowedMetric(
+                            request.repoType(), request.repoName()
+                        );
+                        throw new Uncached(
+                            CooldownResult.allowed(), false, "release date not known yet"
+                        );
+                    }
                     this.cache.put(
                         request.repoName(), request.artifact(), request.version(), false
                     );

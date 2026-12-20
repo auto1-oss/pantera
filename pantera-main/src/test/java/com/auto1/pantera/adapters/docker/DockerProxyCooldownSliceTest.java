@@ -97,11 +97,12 @@ final class DockerProxyCooldownSliceTest {
         // No date in the headers, and the manifest cannot be processed (its
         // config cannot be read): cooldown could not check it. The version
         // must not be left as a known version without a date, which a later
-        // request would read as "no date" and allow.
+        // request would read as "no date" and allow. Cooldown asks the
+        // inspector, as the service does, and its lookup fails.
         final DockerProxyCooldownInspector inspector = new DockerProxyCooldownInspector();
         final Response resp = new DockerProxyCooldownSlice(
             new UndatedManifest(), "my-docker", "docker-proxy",
-            new Recording(), inspector, null,
+            new Dated(), inspector, null,
             new CooldownImageName("my-docker", new OfficialImageName(false)),
             (name, digest) -> CompletableFuture.completedFuture(false)
         ).response(
@@ -221,6 +222,29 @@ final class DockerProxyCooldownSliceTest {
             final CooldownRequest request, final CooldownInspector inspector
         ) {
             return CompletableFuture.completedFuture(CooldownResult.unchecked());
+        }
+    }
+
+    /**
+     * Cooldown that decides with the inspector's release date, as the
+     * service does: a lookup that fails is no verdict, any date allows.
+     */
+    private static final class Dated extends Recording {
+        @Override
+        public CompletableFuture<CooldownResult> evaluate(
+            final CooldownRequest request, final CooldownInspector inspector
+        ) {
+            return inspector.releaseDate(request.artifact(), request.version()).handle(
+                (date, err) -> {
+                    final CooldownResult res;
+                    if (err == null) {
+                        res = CooldownResult.allowed();
+                    } else {
+                        res = CooldownResult.unchecked();
+                    }
+                    return res;
+                }
+            );
         }
     }
 
