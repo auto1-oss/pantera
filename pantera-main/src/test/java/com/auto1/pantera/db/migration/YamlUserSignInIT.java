@@ -31,8 +31,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import javax.json.Json;
 import javax.json.JsonObjectBuilder;
@@ -642,6 +645,109 @@ final class YamlUserSignInIT {
     }
 
     @Test
+    void userTheImportAgainKeepsWithoutAPasswordSignsInWithNone() throws Exception {
+        this.keptWithoutPassword();
+        YamlUserSignInIT.importedBy(4);
+        this.importUsers();
+        MatcherAssert.assertThat(
+            "the import keeps what is stored: no password",
+            Arrays.asList(YamlUserSignInIT.stored("hank"), YamlUserSignInIT.stored("ivy")),
+            new IsEqual<>(Arrays.asList(null, ""))
+        );
+        final List<String> answers = new ArrayList<>(6);
+        final List<String> expected = new ArrayList<>(6);
+        for (final String name : List.of("hank", "ivy")) {
+            final String file = String.format(
+                "%s-Secret-1", name.substring(0, 1).toUpperCase(Locale.ROOT) + name.substring(1)
+            );
+            for (final String pass : List.of(file, "", "Other-Secret-1")) {
+                // Each sign-in is checked, never delayed by the one before.
+                YamlUserSignInIT.forgetFailures();
+                final PasswordCheck.Outcome outcome = this.check(name, pass);
+                String answer = "wrong password";
+                if (outcome.user().isPresent()) {
+                    answer = "signed in";
+                } else if (outcome.refusal().isPresent()) {
+                    answer = "refused: " + outcome.refusal().get().reason();
+                }
+                answers.add(String.format("%s with '%s': %s", name, pass, answer));
+                expected.add(String.format("%s with '%s': wrong password", name, pass));
+            }
+        }
+        MatcherAssert.assertThat(
+            "no password signs in, the one of the file and the empty one included",
+            answers, new IsEqual<>(expected)
+        );
+    }
+
+    @Test
+    void importAgainNamesEachUserItKeepsWithoutAPassword() throws Exception {
+        this.keptWithoutPassword();
+        // Kept with a password: not named.
+        this.user("jack", "type: plain", "pass: Jack-Secret-1");
+        new UserDao(YamlUserSignInIT.source).addOrUpdate(
+            Json.createObjectBuilder().add("type", "local").add("pass", "Jack-Set-In-Ui-1!")
+                .build(),
+            "jack"
+        );
+        // A user of an identity provider has no password here: not named.
+        this.user("kim", "type: okta");
+        new UserDao(YamlUserSignInIT.source).addOrUpdate(
+            Json.createObjectBuilder().add("type", "okta").build(), "kim"
+        );
+        // A new user whose file gives no password is not kept: not named.
+        this.user("lena", "type: plain");
+        YamlUserSignInIT.importedBy(4);
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
+            this.importUsers();
+            final List<Map<String, Object>> warned = logs.action("imported_password_check");
+            MatcherAssert.assertThat(
+                "one warning per user kept without a password, naming the user",
+                warned.stream()
+                    .map(event -> event.get("log.level") + " " + event.get("user.name"))
+                    .sorted()
+                    .toList(),
+                new IsEqual<>(List.of("WARN hank", "WARN ivy"))
+            );
+            MatcherAssert.assertThat(
+                "each says that the user cannot sign in with a password until one is set",
+                warned.stream()
+                    .map(event -> String.valueOf(event.get("message")))
+                    .filter(
+                        msg -> msg.contains("cannot sign in with a password until one is set")
+                    )
+                    .count(),
+                new IsEqual<>(2L)
+            );
+        }
+    }
+
+    @Test
+    void startCheckNamesAUserOfAnEarlierImportWithoutAPassword() throws Exception {
+        this.user("hank", "type: plain", "pass: Hank-Secret-1");
+        YamlUserSignInIT.earlierImport("hank", null);
+        YamlUserSignInIT.setStored("hank", "");
+        try (LogCapture logs = LogCapture.of(YamlUserSignInIT.LOGGER)) {
+            this.importUsers();
+            MatcherAssert.assertThat(
+                "the start names the user who has no password",
+                logs.action("imported_password_check").stream()
+                    .map(
+                        event -> event.get("user.name") + ": " + String.valueOf(
+                            event.get("message")
+                        ).contains("cannot sign in with a password until one is set")
+                    )
+                    .toList(),
+                new IsEqual<>(List.of("hank: true"))
+            );
+        }
+        MatcherAssert.assertThat(
+            "and the password of the file does not sign in",
+            this.signsIn("hank", "Hank-Secret-1"), new IsEqual<>(false)
+        );
+    }
+
+    @Test
     void sha256UserOfAnImportBefore22SignsInWithThePassword() throws Exception {
         this.bob();
         new UserDao(YamlUserSignInIT.source).addOrUpdate(
@@ -683,6 +789,29 @@ final class YamlUserSignInIT {
     }
 
     /**
+     * Two users of files of type plain that an import of 2.0 or 2.1 left
+     * without a password: hank with none ({@code NULL}), ivy with an empty
+     * one.
+     * @throws Exception On an error
+     */
+    private void keptWithoutPassword() throws Exception {
+        for (final String name : List.of("hank", "ivy")) {
+            this.user(
+                name, "type: plain",
+                String.format(
+                    "pass: %s-Secret-1",
+                    name.substring(0, 1).toUpperCase(Locale.ROOT) + name.substring(1)
+                )
+            );
+            new UserDao(YamlUserSignInIT.source).addOrUpdate(
+                Json.createObjectBuilder().add("type", "local").build(), name
+            );
+        }
+        YamlUserSignInIT.setStored("hank", null);
+        YamlUserSignInIT.setStored("ivy", "");
+    }
+
+    /**
      * Write the file of bob: type sha256 with the digest of his password.
      * @throws IOException On a write error
      */
@@ -719,6 +848,18 @@ final class YamlUserSignInIT {
      * @throws IOException On a settings error
      */
     private boolean signsIn(final String name, final String pass) throws IOException {
+        return this.check(name, pass).user().isPresent();
+    }
+
+    /**
+     * Check a login through the chain of the server's settings.
+     * @param name User name
+     * @param pass Password
+     * @return What the chain answered
+     * @throws IOException On a settings error
+     */
+    private PasswordCheck.Outcome check(final String name, final String pass)
+        throws IOException {
         if (this.settings == null) {
             this.settings = new YamlSettings(
                 Yaml.createYamlInput(
@@ -741,7 +882,18 @@ final class YamlUserSignInIT {
             );
         }
         return new PasswordCheck(this.settings.authz().authentication(), YamlUserSignInIT.API)
-            .now(name, pass).user().isPresent();
+            .now(name, pass);
+    }
+
+    /**
+     * Forget every failed login, so that the next login is checked.
+     * @throws SQLException On a database error
+     */
+    private static void forgetFailures() throws SQLException {
+        try (Connection conn = YamlUserSignInIT.source.getConnection();
+            Statement stmt = conn.createStatement()) {
+            stmt.execute("DELETE FROM login_failures");
+        }
     }
 
     /**

@@ -55,6 +55,12 @@ import org.mindrot.jbcrypt.BCrypt;
  * A {@code sha256} file without a digest gets no such password: its user is
  * named with the users that do not match.</p>
  *
+ * <p>For a local user that the database holds without a password
+ * ({@code NULL} or empty) no password signs in, the empty one included
+ * ({@link AuthFromDb}), and the file sets none: it is named in a
+ * {@code WARN} of its own ({@link #withoutPassword(String)}), here and when
+ * the import keeps such a user.</p>
+ *
  * @since 2.2.21
  */
 final class ImportedPasswords {
@@ -115,7 +121,12 @@ final class ImportedPasswords {
                     continue;
                 }
                 final Row row = stored.get();
-                if ("plain".equals(type)) {
+                if (row.hash().isEmpty()) {
+                    // Not what an import of 2.2.0 to 2.2.20 stored for a
+                    // file with a password, and nothing to repair: named on
+                    // its own, as the import names a user it keeps so.
+                    ImportedPasswords.withoutPassword(name);
+                } else if ("plain".equals(type)) {
                     if (!AuthFromDb.accepts(row.hash(), pass)) {
                         unmatched.add(name);
                     }
@@ -197,6 +208,33 @@ final class ImportedPasswords {
     }
 
     /**
+     * Name a local user of {@code security/users} that the database holds
+     * without a password ({@code NULL} or empty): {@link AuthFromDb} accepts
+     * no password for it, the empty one included, and the file sets none.
+     * One {@code WARN} per user.
+     * @param name User name
+     */
+    static void withoutPassword(final String name) {
+        EcsLogger.warn(ImportedPasswords.LOGGER)
+            .message(
+                String.format(
+                    "User %s of security/users has no password in the database, so it "
+                        + "cannot sign in with a password until one is set: Reset password "
+                        + "on the user's page in the UI, or POST /api/v1/users/%s/password. "
+                        + "With a database the file of a user is read only by the import, "
+                        + "so changing the file sets no password",
+                    name, name
+                )
+            )
+            .eventCategory("authentication")
+            .eventAction("imported_password_check")
+            .eventOutcome("failure")
+            .userContext(name)
+            .field("log.source", "application")
+            .log();
+    }
+
+    /**
      * Copy a stored bcrypt hash of a digest to {@code digest_hash}, unless
      * the row changed since it was read.
      * @param name User name
@@ -245,7 +283,8 @@ final class ImportedPasswords {
      * The stored password of a user that signs in with a password stored in
      * the database.
      * @param name User name
-     * @return Stored password, empty for no such user or none stored
+     * @return Stored password, empty for no such user; a user stored without
+     *  a password has the empty hash
      * @throws SQLException On a database error
      */
     private Optional<Row> stored(final String name) throws SQLException {
@@ -259,7 +298,9 @@ final class ImportedPasswords {
                 Optional<Row> row = Optional.empty();
                 if (rows.next()) {
                     final String hash = rows.getString(1);
-                    if (hash != null && !hash.isEmpty()) {
+                    if (hash == null) {
+                        row = Optional.of(new Row("", rows.getString(2)));
+                    } else {
                         row = Optional.of(new Row(hash, rows.getString(2)));
                     }
                 }
@@ -270,7 +311,7 @@ final class ImportedPasswords {
 
     /**
      * A stored password.
-     * @param hash Stored hash
+     * @param hash Stored hash, empty when none is stored
      * @param digest Its copy when the password signs in by its digest, or
      *  {@code null}
      */

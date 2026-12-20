@@ -33,6 +33,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -296,11 +297,13 @@ public final class YamlToDbMigrator {
      * Migrate user YAML files.
      * @param usersDir Path to security/users directory
      * @param again Whether an earlier version imported them already: a
-     *  stored user then keeps its password and its state
+     *  stored user then keeps its password and its state, and each local
+     *  user kept without a password is named in a {@code WARN} of its own
      */
     private void migrateUsers(final Path usersDir, final boolean again) {
         final UserDao dao = new UserDao(this.source);
         final List<String> odd = new ArrayList<>();
+        final List<String> passwordless = new ArrayList<>();
         try (DirectoryStream<Path> stream =
             Files.newDirectoryStream(usersDir, "*.{yaml,yml}")) {
             for (final Path file : stream) {
@@ -336,12 +339,18 @@ public final class YamlToDbMigrator {
                     // Preserve the original auth type from YAML.
                     // "plain" and "sha256" are password formats → map to "local".
                     // Actual provider names (okta, keycloak) are preserved.
+                    final String provider;
                     if (credType != null
                         && !"plain".equals(credType) && !"sha256".equals(credType)) {
-                        builder.add("type", credType);
+                        provider = credType;
                     } else {
-                        builder.add("type", "local");
+                        provider = "local";
                     }
+                    builder.add("type", provider);
+                    // A user found again keeps its password: one stored
+                    // without a password stays so, whatever the file holds.
+                    final boolean kept = again && "local".equals(provider)
+                        && this.storedWithoutPassword(name);
                     if (yaml.string("email") != null) {
                         builder.add("email", yaml.string("email"));
                     }
@@ -364,6 +373,9 @@ public final class YamlToDbMigrator {
                         ),
                         again
                     );
+                    if (kept) {
+                        passwordless.add(name);
+                    }
                     LOG.debug("Migrated user: {}", name);
                 } catch (final Exception ex) {
                     LOG.error("Failed to migrate user file: {}", file, ex);
@@ -391,6 +403,34 @@ public final class YamlToDbMigrator {
                 .eventOutcome("failure")
                 .field("log.source", "application")
                 .log();
+        }
+        passwordless.sort(null);
+        for (final String name : passwordless) {
+            ImportedPasswords.withoutPassword(name);
+        }
+    }
+
+    /**
+     * Whether a user is stored without a password: its row has no password
+     * hash, or an empty one.
+     * @param name User name
+     * @return True for such a row; false for another row or none
+     * @throws SQLException On a database error
+     */
+    private boolean storedWithoutPassword(final String name) throws SQLException {
+        try (Connection conn = this.source.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(
+                "SELECT password_hash FROM users WHERE username = ?"
+            )) {
+            stmt.setString(1, name);
+            try (ResultSet rows = stmt.executeQuery()) {
+                boolean none = false;
+                if (rows.next()) {
+                    final String hash = rows.getString(1);
+                    none = hash == null || hash.isEmpty();
+                }
+                return none;
+            }
         }
     }
 
