@@ -238,6 +238,84 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     );
 
     /**
+     * Rows of addresses that the purge may remove, as the database sees
+     * them, on the database clock: failures, the last of them at least the
+     * counting window ago ({@link LoginState#countingWindow}), and either no
+     * lock when a forget time is set (the window is then the forget time),
+     * or a lock that ended by time (when locks end by time). The oldest
+     * failure first, at most the given number, each locked for the purge; a
+     * row that another change holds is skipped, so the purge never waits
+     * for a sign-in. {@link LoginState#purgeable} decides on what this
+     * returns. Served by {@code idx_login_failures_last_failure} (V160).
+     */
+    private static final String SPENT_ADDRESSES = String.join(
+        " ",
+        "WITH t AS (SELECT clock_timestamp() AS now)",
+        "SELECT f.username, f.address, f.failures, f.last_failure_at, f.locked_at,",
+        "f.second_factor_failures, f.last_second_factor_at, f.full_lock_count_start, t.now",
+        "FROM login_failures f CROSS JOIN t",
+        "WHERE f.address <> '*' AND f.failures > 0",
+        "AND f.last_failure_at <= t.now - make_interval(secs => ?)",
+        "AND ((f.locked_at IS NULL AND ?)",
+        "OR (? AND f.locked_at <= t.now - make_interval(secs => ?)))",
+        "ORDER BY f.last_failure_at LIMIT ?",
+        "FOR UPDATE OF f SKIP LOCKED"
+    );
+
+    /**
+     * Removes rows by name and address, and hands back which held a lock.
+     */
+    private static final String REMOVE_ADDRESSES = String.join(
+        " ",
+        "DELETE FROM login_failures f",
+        "USING unnest(CAST(? AS VARCHAR[]), CAST(? AS VARCHAR[])) AS d(username, address)",
+        "WHERE f.username = d.username AND f.address = d.address",
+        "RETURNING f.username, f.address, f.locked_at IS NOT NULL AS locked"
+    );
+
+    /**
+     * Rows of users that the purge may remove: no other row of the name,
+     * no failure or only old ones (as for {@link #SPENT_ADDRESSES}), no lock
+     * in force and no unconfirmed second factor within the pause time, on
+     * the database clock. At most
+     * the given number, each locked for the purge, as a change of the name
+     * locks it first; a row that another change holds is skipped.
+     * {@link LoginState#purgeable} decides on what this returns.
+     */
+    private static final String SPENT_USERS = String.join(
+        " ",
+        "WITH t AS (SELECT clock_timestamp() AS now)",
+        "SELECT w.username, w.failures, w.last_failure_at, w.locked_at,",
+        "w.second_factor_failures, w.last_second_factor_at, w.full_lock_count_start, t.now",
+        "FROM login_failures w CROSS JOIN t",
+        "WHERE w.address = '*'",
+        "AND (w.failures = 0 OR (w.last_failure_at <= t.now - make_interval(secs => ?)",
+        "AND (w.locked_at IS NOT NULL OR ?)))",
+        "AND (w.locked_at IS NULL OR (? AND w.locked_at <= t.now - make_interval(secs => ?)))",
+        "AND (w.last_second_factor_at IS NULL",
+        "OR w.last_second_factor_at <= t.now - make_interval(secs => ?))",
+        "AND NOT EXISTS (SELECT 1 FROM login_failures o",
+        "WHERE o.username = w.username AND o.address <> '*')",
+        "ORDER BY w.username LIMIT ?",
+        "FOR UPDATE OF w SKIP LOCKED"
+    );
+
+    /**
+     * Removes rows of users by name, while the name still has no other row.
+     * A statement of its own after {@link #SPENT_USERS} took their locks: it
+     * sees every row of an address committed before, and no change of the
+     * name can add one while the lock is held.
+     */
+    private static final String REMOVE_USERS = String.join(
+        " ",
+        "DELETE FROM login_failures w",
+        "WHERE w.address = '*' AND w.username = ANY(CAST(? AS VARCHAR[]))",
+        "AND NOT EXISTS (SELECT 1 FROM login_failures o",
+        "WHERE o.username = w.username AND o.address <> '*')",
+        "RETURNING w.username, w.address, w.locked_at IS NOT NULL AS locked"
+    );
+
+    /**
      * Whether a name has a row.
      */
     private static final String EXISTS =
@@ -548,6 +626,27 @@ public final class DbFailedLoginStore implements FailedLoginStore {
     }
 
     @Override
+    public Purged purge(final FailedLoginsConfig policy, final int limit) {
+        final int most = Math.max(limit, 0);
+        return this.transaction(
+            conn -> {
+                final List<Purged.Ended> ended = new ArrayList<>(0);
+                int removed = 0;
+                if (most > 0) {
+                    removed += DbFailedLoginStore.purgeAddresses(conn, policy, most, ended);
+                }
+                if (removed < most) {
+                    removed += DbFailedLoginStore.purgeUsers(
+                        conn, policy, most - removed, ended
+                    );
+                }
+                return new Purged(removed, ended);
+            },
+            "Failed to remove the failed logins that no longer count"
+        );
+    }
+
+    @Override
     public List<String> unlockAll() {
         final List<String> names = new ArrayList<>(16);
         try (Connection conn = this.source.getConnection();
@@ -693,6 +792,147 @@ public final class DbFailedLoginStore implements FailedLoginStore {
                 return res.next();
             }
         }
+    }
+
+    /**
+     * Remove rows of addresses that hold nothing that counts any more.
+     *
+     * @param conn Connection of the transaction
+     * @param policy Policy in force
+     * @param limit Most rows to remove
+     * @param ended Where to add the ended locks removed
+     * @return Rows removed
+     * @throws SQLException When the database fails
+     */
+    private static int purgeAddresses(
+        final Connection conn, final FailedLoginsConfig policy, final int limit,
+        final List<Purged.Ended> ended
+    ) throws SQLException {
+        final List<String> names = new ArrayList<>(16);
+        final List<String> addresses = new ArrayList<>(16);
+        try (PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.SPENT_ADDRESSES)) {
+            stmt.setDouble(1, (double) LoginState.countingWindow(policy).toSeconds());
+            stmt.setBoolean(2, policy.forgetAfterMinutes() > 0);
+            DbFailedLoginStore.lockEnd(stmt, 3, policy);
+            stmt.setInt(5, limit);
+            try (ResultSet res = stmt.executeQuery()) {
+                while (res.next()) {
+                    if (DbFailedLoginStore.state(res)
+                        .purgeable(res.getTimestamp("now").toInstant(), policy)) {
+                        names.add(res.getString("username"));
+                        addresses.add(res.getString("address"));
+                    }
+                }
+            }
+        }
+        int removed = 0;
+        if (!names.isEmpty()) {
+            try (PreparedStatement stmt =
+                conn.prepareStatement(DbFailedLoginStore.REMOVE_ADDRESSES)) {
+                stmt.setArray(1, conn.createArrayOf("varchar", names.toArray()));
+                stmt.setArray(2, conn.createArrayOf("varchar", addresses.toArray()));
+                removed = DbFailedLoginStore.removed(stmt, ended);
+            }
+        }
+        return removed;
+    }
+
+    /**
+     * Remove rows of users that are left alone and hold nothing that counts
+     * any more.
+     *
+     * @param conn Connection of the transaction
+     * @param policy Policy in force
+     * @param limit Most rows to remove
+     * @param ended Where to add the ended locks removed
+     * @return Rows removed
+     * @throws SQLException When the database fails
+     */
+    private static int purgeUsers(
+        final Connection conn, final FailedLoginsConfig policy, final int limit,
+        final List<Purged.Ended> ended
+    ) throws SQLException {
+        final List<String> names = new ArrayList<>(16);
+        try (PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.SPENT_USERS)) {
+            stmt.setDouble(1, (double) LoginState.countingWindow(policy).toSeconds());
+            stmt.setBoolean(2, policy.forgetAfterMinutes() > 0);
+            DbFailedLoginStore.lockEnd(stmt, 3, policy);
+            stmt.setDouble(5, DbFailedLoginStore.seconds(policy.secondFactorPauseMinutes()));
+            stmt.setInt(6, limit);
+            try (ResultSet res = stmt.executeQuery()) {
+                while (res.next()) {
+                    if (DbFailedLoginStore.state(res)
+                        .purgeable(res.getTimestamp("now").toInstant(), policy)) {
+                        names.add(res.getString("username"));
+                    }
+                }
+            }
+        }
+        int removed = 0;
+        if (!names.isEmpty()) {
+            try (PreparedStatement stmt = conn.prepareStatement(DbFailedLoginStore.REMOVE_USERS)) {
+                stmt.setArray(1, conn.createArrayOf("varchar", names.toArray()));
+                removed = DbFailedLoginStore.removed(stmt, ended);
+            }
+        }
+        return removed;
+    }
+
+    /**
+     * Run a removal that hands back the rows it removed.
+     *
+     * @param stmt Removal, with {@code username}, {@code address} and
+     *  {@code locked} returned
+     * @param ended Where to add the rows that held a lock
+     * @return Rows removed
+     * @throws SQLException When the database fails
+     */
+    private static int removed(final PreparedStatement stmt, final List<Purged.Ended> ended)
+        throws SQLException {
+        int removed = 0;
+        try (ResultSet res = stmt.executeQuery()) {
+            while (res.next()) {
+                removed += 1;
+                if (res.getBoolean("locked")) {
+                    ended.add(
+                        new Purged.Ended(res.getString("username"), res.getString("address"))
+                    );
+                }
+            }
+        }
+        return removed;
+    }
+
+    /**
+     * Set when a lock ends by time, as {@link LoginState#lockExpired} has
+     * it: whether locks end by time at all (the lock is off, or unlocks
+     * automatically), and after how many seconds.
+     *
+     * @param stmt Statement
+     * @param first Index of the first of the two parameters
+     * @param policy Policy in force
+     * @throws SQLException When the database fails
+     */
+    private static void lockEnd(
+        final PreparedStatement stmt, final int first, final FailedLoginsConfig policy
+    ) throws SQLException {
+        final boolean off = policy.lockAfterFailures() == 0;
+        stmt.setBoolean(first, off || policy.unlocksAutomatically());
+        if (off) {
+            stmt.setDouble(first + 1, 0.0);
+        } else {
+            stmt.setDouble(first + 1, DbFailedLoginStore.seconds(policy.unlockAfterMinutes()));
+        }
+    }
+
+    /**
+     * Minutes in seconds, as {@code make_interval(secs => ?)} takes them.
+     *
+     * @param minutes Minutes
+     * @return Seconds
+     */
+    private static double seconds(final int minutes) {
+        return minutes * 60.0;
     }
 
     /**

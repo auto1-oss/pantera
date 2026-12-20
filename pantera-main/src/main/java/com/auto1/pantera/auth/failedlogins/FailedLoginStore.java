@@ -213,6 +213,29 @@ public interface FailedLoginStore {
     List<String> counted(FailedLoginsConfig policy);
 
     /**
+     * Remove rows that hold nothing that counts any more under the policy
+     * ({@link LoginState#purgeable(Instant, FailedLoginsConfig)}), at the
+     * store's time: a row of an address without a lock whose failures are
+     * forgotten by time (never without a forget time), or whose lock has
+     * ended by time and whose failures no longer count towards the lock of
+     * every address; then the row of the user, {@link #USER_WIDE}, once no
+     * other row of its name is left, since it holds the start of the count
+     * towards the full lock. A row with a lock in force, one that ends by
+     * time or one only an administrator ends, is never removed. Rows of
+     * addresses go first, the oldest failure first.
+     *
+     * <p>A row that a change of its name holds at that moment is left for a
+     * later purge, and a failure counted meanwhile is never lost: it comes
+     * before the purge, which then leaves its row, or after it, and creates
+     * the row again.</p>
+     *
+     * @param policy Policy in force
+     * @param limit Most rows to remove
+     * @return Rows removed, and the locks among them that had ended by time
+     */
+    Purged purge(FailedLoginsConfig policy, int limit);
+
+    /**
      * A state with the time of the store that holds it.
      *
      * @param state State of the name
@@ -359,6 +382,43 @@ public interface FailedLoginStore {
                 }
             }
             return res;
+        }
+    }
+
+    /**
+     * What a purge removed.
+     *
+     * @param rows Rows removed
+     * @param ended Locks among them that had ended by time, which no login
+     *  of their name has seen ended: an unlock to record
+     * @since 2.2.21
+     */
+    record Purged(int rows, List<Purged.Ended> ended) {
+
+        /**
+         * Nothing removed.
+         */
+        public static final Purged NONE = new Purged(0, List.of());
+
+        /**
+         * Copy the list.
+         *
+         * @param rows Rows removed
+         * @param ended Locks that had ended
+         */
+        public Purged {
+            ended = List.copyOf(ended);
+        }
+
+        /**
+         * A lock that had ended by time.
+         *
+         * @param name Counted name
+         * @param address Address of its row, {@link FailedLoginStore#USER_WIDE}
+         *  for the lock of every address
+         * @since 2.2.21
+         */
+        public record Ended(String name, String address) {
         }
     }
 }

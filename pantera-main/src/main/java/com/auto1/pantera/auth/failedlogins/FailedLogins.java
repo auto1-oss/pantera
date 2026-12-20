@@ -17,6 +17,7 @@ import com.auto1.pantera.http.auth.LoginSource;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.metrics.MicrometerMetrics;
 import com.auto1.pantera.settings.policy.FailedLoginsConfig;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -59,7 +60,8 @@ import java.util.function.Supplier;
  * in memory, because every authenticated request asks it. They change at
  * once on the node that locks or unlocks and are loaded again by
  * {@link #refresh()}, which also picks up what other nodes and a manual
- * change of the table did.</p>
+ * change of the table did, and every few minutes removes the rows that no
+ * longer count.</p>
  *
  * @since 2.2.15
  */
@@ -102,6 +104,21 @@ public final class FailedLogins {
     private static final String UNLOCK = "account_unlock";
 
     /**
+     * Event action of a purge of the rows that no longer count.
+     */
+    private static final String PURGE = "failed_logins_purge";
+
+    /**
+     * Least time between two purges of a node.
+     */
+    private static final Duration PURGE_EVERY = Duration.ofMinutes(5L);
+
+    /**
+     * Most rows one purge removes.
+     */
+    private static final int PURGE_BATCH = 1_000;
+
+    /**
      * Where the counts live.
      */
     private final FailedLoginStore store;
@@ -137,6 +154,12 @@ public final class FailedLogins {
      * The sign-in failures report, or null when none is kept.
      */
     private volatile SignInFailures report;
+
+    /**
+     * Time of the store at the last purge of this node, or at its first
+     * load; null before that.
+     */
+    private volatile Instant purged;
 
     /**
      * Ctor.
@@ -497,17 +520,7 @@ public final class FailedLogins {
      * @return Locks in force
      */
     public List<LockedName> lockedNames() {
-        final FailedLoginsConfig policy = this.config.get();
-        final Instant now = this.store.read("", FailedLoginStore.USER_WIDE).now();
-        final List<LockedName> res = new ArrayList<>(16);
-        for (final LockedName one : this.store.locked()) {
-            final LoginState state =
-                new LoginState(one.failures(), one.lastFailure(), one.lockedAt());
-            if (!state.lockExpired(now, policy)) {
-                res.add(one);
-            }
-        }
-        return res;
+        return this.lockedNames(this.store.read("", FailedLoginStore.USER_WIDE).now());
     }
 
     /**
@@ -524,7 +537,15 @@ public final class FailedLogins {
     /**
      * Load the locks in force again. With the lock switched off the
      * recorded locks are removed, so switching it on later brings no old
-     * lock back.
+     * lock back. At most every {@link #PURGE_EVERY} from the first load,
+     * remove up to {@link #PURGE_BATCH} rows that hold nothing that counts
+     * any more ({@link FailedLoginStore#purge(FailedLoginsConfig, int)}),
+     * before the locks are loaded: a name that comes back starts with what
+     * it would have had anyway, and the table does not grow with every name
+     * that ever failed. A lock among them that ended by time is recorded as
+     * an automatic unlock, as a login that finds it ended records it. A
+     * purge that fails is logged and tried again at the next time; the locks
+     * are loaded all the same.
      */
     public void refresh() {
         if (this.config.get().lockAfterFailures() == 0) {
@@ -543,8 +564,10 @@ public final class FailedLogins {
                     .log();
             }
         }
+        final Instant now = this.store.read("", FailedLoginStore.USER_WIDE).now();
+        this.purge(now);
         final Map<String, Set<String>> locks = new HashMap<>(16);
-        for (final LockedName one : this.lockedNames()) {
+        for (final LockedName one : this.lockedNames(now)) {
             locks.computeIfAbsent(one.name(), name -> new HashSet<>(4)).add(one.address());
         }
         this.lockedNow = FailedLogins.frozen(locks);
@@ -719,6 +742,76 @@ public final class FailedLogins {
         refusal.note();
         if (MicrometerMetrics.isInitialized()) {
             MicrometerMetrics.getInstance().recordLoginRefused(refusal.reason());
+        }
+    }
+
+    /**
+     * Locks in force at a time of the store, oldest lock first.
+     *
+     * @param now Time of the store
+     * @return Locks in force
+     */
+    private List<LockedName> lockedNames(final Instant now) {
+        final FailedLoginsConfig policy = this.config.get();
+        final List<LockedName> res = new ArrayList<>(16);
+        for (final LockedName one : this.store.locked()) {
+            final LoginState state =
+                new LoginState(one.failures(), one.lastFailure(), one.lockedAt());
+            if (!state.lockExpired(now, policy)) {
+                res.add(one);
+            }
+        }
+        return res;
+    }
+
+    /**
+     * Remove the rows that no longer count, when the last purge of this node
+     * is {@link #PURGE_EVERY} ago. The first load of a node only starts the
+     * clock: the start of a node does not wait for a purge.
+     *
+     * @param now Time of the store
+     */
+    private void purge(final Instant now) {
+        final Instant last = this.purged;
+        if (last == null) {
+            this.purged = now;
+        } else if (!now.isBefore(last.plus(FailedLogins.PURGE_EVERY))) {
+            this.purged = now;
+            final FailedLoginsConfig policy = this.config.get();
+            try {
+                final FailedLoginStore.Purged purged =
+                    this.store.purge(policy, FailedLogins.PURGE_BATCH);
+                // A lock that ended by time is recorded when a login finds
+                // it ended; its name may never come back.
+                for (final FailedLoginStore.Purged.Ended lock : purged.ended()) {
+                    FailedLogins.unlockedByTime(lock.name(), lock.address(), policy);
+                }
+                if (purged.rows() > 0) {
+                    EcsLogger.info(FailedLogins.LOG)
+                        .message(
+                            purged.rows() + " rows of failed logins removed: no lock in force, no"
+                                + " failure that counts (forget time " + policy.forgetAfterMinutes()
+                                + " minutes) and no second factor within the pause"
+                        )
+                        .eventCategory("authentication")
+                        .eventAction(FailedLogins.PURGE)
+                        .eventOutcome("success")
+                        .field("log.source", "application")
+                        .log();
+                }
+            } catch (final RuntimeException err) {
+                EcsLogger.warn(FailedLogins.LOG)
+                    .message(
+                        "Could not remove the failed logins that no longer count; the next try is"
+                            + " in " + FailedLogins.PURGE_EVERY.toMinutes() + " minutes"
+                    )
+                    .eventCategory("authentication")
+                    .eventAction(FailedLogins.PURGE)
+                    .eventOutcome("failure")
+                    .error(err)
+                    .field("log.source", "application")
+                    .log();
+            }
         }
     }
 

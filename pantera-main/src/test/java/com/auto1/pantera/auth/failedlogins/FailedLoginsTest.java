@@ -10,8 +10,13 @@
  */
 package com.auto1.pantera.auth.failedlogins;
 
+import com.auto1.pantera.LogCapture;
 import com.auto1.pantera.settings.policy.FailedLoginsConfig;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import org.hamcrest.MatcherAssert;
@@ -750,6 +755,103 @@ final class FailedLoginsTest {
             "and the unlock names the administrator and the address it unlocked",
             List.of(unlock.actor(), unlock.clientIp()),
             new IsEqual<>(List.of("admin", FailedLoginsTest.HOME))
+        );
+    }
+
+    @Test
+    void loadRemovesOldRowsAtMostEveryFiveMinutes() {
+        this.policy.set(new FailedLoginsConfig(2, 1, 60, 3, 0, 30, false));
+        this.node().failed("alice", FailedLoginsTest.origin(FailedLoginsTest.HOME));
+        this.clock.set(this.clock.get().plus(Duration.ofMinutes(31L)));
+        final FailedLogins node = this.node();
+        final List<Boolean> kept = new ArrayList<>(3);
+        try (LogCapture logs = LogCapture.of("com.auto1.pantera.auth")) {
+            // The first load of a node removes nothing: it starts the clock.
+            node.refresh();
+            kept.add(this.store.entry("alice").isPresent());
+            this.clock.set(this.clock.get().plus(Duration.ofMinutes(4L)));
+            node.refresh();
+            kept.add(this.store.entry("alice").isPresent());
+            this.clock.set(this.clock.get().plus(Duration.ofMinutes(1L)));
+            node.refresh();
+            kept.add(this.store.entry("alice").isPresent());
+            MatcherAssert.assertThat(
+                "the forgotten failure stays until five minutes after the first load",
+                kept, new IsEqual<>(List.of(true, true, false))
+            );
+            MatcherAssert.assertThat(
+                "the run that removed rows says how many",
+                logs.action("failed_logins_purge").stream()
+                    .map(
+                        event -> event.get("log.level") + " "
+                            + String.valueOf(event.get("message")).split(":")[0]
+                    )
+                    .toList(),
+                new IsEqual<>(List.of("INFO 2 rows of failed logins removed"))
+            );
+        }
+    }
+
+    @Test
+    void purgeRecordsTheUnlockOfALockThatEndedByTime() {
+        this.policy.set(new FailedLoginsConfig(2, 1, 60, 3, 60, 30, false));
+        final FailedLogins node = this.node();
+        node.refresh();
+        FailedLoginsTest.lock(node, "alice");
+        this.clock.set(this.clock.get().plus(Duration.ofMinutes(65L)));
+        try (LogCapture logs = LogCapture.of("com.auto1.pantera.auth")) {
+            node.refresh();
+            MatcherAssert.assertThat(
+                "the lock that the purge removes is logged as ended by time",
+                logs.action("account_unlock").stream()
+                    .map(event -> event.get("user.name") + ": " + event.get("message"))
+                    .toList(),
+                new IsEqual<>(
+                    List.of(
+                        "alice: User unlocked automatically at address " + FailedLoginsTest.HOME
+                            + ", 60 minutes after the lock"
+                    )
+                )
+            );
+        }
+        MatcherAssert.assertThat(
+            "and its rows are gone", this.store.entry("alice").isPresent(), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void purgeThatFailsIsLoggedAndTheLocksAreLoaded() {
+        FailedLoginsTest.lock(this.node(), "alice");
+        final FailedLoginStore memory = this.store;
+        this.store = (FailedLoginStore) Proxy.newProxyInstance(
+            FailedLoginStore.class.getClassLoader(), new Class<?>[] {FailedLoginStore.class},
+            (proxy, method, args) -> {
+                if ("purge".equals(method.getName())) {
+                    throw new IllegalStateException("the database is gone");
+                }
+                try {
+                    return method.invoke(memory, args);
+                } catch (final InvocationTargetException err) {
+                    throw err.getCause();
+                }
+            }
+        );
+        final FailedLogins node = this.node();
+        try (LogCapture logs = LogCapture.of("com.auto1.pantera.auth")) {
+            node.refresh();
+            this.clock.set(this.clock.get().plus(Duration.ofMinutes(5L)));
+            node.refresh();
+            MatcherAssert.assertThat(
+                "the failed run is a warning",
+                logs.action("failed_logins_purge").stream()
+                    .map(event -> event.get("log.level") + " " + event.get("event.outcome"))
+                    .toList(),
+                new IsEqual<>(List.of("WARN failure"))
+            );
+        }
+        MatcherAssert.assertThat(
+            "and the locks are loaded all the same",
+            node.locked("alice", FailedLoginsTest.HOME), new IsEqual<>(true)
         );
     }
 

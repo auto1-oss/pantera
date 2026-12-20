@@ -387,6 +387,16 @@ event.action:"http3_unavailable" OR event.reason:"http3_port_shared"
 
 ---
 
+## Removal of Old Failed Logins
+
+Every 5 minutes at most, each node removes up to 1000 rows of failed logins that hold nothing that counts any more (see [Several Nodes](failed-logins.md#several-nodes)). A run that removes rows logs an `INFO` under logger `com.auto1.pantera.auth`, with `event.action: failed_logins_purge`, `event.category: authentication`, `event.outcome: success` and a `message` that starts with the number of rows removed; a lock among them that had ended by time is logged first as an automatic unlock (`event.action: account_unlock`, with `user.name`). A run that fails logs a `WARN` with the same action, `event.outcome: failure` and the `error.*` fields; the locks are loaded all the same, and the next run tries again. A run that removes nothing logs nothing.
+
+```
+event.action:"failed_logins_purge"
+```
+
+---
+
 ## Audit Log Immutability and Retention
 
 The `audit_log` table is **write-once as of v2.2.0**. Flyway migration V129 attaches BEFORE UPDATE and BEFORE DELETE triggers that raise `feature_not_supported` on any mutation attempt — a SOC2 / ISO 27001 requirement.
