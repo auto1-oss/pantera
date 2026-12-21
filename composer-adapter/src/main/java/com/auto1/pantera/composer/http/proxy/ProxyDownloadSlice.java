@@ -15,6 +15,7 @@ import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
+import com.auto1.pantera.composer.MinifiedMetadata;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -28,6 +29,7 @@ import com.auto1.pantera.http.log.RequestTrace;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
 import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.cooldown.api.CooldownService;
@@ -45,6 +47,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.net.URI;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 
 /**
  * Slice for downloading actual package zip files through proxy.
@@ -275,8 +279,14 @@ public final class ProxyDownloadSlice implements Slice {
                             .build();
                     });
                 }
-                // Cache miss — evaluate cooldown, then fetch from upstream
-                return this.cooldown.evaluate(cdreq, this.inspector).thenCompose(result -> {
+                // Cache miss — evaluate cooldown, then fetch from upstream.
+                // The version is judged by the release date of the stored
+                // package list: the download can come before any list
+                // request judged it (the list was refreshed in the
+                // background, or the archive is asked for directly), and
+                // Composer has no other source of the date.
+                return this.findListed(packageName, version, ref).thenCompose(
+                    listed -> this.judge(cdreq, listed).thenCompose(result -> {
                     if (result.blocked()) {
                         EcsLogger.info("com.auto1.pantera.composer")
                             .message("Cooldown blocked download")
@@ -304,11 +314,32 @@ public final class ProxyDownloadSlice implements Slice {
                         );
                     }
                     return this.fetchAndCache(
-                        line, headers, ctx, packageName, version, distKey, ref
+                        line, headers, ctx, packageName, version, distKey, ref, listed
                     );
-                });
+                }));
             });
         });
+    }
+
+    /**
+     * Cooldown verdict on a download: by the release date of the stored
+     * package list when it gives one, otherwise by the inspector.
+     *
+     * @param request Cooldown request
+     * @param listed The version in the stored package list, if it is there
+     * @return Verdict
+     */
+    private CompletableFuture<CooldownResult> judge(
+        final CooldownRequest request, final Optional<Listed> listed
+    ) {
+        final Optional<Instant> released = listed.flatMap(Listed::released);
+        final CompletableFuture<CooldownResult> verdict;
+        if (released.isPresent()) {
+            verdict = this.cooldown.evaluateWithKnownDate(request, released);
+        } else {
+            verdict = this.cooldown.evaluate(request, this.inspector);
+        }
+        return verdict;
     }
 
     /**
@@ -321,10 +352,12 @@ public final class ProxyDownloadSlice implements Slice {
         final String packageName,
         final String version,
         final Key distKey,
-        final Optional<String> ref
+        final Optional<String> ref,
+        final Optional<Listed> listed
     ) {
         final String owner = new Login(headers).getValue();
-        return this.findOriginalUrl(packageName, version, ref).thenCompose(originalUrl -> {
+        final Optional<String> found = listed.map(Listed::url);
+        return CompletableFuture.completedFuture(found).thenCompose(originalUrl -> {
             if (originalUrl.isEmpty()) {
                 EcsLogger.error("com.auto1.pantera.composer")
                     .message("Could not find original URL for package")
@@ -595,14 +628,15 @@ public final class ProxyDownloadSlice implements Slice {
     }
     
     /**
-     * Find original download URL from cached metadata.
+     * Find a version in the cached package list: its original download URL
+     * and its release date.
      *
      * @param packageName Package name (vendor/package)
      * @param version Version
      * @param ref Requested dist reference (dev versions), if any
-     * @return Original URL or empty
+     * @return The version as listed, or empty
      */
-    private CompletableFuture<Optional<String>> findOriginalUrl(
+    private CompletableFuture<Optional<Listed>> findListed(
         final String packageName,
         final String version,
         final Optional<String> ref
@@ -611,19 +645,20 @@ public final class ProxyDownloadSlice implements Slice {
         // and dev-branch versions live in separate files (Composer v2 serves
         // dev branches from /p2/<pkg>~dev.json, cached as <pkg>~dev.json), so
         // a version absent from the stable file is looked up in the dev file.
-        return this.originalUrlFrom(new Key.From(packageName + ".json"), packageName, version, ref)
+        return this.listedFrom(new Key.From(packageName + ".json"), packageName, version, ref)
             .thenCompose(found -> {
                 if (found.isPresent()) {
                     return CompletableFuture.completedFuture(found);
                 }
-                return this.originalUrlFrom(
+                return this.listedFrom(
                     new Key.From(packageName + "~dev.json"), packageName, version, ref
                 );
             });
     }
 
     /**
-     * Resolve a version's original dist URL from one cached metadata file.
+     * Resolve a version's original dist URL and release date from one cached
+     * metadata file.
      *
      * @param metadataKey Cached metadata file
      * @param packageName Package name ({@code vendor/pkg})
@@ -631,9 +666,10 @@ public final class ProxyDownloadSlice implements Slice {
      * @param ref Requested dist reference: the version's current
      *     {@code dist.reference} must match it, otherwise the URL (which
      *     builds a different commit) is not returned
-     * @return Original URL, or empty when the file or the version is absent
+     * @return The version as listed, or empty when the file or the version
+     *     is absent
      */
-    private CompletableFuture<Optional<String>> originalUrlFrom(
+    private CompletableFuture<Optional<Listed>> listedFrom(
         final Key metadataKey,
         final String packageName,
         final String version,
@@ -655,7 +691,11 @@ public final class ProxyDownloadSlice implements Slice {
             return this.storage.value(metadataKey).thenCompose(content ->
                 content.asBytesFuture().thenApply(bytes -> {
                     try {
-                        final String json = new String(bytes, StandardCharsets.UTF_8);
+                        // A composer/2.0 minified list leaves out of an entry what
+                        // equals the entry before it, the release time included.
+                        final String json = new String(
+                            new MinifiedMetadata().expandBytes(bytes), StandardCharsets.UTF_8
+                        );
                         final JsonObject metadata = Json.createReader(new StringReader(json)).readObject();
                         
                         final JsonObject packages = metadata.getJsonObject("packages");
@@ -757,7 +797,9 @@ public final class ProxyDownloadSlice implements Slice {
                             .field("url.original", originalUrl)
                             .field("log.source", "application")
                             .log();
-                        return Optional.ofNullable(originalUrl);
+                        return Optional.of(
+                            new Listed(originalUrl, ProxyDownloadSlice.released(versionData))
+                        );
                     } catch (Exception ex) {
                         EcsLogger.error("com.auto1.pantera.composer")
                             .message("Failed to parse metadata")
@@ -799,6 +841,25 @@ public final class ProxyDownloadSlice implements Slice {
     private static String referenceOf(final JsonObject dist) {
         final javax.json.JsonValue value = dist.get("reference");
         return value instanceof javax.json.JsonString str ? str.getString() : null;
+    }
+
+    /**
+     * Release date of a version entry: its {@code time}, when it reads.
+     *
+     * @param entry Version entry of the package list
+     * @return Release date, empty when absent or unreadable
+     */
+    private static Optional<Instant> released(final JsonObject entry) {
+        final javax.json.JsonValue time = entry.get("time");
+        Optional<Instant> res = Optional.empty();
+        if (time instanceof javax.json.JsonString str) {
+            try {
+                res = Optional.of(OffsetDateTime.parse(str.getString()).toInstant());
+            } catch (final DateTimeParseException ex) {
+                res = Optional.empty();
+            }
+        }
+        return res;
     }
 
     private static boolean versionEquals(final String a, final String b) {
@@ -871,5 +932,14 @@ public final class ProxyDownloadSlice implements Slice {
     private AuditContext captureAuditContext(final Headers headers) {
         RequestContextHeaders.bindToMdc(headers);
         return new AuditContext(headers);
+    }
+
+    /**
+     * A version as the cached package list gives it.
+     *
+     * @param url Original download URL
+     * @param released Release date, empty when the list gives none
+     */
+    private record Listed(String url, Optional<Instant> released) {
     }
 }
