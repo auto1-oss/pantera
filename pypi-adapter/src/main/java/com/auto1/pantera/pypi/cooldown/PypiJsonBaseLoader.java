@@ -52,7 +52,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * closed for Go's {@code @v/list}/{@code @latest} by
  * {@code GoMetadataBaseLoader}, whose shape this mirrors). This loader
  * closes it: the raw, unfiltered upstream body is cached through
- * {@link Cache} with a 12h {@link CacheTimeControl} TTL, concurrent misses
+ * {@link Cache} with the 10-minute {@link CacheTimeControl} TTL, concurrent misses
  * for the same document collapse onto one upstream call via
  * {@link SingleFlight}, and an upstream failure falls back to whatever is
  * on disk — stale, but available — as long as some copy exists.</p>

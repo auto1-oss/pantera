@@ -30,6 +30,7 @@ import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
+import com.auto1.pantera.http.cache.ListRevalidation;
 import com.auto1.pantera.http.cache.UpstreamMiss;
 import com.auto1.pantera.http.context.ContextualExecutor;
 import com.auto1.pantera.http.log.AnswerReason;
@@ -215,10 +216,21 @@ final class ProxySlice implements Slice {
     private final com.auto1.pantera.http.resilience.InFlightGuard refreshing;
 
     /**
-     * Cached Last-Modified headers from upstream for conditional requests.
-     * Key: storage key string, Value: Last-Modified header value.
+     * Validators of the stored pages and the upstream's {@code 304}
+     * answers, for conditional refreshes.
      */
-    private final com.github.benmanes.caffeine.cache.Cache<String, String> lastModifiedCache;
+    private final ListRevalidation lists;
+
+    /**
+     * Lifetime of a project page.
+     */
+    private final Duration listLifetime;
+
+    /**
+     * Cache control for the PEP 658 metadata of a file, which does not
+     * change.
+     */
+    private final CacheControl fileMetadataControl;
 
     /**
      * {@code /simple/<pkg>/} cooldown handler. Filters blocked versions
@@ -246,7 +258,7 @@ final class ProxySlice implements Slice {
     private final int indexLimit;
 
     /**
-     * Ctor with default 12h metadata TTL.
+     * Ctor with the default lifetime of a project page.
      * @param clients HTTP clients
      * @param auth Authenticator
      * @param origin Origin slice
@@ -379,11 +391,10 @@ final class ProxySlice implements Slice {
             .build();
         this.asyncStorage = backend;
         this.indexCacheControl = new CacheTimeControl(backend, metadataTtl);
+        this.listLifetime = metadataTtl;
+        this.fileMetadataControl = new CacheTimeControl(backend, CacheTimeControl.FILE_METADATA_TTL);
         this.refreshing = new com.auto1.pantera.http.resilience.InFlightGuard(Duration.ofMinutes(10));
-        this.lastModifiedCache = Caffeine.newBuilder()
-            .maximumSize(10_000)
-            .expireAfterWrite(Duration.ofHours(24))
-            .build();
+        this.lists = new ListRevalidation();
         // Cooldown handlers. The Simple handler consumes the proxy's
         // own post-processing flow (URL rewriting happens inside
         // serveNonArtifact before filtering) so /simple/ links point
@@ -831,7 +842,7 @@ final class ProxySlice implements Slice {
         // Stale-while-revalidate: check if we have stale cached content
         return this.asyncStorage.exists(key).thenCompose(exists -> {
             if (exists) {
-                return this.indexCacheControl.validate(key, Remote.EMPTY).thenCompose(fresh -> {
+                return this.fresh(line, key).thenCompose(fresh -> {
                     if (!fresh) {
                         // Stale content - serve it, then refresh in the
                         // background. The page is read before the refresh
@@ -1184,21 +1195,45 @@ final class ProxySlice implements Slice {
     }
 
     /**
-     * Store Last-Modified header from upstream for conditional requests.
+     * Remember the upstream's validators of a page that is stored, for
+     * conditional refreshes.
      */
     private void storeLastModified(final Key key, final Headers headers) {
         if (headers != null) {
-            StreamSupport.stream(headers.spliterator(), false)
-                .filter(h -> "last-modified".equalsIgnoreCase(h.getKey()))
-                .findFirst()
-                .ifPresent(h -> this.lastModifiedCache.put(key.string(), h.getValue()));
+            this.lists.stored(key.string(), headers);
         }
+    }
+
+    /**
+     * Whether a stored page is fresh: stored within its lifetime, or
+     * confirmed unchanged by the upstream ({@code 304}) within it. The PEP
+     * 658 metadata of a file keeps its own, longer lifetime.
+     *
+     * @param line Client-shaped request line of the page
+     * @param key Storage key of the page
+     * @return Future of true when fresh
+     */
+    private CompletionStage<Boolean> fresh(final RequestLine line, final Key key) {
+        final String path = line.uri().getPath();
+        final CacheControl control;
+        final Duration lifetime;
+        if (path != null && path.endsWith(".metadata")) {
+            control = this.fileMetadataControl;
+            lifetime = CacheTimeControl.FILE_METADATA_TTL;
+        } else {
+            control = this.indexCacheControl;
+            lifetime = this.listLifetime;
+        }
+        return control.validate(key, Remote.EMPTY).thenApply(
+            stored -> stored || this.lists.confirmedWithin(key.string(), lifetime)
+        );
     }
 
     /**
      * Background refresh of index page (stale-while-revalidate pattern).
      * Serves stale content immediately while refreshing in background.
-     * Uses conditional request (If-Modified-Since) when possible.
+     * Uses a conditional request (If-None-Match, If-Modified-Since) when the
+     * validators of the stored page are known; a 304 keeps it fresh.
      */
     private void backgroundRefreshIndex(
         final Key key, final RequestLine line,
@@ -1267,11 +1302,9 @@ final class ProxySlice implements Slice {
         final RequestLine upstream, final SimpleApiFormat format
     ) {
         final String keyStr = key.string();
-        // Build request with conditional header if available
-        final String lm = this.lastModifiedCache.getIfPresent(keyStr);
-        Headers extra = lm != null
-            ? Headers.from(new Header("If-Modified-Since", lm))
-            : Headers.EMPTY;
+        // Ask whether the stored page changed (If-None-Match and
+        // If-Modified-Since with what the upstream sent with it)
+        Headers extra = this.lists.conditional(keyStr);
         // Include PEP 691 Accept header when client requested JSON
         if (format == SimpleApiFormat.JSON) {
             extra = extra.copy().add(
@@ -1289,7 +1322,11 @@ final class ProxySlice implements Slice {
                         .eventOutcome("success")
                         .field("log.source", "application")
                         .log();
-                    return response.body().asBytesFuture().thenApply(ignored -> "not_modified");
+                    return response.body().asBytesFuture().thenApply(ignored -> {
+                        // The stored page is current: fresh for another lifetime
+                        this.lists.notModified(keyStr);
+                        return "not_modified";
+                    });
                 }
                 if (!response.status().success()) {
                     // Keep the stale index (fail-open), but say so:
@@ -1332,8 +1369,6 @@ final class ProxySlice implements Slice {
         final Key key, final RequestLine line, final Response response
     ) {
         final String keyStr = key.string();
-        // Store new Last-Modified
-        this.storeLastModified(key, response.headers());
         // Pre-rewrite and save
         final String path = line.uri().getPath();
         final boolean metadataFile = path != null && path.endsWith(".metadata");
@@ -1355,6 +1390,8 @@ final class ProxySlice implements Slice {
                 this.asyncStorage.save(
                     key, new Content.From(bytes)
                 ).thenApply(saved -> {
+                    // The validators of the page now stored
+                    this.storeLastModified(key, response.headers());
                     // One INFO per genuine content refresh
                     // (at most once per index per TTL
                     // window) so refresh activity is

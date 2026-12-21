@@ -63,6 +63,8 @@ pip install my-internal-package==1.0.0
 
 All package lookups are routed through Pantera, which caches packages from the configured upstream (typically `https://pypi.org/simple/`).
 
+A version published upstream is listed by a proxy within about 10 minutes. The proxy keeps each project page (`/simple/<project>/`) for 10 minutes; the first request after that is answered from the kept page and refreshes it in the background, asking the upstream whether it changed (`If-None-Match`, `If-Modified-Since`). An unchanged page costs the upstream a `304` and is kept for another 10 minutes.
+
 A proxy repository does not serve the root project index (`/simple/` with no project name). It answers `404` with the header `X-Pantera-Reason: not_implemented` and does not contact the upstream. pip and uv never request the root index; they always resolve `/simple/<project>/`.
 
 ---
