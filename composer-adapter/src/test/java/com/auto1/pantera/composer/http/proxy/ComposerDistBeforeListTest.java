@@ -88,6 +88,11 @@ final class ComposerDistBeforeListTest {
     private static final String LIST = "/p2/acme/widget.json";
 
     /**
+     * A client's If-Modified-Since later than every Last-Modified.
+     */
+    private static final String LATER = "Wed, 01 Dec 2027 10:00:00 GMT";
+
+    /**
      * Release time as Packagist writes it.
      */
     private static final DateTimeFormatter TIME =
@@ -400,6 +405,241 @@ final class ComposerDistBeforeListTest {
     }
 
     @Test
+    void aChangedListIsFetchedWholeAndJudgesTheDownload() {
+        final Clocked storage = new Clocked(new InMemoryStorage());
+        final Upstream upstream = new Upstream().list(
+            ComposerDistBeforeListTest.LIST,
+            ComposerDistBeforeListTest.packages(
+                ComposerDistBeforeListTest.entry("v1.0.0", Optional.of(Duration.ofDays(30)))
+            )
+        );
+        final Slice proxy = ComposerDistBeforeListTest.proxy(upstream, storage, new Dated());
+        ComposerDistBeforeListTest.listed(proxy);
+        final Key list = new Key.From("acme/widget.json");
+        storage.age(list, Duration.ofMinutes(5));
+        upstream.changed(ComposerDistBeforeListTest.LIST, ComposerDistBeforeListTest.changed());
+        final Response rsp = ComposerDistBeforeListTest.get(proxy, "/dist/acme/widget/v1.1.0.zip");
+        MatcherAssert.assertThat("403", rsp.status(), new IsEqual<>(RsStatus.FORBIDDEN));
+        MatcherAssert.assertThat(
+            "refused by the release date of the changed list",
+            rsp.headers().values("X-Pantera-Cooldown"), new IsEqual<>(List.of("blocked"))
+        );
+        MatcherAssert.assertThat(
+            "the list request, the probe the changed list answers, then the list fetched whole",
+            upstream.conditions(), new IsEqual<>(List.of("", Upstream.LAST_MODIFIED, ""))
+        );
+        MatcherAssert.assertThat(
+            "the changed list is stored",
+            ComposerDistBeforeListTest.stored(storage, "acme/widget.json").contains("v1.1.0"),
+            new IsEqual<>(true)
+        );
+        storage.age(list, Duration.ofMinutes(5));
+        MatcherAssert.assertThat(
+            "a version neither list has",
+            ComposerDistBeforeListTest.get(proxy, "/dist/acme/widget/v9.9.9.zip").status(),
+            new IsEqual<>(RsStatus.NOT_FOUND)
+        );
+        MatcherAssert.assertThat(
+            "the next probe asks with the Last-Modified of the changed list",
+            upstream.conditions(),
+            new IsEqual<>(List.of("", Upstream.LAST_MODIFIED, "", Upstream.CHANGED))
+        );
+    }
+
+    @Test
+    void aReplayOfAChangedListLeavesTheStoredListAndItsValidator() throws Exception {
+        final Clocked storage = new Clocked(new InMemoryStorage());
+        final Upstream upstream = new Upstream().list(
+            ComposerDistBeforeListTest.LIST,
+            ComposerDistBeforeListTest.packages(
+                ComposerDistBeforeListTest.entry("v1.0.0", Optional.of(Duration.ofDays(30)))
+            )
+        );
+        final Slice proxy = ComposerDistBeforeListTest.proxy(upstream, storage, new Dated());
+        ComposerDistBeforeListTest.listed(proxy);
+        final Key list = new Key.From("acme/widget.json");
+        final Instant aged = storage.age(list, Duration.ofMinutes(5));
+        upstream.changed(ComposerDistBeforeListTest.LIST, ComposerDistBeforeListTest.changed());
+        final Response replay = ComposerDistBeforeListTest.replay(
+            proxy, "/dist/acme/widget/v1.1.0.zip", Headers.EMPTY
+        );
+        MatcherAssert.assertThat(
+            "the replay is judged by the changed list",
+            replay.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "the replay stores no list", storage.savedAt(list), new IsEqual<>(aged)
+        );
+        final Response rsp = ComposerDistBeforeListTest.get(proxy, "/dist/acme/widget/v1.1.0.zip");
+        MatcherAssert.assertThat(
+            "a download after the replay is judged by the changed list, not answered 404",
+            rsp.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "the cooldown answer",
+            rsp.headers().values("X-Pantera-Cooldown"), new IsEqual<>(List.of("blocked"))
+        );
+        MatcherAssert.assertThat(
+            "the download asks with the Last-Modified of the stored list, which the replay left",
+            upstream.conditions(),
+            new IsEqual<>(
+                List.of("", Upstream.LAST_MODIFIED, "", Upstream.LAST_MODIFIED, "")
+            )
+        );
+        MatcherAssert.assertThat(
+            "the download stores the changed list",
+            ComposerDistBeforeListTest.stored(storage, "acme/widget.json").contains("v1.1.0"),
+            new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void refusesADownloadWhenTheUpstreamCannotConfirmTheStoredList() {
+        final Clocked storage = new Clocked(new InMemoryStorage());
+        final Upstream upstream = new Upstream().list(
+            ComposerDistBeforeListTest.LIST,
+            ComposerDistBeforeListTest.packages(
+                ComposerDistBeforeListTest.entry("v1.0.0", Optional.of(Duration.ofDays(30)))
+            )
+        );
+        final Slice proxy = ComposerDistBeforeListTest.proxy(upstream, storage, new Dated());
+        ComposerDistBeforeListTest.listed(proxy);
+        final Key list = new Key.From("acme/widget.json");
+        final Instant aged = storage.age(list, Duration.ofMinutes(5));
+        upstream.failing(RsStatus.SERVICE_UNAVAILABLE);
+        final Response rsp = ComposerDistBeforeListTest.get(proxy, "/dist/acme/widget/v1.1.0.zip");
+        MatcherAssert.assertThat("403", rsp.status(), new IsEqual<>(RsStatus.FORBIDDEN));
+        MatcherAssert.assertThat(
+            "cooldown cannot check",
+            rsp.headers().values("X-Pantera-Cooldown"), new IsEqual<>(List.of("unavailable"))
+        );
+        MatcherAssert.assertThat(
+            "the list request and the probe, no archive request",
+            upstream.asked(),
+            new IsEqual<>(List.of(ComposerDistBeforeListTest.LIST, ComposerDistBeforeListTest.LIST))
+        );
+        MatcherAssert.assertThat(
+            "the stored list is left as it is", storage.savedAt(list), new IsEqual<>(aged)
+        );
+    }
+
+    @Test
+    void relaysAProbeTheUpstreamDoesNotAnswerWhenCooldownIsOff() {
+        final Clocked storage = new Clocked(new InMemoryStorage());
+        final Upstream upstream = new Upstream().list(
+            ComposerDistBeforeListTest.LIST,
+            ComposerDistBeforeListTest.packages(
+                ComposerDistBeforeListTest.entry("v1.0.0", Optional.of(Duration.ofDays(30)))
+            )
+        );
+        final Slice proxy = ComposerDistBeforeListTest.proxy(
+            upstream, storage, NoopCooldownService.INSTANCE
+        );
+        ComposerDistBeforeListTest.listed(proxy);
+        storage.age(new Key.From("acme/widget.json"), Duration.ofMinutes(5));
+        upstream.broken();
+        final Response rsp = ComposerDistBeforeListTest.get(proxy, "/dist/acme/widget/v1.1.0.zip");
+        MatcherAssert.assertThat("502", rsp.status(), new IsEqual<>(RsStatus.BAD_GATEWAY));
+        MatcherAssert.assertThat(
+            "the list request and the probe, no archive request",
+            upstream.asked(),
+            new IsEqual<>(List.of(ComposerDistBeforeListTest.LIST, ComposerDistBeforeListTest.LIST))
+        );
+    }
+
+    @Test
+    void aClientConditionOnADownloadIsNotSentForTheList() {
+        final Clocked storage = new Clocked(new InMemoryStorage());
+        final Upstream upstream = new Upstream().list(
+            ComposerDistBeforeListTest.LIST,
+            ComposerDistBeforeListTest.packages(
+                ComposerDistBeforeListTest.entry("v1.0.0", Optional.of(Duration.ofDays(30)))
+            )
+        );
+        final Slice proxy = ComposerDistBeforeListTest.proxy(upstream, storage, new Dated());
+        ComposerDistBeforeListTest.listed(proxy);
+        storage.age(new Key.From("acme/widget.json"), Duration.ofMinutes(5));
+        upstream.changed(ComposerDistBeforeListTest.LIST, ComposerDistBeforeListTest.changed());
+        final Response rsp = proxy.response(
+            new RequestLine(RqMethod.GET, "/dist/acme/widget/v1.1.0.zip"),
+            Headers.from("If-Modified-Since", ComposerDistBeforeListTest.LATER),
+            Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat("403", rsp.status(), new IsEqual<>(RsStatus.FORBIDDEN));
+        MatcherAssert.assertThat(
+            "refused by the release date of the changed list",
+            rsp.headers().values("X-Pantera-Cooldown"), new IsEqual<>(List.of("blocked"))
+        );
+        MatcherAssert.assertThat(
+            "the upstream gets the proxy's own validator, never the client's",
+            upstream.conditions(), new IsEqual<>(List.of("", Upstream.LAST_MODIFIED, ""))
+        );
+    }
+
+    @Test
+    void aReplayWithAClientConditionIsJudgedByTheChangedList() throws Exception {
+        final Clocked storage = new Clocked(new InMemoryStorage());
+        final Upstream upstream = new Upstream().list(
+            ComposerDistBeforeListTest.LIST,
+            ComposerDistBeforeListTest.packages(
+                ComposerDistBeforeListTest.entry("v1.0.0", Optional.of(Duration.ofDays(30)))
+            )
+        );
+        final Slice proxy = ComposerDistBeforeListTest.proxy(upstream, storage, new Dated());
+        ComposerDistBeforeListTest.listed(proxy);
+        final Key list = new Key.From("acme/widget.json");
+        final Instant aged = storage.age(list, Duration.ofMinutes(5));
+        upstream.changed(ComposerDistBeforeListTest.LIST, ComposerDistBeforeListTest.changed());
+        final Response rsp = ComposerDistBeforeListTest.replay(
+            proxy, "/dist/acme/widget/v1.1.0.zip",
+            Headers.from("If-Modified-Since", ComposerDistBeforeListTest.LATER)
+        );
+        MatcherAssert.assertThat(
+            "judged by the list the replay fetched, not answered 404 from the stored one",
+            rsp.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "the replay stores no list", storage.savedAt(list), new IsEqual<>(aged)
+        );
+    }
+
+    @Test
+    @Timeout(30)
+    void aDownloadDuringABackgroundRefreshTakesTheListItStores() throws Exception {
+        final Clocked storage = new Clocked(new InMemoryStorage());
+        final Upstream upstream = new Upstream().list(
+            ComposerDistBeforeListTest.LIST,
+            ComposerDistBeforeListTest.packages(
+                ComposerDistBeforeListTest.entry("v1.0.0", Optional.of(Duration.ofDays(30)))
+            )
+        );
+        final Slice proxy = ComposerDistBeforeListTest.proxy(upstream, storage, new Dated());
+        ComposerDistBeforeListTest.listed(proxy);
+        storage.age(new Key.From("acme/widget.json"), Duration.ofMinutes(20));
+        upstream.changed(ComposerDistBeforeListTest.LIST, ComposerDistBeforeListTest.changed())
+            .held();
+        // The list request is served the stale list; its refresh asks the
+        // upstream, which holds the changed list.
+        ComposerDistBeforeListTest.listed(proxy);
+        upstream.awaitAsked(2);
+        final CompletableFuture<Response> download = proxy.response(
+            new RequestLine(RqMethod.GET, "/dist/acme/widget/v1.1.0.zip"),
+            Headers.EMPTY, Content.EMPTY
+        );
+        upstream.awaitMore(2);
+        upstream.release();
+        final Response rsp = download.get(20, TimeUnit.SECONDS);
+        MatcherAssert.assertThat(
+            "judged by the list the refresh stored",
+            rsp.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "one probe and one fetch: the download does not write the list beside the refresh",
+            upstream.conditions(), new IsEqual<>(List.of("", Upstream.LAST_MODIFIED, ""))
+        );
+    }
+
+    @Test
     void servesACachedArchiveWhileTheUpstreamIsDown() {
         final Storage storage = new InMemoryStorage();
         storage.save(
@@ -648,6 +888,33 @@ final class ComposerDistBeforeListTest {
         ).join();
     }
 
+    private static Response replay(
+        final Slice proxy, final String path, final Headers headers
+    ) throws Exception {
+        final String trace = RequestTrace.instance().open();
+        try {
+            return proxy.response(
+                new RequestLine(RqMethod.GET, path),
+                headers.copy().add(RequestTrace.HEADER, trace),
+                Content.EMPTY
+            ).get(30, TimeUnit.SECONDS);
+        } finally {
+            RequestTrace.instance().close(trace);
+        }
+    }
+
+    /**
+     * The list after a fresh version was published.
+     *
+     * @return List JSON
+     */
+    private static String changed() {
+        return ComposerDistBeforeListTest.packages(
+            ComposerDistBeforeListTest.entry("v1.0.0", Optional.of(Duration.ofDays(30))),
+            ComposerDistBeforeListTest.entry("v1.1.0", Optional.of(Duration.ofDays(1)))
+        );
+    }
+
     private static String listed(final Slice proxy) {
         final Response rsp = ComposerDistBeforeListTest.get(proxy, ComposerDistBeforeListTest.LIST);
         return new String(rsp.body().asBytes(), StandardCharsets.UTF_8);
@@ -705,9 +972,19 @@ final class ComposerDistBeforeListTest {
         private final Map<String, String> lists = new ConcurrentHashMap<>();
 
         /**
-         * Last-Modified of every list.
+         * Last-Modified of a list until it changes.
          */
         static final String LAST_MODIFIED = "Mon, 01 Dec 2025 10:00:00 GMT";
+
+        /**
+         * Last-Modified of a changed list.
+         */
+        static final String CHANGED = "Tue, 02 Dec 2025 10:00:00 GMT";
+
+        /**
+         * Last-Modified of each changed list by path.
+         */
+        private final Map<String, String> modified = new ConcurrentHashMap<>();
 
         /**
          * Paths asked for, in order.
@@ -725,6 +1002,11 @@ final class ComposerDistBeforeListTest {
         private volatile RsStatus failure;
 
         /**
+         * Whether every request fails without an answer.
+         */
+        private volatile boolean broken;
+
+        /**
          * Lists are answered once this completes.
          */
         private volatile CompletableFuture<Void> gate =
@@ -735,8 +1017,19 @@ final class ComposerDistBeforeListTest {
             return this;
         }
 
+        Upstream changed(final String path, final String json) {
+            this.modified.put(path, Upstream.CHANGED);
+            this.lists.put(path, json);
+            return this;
+        }
+
         Upstream failing(final RsStatus status) {
             this.failure = status;
+            return this;
+        }
+
+        Upstream broken() {
+            this.broken = true;
             return this;
         }
 
@@ -757,6 +1050,19 @@ final class ComposerDistBeforeListTest {
             return List.copyOf(this.conditional);
         }
 
+        /**
+         * Wait a while for a request after the first {@code count}.
+         *
+         * @param count Requests seen so far
+         * @throws InterruptedException When interrupted
+         */
+        void awaitMore(final int count) throws InterruptedException {
+            final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500L);
+            while (this.paths.size() <= count && System.nanoTime() < deadline) {
+                TimeUnit.MILLISECONDS.sleep(5L);
+            }
+        }
+
         void awaitAsked(final int count) throws InterruptedException {
             final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
             while (this.paths.size() < count) {
@@ -774,16 +1080,19 @@ final class ComposerDistBeforeListTest {
             final String path = line.uri().getPath();
             this.paths.add(path);
             final CompletableFuture<Response> res;
-            if (this.failure != null) {
+            if (this.broken) {
+                res = CompletableFuture.failedFuture(new IllegalStateException("connection reset"));
+            } else if (this.failure != null) {
                 res = CompletableFuture.completedFuture(ResponseBuilder.from(this.failure).build());
             } else if (path.startsWith("/p2/")) {
                 final String json = this.lists.get(path);
+                final String stamp = this.modified.getOrDefault(path, Upstream.LAST_MODIFIED);
                 final String match = headers.values("If-Modified-Since").stream()
                     .findFirst().orElse("");
                 this.conditional.add(match);
                 if (json == null) {
                     res = CompletableFuture.completedFuture(ResponseBuilder.notFound().build());
-                } else if (Upstream.LAST_MODIFIED.equals(match)) {
+                } else if (stamp.equals(match)) {
                     res = CompletableFuture.completedFuture(
                         ResponseBuilder.from(RsStatus.NOT_MODIFIED).build()
                     );
@@ -791,7 +1100,7 @@ final class ComposerDistBeforeListTest {
                     res = this.gate.thenApply(
                         ignored -> ResponseBuilder.ok()
                             .header("Content-Type", "application/json")
-                            .header("Last-Modified", Upstream.LAST_MODIFIED)
+                            .header("Last-Modified", stamp)
                             .body(json.getBytes(StandardCharsets.UTF_8))
                             .build()
                     );

@@ -125,13 +125,17 @@ final class CachedProxySlice implements Slice {
     private final InFlightGuard refreshing;
 
     /**
-     * Store for upstream Last-Modified headers (conditional requests).
+     * Store for upstream Last-Modified headers (conditional requests), by
+     * list path: the {@code Last-Modified} of the list stored for it, so
+     * recorded only once that list is stored ({@link Validator}).
      */
     private final ConcurrentHashMap<String, String> lastModifiedStore;
 
     /**
-     * Lists fetched for downloads ({@link #current}), by list name:
-     * concurrent downloads of one package wait on one fetch.
+     * Lists fetched for downloads ({@link #current}) and by the
+     * stale-while-revalidate refresh, by list name: concurrent downloads of
+     * one package wait on one fetch, and a list is written by one of them
+     * at a time.
      */
     private final SingleFlight<String, Fetched> fetches;
 
@@ -241,7 +245,8 @@ final class CachedProxySlice implements Slice {
      * than {@link #RECHECK} is taken as current without asking the
      * upstream; an older one is first checked with the upstream's
      * {@code Last-Modified} when one was captured ({@link #recheck}).
-     * Concurrent calls for one list share one fetch.
+     * Concurrent calls for one list share one fetch, and a call during a
+     * stale-while-revalidate refresh of the list waits for it.
      *
      * @param name List name
      * @param rqheaders Headers of the download request
@@ -510,10 +515,11 @@ final class CachedProxySlice implements Slice {
      * Build the served metadata response — the served-side half of the
      * conditional-request contract (WS6.2; {@link #revalidateOrRefresh} is
      * the upstream-facing half). Emits the upstream {@code Last-Modified}
-     * captured for this path in {@link #lastModifiedStore} (populated in
-     * {@link #packageFromRemote}) and, when the client sent its own
-     * {@code If-Modified-Since} matching or newer than that value, returns
-     * a bodiless {@code 304} instead of re-transferring the packument.
+     * captured for this path in {@link #lastModifiedStore} (recorded in
+     * {@link #fetchThroughCache} once the list is stored) and, when the
+     * client sent its own {@code If-Modified-Since} matching or newer than
+     * that value, returns a bodiless {@code 304} instead of re-transferring
+     * the packument.
      * Falls back to a plain {@code 200} with no {@code Last-Modified}
      * header when nothing has been captured for this path yet (a cold
      * cache entry written before this fix, or one populated by a path this
@@ -530,7 +536,24 @@ final class CachedProxySlice implements Slice {
     private Response buildMetadataResponse(
         final RequestLine line, final Headers headers, final byte[] bytes
     ) {
-        final String stored = this.lastModifiedStore.get(line.uri().getPath());
+        return this.buildMetadataResponse(
+            line, headers, bytes, this.lastModifiedStore.get(line.uri().getPath())
+        );
+    }
+
+    /**
+     * Build the served metadata response with the {@code Last-Modified} of
+     * the served bytes ({@link #buildMetadataResponse(RequestLine, Headers, byte[])}).
+     *
+     * @param line Request line
+     * @param headers Inbound request headers
+     * @param bytes Response body (already rewritten)
+     * @param stored Upstream {@code Last-Modified} of the body, null when unknown
+     * @return 200 OK with body, or 304 Not Modified with no body
+     */
+    private Response buildMetadataResponse(
+        final RequestLine line, final Headers headers, final byte[] bytes, final String stored
+    ) {
         if (stored != null) {
             final List<String> clientSince =
                 new com.auto1.pantera.http.rq.RqHeaders(headers, "If-Modified-Since");
@@ -625,7 +648,12 @@ final class CachedProxySlice implements Slice {
 
     /**
      * Run one stale-while-revalidate refresh and log its outcome, without
-     * holding a thread while the upstream answers.
+     * holding a thread while the upstream answers. The refresh is one of
+     * the list's fetches ({@link #fetches}): a download that needs the list
+     * meanwhile waits for it, and a refresh that comes while a download
+     * fetches the list waits for that fetch. One of them writes the list at
+     * a time, so a {@code 304} never puts an older list back over the one
+     * another fetch just stored ({@link #touchCache}).
      *
      * @param line Request line
      * @param headers Request headers carrying the request context
@@ -639,9 +667,14 @@ final class CachedProxySlice implements Slice {
         final String name,
         final String trace
     ) {
-        return this.revalidateOrRefresh(line, headers, name).thenCompose(
-            refreshed -> refreshed.body().discard().thenApply(ignored -> refreshed)
-        ).handle(
+        return this.fetches.load(
+            name,
+            () -> this.revalidateOrRefresh(line, headers, name).thenCompose(
+                rsp -> rsp.body().asBytesFuture().thenApply(
+                    bytes -> new Fetched(rsp.status(), rsp.headers(), bytes)
+                )
+            )
+        ).thenApply(Fetched::response).handle(
             (refreshed, err) -> {
                 // The outcome is logged on the thread that completed the
                 // refresh: the request context is bound for the log lines
@@ -674,7 +707,9 @@ final class CachedProxySlice implements Slice {
      * @param trace Trace id of the originating request, or null
      */
     private void refreshed(final Response refreshed, final String name, final String trace) {
-        if (refreshed.status().success()) {
+        // 304: the list is current, as a download's fetch the refresh
+        // joined found it (or the client of the refresh already had it).
+        if (refreshed.status().success() || refreshed.status() == RsStatus.NOT_MODIFIED) {
             EcsLogger.debug("com.auto1.pantera.composer")
                 .message("Background refresh completed")
                 .eventCategory("database")
@@ -732,8 +767,8 @@ final class CachedProxySlice implements Slice {
     /**
      * Conditional stale-while-revalidate (WS4-composer.7): before doing the
      * full merge + rewrite + save cycle, issue a conditional GET using the
-     * upstream {@code Last-Modified} value captured on the last successful
-     * fetch for this path (populated in {@link #packageFromRemote}). A
+     * upstream {@code Last-Modified} value of the list stored for this path
+     * (recorded in {@link #fetchThroughCache} once the list is stored). A
      * clean {@code 304} means nothing changed upstream — skip the
      * merge/rewrite entirely and just touch the cached entry's freshness
      * marker, so a repeat revalidation of unchanged metadata reads zero
@@ -909,6 +944,7 @@ final class CachedProxySlice implements Slice {
         // malformed body) as opposed to answering "no such package": only
         // the latter may become a 404.
         final UpstreamFailure failure = new UpstreamFailure();
+        final Validator validator = new Validator();
         return this.load(
             new Key.From(name),  // Cache key keeps ~dev to prevent collision
             CachedProxySlice.recording(
@@ -919,7 +955,7 @@ final class CachedProxySlice implements Slice {
                 // regenerates it, with an empty "packages", by a storage write).
                 () -> new JsonPackages().content()
                     .thenCombine(
-                        this.packageFromRemote(line, headers, failure),
+                        this.packageFromRemote(line, headers, failure, validator),
                         (lcl, rmt) -> new MergePackage.WithRemote(packageName, lcl).merge(rmt)
                     ).thenCompose(Function.identity())
                     .thenCompose(contentOpt -> {
@@ -964,18 +1000,25 @@ final class CachedProxySlice implements Slice {
             // request is served it, and ProxyDownloadSlice resolves
             // original_url from it. Per-version cooldown is handled by
             // ComposerPackageMetadataHandler upstream of this slice.
+            final String path = line.uri().getPath();
             return pkgs.get().asBytesFuture().thenCompose(bytes -> {
                 if (RequestTrace.instance().traced(headers)) {
                     // A Troubleshoot replay gets the document a client would
                     // get. It is not kept: the replay must leave the proxy as
-                    // it found it.
+                    // it found it, its validator included.
                     return CompletableFuture.completedFuture(
-                        this.buildMetadataResponse(line, headers, bytes)
+                        this.buildMetadataResponse(
+                            line, headers, bytes,
+                            validator.served(this.lastModifiedStore.get(path))
+                        )
                     );
                 }
                 final Key metadataKey = new Key.From(name + ".json");
                 return this.repo.storage().save(metadataKey, new Content.From(bytes))
                     .thenApply(ignored -> {
+                        // Only now: a probe with this Last-Modified is
+                        // answered 304 for the list just stored.
+                        validator.record(this.lastModifiedStore, path);
                         EcsLogger.debug("com.auto1.pantera.composer")
                             .message("Saved metadata to storage")
                             .eventCategory("web")
@@ -983,7 +1026,10 @@ final class CachedProxySlice implements Slice {
                             .field("package.name", metadataKey.string())
                             .field("log.source", "application")
                             .log();
-                        return this.buildMetadataResponse(line, headers, bytes);
+                        return this.buildMetadataResponse(
+                            line, headers, bytes,
+                            validator.served(this.lastModifiedStore.get(path))
+                        );
                     });
             });
         }).exceptionally(throwable -> {
@@ -1125,6 +1171,75 @@ final class CachedProxySlice implements Slice {
     private static boolean isUpstreamFailure(final int code) {
         return code >= 500 || code == 429 || code == 401 || code == 403
             || code == 407 || code == 408;
+    }
+
+    /**
+     * The upstream's {@code Last-Modified} of the list one lookup fetched,
+     * kept until the list is stored. A probe with it is answered
+     * {@code 304} for the list the upstream has now, so it describes the
+     * stored list only once that list is stored: recorded before the save,
+     * or for a list a Troubleshoot replay does not store, it would confirm
+     * an older stored list as current, and a version only the newer list
+     * has would answer 404 until the upstream list changed again.
+     */
+    private static final class Validator {
+        /**
+         * Whether the list came from the upstream (not from the cache).
+         */
+        private volatile boolean upstream;
+
+        /**
+         * The upstream's {@code Last-Modified} of it, null when it sent none.
+         */
+        private volatile String modified;
+
+        /**
+         * Take the {@code Last-Modified} of a list the upstream answered.
+         *
+         * @param headers Upstream response headers
+         */
+        void fetched(final Headers headers) {
+            this.modified = headers.stream()
+                .filter(hdr -> "Last-Modified".equalsIgnoreCase(hdr.getKey()))
+                .findFirst()
+                .map(Header::getValue)
+                .orElse(null);
+            this.upstream = true;
+        }
+
+        /**
+         * The {@code Last-Modified} of the list served.
+         *
+         * @param recorded The one recorded for the stored list, or null
+         * @return The fetched list's one when the list came from the
+         *  upstream, else the recorded one
+         */
+        String served(final String recorded) {
+            final String res;
+            if (this.upstream) {
+                res = this.modified;
+            } else {
+                res = recorded;
+            }
+            return res;
+        }
+
+        /**
+         * Record it for the list just stored: the stored list's old one goes
+         * even when the upstream sent none for the new list.
+         *
+         * @param store Last-Modified by list path
+         * @param path List path
+         */
+        void record(final Map<String, String> store, final String path) {
+            if (this.upstream) {
+                if (this.modified == null) {
+                    store.remove(path);
+                } else {
+                    store.put(path, this.modified);
+                }
+            }
+        }
     }
 
     /**
@@ -1335,11 +1450,14 @@ final class CachedProxySlice implements Slice {
      * @param line The request line (usually like this `GET /p2/vendor/package.json HTTP_1_1`)
      * @param headers Request headers (carry the request's trace id)
      * @param failure Record of an upstream failure for this lookup
+     * @param validator Takes the upstream's {@code Last-Modified} of the
+     *  list, which {@link #fetchThroughCache} records once it stored the list
      * @return Content from respond of remote. If there were some errors,
      *  empty will be returned and the failure recorded.
      */
     private CompletionStage<Optional<? extends Content>> packageFromRemote(
-        final RequestLine line, final Headers headers, final UpstreamFailure failure
+        final RequestLine line, final Headers headers, final UpstreamFailure failure,
+        final Validator validator
     ) {
         final long startTime = System.currentTimeMillis();
         return CachedProxySlice.recording(
@@ -1360,13 +1478,9 @@ final class CachedProxySlice implements Slice {
                                 .log();
                             if (response.status().success()) {
                                 this.recordProxyMetric("success", duration);
-                                // Store Last-Modified for conditional requests
-                                response.headers().stream()
-                                    .filter(h -> "Last-Modified".equalsIgnoreCase(h.getKey()))
-                                    .findFirst()
-                                    .ifPresent(h -> this.lastModifiedStore.put(
-                                        line.uri().getPath(), h.getValue()
-                                    ));
+                                // Not recorded yet: the list is not stored
+                                // yet, and a replay never stores it.
+                                validator.fetched(response.headers());
                                 return CompletableFuture.completedFuture(Optional.of(response.body()));
                             }
                             // CRITICAL: Consume body to prevent Vert.x request leak
