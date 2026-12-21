@@ -59,7 +59,9 @@ import org.junit.jupiter.params.provider.ValueSource;
  * Every type of distribution file PyPI has served is an artifact of the
  * PyPI proxy, built as the server builds it: cooldown is evaluated for its
  * project and version, the search index is told about it, and its bytes are
- * streamed to the client, not buffered like a project page.
+ * streamed to the client, not buffered like a project page. The upstream's
+ * project page lists the version without a release date, so cooldown judges
+ * it without one.
  *
  * @since 2.2.15
  */
@@ -75,6 +77,11 @@ final class PyProxySliceDistributionFileTest {
      * Directory of the files at the upstream and in the proxy.
      */
     private static final String DIR = "/packages/aa/bb/";
+
+    /**
+     * Project page as the proxy asks the upstream for it.
+     */
+    private static final String PAGE = "/simple/example-pkg/";
 
     /**
      * Repository storage.
@@ -107,6 +114,17 @@ final class PyProxySliceDistributionFileTest {
         this.events = new ConcurrentLinkedQueue<>();
         this.cooldown = new RecordingCooldown();
         this.upstream = new FakeUpstream();
+        // A file the proxy does not hold is judged by the date the project
+        // page gives its version: the page lists the version without one.
+        this.upstream.answer(
+            PyProxySliceDistributionFileTest.PAGE,
+            () -> ResponseBuilder.ok().body(
+                ("{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"example-pkg\",\"files\":["
+                    + "{\"filename\":\"example_pkg-1.0.0.tar.gz\","
+                    + "\"url\":\"https://files.example/other/example_pkg-1.0.0.tar.gz\","
+                    + "\"hashes\":{}}]}").getBytes(StandardCharsets.UTF_8)
+            ).build()
+        );
         final String name = "pypi_dist_" + PyProxySliceDistributionFileTest.REPOS.incrementAndGet();
         this.proxy = new CachedPyProxySlice(
             new PyProxySlice(

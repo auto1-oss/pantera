@@ -24,11 +24,13 @@ import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.cache.ListRevalidation;
+import com.auto1.pantera.http.cache.NegativeCache;
 import com.auto1.pantera.http.cache.UpstreamMiss;
 import com.auto1.pantera.http.context.ContextualExecutor;
 import com.auto1.pantera.http.log.AnswerReason;
@@ -37,6 +39,7 @@ import com.auto1.pantera.http.log.EcsMdc;
 import com.auto1.pantera.http.log.RequestContextHeaders;
 import com.auto1.pantera.http.log.RequestReasons;
 import com.auto1.pantera.http.log.RequestTrace;
+import com.auto1.pantera.http.resilience.SingleFlight;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.Slice;
@@ -46,6 +49,7 @@ import com.auto1.pantera.http.client.auth.Authenticator;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.headers.Login;
 import com.auto1.pantera.http.rq.RequestLine;
+import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.http.slice.KeyFromPath;
 import com.auto1.pantera.pypi.NormalizedProjectName;
 import com.auto1.pantera.pypi.cooldown.PypiJsonHandler;
@@ -125,6 +129,23 @@ final class ProxySlice implements Slice {
         Pattern.compile("\\\"url\\\"\\s*:\\s*\\\"(https?://[^\\\"#]+)(/packages/[^\\\"#]*)(#[^\\\"]*)?\\\"");
 
     private static final DateTimeFormatter RFC_1123 = DateTimeFormatter.RFC_1123_DATE_TIME;
+
+    /**
+     * Outcome of a page refresh that stored the page the upstream sent.
+     */
+    private static final String REFRESHED = "refreshed";
+
+    /**
+     * Outcome of a page refresh the upstream answered {@code 304}: the
+     * stored page is current.
+     */
+    private static final String NOT_MODIFIED = "not_modified";
+
+    /**
+     * Outcome of a page refresh that kept the stored page because the
+     * upstream sent a page without files.
+     */
+    private static final String UNCHANGED = "unchanged";
 
     /**
      * Origin.
@@ -254,6 +275,13 @@ final class ProxySlice implements Slice {
      * Largest project page rewritten, in bytes.
      */
     private final int indexLimit;
+
+    /**
+     * Project pages fetched or refreshed from the upstream to date a file
+     * that is not cached: concurrent misses of one project share one
+     * request for its page.
+     */
+    private final SingleFlight<String, ProjectPage> pages;
 
     /**
      * Ctor with the default lifetime of a project page.
@@ -393,6 +421,10 @@ final class ProxySlice implements Slice {
         this.fileMetadataControl = new CacheTimeControl(backend, CacheTimeControl.FILE_METADATA_TTL);
         this.refreshing = new com.auto1.pantera.http.resilience.InFlightGuard(Duration.ofMinutes(10));
         this.lists = new ListRevalidation();
+        this.pages = new SingleFlight<>(
+            Duration.ofMinutes(5), 10_000,
+            ContextualExecutor.contextualize(ForkJoinPool.commonPool())
+        );
         // Cooldown handlers. The Simple handler consumes the proxy's
         // own post-processing flow (URL rewriting happens inside
         // serveNonArtifact before filtering) so /simple/ links point
@@ -616,6 +648,14 @@ final class ProxySlice implements Slice {
      * Evaluate cooldown (if applicable) then fetch from upstream.
      * Only called when cache miss - requires network access.
      *
+     * <p>The version is judged by the release date the project page gives
+     * it, before anything is fetched: a client can ask for a file before the
+     * page (a lock file holds the file links), and a file fetched without a
+     * date would be stored and then served from the cache for good, also
+     * after the page hides the version. A version the page does not list is
+     * not found; while the page cannot be obtained the file is refused as
+     * one cooldown cannot check.</p>
+     *
      * @param line Request line
      * @param rqheaders Request headers
      * @param info Artifact coordinates
@@ -648,45 +688,435 @@ final class ProxySlice implements Slice {
             .field("repository.name", this.rname)
             .field("log.source", "application")
             .log();
-        return this.cooldown.evaluate(request, this.inspector).thenCompose(evaluation -> {
-            if (evaluation.blocked()) {
-                EcsLogger.warn("com.auto1.pantera.pypi")
-                    .field("repository.name", this.rname)
-                    .message("Artifact BLOCKED by cooldown")
-                    .eventCategory("web")
-                    .eventAction("cooldown_evaluation")
-                    .eventOutcome("failure")
-                    .field("package.name", info.artifact())
-                    .field("package.version", info.version())
-                    .field("log.source", "application")
-                    .log();
-                AuditLogger.access(
-                    ctx, this.rtype, this.rname, info.artifact(), info.version(), 0L,
-                    user, AuditLogger.OUTCOME_FAILURE, AuditLogger.REASON_COOLDOWN_ACTIVE
-                );
+        return this.release(request, line, rqheaders, user).thenCompose(release -> {
+            // The page may come from a request shared with other files of the
+            // project, completed on a thread that holds another request's
+            // context: the logs that follow belong to this request
+            RequestContextHeaders.bindToMdc(rqheaders);
+            if (release.listing() == ProjectPage.Listing.ABSENT) {
                 return CompletableFuture.completedFuture(
-                    CooldownResponseRegistry.instance()
-                        .getOrThrow(this.rtype)
-                        .forbidden(evaluation.block().orElseThrow())
+                    this.notListed(line, rqheaders, info, user, ctx)
                 );
             }
-            if (CooldownVerdicts.refusesDownload(evaluation, false)) {
-                return CompletableFuture.completedFuture(
-                    CooldownVerdicts.unavailable(request, rqheaders)
-                );
-            }
-            EcsLogger.debug("com.auto1.pantera.pypi")
-                .message("Artifact ALLOWED by cooldown - serving content")
+            return this.verdict(request, release, rqheaders).thenCompose(
+                evaluation -> {
+                    RequestContextHeaders.bindToMdc(rqheaders);
+                    return this.afterVerdict(
+                        evaluation, request, line, rqheaders, info, user, ctx
+                    );
+                }
+            );
+        });
+    }
+
+    /**
+     * Answer a file that is not cached once cooldown judged its version.
+     *
+     * @param evaluation Verdict
+     * @param request Cooldown request of the version
+     * @param line Request line
+     * @param rqheaders Request headers
+     * @param info Artifact coordinates
+     * @param user User name
+     * @param ctx Audit context of the request
+     * @return Response future
+     */
+    private CompletableFuture<Response> afterVerdict(
+        final CooldownResult evaluation,
+        final CooldownRequest request,
+        final RequestLine line,
+        final Headers rqheaders,
+        final ArtifactCoordinates info,
+        final String user,
+        final AuditContext ctx
+    ) {
+        if (evaluation.blocked()) {
+            EcsLogger.warn("com.auto1.pantera.pypi")
+                .field("repository.name", this.rname)
+                .message("Artifact BLOCKED by cooldown")
                 .eventCategory("web")
                 .eventAction("cooldown_evaluation")
-                .eventOutcome("success")
+                .eventOutcome("failure")
                 .field("package.name", info.artifact())
                 .field("package.version", info.version())
                 .field("log.source", "application")
                 .log();
-            // Cooldown passed - now serve the artifact (no further cooldown checks)
-            return this.serveArtifact(line, rqheaders, user, ctx);
+            AuditLogger.access(
+                ctx, this.rtype, this.rname, info.artifact(), info.version(), 0L,
+                user, AuditLogger.OUTCOME_FAILURE, AuditLogger.REASON_COOLDOWN_ACTIVE
+            );
+            return CompletableFuture.completedFuture(
+                CooldownResponseRegistry.instance()
+                    .getOrThrow(this.rtype)
+                    .forbidden(evaluation.block().orElseThrow())
+            );
+        }
+        if (CooldownVerdicts.refusesDownload(evaluation, false)) {
+            return CompletableFuture.completedFuture(
+                CooldownVerdicts.unavailable(request, rqheaders)
+            );
+        }
+        EcsLogger.debug("com.auto1.pantera.pypi")
+            .message("Artifact ALLOWED by cooldown - serving content")
+            .eventCategory("web")
+            .eventAction("cooldown_evaluation")
+            .eventOutcome("success")
+            .field("package.name", info.artifact())
+            .field("package.version", info.version())
+            .field("log.source", "application")
+            .log();
+        // Cooldown passed - now serve the artifact (no further cooldown checks)
+        return this.serveArtifact(line, rqheaders, user, ctx);
+    }
+
+    /**
+     * Cooldown verdict on a file that is not cached: by the release date of
+     * its version when the project page gives one, as before (without a
+     * date) when the page lists it without one, and no verdict while the
+     * page cannot be obtained or the evaluation fails.
+     *
+     * @param request Cooldown request of the version
+     * @param release What the project page says about the version
+     * @param rqheaders Request headers
+     * @return Verdict
+     */
+    private CompletableFuture<CooldownResult> verdict(
+        final CooldownRequest request, final ProjectPage.Release release,
+        final Headers rqheaders
+    ) {
+        final CompletableFuture<CooldownResult> verdict;
+        if (release.listing() == ProjectPage.Listing.UNAVAILABLE) {
+            verdict = CompletableFuture.completedFuture(CooldownResult.unchecked());
+        } else if (release.date().isPresent()) {
+            verdict = this.cooldown.evaluateWithKnownDate(request, release.date());
+        } else {
+            verdict = this.cooldown.evaluate(request, this.inspector);
+        }
+        return verdict.exceptionally(err -> {
+            RequestContextHeaders.bindToMdc(rqheaders);
+            EcsLogger.warn("com.auto1.pantera.pypi")
+                .message("Cooldown evaluation failed: the version is treated as one cooldown"
+                    + " cannot check")
+                .eventCategory("web")
+                .eventAction("cooldown_evaluation")
+                .eventOutcome("failure")
+                .field("repository.name", this.rname)
+                .field("package.name", request.artifact())
+                .field("package.version", request.version())
+                .error(err)
+                .field("log.source", "application")
+                .log();
+            return CooldownResult.unchecked();
         });
+    }
+
+    /**
+     * What the project page says about the version of a file that is not
+     * cached. The stored page is read first; when it is not stored or does
+     * not list the version, it is fetched or refreshed from the upstream
+     * through the proxy's own page path, which stores it for the requests
+     * that follow (a Troubleshoot replay stores nothing). Nothing is read
+     * where cooldown does not apply, nor for a file whose version the page
+     * filter cannot read from its name: such a version is judged without a
+     * date, as before.
+     *
+     * @param request Cooldown request of the version
+     * @param line Request line of the file
+     * @param rqheaders Request headers
+     * @param user User name
+     * @return What the page says about the version
+     */
+    private CompletableFuture<ProjectPage.Release> release(
+        final CooldownRequest request, final RequestLine line,
+        final Headers rqheaders, final String user
+    ) {
+        if (!this.cooldown.applies(request)) {
+            return CompletableFuture.completedFuture(ProjectPage.Release.UNDATED);
+        }
+        final String path = line.uri().getPath();
+        final Optional<String> version = ProjectPage.version(
+            path.substring(path.lastIndexOf('/') + 1)
+        );
+        if (version.isEmpty()) {
+            EcsLogger.debug("com.auto1.pantera.pypi")
+                .message("The page filter cannot read the version of this file name:"
+                    + " judged without a release date")
+                .eventCategory("web")
+                .eventAction("cooldown_evaluation")
+                .field("repository.name", this.rname)
+                .field("url.path", path)
+                .field("log.source", "application")
+                .log();
+            return CompletableFuture.completedFuture(ProjectPage.Release.UNDATED);
+        }
+        final String project = request.artifact();
+        return this.storedPage(project).thenCompose(stored -> {
+            final CompletableFuture<ProjectPage> page;
+            if (stored.isPresent()
+                && stored.get().release(version.get()).listing() == ProjectPage.Listing.LISTED) {
+                page = CompletableFuture.completedFuture(stored.get());
+            } else {
+                page = this.upstreamPage(project, stored.isPresent(), rqheaders, user);
+            }
+            return page;
+        }).thenApply(page -> page.release(version.get())).exceptionally(err -> {
+            RequestContextHeaders.bindToMdc(rqheaders);
+            EcsLogger.warn("com.auto1.pantera.pypi")
+                .message("Project page could not be obtained to date a file that is not"
+                    + " cached: cooldown cannot check the version")
+                .eventCategory("web")
+                .eventAction("cooldown_evaluation")
+                .eventOutcome("failure")
+                .field("repository.name", this.rname)
+                .field("package.name", project)
+                .field("package.version", version.get())
+                .error(err)
+                .field("log.source", "application")
+                .log();
+            return ProjectPage.Release.UNKNOWN;
+        });
+    }
+
+    /**
+     * The project page in storage.
+     *
+     * @param project Normalised project name
+     * @return The page, empty when it is not stored
+     */
+    private CompletableFuture<Optional<ProjectPage>> storedPage(final String project) {
+        final Key key = ProxySlice.pageKey(project);
+        return this.asyncStorage.exists(key).thenCompose(exists -> {
+            final CompletableFuture<Optional<ProjectPage>> page;
+            if (exists) {
+                page = this.asyncStorage.value(key)
+                    .thenCompose(Content::asBytesFuture)
+                    .thenApply(bytes -> Optional.of(ProjectPage.read(bytes)));
+            } else {
+                page = CompletableFuture.completedFuture(Optional.empty());
+            }
+            return page;
+        }).exceptionallyCompose(err -> {
+            final CompletableFuture<Optional<ProjectPage>> page;
+            if (ProxySlice.isVanishedCacheEntry(err)) {
+                page = CompletableFuture.completedFuture(Optional.empty());
+            } else {
+                page = CompletableFuture.failedFuture(err);
+            }
+            return page;
+        });
+    }
+
+    /**
+     * The project page from the upstream, fetched when none is stored and
+     * refreshed when the stored one does not list the version. Concurrent
+     * callers for one project share one request; a Troubleshoot replay asks
+     * on its own and stores nothing.
+     *
+     * @param project Normalised project name
+     * @param stored Whether a page is stored
+     * @param rqheaders Request headers
+     * @param user User name
+     * @return The page
+     */
+    private CompletableFuture<ProjectPage> upstreamPage(
+        final String project, final boolean stored, final Headers rqheaders, final String user
+    ) {
+        final CompletableFuture<ProjectPage> page;
+        if (RequestTrace.instance().traced(rqheaders) && stored) {
+            page = this.replayedPage(project);
+        } else if (RequestTrace.instance().traced(rqheaders)) {
+            page = this.fetchedPage(project, rqheaders, user);
+        } else if (stored) {
+            page = this.pages.load(project, () -> this.refreshedPage(project));
+        } else {
+            page = this.pages.load(project, () -> this.fetchedPage(project, rqheaders, user));
+        }
+        return page;
+    }
+
+    /**
+     * Fetch the project page as a client's first request for it does: the
+     * upstream's PEP 691 page, stored with its links rewritten (not for a
+     * Troubleshoot replay).
+     *
+     * @param project Normalised project name
+     * @param rqheaders Request headers
+     * @param user User name
+     * @return The page; {@link ProjectPage#NONE} when the upstream has no
+     *  page of the project or a page without files
+     */
+    private CompletableFuture<ProjectPage> fetchedPage(
+        final String project, final Headers rqheaders, final String user
+    ) {
+        final RequestLine page = ProxySlice.pageLine(project);
+        return this.fetchNonArtifact(
+            page, rqheaders, Content.EMPTY, user, ProxySlice.pageKey(project),
+            this.upstreamLine(page), new AtomicReference<>(Headers.EMPTY),
+            new AtomicBoolean(false), SimpleApiFormat.JSON
+        ).thenCompose(resp -> resp.body().asBytesFuture().thenApply(bytes -> {
+            final ProjectPage res;
+            if (resp.status().success()) {
+                res = ProjectPage.read(bytes);
+            } else if (resp.status().code() == 404
+                && resp.headers().values(NegativeCache.SKIP_HEADER).isEmpty()) {
+                res = ProjectPage.NONE;
+            } else {
+                res = ProjectPage.UNAVAILABLE;
+            }
+            return res;
+        }));
+    }
+
+    /**
+     * The upstream's project page for a Troubleshoot replay where a page is
+     * stored: asked for as the refresh of a client's request asks for it,
+     * and judged the same way, but nothing is stored and the stored page is
+     * never served instead (a client's refresh does not fall back to it
+     * either).
+     *
+     * @param project Normalised project name
+     * @return The page; {@link ProjectPage#NONE} when the upstream has no
+     *  page of the project or one with files
+     */
+    private CompletableFuture<ProjectPage> replayedPage(final String project) {
+        final RequestLine page = ProxySlice.pageLine(project);
+        return this.fetchFromUpstreamWithHeaders(
+            page, this.upstreamLine(page),
+            Headers.from(new Header("Accept", SimpleApiFormat.JSON.contentType()))
+        ).thenCompose(response -> {
+            final CompletableFuture<ProjectPage> res;
+            if (response.status().success()) {
+                res = this.preRewriteContent(response.body(), response.headers(), page, true)
+                    .thenCompose(
+                        rewritten -> rewritten
+                            .map(content -> content.asBytesFuture().thenApply(ProjectPage::read))
+                            .orElseGet(() -> CompletableFuture.completedFuture(ProjectPage.NONE))
+                    );
+            } else {
+                final int code = response.status().code();
+                res = response.body().asBytesFuture().thenApply(
+                    ignored -> ProxySlice.missingPage(RequestReasons.upstream(code))
+                );
+            }
+            return res;
+        });
+    }
+
+    /**
+     * What a page refresh that did not store a page says about the project:
+     * no page when the upstream has none (or one without files), unknown
+     * when it failed.
+     *
+     * @param outcome Outcome of the refresh
+     * @return Page
+     */
+    private static ProjectPage missingPage(final String outcome) {
+        final ProjectPage res;
+        if (ProxySlice.UNCHANGED.equals(outcome)
+            || RequestReasons.upstream(404).equals(outcome)
+            || RequestReasons.upstream(410).equals(outcome)) {
+            res = ProjectPage.NONE;
+        } else {
+            res = ProjectPage.UNAVAILABLE;
+        }
+        return res;
+    }
+
+    /**
+     * Refresh the stored project page through the proxy's refresh path (a
+     * conditional request) and read the page that is then stored.
+     *
+     * @param project Normalised project name
+     * @return The page; {@link ProjectPage#NONE} when the upstream no longer
+     *  has a page of the project or one with files
+     */
+    private CompletableFuture<ProjectPage> refreshedPage(final String project) {
+        final RequestLine page = ProxySlice.pageLine(project);
+        return this.refreshIndex(
+            ProxySlice.pageKey(project), page, this.upstreamLine(page), SimpleApiFormat.JSON
+        ).thenCompose(outcome -> {
+            final CompletableFuture<ProjectPage> res;
+            if (ProxySlice.REFRESHED.equals(outcome) || ProxySlice.NOT_MODIFIED.equals(outcome)) {
+                res = this.storedPage(project).thenApply(
+                    stored -> stored.orElse(ProjectPage.UNAVAILABLE)
+                );
+            } else {
+                res = CompletableFuture.completedFuture(ProxySlice.missingPage(outcome));
+            }
+            return res;
+        });
+    }
+
+    /**
+     * Answer for a file whose version the project page does not list: not
+     * found, nothing fetched. The upstream says the version does not exist,
+     * so the reason is the upstream's own "not found"; the answer carries the
+     * negative-cache skip marker, so neither this proxy nor a group remembers
+     * it.
+     *
+     * @param line Request line
+     * @param rqheaders Request headers
+     * @param info Artifact coordinates
+     * @param user User name
+     * @param ctx Audit context of the request
+     * @return 404
+     */
+    private Response notListed(
+        final RequestLine line, final Headers rqheaders, final ArtifactCoordinates info,
+        final String user, final AuditContext ctx
+    ) {
+        EcsLogger.info("com.auto1.pantera.pypi")
+            .message("The project page does not list the version of the file: not found,"
+                + " the file is not fetched")
+            .eventCategory("web")
+            .eventAction("cooldown_evaluation")
+            .eventOutcome("failure")
+            .field("repository.name", this.rname)
+            .field("package.name", info.artifact())
+            .field("package.version", info.version())
+            .field("url.path", line.uri().getPath())
+            .field("log.source", "application")
+            .log();
+        this.auditArtifactAccess(
+            ctx, line, user, 0L, AuditLogger.OUTCOME_FAILURE, AuditLogger.REASON_NOT_FOUND
+        );
+        final String reason = RequestReasons.upstream(404);
+        RequestReasons.instance().note(rqheaders, reason);
+        return new AnswerReason(
+            ResponseBuilder.notFound()
+                // Not remembered as a missing file: the page can lag behind
+                // the upstream (a version published minutes ago), and the
+                // file exists once the page lists the version
+                .header(NegativeCache.SKIP_HEADER, "true")
+                .textBody(
+                    String.format(
+                        "%s %s is not listed on the project page of the upstream",
+                        info.artifact(), info.version()
+                    )
+                )
+                .build()
+        ).stamped(reason);
+    }
+
+    /**
+     * Client-shaped request line of a project page.
+     *
+     * @param project Normalised project name
+     * @return Request line
+     */
+    private static RequestLine pageLine(final String project) {
+        return new RequestLine(RqMethod.GET, String.format("/%s/", project));
+    }
+
+    /**
+     * Storage key of the PEP 691 project page, the one the page filter
+     * stores.
+     *
+     * @param project Normalised project name
+     * @return Key
+     */
+    private static Key pageKey(final String project) {
+        return ProxySlice.keyFromPath(ProxySlice.pageLine(project), SimpleApiFormat.JSON);
     }
 
     private CompletableFuture<Response> serveNonArtifact(
@@ -1093,6 +1523,11 @@ final class ProxySlice implements Slice {
      * Serves stale content immediately while refreshing in background.
      * Uses a conditional request (If-None-Match, If-Modified-Since) when the
      * validators of the stored page are known; a 304 keeps it fresh.
+     *
+     * <p>The page is checked again once this refresh may begin: the request
+     * found it stale before, and a refresh that ended in between (a 304, or
+     * a stored new page) made it fresh, so asking the upstream again would
+     * only repeat that answer.</p>
      */
     private void backgroundRefreshIndex(
         final Key key, final RequestLine line,
@@ -1104,9 +1539,30 @@ final class ProxySlice implements Slice {
         }
         CompletableFuture.runAsync(() -> {
             try {
-                this.refreshIndex(key, line, upstream, format).whenComplete((outcome, err) -> {
+                this.fresh(line, key).toCompletableFuture().thenCompose(fresh -> {
+                    final CompletableFuture<Optional<String>> refresh;
+                    if (fresh) {
+                        refresh = CompletableFuture.completedFuture(Optional.empty());
+                    } else {
+                        refresh = this.refreshIndex(key, line, upstream, format)
+                            .thenApply(Optional::of);
+                    }
+                    return refresh;
+                }).whenComplete((outcome, err) -> {
                     this.refreshing.end(keyStr);
-                    if (err != null) {
+                    if (err == null && outcome.isEmpty()) {
+                        EcsLogger.debug("com.auto1.pantera.pypi")
+                            .message(String.format(
+                                "Background refresh not started for key '%s': the page is fresh"
+                                    + " again, a refresh that ended meanwhile confirmed or replaced it",
+                                keyStr
+                            ))
+                            .eventCategory("database")
+                            .eventAction("stale_while_revalidate")
+                            .eventOutcome("success")
+                            .field("log.source", "application")
+                            .log();
+                    } else if (err != null) {
                         EcsLogger.warn("com.auto1.pantera.pypi")
                             .field("repository.name", this.rname)
                             .message(String.format("Background refresh failed for key '%s'", keyStr))
@@ -1184,7 +1640,7 @@ final class ProxySlice implements Slice {
                     return response.body().asBytesFuture().thenApply(ignored -> {
                         // The stored page is current: fresh for another lifetime
                         this.lists.notModified(keyStr);
-                        return "not_modified";
+                        return ProxySlice.NOT_MODIFIED;
                     });
                 }
                 if (!response.status().success()) {
@@ -1208,7 +1664,7 @@ final class ProxySlice implements Slice {
                         .field("log.source", "application")
                         .log();
                     return response.body().asBytesFuture().thenApply(
-                        ignored -> "upstream_status_" + response.status().code()
+                        ignored -> RequestReasons.upstream(response.status().code())
                     );
                 }
                 return this.replaceIndex(key, line, response);
@@ -1243,7 +1699,7 @@ final class ProxySlice implements Slice {
         }
         return rewritten.thenCompose(opt -> {
             if (opt.isEmpty()) {
-                return CompletableFuture.completedFuture("unchanged");
+                return CompletableFuture.completedFuture(ProxySlice.UNCHANGED);
             }
             return opt.get().asBytesFuture().thenCompose(bytes ->
                 this.asyncStorage.save(
@@ -1281,7 +1737,7 @@ final class ProxySlice implements Slice {
                                 );
                         }
                     }
-                    return "refreshed";
+                    return ProxySlice.REFRESHED;
                 })
             );
         });

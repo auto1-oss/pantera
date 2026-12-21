@@ -19,6 +19,7 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.cache.NegativeCache;
 import com.auto1.pantera.http.headers.ContentType;
 import com.auto1.pantera.http.headers.Login;
 import com.auto1.pantera.http.log.RequestContextHeaders;
@@ -39,6 +40,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 import java.time.Instant;
 
 /**
@@ -192,6 +194,15 @@ public final class DownloadAssetSlice implements Slice {
      * Evaluate cooldown (if applicable) then fetch from upstream.
      * Only called when cache miss - requires network access.
      *
+     * <p>The version is judged by the release date its packument gives it
+     * ({@code time[<version>]}), before the tarball is fetched: a tarball can
+     * be asked for before any packument request judged the version
+     * ({@code npm ci} with a lockfile asks for the tarball URLs only), and a
+     * tarball fetched once is a cache hit for good. A version the packument
+     * does not list is not found; one it lists without a date is judged
+     * without one; one that cannot be dated (the packument cannot be read or
+     * the upstream cannot be asked) cannot be checked, and is refused.</p>
+     *
      * @param tgz Asset path
      * @param headers Request headers
      * @return Response future
@@ -206,8 +217,37 @@ public final class DownloadAssetSlice implements Slice {
             return this.serveAsset(tgz, headers, ctx);
         }
         final CooldownRequest req = request.get();
-        return this.cooldown.evaluate(req, this.inspector)
-            .thenCompose(result -> {
+        return this.judge(req, headers)
+            .thenCompose(verdict -> {
+                RequestContextHeaders.bindToMdc(headers);
+                if (verdict.isEmpty()) {
+                    EcsLogger.debug("com.auto1.pantera.npm")
+                        .message("Tarball of a version the packument does not list: not fetched")
+                        .eventCategory("web")
+                        .eventAction("get_asset")
+                        .eventOutcome("failure")
+                        .field("event.reason", "artifact_not_found")
+                        .field("repository.name", this.repoName)
+                        .field("package.name", req.artifact())
+                        .field("package.version", req.version())
+                        .field("log.source", "application")
+                        .log();
+                    this.auditAccess(
+                        ctx, tgz, headers, 0L,
+                        AuditLogger.OUTCOME_FAILURE, AuditLogger.REASON_NOT_FOUND
+                    );
+                    // Not remembered as missing (no negative cache, here or
+                    // in a group): the stored packument may lag behind the
+                    // upstream, or the upstream's own copy may, and a 404
+                    // remembered for a version published since would outlive
+                    // its cooldown window. The next request asks again.
+                    return CompletableFuture.completedFuture(
+                        ResponseBuilder.notFound()
+                            .header(NegativeCache.SKIP_HEADER, "true")
+                            .build()
+                    );
+                }
+                final CooldownResult result = verdict.get();
                 if (result.blocked()) {
                     final var block = result.block().orElseThrow();
                     EcsLogger.info("com.auto1.pantera.npm")
@@ -237,6 +277,84 @@ public final class DownloadAssetSlice implements Slice {
                 }
                 return this.serveAsset(tgz, headers, ctx);
             });
+    }
+
+    /**
+     * Cooldown verdict on the download of a tarball that is not cached. Where
+     * cooldown applies, the version is judged by the release date of its
+     * packument (the date the packument's own cooldown filter judges it by,
+     * so the download and the list never disagree); a version listed without
+     * a date, and every version where cooldown does not apply, is evaluated
+     * as before, without one.
+     *
+     * @param req Cooldown request of the version
+     * @param headers Request headers
+     * @return Verdict; empty when the packument does not list the version
+     */
+    private CompletableFuture<Optional<CooldownResult>> judge(
+        final CooldownRequest req, final Headers headers
+    ) {
+        final CompletableFuture<Optional<CooldownResult>> res;
+        if (this.cooldown.applies(req)) {
+            res = this.npm.listing(req.artifact(), req.version()).handle(
+                (listed, err) -> {
+                    final CompletableFuture<Optional<CooldownResult>> verdict;
+                    if (err != null) {
+                        verdict = CompletableFuture.completedFuture(
+                            Optional.of(this.undated(req, headers, err))
+                        );
+                    } else if (!listed.lists(req.version())) {
+                        verdict = CompletableFuture.completedFuture(Optional.empty());
+                    } else {
+                        final Optional<Instant> released = listed.released(req.version());
+                        final CompletableFuture<CooldownResult> evaluated;
+                        if (released.isPresent()) {
+                            evaluated = this.cooldown.evaluateWithKnownDate(req, released);
+                        } else {
+                            evaluated = this.cooldown.evaluate(req, this.inspector);
+                        }
+                        verdict = evaluated.exceptionally(
+                            failure -> CooldownResult.unchecked()
+                        ).thenApply(Optional::of);
+                    }
+                    return verdict;
+                }
+            ).thenCompose(Function.identity());
+        } else {
+            res = this.cooldown.evaluate(req, this.inspector).thenApply(Optional::of);
+        }
+        return res;
+    }
+
+    /**
+     * The verdict on a version whose packument could not be read or fetched:
+     * cooldown cannot check it ({@link CooldownResult#unchecked()}).
+     *
+     * @param req Cooldown request of the version
+     * @param headers Request headers
+     * @param err Why the packument could not be read or fetched
+     * @return Unchecked result
+     */
+    private CooldownResult undated(
+        final CooldownRequest req, final Headers headers, final Throwable err
+    ) {
+        RequestContextHeaders.bindToMdc(headers);
+        EcsLogger.warn("com.auto1.pantera.npm")
+            .message(
+                "Packument not available to date the version of a tarball that is not cached:"
+                    + " cooldown cannot check it"
+            )
+            .eventCategory("web")
+            .eventAction("cooldown_release_date")
+            .eventOutcome("failure")
+            .field("repository.name", this.repoName)
+            .field("package.name", req.artifact())
+            .field("package.version", req.version())
+            .error(err)
+            .field("log.source", "application")
+            .log();
+        this.cooldown.releaseDateFailed(req, err);
+        return CooldownResult.unchecked();
     }
 
     private CompletableFuture<Response> serveAsset(

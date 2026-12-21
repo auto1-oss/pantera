@@ -298,6 +298,15 @@ public final class CachedNpmProxySlice implements Slice {
                     // re-fetch origin, which re-evaluates the cooldown.
                     return new UpstreamOutcome(FetchSignal.SUCCESS, response.status().code());
                 }
+                if (response.status().code() == 404
+                    && !response.headers().values(NegativeCache.SKIP_HEADER).isEmpty()) {
+                    // A 404 the origin says must not be remembered: a tarball
+                    // whose version the stored packument does not list (yet).
+                    // Not negative-cached, and answered with the marker so a
+                    // fronting group does not cache it either.
+                    this.recordProxyMetric("not_found", duration);
+                    return new UpstreamOutcome(FetchSignal.NOT_FOUND_UNVERIFIED, 404);
+                }
                 if (response.status().code() == 404) {
                     // WS8 Bug B2: a probe request must not be able to
                     // poison a real one. A HEAD reaching this point 404'd
