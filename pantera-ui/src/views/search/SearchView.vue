@@ -502,7 +502,7 @@ const SORT_OPTIONS = [
               <div class="flex items-center gap-2 mt-2 flex-wrap">
                 <RepoTypeBadge :type="item.repo_type" />
                 <span class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-500">{{ item.repo_name }}</span>
-                <span v-if="item.version" class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500">v{{ item.version }}</span>
+                <span v-if="item.version" class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500">{{ item.version }}</span>
                 <span class="text-xs text-gray-500">{{ formatSize(item.size) }}</span>
                 <span
                   v-if="item.created_at"
