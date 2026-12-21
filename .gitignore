@@ -60,6 +60,9 @@ analysis/
 benchmark/
 docs/analysis/
 docs/superpowers/
+# Design specs and implementation plans are never committed (not in a
+# branch, not in history); scripts/check-no-design-docs.sh fails CI on one.
+docs/specs/
 
 # build.sh runtime staging (created when building the itcase client images)
 test_images/_context/
