@@ -1195,14 +1195,33 @@ final class ProviderPackageSliceTest {
             return res;
         }
 
+        /**
+         * Wait until the commit of a file is over: the file is stored, then
+         * the sum beside it, which the commit saves last ({@link FirstCommit}
+         * holds the sum back until the file is in). A test that went on once
+         * the file was in raced that last save.
+         *
+         * @param file File name
+         * @throws InterruptedException When interrupted
+         */
         void awaitStored(final String file) throws InterruptedException {
             final Key key = new Key.From(DIR + file);
-            for (int tick = 0; tick < 500 && !this.storage.origin().exists(key).join(); ++tick) {
+            final Key sum = new Key.From(DIR + file + ".sha256");
+            for (int tick = 0; tick < 500 && !this.committed(key, sum); ++tick) {
                 Thread.sleep(20L);
             }
             MatcherAssert.assertThat(
                 "stored in time", this.storage.origin().exists(key).join(), new IsEqual<>(true)
             );
+            MatcherAssert.assertThat(
+                "the sum beside it stored in time",
+                this.storage.origin().exists(sum).join(), new IsEqual<>(true)
+            );
+        }
+
+        private boolean committed(final Key key, final Key sum) {
+            return this.storage.origin().exists(key).join()
+                && this.storage.origin().exists(sum).join();
         }
 
         ArtifactEvent awaitEvent() throws InterruptedException {
