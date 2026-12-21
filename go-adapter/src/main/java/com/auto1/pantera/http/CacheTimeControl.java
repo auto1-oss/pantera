@@ -35,9 +35,10 @@ import java.util.concurrent.CompletionStage;
 public final class CacheTimeControl implements CacheControl {
 
     /**
-     * Default metadata TTL: 12 hours.
+     * Default lifetime of a version list ({@code @v/list}, {@code @latest}):
+     * 10 minutes, so a version published upstream is listed within minutes.
      */
-    public static final Duration DEFAULT_TTL = Duration.ofHours(12);
+    public static final Duration DEFAULT_TTL = Duration.ofMinutes(10);
 
     /**
      * Time during which the cached content is valid.
@@ -50,7 +51,7 @@ public final class CacheTimeControl implements CacheControl {
     private final Storage storage;
 
     /**
-     * Ctor with default TTL of 12 hours.
+     * Ctor with the default lifetime of a version list.
      * @param storage Storage
      */
     public CacheTimeControl(final Storage storage) {
