@@ -6,8 +6,8 @@
 # cases compare it with that command's own shell code: the limits it sets, the
 # line it prints, the words $JVM_ARGS becomes and the JVM_ARGS the JVM
 # inherits must be the same. That code ran in busybox ash (Alpine); here bash
-# runs it, which gives the same results in every case (checked side by side),
-# and never sh: where sh is dash, `ulimit -u` is not an option and
+# runs it, which gives the same results in every case but one (checked side
+# by side): a limit past 64 bits, see 'past 64 bits' below. Never sh: where sh is dash, `ulimit -u` is not an option and
 # `ulimit -n 4096 8192` is an error, so the oracle itself would be wrong. A heap dump name carries the
 # start time, which differs between the two runs, so it is compared as
 # -<yyyymmdd>-<HHMMSS>-.
@@ -64,12 +64,23 @@ limits_case 'variables unset' -u ULIMIT_NOFILE -u ULIMIT_NPROC
 limits_case 'variables empty' ULIMIT_NOFILE= ULIMIT_NPROC=
 limits_case 'image defaults' ULIMIT_NOFILE=1048576 ULIMIT_NPROC=65536
 limits_case 'below the hard limit' ULIMIT_NOFILE=$((hard_nofile / 2)) ULIMIT_NPROC=70000
-limits_case 'above any hard limit' ULIMIT_NOFILE=99999999999 ULIMIT_NPROC=99999999999999999999999
+# Above any finite hard limit, still within 64 bits.
+limits_case 'above any hard limit' ULIMIT_NOFILE=99999999999 ULIMIT_NPROC=9999999999999999999
 limits_case 'not a number' ULIMIT_NOFILE=abc ULIMIT_NPROC=12abc
 limits_case 'negative' ULIMIT_NOFILE=-5 ULIMIT_NPROC=-1
 limits_case 'unlimited' ULIMIT_NOFILE=unlimited ULIMIT_NPROC=unlimited
 limits_case 'blanks around' ULIMIT_NOFILE="  4096  " ULIMIT_NPROC=$'\t70000\n'
 limits_case 'two words' ULIMIT_NOFILE="4096 8192" ULIMIT_NPROC="70000 1"
+
+# A limit past 64 bits. busybox ash refused it ("invalid number") and fell back
+# to the hard limit, as pantera-start does; bash wraps it modulo 2^64 instead
+# and, where the hard limit is unlimited (the build container of a GitHub
+# runner), sets the wrapped value. So the oracle here is the earlier code given
+# a value every shell refuses.
+past64=99999999999999999999999
+old=$(env ULIMIT_NOFILE=abc ULIMIT_NPROC=abc bash -c "$OLD_LIMITS && $SHOW_LIMITS" 2>&1 | tail -n 2)
+new=$(env ULIMIT_NOFILE=$past64 ULIMIT_NPROC=$past64 "$START" bash -c "$SHOW_LIMITS" 2>&1 | tail -n 2)
+check 'limits: past 64 bits' "$old" "$new"
 
 # The words $JVM_ARGS becomes, in a directory with files a glob can match.
 mkdir -p "$work/cwd"
