@@ -264,7 +264,7 @@ final class ReleasesSliceTest {
         final Fixture fix = this.fixture();
         fix.preseed();
         fix.ask(ZIP);
-        fix.awaitStored(ZIP + ".sha256");
+        fix.awaitStored(ZIP);
         final ProviderPackageSliceTest.Answer res = fix.ask(ZIP + ".sha256");
         MatcherAssert.assertThat(
             "the cache writer's sum is not a file of the release",
@@ -1211,11 +1211,28 @@ final class ReleasesSliceTest {
             return res;
         }
 
+        /**
+         * Wait until the commit of a file is over: the file is stored, then
+         * the sum beside it, which the commit saves last ({@link FirstCommit}
+         * holds the sum back until the file is in). A test that went on once
+         * the file was in raced that last save.
+         *
+         * @param file File name
+         * @throws InterruptedException When interrupted
+         */
         void awaitStored(final String file) throws InterruptedException {
             final Key key = new Key.From(DIR + file);
-            Fixture.await(() -> this.storage.origin().exists(key).join());
+            final Key sum = new Key.From(DIR + file + ".sha256");
+            Fixture.await(
+                () -> this.storage.origin().exists(key).join()
+                    && this.storage.origin().exists(sum).join()
+            );
             MatcherAssert.assertThat(
                 "stored in time", this.storage.origin().exists(key).join(), new IsEqual<>(true)
+            );
+            MatcherAssert.assertThat(
+                "the sum beside it stored in time",
+                this.storage.origin().exists(sum).join(), new IsEqual<>(true)
             );
         }
 
