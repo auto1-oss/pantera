@@ -678,7 +678,8 @@ public final class CooldownHandler {
 
     /**
      * GET /api/v1/cooldown/overview — list repositories that have cooldown enabled,
-     * based on CooldownSettings (pantera.yml config), not just repo type.
+     * by the settings in force for each repository (its own cooldown override,
+     * else its type's, else the global one), not by repo type alone.
      * @param ctx Routing context
      */
     private void overview(final RoutingContext ctx) {
@@ -717,8 +718,10 @@ public final class CooldownHandler {
                     final String repoType = repoSection.getString(
                         CooldownHandler.TYPE, ""
                     );
-                    // Check if cooldown is actually enabled for this repo type
-                    if (!this.csettings.enabledFor(repoType)) {
+                    // The cooldown in force for this repository: its own override
+                    // (a cooldown block of its config, or the settings API) first,
+                    // then its type's setting, then the global one.
+                    if (!this.csettings.effectiveEnabled(repoType, name)) {
                         continue;
                     }
                     // Only proxy repos can have cooldown
@@ -726,7 +729,7 @@ public final class CooldownHandler {
                         continue;
                     }
                     final Duration minAge =
-                        this.csettings.minimumAllowedAgeFor(repoType);
+                        this.csettings.effectiveMinimumAllowedAge(repoType, name);
                     final JsonObject entry = new JsonObject()
                         .put("name", name)
                         .put(CooldownHandler.TYPE, repoType)

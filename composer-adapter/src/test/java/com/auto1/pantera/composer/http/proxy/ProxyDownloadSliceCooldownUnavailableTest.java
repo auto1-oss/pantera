@@ -48,10 +48,19 @@ final class ProxyDownloadSliceCooldownUnavailableTest {
 
     @Test
     void refusesAnArchiveNotCached() {
+        // The stored list has the version: a version no list has is looked
+        // up in the upstream's list first.
+        final Storage storage = new InMemoryStorage();
+        storage.save(
+            new Key.From("acme/widget.json"),
+            new Content.From(
+                ("{\"packages\":{\"acme/widget\":[{\"version\":\"1.0.0\",\"dist\":"
+                    + "{\"url\":\"https://upstream.example/acme/widget/1.0.0.zip\"}}]}}")
+                    .getBytes(StandardCharsets.UTF_8)
+            )
+        ).join();
         final AtomicInteger asked = new AtomicInteger();
-        final Response rsp = ProxyDownloadSliceCooldownUnavailableTest.get(
-            new InMemoryStorage(), asked
-        );
+        final Response rsp = ProxyDownloadSliceCooldownUnavailableTest.get(storage, asked);
         MatcherAssert.assertThat("403", rsp.status(), new IsEqual<>(RsStatus.FORBIDDEN));
         MatcherAssert.assertThat(
             "marker",

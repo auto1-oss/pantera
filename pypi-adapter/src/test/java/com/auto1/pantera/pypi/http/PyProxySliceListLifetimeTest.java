@@ -12,6 +12,7 @@ package com.auto1.pantera.pypi.http;
 
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
+import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.fs.FileStorage;
 import com.auto1.pantera.cooldown.impl.NoopCooldownService;
 import com.auto1.pantera.http.Headers;
@@ -37,8 +38,11 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.Test;
@@ -124,9 +128,56 @@ final class PyProxySliceListLifetimeTest {
         );
     }
 
+    @Test
+    @Timeout(60)
+    void aRequestThatFoundThePageStaleStartsNoRefreshOnceA304MadeItFresh(
+        @TempDir final Path dir
+    ) throws Exception {
+        final Upstream upstream = new Upstream();
+        final HeldRead storage = new HeldRead(
+            new FileStorage(dir), new Key.From(PyProxySliceListLifetimeTest.PAGE)
+        );
+        final Slice proxy = PyProxySliceListLifetimeTest.proxy(upstream, storage);
+        try (LogCapture logs = LogCapture.of("com.auto1.pantera.pypi")) {
+            PyProxySliceListLifetimeTest.get(proxy);
+            PyProxySliceListLifetimeTest.storedAgo(dir, Duration.ofMinutes(11));
+            final CompletableFuture<Void> answer = upstream.holdNotModified();
+            // The first request finds the page stale: its refresh asks the
+            // upstream, whose 304 waits
+            PyProxySliceListLifetimeTest.get(proxy);
+            upstream.await(2);
+            // The second request finds the page stale too, and is held while
+            // it reads the page, before it would start a refresh
+            storage.arm();
+            final CompletableFuture<Response> late = proxy.response(
+                new RequestLine(RqMethod.GET, "/example-pkg/"),
+                Headers.from(new Header("Accept", "text/html")),
+                Content.EMPTY
+            );
+            storage.awaitReading();
+            // The 304 arrives and the first refresh ends
+            answer.complete(null);
+            PyProxySliceListLifetimeTest.awaitDecisions(logs, 1);
+            storage.release();
+            final Response rsp = late.get(30, TimeUnit.SECONDS);
+            rsp.body().asBytesFuture().get(30, TimeUnit.SECONDS);
+            MatcherAssert.assertThat(
+                "the late request is served", rsp.status(), new IsEqual<>(RsStatus.OK)
+            );
+            PyProxySliceListLifetimeTest.awaitDecisions(logs, 2);
+            MatcherAssert.assertThat(
+                "the page the 304 made fresh is not refreshed again",
+                upstream.asked(), new IsEqual<>(2)
+            );
+        }
+    }
+
     private static Slice proxy(final ClientSlices upstream, final Path dir) {
+        return PyProxySliceListLifetimeTest.proxy(upstream, new FileStorage(dir));
+    }
+
+    private static Slice proxy(final ClientSlices upstream, final Storage storage) {
         final String name = "pypi_lifetime_" + PyProxySliceListLifetimeTest.REPOS.incrementAndGet();
-        final FileStorage storage = new FileStorage(dir);
         final Queue<ProxyArtifactEvent> events = new ConcurrentLinkedQueue<>();
         return new CachedPyProxySlice(
             new PyProxySlice(
@@ -158,6 +209,27 @@ final class PyProxySliceListLifetimeTest {
     }
 
     /**
+     * Wait until background refreshes decided as often as expected: each one
+     * logs that it completed, or that it did not start because the page is
+     * fresh again. The decisions are waited for, not timed.
+     * @param logs Captured logs of the proxy
+     * @param expected Number of decisions
+     * @throws InterruptedException When interrupted
+     */
+    private static void awaitDecisions(final LogCapture logs, final int expected)
+        throws InterruptedException {
+        while (logs.action("stale_while_revalidate").stream()
+            .map(rec -> String.valueOf(rec.get("message")))
+            .filter(
+                msg -> msg.startsWith("Background refresh completed")
+                    || msg.startsWith("Background refresh not started")
+            )
+            .count() < expected) {
+            TimeUnit.MILLISECONDS.sleep(5L);
+        }
+    }
+
+    /**
      * Make the stored page look stored some time ago.
      * @param dir Storage directory
      * @param age Age of the page
@@ -184,6 +256,12 @@ final class PyProxySliceListLifetimeTest {
          */
         private final Queue<String> asked = new ConcurrentLinkedQueue<>();
 
+        /**
+         * When set, the next 304 waits for it.
+         */
+        private final AtomicReference<CompletableFuture<Void>> held =
+            new AtomicReference<>();
+
         @Override
         public Slice http(final String host) {
             return this.slice();
@@ -208,6 +286,16 @@ final class PyProxySliceListLifetimeTest {
             return this.asked.size();
         }
 
+        /**
+         * Make the next 304 wait.
+         * @return Complete it to send the 304
+         */
+        CompletableFuture<Void> holdNotModified() {
+            final CompletableFuture<Void> gate = new CompletableFuture<>();
+            this.held.set(gate);
+            return gate;
+        }
+
         List<String> conditions() {
             return List.copyOf(this.asked);
         }
@@ -225,11 +313,16 @@ final class PyProxySliceListLifetimeTest {
         private Slice slice() {
             return (line, headers, body) -> {
                 final Response res;
+                CompletableFuture<Void> gate = CompletableFuture.completedFuture(null);
                 if ("/simple/example-pkg/".equals(line.uri().getPath())) {
                     final String condition = headers.values("If-None-Match").stream()
                         .findFirst().orElse("");
                     if (PyProxySliceListLifetimeTest.ETAG.equals(condition)) {
                         res = ResponseBuilder.from(RsStatus.NOT_MODIFIED).build();
+                        final CompletableFuture<Void> waits = this.held.getAndSet(null);
+                        if (waits != null) {
+                            gate = waits;
+                        }
                     } else {
                         res = ResponseBuilder.ok()
                             .header("ETag", PyProxySliceListLifetimeTest.ETAG)
@@ -241,8 +334,80 @@ final class PyProxySliceListLifetimeTest {
                 } else {
                     res = ResponseBuilder.notFound().build();
                 }
-                return CompletableFuture.completedFuture(res);
+                return gate.thenApply(ignored -> res);
             };
+        }
+    }
+
+    /**
+     * Storage whose next read of one key, once armed, waits until released.
+     */
+    private static final class HeldRead extends Storage.Wrap {
+
+        /**
+         * Key whose read waits.
+         */
+        private final Key key;
+
+        /**
+         * Whether the next read of the key waits.
+         */
+        private final AtomicBoolean armed = new AtomicBoolean();
+
+        /**
+         * Counted down when the held read started.
+         */
+        private final CountDownLatch reading = new CountDownLatch(1);
+
+        /**
+         * Completed to let the held read go on.
+         */
+        private final CompletableFuture<Void> gate = new CompletableFuture<>();
+
+        /**
+         * Ctor.
+         * @param origin Storage
+         * @param key Key whose read waits
+         */
+        HeldRead(final Storage origin, final Key key) {
+            super(origin);
+            this.key = key;
+        }
+
+        @Override
+        public CompletableFuture<Content> value(final Key target) {
+            final CompletableFuture<Content> res;
+            if (target.equals(this.key) && this.armed.compareAndSet(true, false)) {
+                this.reading.countDown();
+                res = this.gate.thenCompose(ignored -> super.value(target));
+            } else {
+                res = super.value(target);
+            }
+            return res;
+        }
+
+        /**
+         * Hold the next read of the key.
+         */
+        void arm() {
+            this.armed.set(true);
+        }
+
+        /**
+         * Wait until the held read started.
+         * @throws InterruptedException When interrupted
+         */
+        void awaitReading() throws InterruptedException {
+            MatcherAssert.assertThat(
+                "the page is read", this.reading.await(30, TimeUnit.SECONDS), new IsEqual<>(true)
+            );
+        }
+
+        /**
+         * Let the held read go on.
+         */
+        void release() {
+            this.gate.complete(null);
         }
     }
 

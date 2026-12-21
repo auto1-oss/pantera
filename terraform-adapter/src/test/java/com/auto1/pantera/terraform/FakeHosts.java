@@ -44,6 +44,11 @@ final class FakeHosts implements ClientSlices {
     private final List<Headers> sent = new CopyOnWriteArrayList<>();
 
     /**
+     * Methods of the requests made, in the order of {@link #asked}.
+     */
+    private final List<String> methods = new CopyOnWriteArrayList<>();
+
+    /**
      * Serve a host.
      *
      * @param host Host
@@ -62,6 +67,15 @@ final class FakeHosts implements ClientSlices {
      */
     List<String> asked() {
         return this.asked;
+    }
+
+    /**
+     * Methods of the requests made.
+     *
+     * @return Methods, in order
+     */
+    List<String> methods() {
+        return this.methods;
     }
 
     /**
@@ -111,6 +125,7 @@ final class FakeHosts implements ClientSlices {
                     + (query == null ? "" : "?" + query)
             );
             this.sent.add(headers);
+            this.methods.add(line.method().value());
             final Slice target = this.hosts.get(host);
             final CompletableFuture<com.auto1.pantera.http.Response> res;
             if (target == null) {

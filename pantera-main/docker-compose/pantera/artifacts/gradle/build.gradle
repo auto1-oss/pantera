@@ -5,16 +5,22 @@ plugins {
 }
 
 group = 'com.example'
-version = '1.0.3'
+version = findProperty('publishVersion') ?: '1.0.3'
+
+// Pantera address and login: -PpanteraUrl=... -PpanteraUser=... -PpanteraPass=...
+// or the environment (PANTERA_URL, PANTERA_USER, PANTERA_PASS).
+def panteraUrl = findProperty('panteraUrl') ?: System.getenv('PANTERA_URL') ?: 'http://localhost:8081'
+def panteraUser = findProperty('panteraUser') ?: System.getenv('PANTERA_USER') ?: ''
+def panteraPass = findProperty('panteraPass') ?: System.getenv('PANTERA_PASS') ?: ''
 
 repositories {
     // Use Pantera gradle_group repository for downloading dependencies
     maven {
-        url = 'http://localhost:8081/test_prefix/api/gradle_group'
+        url = "${panteraUrl}/test_prefix/api/gradle_group"
         allowInsecureProtocol = true
         credentials {
-            username = 'ayd'
-            password = 'ayd'
+            username = panteraUser
+            password = panteraPass
         }
     }
 }
@@ -71,11 +77,11 @@ publishing {
         // Publish to Pantera gradle repository
         maven {
             name = 'pantera'
-            url = 'http://localhost:8081/test_prefix/gradle'
+            url = "${panteraUrl}/test_prefix/gradle"
             allowInsecureProtocol = true
             credentials {
-                username = 'ayd'
-                password = 'ayd'
+                username = panteraUser
+                password = panteraPass
             }
         }
     }

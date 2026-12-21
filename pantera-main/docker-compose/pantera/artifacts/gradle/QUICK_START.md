@@ -2,7 +2,7 @@
 
 ## 🚀 Get Started in 3 Steps
 
-### Step 1: Ensure Artipie is Running
+### Step 1: Ensure Pantera is Running
 ```bash
 cd ../..
 docker-compose up -d
@@ -19,7 +19,7 @@ cd artifacts/gradle-sample
 ./docker-demo.sh
 ```
 
-### Step 3: Publish to Artipie
+### Step 3: Publish to Pantera
 ```bash
 # Option A: Using local Gradle
 ./gradlew publish
@@ -53,12 +53,12 @@ Open: http://localhost:8081/gradle/com/example/gradle-sample/1.0.0/
 
 ### Check via curl
 ```bash
-curl -u ayd:ayd http://localhost:8081/gradle/com/example/gradle-sample/1.0.0/
+curl -u "$PANTERA_USER:$PANTERA_PASS" http://localhost:8081/gradle/com/example/gradle-sample/1.0.0/
 ```
 
 ### Download Published Artifact
 ```bash
-curl -u ayd:ayd -O http://localhost:8081/gradle/com/example/gradle-sample/1.0.0/gradle-sample-1.0.0.jar
+curl -u "$PANTERA_USER:$PANTERA_PASS" -O http://localhost:8081/gradle/com/example/gradle-sample/1.0.0/gradle-sample-1.0.0.jar
 ```
 
 ## 🔧 Use in Another Project
@@ -71,8 +71,8 @@ repositories {
         url = 'http://localhost:8081/gradle_group'
         allowInsecureProtocol = true
         credentials {
-            username = 'ayd'
-            password = 'ayd'
+            username = System.getenv('PANTERA_USER')
+            password = System.getenv('PANTERA_PASS')
         }
     }
 }
@@ -88,7 +88,7 @@ dependencies {
 |---------|-------------|
 | `./gradlew build` | Build the project |
 | `./gradlew test` | Run tests |
-| `./gradlew publish` | Publish to Artipie |
+| `./gradlew publish` | Publish to Pantera |
 | `./gradlew dependencies` | Show dependency tree |
 | `./gradlew showRepos` | Show configured repos |
 | `./run-demo.sh` | Run full demo |
@@ -97,13 +97,13 @@ dependencies {
 ## 🐛 Troubleshooting
 
 **Problem:** Dependencies not downloading  
-**Solution:** Check `gradle_proxy` is configured and Artipie is running
+**Solution:** Check `gradle_proxy` is configured and Pantera is running
 
 **Problem:** Publish fails  
 **Solution:** Verify `gradle` repository exists and user has write permissions
 
 **Problem:** Authentication errors  
-**Solution:** Check credentials in `build.gradle` (username: `ayd`, password: `ayd`)
+**Solution:** Check `PANTERA_USER` and `PANTERA_PASS`
 
 ## 📚 Learn More
 

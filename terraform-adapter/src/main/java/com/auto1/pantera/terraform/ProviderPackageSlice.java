@@ -73,8 +73,10 @@ import org.reactivestreams.Publisher;
  * name is 404 {@code not_found}, and nothing is asked upstream for it.
  *
  * <ul>
- *   <li><b>Stored:</b> served with one storage read and no other check: a
- *   file is stored only once it passed the checks below. Dropping a key from
+ *   <li><b>Stored:</b> a package is judged again by cooldown by its release
+ *   date alone, and only a block refuses it (where cooldown does not apply
+ *   nothing is asked); then served with one storage read. A file is stored only once it passed the checks
+ *   below. Dropping a key from
  *   the keyring later does not take the packages it verified out of the
  *   cache; evicting them does.</li>
  *   <li><b>{@code SHA256SUMS} or signature not stored:</b> the registry's
@@ -293,7 +295,9 @@ public final class ProviderPackageSlice implements Slice {
         return FirstCommit.stored(this.storage, asked.file().key()).thenCompose(
             found -> {
                 final CompletableFuture<Response> res;
-                if (found.isPresent()) {
+                if (found.isPresent() && asked.file().kind() == Kind.PACKAGE) {
+                    res = this.judged(asked, found.get());
+                } else if (found.isPresent()) {
                     res = CompletableFuture.completedFuture(this.hit(asked, found.get()));
                 } else if (asked.file().kind() != Kind.PACKAGE) {
                     res = this.sums(asked);
@@ -313,6 +317,35 @@ public final class ProviderPackageSlice implements Slice {
                     .failure(err)
                     .error("A provider package file could not be served");
                 return ResponseBuilder.internalError().build();
+            }
+        );
+    }
+
+    /**
+     * A stored package: judged again by cooldown, by its release date only
+     * ({@link ProviderShasums#blockedStored}), then served. Where cooldown
+     * does not apply nothing is asked of anybody. Only a block refuses it: a
+     * date or a check that cannot be had serves the package, which was
+     * admitted when it was stored.
+     *
+     * @param asked What was asked
+     * @param content Stored content
+     * @return Answer
+     */
+    private CompletableFuture<Response> judged(final Asked asked, final Content content) {
+        final PackageFile file = asked.file();
+        return this.shasums.blockedStored(
+            file.ns(), file.type(), file.version(), asked.headers()
+        ).thenApply(
+            refusal -> {
+                final Response res;
+                if (refusal.isPresent()) {
+                    this.denied(asked, ProviderPackageSlice.COOLDOWN);
+                    res = refusal.get();
+                } else {
+                    res = this.hit(asked, content);
+                }
+                return res;
             }
         );
     }

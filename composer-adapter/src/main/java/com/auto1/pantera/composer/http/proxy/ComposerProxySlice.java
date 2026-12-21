@@ -345,6 +345,8 @@ public class ComposerProxySlice implements Slice {
             new RtRulePath(
                 RtRule.FALLBACK,
                 // Proxy all other requests (zip files, etc.) through to remote
+                // A download whose version the stored list does not hold
+                // fetches the list through the same cache as a list request
                 new ProxyDownloadSlice(
                     rawRemote,
                     clients,
@@ -354,7 +356,8 @@ public class ComposerProxySlice implements Slice {
                     rtype,
                     repository.storage(),
                     cooldown,
-                    inspector
+                    inspector,
+                    cachedProxy
                 )
             )
         );

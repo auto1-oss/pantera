@@ -15,6 +15,18 @@ The cooldown system provides supply chain security by blocking freshly-published
 
 Cooldown decisions use artifact metadata (publish date, version) extracted from upstream registry responses. The metadata is cached in the `cooldown-metadata` cache tier for efficient re-evaluation without repeated upstream requests.
 
+### A file asked for before its version list
+
+A client that installs from a lock file (`npm ci`, `uv sync`, `composer install`) asks for a version's file without reading the package's version list first. An `npm-proxy`, `pypi-proxy` or `php-proxy` dates such a file from that list before fetching it, by the date the list filter uses: the packument's `time`, the earliest upload time of the version's files on the project page, the version's `time` in the Composer package list. The stored list is read first; the list is fetched from the registry when none is stored or the stored one does not have the version, and stored as for a list request.
+
+- A version inside the window is refused with `403` and `X-Pantera-Cooldown: blocked`; nothing is fetched or stored.
+- A version the registry's list does not have answers `404`, and its file is not asked for.
+- A version the list gives no date is allowed.
+- When the list cannot be had, the file is refused as under [When Cooldown Cannot Check](#when-cooldown-cannot-check). With cooldown off for a `php-proxy`, a list that cannot be fetched answers `502`.
+- A PyPI file whose name gives no version (`.egg`, `.exe` and other legacy forms) is allowed, as before.
+
+Up to 2.2.20 an npm or PyPI file asked for first was fetched without a release date and cached, and was then served from the cache; a Composer archive answered `404`. Files cached that way stay cached: see [Upgrading to 2.2.21](upgrade-procedures.md#upgrading-to-2221) to find them.
+
 ### Where the release date of a Maven artifact comes from
 
 A Maven or Gradle proxy dates an artifact when it first fetches it:
@@ -89,8 +101,7 @@ were let through).
   `403`, `X-Pantera-Cooldown: unavailable`, `Retry-After: 30` and
   `event.reason: cooldown_unavailable`; nothing is fetched or stored. Each
   refusal writes one `artifact_access` audit record with outcome `failure`
-  and reason `cooldown_unavailable`. A cache hit never reaches cooldown and
-  is served. A `docker-proxy` refusal carries a Registry v2 error body
+  and reason `cooldown_unavailable`. A cache hit is served. A `docker-proxy` refusal carries a Registry v2 error body
   (`DENIED`), so the client prints the reason.
 - **Version lists and metadata** are decided by the release date alone: a
   version released before the window stays, one released inside the window is

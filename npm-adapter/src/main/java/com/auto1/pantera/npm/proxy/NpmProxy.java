@@ -151,6 +151,12 @@ public class NpmProxy {
     private final BiConsumer<String, Long> phaseRecorder;
 
     /**
+     * Versions and release dates of the packuments, for judging the download
+     * of a tarball that is not cached ({@link #listing}).
+     */
+    private final PackumentDating dating;
+
+    /**
      * Ctor.
      * @param remote Uri remote
      * @param storage Adapter storage
@@ -375,6 +381,7 @@ public class NpmProxy {
         this.cacheWriteHook = cacheWriteHook == null ? path -> { } : cacheWriteHook;
         this.packumentWriteHook = packumentWriteHook == null ? name -> { } : packumentWriteHook;
         this.phaseRecorder = phaseRecorder == null ? (phase, ns) -> { } : phaseRecorder;
+        this.dating = new PackumentDating(this::storedPackument, this::refreshForDating);
     }
 
     /**
@@ -567,6 +574,117 @@ public class NpmProxy {
                 () -> result.complete("not_found")
             );
         return result;
+    }
+
+    /**
+     * The versions a package's packument lists and their release dates
+     * ({@code time}), for judging the download of a tarball that is not
+     * cached before it is fetched. Read from the stored packument; when none
+     * is stored, or the stored one does not list the version, the packument
+     * is first refreshed from the upstream through {@link #revalidate}'s
+     * conditional refresh, which stores it as a client's request would; a
+     * stored one that cannot be read is fetched again whole. Concurrent
+     * lookups of one package share one read and one refresh.
+     *
+     * @param name Package name
+     * @param version Version whose tarball is asked for
+     * @return Versions and release dates; the version is not listed when
+     *  neither the stored nor the upstream packument lists it, or the
+     *  upstream does not have the package (it answers 404). Fails when the
+     *  upstream cannot be asked, or the packument cannot be read after it was.
+     */
+    public java.util.concurrent.CompletableFuture<ListedVersions> listing(
+        final String name, final String version
+    ) {
+        return this.dating.listing(name, version);
+    }
+
+    /**
+     * Refresh a package's stored packument from the upstream now, to date a
+     * tarball ({@link #listing}): through the conditional refresh of
+     * {@link #revalidate}, or, when the stored packument cannot be read, by
+     * fetching it whole (a conditional request would be answered
+     * {@code 304}). Either stores what the upstream answered and fires the
+     * packument-write hook.
+     *
+     * @param name Package name
+     * @param whole Whether to fetch the packument whole
+     * @return True when the stored packument is the upstream's, false when
+     *  the upstream does not have the package (404); fails when the upstream
+     *  cannot be asked
+     */
+    private java.util.concurrent.CompletableFuture<Boolean> refreshForDating(
+        final String name, final boolean whole
+    ) {
+        final Maybe<Boolean> refresh;
+        if (whole) {
+            refresh = Maybe.defer(() -> this.remotePackageAndSave(name));
+        } else {
+            refresh = this.conditionalRefresh(name);
+        }
+        final java.util.concurrent.CompletableFuture<Boolean> result =
+            new java.util.concurrent.CompletableFuture<>();
+        refresh.subscribeOn(this.backgroundScheduler)
+            .subscribe(
+                result::complete,
+                err -> {
+                    // A conditional request propagates the upstream's 404 as
+                    // an error (it is not "not modified"): the package is
+                    // gone upstream, which is an answer, not a failure.
+                    if (NpmProxy.notFound(err)) {
+                        result.complete(false);
+                    } else {
+                        result.completeExceptionally(err);
+                    }
+                },
+                () -> result.complete(false)
+            );
+        return result;
+    }
+
+    /**
+     * Whether a failure is the upstream's 404.
+     *
+     * @param err Failure
+     * @return True when its cause chain holds a 404 answer
+     */
+    private static boolean notFound(final Throwable err) {
+        Throwable cause = err;
+        boolean res = false;
+        while (cause != null && !res) {
+            res = cause instanceof com.auto1.pantera.http.PanteraHttpException http
+                && http.status().code() == 404;
+            cause = cause.getCause();
+        }
+        return res;
+    }
+
+    /**
+     * The stored packument of a package, never asking the upstream: the
+     * abbreviated document when one was generated (smaller, with the same
+     * {@code time}), else the full one.
+     *
+     * @param name Package name
+     * @return Document; empty when no packument is stored
+     */
+    private java.util.concurrent.CompletableFuture<java.util.Optional<com.auto1.pantera.asto.Content>>
+        storedPackument(final String name) {
+        return this.storage.getPackageMetadata(name)
+            .flatMap(
+                meta -> {
+                    final Maybe<com.auto1.pantera.asto.Content> doc;
+                    if (meta.abbreviatedHash().isPresent()) {
+                        doc = this.storage.getAbbreviatedContent(name);
+                    } else {
+                        doc = this.storage.getPackageContent(name);
+                    }
+                    return doc;
+                }
+            )
+            .map(java.util.Optional::of)
+            .toSingle(java.util.Optional.empty())
+            .to(hu.akarnokd.rxjava2.interop.SingleInterop.get())
+            .toCompletableFuture();
     }
 
     /**

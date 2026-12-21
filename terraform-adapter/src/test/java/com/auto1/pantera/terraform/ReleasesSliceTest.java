@@ -658,6 +658,87 @@ final class ReleasesSliceTest {
     }
 
     @Test
+    void storedFileWithCooldownOffAsksNobodyAndReadsOnce() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.preseed();
+        fix.ask(ZIP);
+        fix.awaitStored(ZIP);
+        final Fixture node = this.fixture(fix);
+        node.window = Duration.ZERO;
+        node.released = Optional.of(NOW.minus(Duration.ofDays(2)));
+        node.storage.reset();
+        MatcherAssert.assertThat(
+            "served", node.ask(ZIP).status(), new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat("one storage read", node.storage.calls(), new IsEqual<>(1));
+        MatcherAssert.assertThat(
+            "nobody is asked", node.hosts.asked(), new IsEqual<>(List.of())
+        );
+    }
+
+    @Test
+    void storedFileRefusedWhenItsReleaseIsInsideTheWindowNow() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.preseed();
+        fix.ask(ZIP);
+        fix.awaitStored(ZIP);
+        fix.released = Optional.of(NOW.minus(Duration.ofDays(2)));
+        final Fixture node = this.fixture(fix);
+        final ProviderPackageSliceTest.Answer res = node.ask(ZIP);
+        MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
+        MatcherAssert.assertThat(
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_active"))
+        );
+        MatcherAssert.assertThat(
+            "cooldown marker",
+            res.response().headers().values("X-Pantera-Cooldown"),
+            new IsEqual<>(List.of("blocked"))
+        );
+        MatcherAssert.assertThat(
+            "the stored file stays", node.stored(ZIP),
+            new IsEqual<>(Optional.of(Fixture.content(ZIP)))
+        );
+        MatcherAssert.assertThat(
+            "the file is not fetched again", node.hosts.count(UPSTREAM + ZIP), new IsEqual<>(0L)
+        );
+    }
+
+    @Test
+    void storedFileOfUndatedReleaseServed() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.preseed();
+        fix.released = Optional.empty();
+        fix.ask(ZIP);
+        fix.awaitStored(ZIP);
+        MatcherAssert.assertThat(
+            "no date: allowed", this.fixture(fix).ask(ZIP).status(), new IsEqual<>(RsStatus.OK)
+        );
+    }
+
+    @Test
+    void storedFileServedWhenCooldownCannotCheck() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.preseed();
+        fix.released = Optional.of(NOW.minus(Duration.ofDays(2)));
+        fix.window = Duration.ZERO;
+        fix.ask(ZIP);
+        fix.awaitStored(ZIP);
+        final Fixture node = this.fixture(fix);
+        node.window = Duration.ofDays(7);
+        node.cooldown.breakDown();
+        MatcherAssert.assertThat(
+            "a failed check serves a stored file",
+            node.ask(ZIP).status(), new IsEqual<>(RsStatus.OK)
+        );
+        final Fixture open = this.fixture(fix);
+        open.window = Duration.ofDays(7);
+        open.cooldown.openBreaker();
+        MatcherAssert.assertThat(
+            "so does an open breaker", open.ask(ZIP).status(), new IsEqual<>(RsStatus.OK)
+        );
+    }
+
+    @Test
     void sumsServedAfterTheCheck() throws Exception {
         final Fixture fix = this.fixture();
         fix.preseed();

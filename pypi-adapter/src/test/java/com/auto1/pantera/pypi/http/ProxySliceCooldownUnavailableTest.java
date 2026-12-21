@@ -42,7 +42,8 @@ import org.junit.jupiter.api.Test;
 /**
  * While cooldown cannot check a version, a PyPI proxy serves a distribution
  * file it holds and refuses one it does not (403
- * {@code X-Pantera-Cooldown: unavailable}) without asking the upstream.
+ * {@code X-Pantera-Cooldown: unavailable}) without asking the upstream for
+ * it. The upstream serves the project page that dates the version.
  *
  * @since 2.2.21
  */
@@ -53,30 +54,39 @@ final class ProxySliceCooldownUnavailableTest {
      */
     private static final String FILE = "example_project-1.2.3-py3-none-any.whl";
 
+    /**
+     * Project page of the file as the proxy asks the upstream for it.
+     */
+    private static final String PAGE = "/example-project/";
+
     @Test
     void refusesAFileNotCached() {
         final AtomicInteger asked = new AtomicInteger();
         final Storage storage = new InMemoryStorage();
-        final Response rsp = ProxySliceCooldownUnavailableTest.get(storage, asked);
+        final Response rsp = ProxySliceCooldownUnavailableTest.get(
+            storage, asked, new AtomicInteger()
+        );
         MatcherAssert.assertThat("403", rsp.status().code(), new IsEqual<>(403));
         MatcherAssert.assertThat(
             "marker",
             rsp.headers().values("X-Pantera-Cooldown"), new IsEqual<>(List.of("unavailable"))
         );
-        MatcherAssert.assertThat("upstream not asked", asked.get(), new IsEqual<>(0));
+        MatcherAssert.assertThat("file not asked for", asked.get(), new IsEqual<>(0));
     }
 
     @Test
     void servesACachedFile() {
-        final AtomicInteger asked = new AtomicInteger();
+        final AtomicInteger all = new AtomicInteger();
         final Storage storage = new InMemoryStorage();
         storage.save(
             new Key.From(ProxySliceCooldownUnavailableTest.FILE),
             new Content.From("wheel".getBytes(StandardCharsets.UTF_8))
         ).join();
-        final Response rsp = ProxySliceCooldownUnavailableTest.get(storage, asked);
+        final Response rsp = ProxySliceCooldownUnavailableTest.get(
+            storage, new AtomicInteger(), all
+        );
         MatcherAssert.assertThat("served", rsp.status().code(), new IsEqual<>(200));
-        MatcherAssert.assertThat("upstream not asked", asked.get(), new IsEqual<>(0));
+        MatcherAssert.assertThat("upstream not asked", all.get(), new IsEqual<>(0));
     }
 
     @Test
@@ -109,12 +119,7 @@ final class ProxySliceCooldownUnavailableTest {
         final Storage storage = new InMemoryStorage();
         final Response rsp = new ProxySlice(
             new NoClients(), Authenticator.ANONYMOUS,
-            (line, headers, body) -> {
-                asked.incrementAndGet();
-                return CompletableFuture.completedFuture(
-                    ResponseBuilder.ok().body("wheel".getBytes(StandardCharsets.UTF_8)).build()
-                );
-            },
+            ProxySliceCooldownUnavailableTest.upstream(asked, new AtomicInteger()),
             storage, new FromStorageCache(storage), Optional.empty(), "my-pypi-proxy",
             "pypi-proxy", new Unchecked(CooldownResult.allowed()), new FailingDates(),
             (line, headers, body) -> CompletableFuture.completedFuture(
@@ -130,15 +135,12 @@ final class ProxySliceCooldownUnavailableTest {
         MatcherAssert.assertThat("fetched", asked.get(), new IsEqual<>(1));
     }
 
-    private static Response get(final Storage storage, final AtomicInteger asked) {
-        final Slice upstream = (line, headers, body) -> {
-            asked.incrementAndGet();
-            return CompletableFuture.completedFuture(
-                ResponseBuilder.ok().body("wheel".getBytes(StandardCharsets.UTF_8)).build()
-            );
-        };
+    private static Response get(
+        final Storage storage, final AtomicInteger asked, final AtomicInteger all
+    ) {
         return new ProxySlice(
-            new NoClients(), Authenticator.ANONYMOUS, upstream, storage,
+            new NoClients(), Authenticator.ANONYMOUS,
+            ProxySliceCooldownUnavailableTest.upstream(asked, all), storage,
             new FromStorageCache(storage), Optional.empty(), "my-pypi-proxy", "pypi-proxy",
             new Unchecked(), new NoDates(),
             (line, headers, body) -> CompletableFuture.completedFuture(
@@ -148,6 +150,33 @@ final class ProxySliceCooldownUnavailableTest {
             new RequestLine(RqMethod.GET, "/" + ProxySliceCooldownUnavailableTest.FILE),
             Headers.EMPTY, Content.EMPTY
         ).join();
+    }
+
+    /**
+     * Upstream that serves the project page, which dates the version, and
+     * the file.
+     * @param asked Counter of the requests for the file
+     * @param all Counter of all requests
+     * @return Upstream
+     */
+    private static Slice upstream(final AtomicInteger asked, final AtomicInteger all) {
+        return (line, headers, body) -> {
+            all.incrementAndGet();
+            final byte[] answer;
+            if (ProxySliceCooldownUnavailableTest.PAGE.equals(line.uri().getPath())) {
+                answer = String.format(
+                    "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"example-project\","
+                        + "\"files\":[{\"filename\":\"%1$s\","
+                        + "\"url\":\"https://files.example/packages/aa/%1$s\","
+                        + "\"hashes\":{},\"upload-time\":\"2020-01-01T00:00:00Z\"}]}",
+                    ProxySliceCooldownUnavailableTest.FILE
+                ).getBytes(StandardCharsets.UTF_8);
+            } else {
+                asked.incrementAndGet();
+                answer = "wheel".getBytes(StandardCharsets.UTF_8);
+            }
+            return CompletableFuture.completedFuture(ResponseBuilder.ok().body(answer).build());
+        };
     }
 
     /**
@@ -197,6 +226,13 @@ final class ProxySliceCooldownUnavailableTest {
         @Override
         public CompletableFuture<CooldownResult> evaluate(
             final CooldownRequest request, final CooldownInspector inspector
+        ) {
+            return CompletableFuture.completedFuture(this.result);
+        }
+
+        @Override
+        public CompletableFuture<CooldownResult> evaluateWithKnownDate(
+            final CooldownRequest request, final Optional<Instant> date
         ) {
             return CompletableFuture.completedFuture(this.result);
         }

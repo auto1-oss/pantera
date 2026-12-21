@@ -12,6 +12,7 @@ package com.auto1.pantera.composer.http.proxy;
 
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
+import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.log.EcsMdc;
 import com.auto1.pantera.http.log.RequestContextHeaders;
@@ -30,10 +31,13 @@ import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.UpstreamCircuitOpenException;
+import com.auto1.pantera.http.context.ContextualExecutor;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.headers.Login;
 import com.auto1.pantera.http.resilience.InFlightGuard;
+import com.auto1.pantera.http.resilience.SingleFlight;
 import com.auto1.pantera.http.rq.RequestLine;
+import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.scheduling.ProxyArtifactEvent;
 
 import java.time.Duration;
@@ -41,6 +45,7 @@ import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.nio.charset.StandardCharsets;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -48,7 +53,9 @@ import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ForkJoinPool;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 import org.slf4j.MDC;
 
 /**
@@ -77,6 +84,14 @@ import org.slf4j.MDC;
  * real, reachable integrity path in {@link ProxyDownloadSlice}.
  */
 final class CachedProxySlice implements Slice {
+
+    /**
+     * A stored list this young is taken as the upstream's current one by a
+     * download whose version it does not hold ({@link #current}): the
+     * upstream is not asked again for it. A list the upstream confirmed
+     * unchanged is re-saved ({@link #touchCache}), so it counts from then.
+     */
+    static final Duration RECHECK = Duration.ofMinutes(1);
 
     private final Slice remote;
     private final Cache cache;
@@ -113,6 +128,12 @@ final class CachedProxySlice implements Slice {
      * Store for upstream Last-Modified headers (conditional requests).
      */
     private final ConcurrentHashMap<String, String> lastModifiedStore;
+
+    /**
+     * Lists fetched for downloads ({@link #current}), by list name:
+     * concurrent downloads of one package wait on one fetch.
+     */
+    private final SingleFlight<String, Fetched> fetches;
 
     /**
      * @param remote Remote slice
@@ -202,6 +223,173 @@ final class CachedProxySlice implements Slice {
         this.upstreamUrl = upstreamUrl;
         this.refreshing = new InFlightGuard(Duration.ofMinutes(10));
         this.lastModifiedStore = new ConcurrentHashMap<>();
+        this.fetches = new SingleFlight<>(
+            Duration.ofMinutes(5),
+            10_000,
+            ContextualExecutor.contextualize(ForkJoinPool.commonPool())
+        );
+    }
+
+    /**
+     * The package list {@code name} ({@code vendor/pkg}, or
+     * {@code vendor/pkg~dev} for the dev branches) as the upstream has it
+     * now, for a dist download whose version the stored list does not hold
+     * (or with no list stored): the archive is judged by the release date
+     * of its version, which only the list gives. The list is fetched and
+     * stored as for a client's list request ({@link #fetchThroughCache}),
+     * and is not stored for a Troubleshoot replay. A stored list younger
+     * than {@link #RECHECK} is taken as current without asking the
+     * upstream; an older one is first checked with the upstream's
+     * {@code Last-Modified} when one was captured ({@link #recheck}).
+     * Concurrent calls for one list share one fetch.
+     *
+     * @param name List name
+     * @param rqheaders Headers of the download request
+     * @return 200 with the list fetched; 304 when the stored list is the
+     *  current one (read it from storage); 404 when the upstream has no such
+     *  package; another status (502 with the upstream breaker's marker kept)
+     *  when the upstream could not answer
+     */
+    CompletableFuture<Response> current(final String name, final Headers rqheaders) {
+        final Headers headers = CachedProxySlice.unconditional(
+            CachedProxySlice.withRequestContext(rqheaders)
+        );
+        final CompletableFuture<Fetched> fetched;
+        if (!CachedProxySlice.isStorableName(name)) {
+            fetched = CompletableFuture.completedFuture(new Fetched(RsStatus.NOT_FOUND));
+        } else if (RequestTrace.instance().traced(headers)) {
+            // A replay fetches for itself: what it fetched is not stored,
+            // so another download must not take it for the stored list.
+            fetched = this.fetchCurrent(name, headers);
+        } else {
+            fetched = this.fetches.load(name, () -> this.fetchCurrent(name, headers));
+        }
+        return fetched.thenApply(Fetched::response);
+    }
+
+    /**
+     * Fetch the list {@code name} for {@link #current}, unless the stored one
+     * is young enough to be taken as current.
+     *
+     * @param name List name
+     * @param headers Request headers carrying the request context
+     * @return What the upstream answered, the body read
+     */
+    private CompletableFuture<Fetched> fetchCurrent(final String name, final Headers headers) {
+        final Storage storage = this.repo.storage();
+        final Key stored = new Key.From(name + ".json");
+        final RequestLine line = new RequestLine(RqMethod.GET, "/p2/" + name + ".json");
+        return storage.exists(stored).thenCompose(exists -> {
+            final CompletableFuture<Boolean> recent;
+            if (exists) {
+                recent = new CacheTimeControl(storage, CachedProxySlice.RECHECK)
+                    .validate(stored, Remote.EMPTY).toCompletableFuture();
+            } else {
+                recent = CompletableFuture.completedFuture(false);
+            }
+            return recent.thenCompose(current -> {
+                final CompletableFuture<Response> answer;
+                if (current) {
+                    answer = CompletableFuture.completedFuture(
+                        ResponseBuilder.from(RsStatus.NOT_MODIFIED).build()
+                    );
+                } else if (exists) {
+                    answer = this.recheck(line, headers, name);
+                } else {
+                    // Unconditional without a stored list: a 304 would
+                    // leave nothing to read the version from.
+                    answer = this.fetchThroughCache(
+                        line, headers, name, false, CacheControl.Standard.NO_CACHE
+                    );
+                }
+                return answer.thenCompose(
+                    resp -> resp.body().asBytesFuture().thenApply(
+                        bytes -> new Fetched(resp.status(), resp.headers(), bytes)
+                    )
+                );
+            });
+        });
+    }
+
+    /**
+     * Ask the upstream whether a stored list changed, as the
+     * stale-while-revalidate refresh does ({@link #revalidateOrRefresh}):
+     * with the {@code Last-Modified} captured for it, when there is one. A
+     * {@code 304} re-saves the stored list, which makes it fresh again (a
+     * Troubleshoot replay leaves it as it is); a changed list, or one with
+     * no captured {@code Last-Modified}, is fetched and stored through
+     * {@link #fetchThroughCache}, past the list's lifetime: a list stored
+     * minutes ago that lacks the version must really be asked for again.
+     *
+     * @param line List request line
+     * @param headers Request headers carrying the request context
+     * @param name List name
+     * @return 304 when the stored list is current, else the list fetch's answer
+     */
+    private CompletableFuture<Response> recheck(
+        final RequestLine line, final Headers headers, final String name
+    ) {
+        final String since = this.lastModifiedStore.get(line.uri().getPath());
+        if (since == null) {
+            return this.fetchThroughCache(
+                line, headers, name, false, CacheControl.Standard.NO_CACHE
+            );
+        }
+        final UpstreamFailure failure = new UpstreamFailure();
+        return this.remote.response(
+            line, Headers.from("If-Modified-Since", since), Content.EMPTY
+        ).thenCompose(response -> {
+            final CompletableFuture<Response> res;
+            if (response.status() == RsStatus.NOT_MODIFIED) {
+                res = response.body().asBytesFuture().thenCompose(ignored -> {
+                    final CompletableFuture<?> touched;
+                    if (RequestTrace.instance().traced(headers)) {
+                        touched = CompletableFuture.completedFuture(null);
+                    } else {
+                        touched = this.touchCache(name);
+                    }
+                    return touched.thenApply(
+                        nothing -> ResponseBuilder.from(RsStatus.NOT_MODIFIED).build()
+                    );
+                });
+            } else if (CachedProxySlice.isUpstreamFailure(response.status().code())) {
+                failure.record(response.headers());
+                res = response.body().asBytesFuture().thenApply(
+                    ignored -> this.missResponse(failure, name, headers, false)
+                );
+            } else {
+                // Changed (or the upstream does not honour the condition):
+                // the merge + rewrite + save path stays the only writer.
+                res = response.body().asBytesFuture().thenCompose(
+                    ignored -> this.fetchThroughCache(
+                        line, headers, name, false, CacheControl.Standard.NO_CACHE
+                    )
+                );
+            }
+            return res;
+        }).exceptionally(err -> {
+            failure.record(err);
+            return this.missResponse(failure, name, headers, false);
+        });
+    }
+
+    /**
+     * Request headers without the client's conditions: the list fetched
+     * for a download must come back whole, never as the {@code 304} a
+     * client's {@code If-Modified-Since} would get.
+     *
+     * @param headers Request headers
+     * @return Copy without {@code If-Modified-Since} / {@code If-None-Match}
+     */
+    private static Headers unconditional(final Headers headers) {
+        return new Headers(
+            headers.stream()
+                .filter(
+                    hdr -> !"If-Modified-Since".equalsIgnoreCase(hdr.getKey())
+                        && !"If-None-Match".equalsIgnoreCase(hdr.getKey())
+                )
+                .collect(Collectors.toCollection(ArrayList::new))
+        );
     }
 
     @Override
@@ -691,6 +879,30 @@ final class CachedProxySlice implements Slice {
         final String name,
         final boolean foreground
     ) {
+        return this.fetchThroughCache(
+            line, headers, name, foreground, new CacheTimeControl(this.repo.storage())
+        );
+    }
+
+    /**
+     * Fetch package through cache.
+     *
+     * @param line Request line
+     * @param headers Request headers (carry the request's trace id)
+     * @param name Package name
+     * @param foreground Whether the client waits on this lookup (false when
+     *  the caller reports the outcome)
+     * @param control Whether the cache's copy is taken: the lifetime of a
+     *  list, or never when the upstream must be asked
+     * @return Response future
+     */
+    private CompletableFuture<Response> fetchThroughCache(
+        final RequestLine line,
+        final Headers headers,
+        final String name,
+        final boolean foreground,
+        final CacheControl control
+    ) {
         // Package name for merge: strip ~dev suffix since Packagist JSON uses base name
         final String packageName = name.replaceAll("~dev$", "");
         // Records whether the upstream failed to answer (unreachable, 5xx,
@@ -739,7 +951,7 @@ final class CachedProxySlice implements Slice {
                         );
                     })
             ),
-            new CacheTimeControl(this.repo.storage())
+            control
         ).thenCompose((java.util.Optional<? extends Content> pkgs) -> {
             if (pkgs.isEmpty()) {
                 return CompletableFuture.completedFuture(
@@ -1257,5 +1469,57 @@ final class CachedProxySlice implements Slice {
             }
         }
         return true;
+    }
+
+    /**
+     * The answer of a list fetch for {@link #current}, its body read, so
+     * every download waiting on the fetch gets a response of its own.
+     */
+    private static final class Fetched {
+        /**
+         * Status.
+         */
+        private final RsStatus status;
+
+        /**
+         * Headers.
+         */
+        private final Headers headers;
+
+        /**
+         * Body.
+         */
+        private final byte[] body;
+
+        /**
+         * Answer without headers or body.
+         * @param status Status
+         */
+        private Fetched(final RsStatus status) {
+            this(status, Headers.EMPTY, new byte[0]);
+        }
+
+        /**
+         * Ctor.
+         * @param status Status
+         * @param headers Headers
+         * @param body Body, not changed afterwards
+         */
+        private Fetched(final RsStatus status, final Headers headers, final byte[] body) {
+            this.status = status;
+            this.headers = headers;
+            this.body = body;
+        }
+
+        /**
+         * A response of this answer.
+         * @return Response
+         */
+        Response response() {
+            return ResponseBuilder.from(this.status)
+                .headers(this.headers)
+                .body(new Content.From(this.body))
+                .build();
+        }
     }
 }

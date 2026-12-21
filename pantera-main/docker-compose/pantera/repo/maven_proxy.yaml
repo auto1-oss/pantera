@@ -5,3 +5,5 @@ repo:
     path: /var/pantera/data
   remotes:
     - url: https://repo1.maven.org/maven2
+  cooldown:
+    duration: P7D

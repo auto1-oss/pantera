@@ -210,6 +210,12 @@ public final class ProviderShasums {
     private final Cache<String, Instant> modified;
 
     /**
+     * Lookups of the registry's date of a stored version, by version: one at
+     * a time, and one that failed is not repeated for a minute.
+     */
+    private final Cache<String, Looked> looked;
+
+    /**
      * Ctor with the system clock, reading the keyring on the storage read
      * pool.
      *
@@ -267,6 +273,7 @@ public final class ProviderShasums {
         this.executor = executor;
         this.responses = new TerraformCooldownResponseFactory();
         this.modified = Caffeine.newBuilder().maximumSize(10_000L).build();
+        this.looked = Caffeine.newBuilder().maximumSize(10_000L).build();
     }
 
     /**
@@ -323,6 +330,94 @@ public final class ProviderShasums {
                 return res;
             }
         ).exceptionally(err -> this.failed(asked, err));
+    }
+
+    /**
+     * Cooldown of a version whose package is stored: the answer refusing it
+     * when it is inside the window, judged by the date alone (the newest of
+     * the registry's cached date and the {@code Last-Modified} remembered
+     * for the stored {@code SHA256SUMS}). Where cooldown does not apply
+     * nothing is asked of anybody. A date that cannot be had, a check that
+     * cannot be made or any other failure admits the version, as it was when
+     * it was stored: only a block refuses.
+     *
+     * @param ns Namespace
+     * @param type Type
+     * @param version Version
+     * @param headers Request headers: reason slot, login
+     * @return The refusal, empty to serve the stored package; never fails
+     */
+    public CompletableFuture<Optional<Response>> blockedStored(
+        final String ns, final String type, final String version, final Headers headers
+    ) {
+        CompletableFuture<Optional<Response>> res;
+        try {
+            final Asked asked = new Asked(
+                this.rname, ns.toLowerCase(Locale.ROOT), type.toLowerCase(Locale.ROOT), version,
+                "", "", headers, ProviderShasums.user(headers), this.clock.instant(),
+                new CallerContext()
+            );
+            if (this.applies(asked)) {
+                res = this.lookedUp(asked).handle(
+                    (date, err) -> {
+                        final Optional<Instant> remembered = Optional.ofNullable(
+                            this.modified.getIfPresent(asked.sumsKey().string())
+                        );
+                        final Optional<Instant> registered;
+                        if (err == null) {
+                            registered = date;
+                        } else {
+                            registered = Optional.empty();
+                        }
+                        return ProviderShasums.newest(registered, remembered);
+                    }
+                ).thenCompose(
+                    date -> {
+                        final CompletableFuture<Optional<Response>> next;
+                        if (date.isPresent()) {
+                            next = this.cooled(asked, date.get(), true).thenApply(
+                                out -> out
+                                    .filter(
+                                        refusal -> refusal instanceof ShasumsOutcome.Refusal found
+                                            && ProviderShasums.COOLDOWN.equals(found.reason())
+                                    ).map(refusal -> ((ShasumsOutcome.Refusal) refusal).response())
+                            );
+                        } else {
+                            next = CompletableFuture.completedFuture(Optional.empty());
+                        }
+                        return next;
+                    }
+                ).exceptionally(err -> Optional.empty());
+            } else {
+                res = CompletableFuture.completedFuture(Optional.empty());
+            }
+        } catch (final IllegalArgumentException | IllegalStateException err) {
+            res = CompletableFuture.completedFuture(Optional.empty());
+        }
+        return res;
+    }
+
+    /**
+     * The registry's date of a stored version, shared between requests while
+     * it is asked for, and a failed lookup remembered for a minute.
+     *
+     * @param asked What was asked
+     * @return Date; fails as the registry's lookup does
+     */
+    private CompletableFuture<Optional<Instant>> lookedUp(final Asked asked) {
+        final Instant now = this.clock.instant();
+        return this.looked.asMap().compute(
+            String.join("/", asked.ns(), asked.type(), asked.version()),
+            (key, old) -> {
+                final Looked next;
+                if (old != null && old.fresh(now)) {
+                    next = old;
+                } else {
+                    next = new Looked(this.released(asked.ns(), asked.type(), asked.version()), now);
+                }
+                return next;
+            }
+        ).date();
     }
 
     /**
@@ -1298,6 +1393,28 @@ public final class ProviderShasums {
      * @param modified Its Last-Modified
      */
     private record Fetched(byte[] bytes, Optional<Instant> modified) {
+    }
+
+    /**
+     * A lookup of the registry's date of a version, and when it started.
+     *
+     * @param date The lookup
+     * @param since When it started
+     */
+    private record Looked(CompletableFuture<Optional<Instant>> date, Instant since) {
+
+        /**
+         * Whether it is shared: one under way is, a failed one for a minute.
+         * A date found is the registry client's to keep.
+         *
+         * @param now Now
+         * @return True to reuse it
+         */
+        boolean fresh(final Instant now) {
+            return !this.date.isDone()
+                || this.date.isCompletedExceptionally()
+                && this.since.plusSeconds(60L).isAfter(now);
+        }
     }
 
     /**
