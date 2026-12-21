@@ -2442,7 +2442,7 @@ curl -X PUT http://localhost:8086/api/v1/cooldown/config \
 
 ### GET /api/v1/cooldown/overview
 
-List all proxy repositories that have cooldown enabled, including the active block count for each.
+List all proxy repositories that have cooldown enabled, including the active block count for each. A repository's own cooldown settings (its `cooldown` block, or `PUT /api/v1/cooldown/config`) come first, then its type's, then the global ones: a repository is listed with the window in force for it.
 
 **Authentication:** JWT Bearer token required.
 **Permission:** `api_cooldown_permissions:read`
