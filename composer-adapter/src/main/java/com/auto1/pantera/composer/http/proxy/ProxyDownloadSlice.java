@@ -314,7 +314,7 @@ public final class ProxyDownloadSlice implements Slice {
                         );
                     }
                     return this.fetchAndCache(
-                        line, headers, ctx, packageName, version, distKey, ref, listed
+                        line, headers, ctx, packageName, version, distKey, listed
                     );
                 }));
             });
@@ -352,7 +352,6 @@ public final class ProxyDownloadSlice implements Slice {
         final String packageName,
         final String version,
         final Key distKey,
-        final Optional<String> ref,
         final Optional<Listed> listed
     ) {
         final String owner = new Login(headers).getValue();
