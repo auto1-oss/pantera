@@ -641,18 +641,25 @@ public class NpmProxy {
     }
 
     /**
-     * INFO-log a completed background refresh with its outcome. Refreshes
-     * fire at most once per package per metadata-TTL window, so the volume
-     * is negligible — and their absence from the log stream is exactly what
-     * made the 2.2.6 stale-metadata incident undiagnosable from ELK.
+     * Log a completed background refresh with its outcome: INFO when the
+     * packument was downloaded again ({@code content_changed},
+     * {@code full_refetch}), whose absence from the log stream is exactly
+     * what made the 2.2.6 stale-metadata incident undiagnosable from ELK;
+     * DEBUG for {@code not_modified}, which a package in use gets every
+     * metadata-TTL window (10 minutes).
      *
      * @param name Package name
      * @param outcome One of {@code content_changed}, {@code not_modified},
      *  {@code full_refetch}
      */
     private void logRefreshOutcome(final String name, final String outcome) {
-        EcsLogger.info("com.auto1.pantera.npm.proxy")
-            .message("Packument background refresh: " + outcome)
+        final EcsLogger log;
+        if ("not_modified".equals(outcome)) {
+            log = EcsLogger.debug("com.auto1.pantera.npm.proxy");
+        } else {
+            log = EcsLogger.info("com.auto1.pantera.npm.proxy");
+        }
+        log.message("Packument background refresh: " + outcome)
             .eventCategory("database")
             .eventAction("stale_while_revalidate")
             .eventOutcome("success")

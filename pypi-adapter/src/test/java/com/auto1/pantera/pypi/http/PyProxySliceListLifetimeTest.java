@@ -110,9 +110,13 @@ final class PyProxySliceListLifetimeTest {
             upstream.conditions(),
             new IsEqual<>(List.of("", PyProxySliceListLifetimeTest.ETAG))
         );
-        TimeUnit.MILLISECONDS.sleep(300L);
-        final String body = PyProxySliceListLifetimeTest.get(proxy);
-        TimeUnit.MILLISECONDS.sleep(300L);
+        // Requests keep coming after the 304: a page the 304 did not make
+        // fresh again would start another refresh once the first one ended.
+        String body = "";
+        for (int idx = 0; idx < 20; idx += 1) {
+            body = PyProxySliceListLifetimeTest.get(proxy);
+            TimeUnit.MILLISECONDS.sleep(50L);
+        }
         MatcherAssert.assertThat("no refresh after the 304", upstream.asked(), new IsEqual<>(2));
         MatcherAssert.assertThat(
             "the stored page is served",

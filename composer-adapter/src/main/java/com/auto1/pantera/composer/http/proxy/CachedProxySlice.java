@@ -42,6 +42,7 @@ import com.auto1.pantera.http.fault.Fault.ChecksumAlgo;
 import com.auto1.pantera.http.fault.Result;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.headers.Login;
+import com.auto1.pantera.http.resilience.InFlightGuard;
 import com.auto1.pantera.http.resilience.SingleFlight;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
@@ -64,7 +65,6 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -125,8 +125,10 @@ final class CachedProxySlice implements Slice {
 
     /**
      * Packages currently being refreshed in background (stale-while-revalidate).
+     * An entry older than ten minutes is taken as abandoned, so a refresh
+     * that never completes does not stop the list from being refreshed.
      */
-    private final ConcurrentHashMap.KeySetView<String, Boolean> refreshing;
+    private final InFlightGuard refreshing;
 
     /**
      * Validators of the stored lists and the upstream's {@code 304}
@@ -237,7 +239,7 @@ final class CachedProxySlice implements Slice {
         this.rname = rname;
         this.base = base;
         this.upstreamUrl = upstreamUrl;
-        this.refreshing = ConcurrentHashMap.newKeySet();
+        this.refreshing = new InFlightGuard(Duration.ofMinutes(10));
         this.lists = new ListRevalidation();
         final Storage storage = repo.storage();
         this.cacheWriter = storage == null
@@ -393,19 +395,24 @@ final class CachedProxySlice implements Slice {
         final Headers headers,
         final String name
     ) {
-        if (this.refreshing.add(name)) {
+        if (this.refreshing.tryBegin(name)) {
             // The headers carry the request context captured in response();
             // the pool worker that runs the refresh may still hold an
             // earlier, unrelated request's MDC, so that is cleared first.
+            // The refresh holds no thread while it waits on the upstream.
             final String trace = CachedProxySlice.traceId(headers);
             CompletableFuture.runAsync(() -> {
                 MDC.remove(EcsMdc.TRACE_ID);
                 MDC.remove(EcsMdc.CLIENT_IP);
                 RequestContextHeaders.bindToMdc(headers);
                 try {
-                    this.refresh(line, headers, name, trace);
+                    this.refresh(line, headers, name, trace).whenComplete(
+                        (ignored, err) -> this.refreshing.end(name)
+                    );
+                } catch (final RuntimeException err) {
+                    this.refreshing.end(name);
+                    this.refreshFailed(headers, name, trace, err);
                 } finally {
-                    this.refreshing.remove(name);
                     MDC.remove(EcsMdc.TRACE_ID);
                     MDC.remove(EcsMdc.CLIENT_IP);
                 }
@@ -414,79 +421,122 @@ final class CachedProxySlice implements Slice {
     }
 
     /**
-     * Run one stale-while-revalidate refresh and log its outcome.
+     * Run one stale-while-revalidate refresh and log its outcome, without
+     * holding a thread while the upstream answers.
      *
      * @param line Request line
      * @param headers Request headers carrying the request context
      * @param name Package name
      * @param trace Trace id of the originating request, or null
+     * @return Future completed once the outcome is logged; never failed
      */
-    private void refresh(
+    private CompletableFuture<Void> refresh(
         final RequestLine line,
         final Headers headers,
         final String name,
         final String trace
     ) {
-        try {
-            final Response refreshed =
-                this.fetchThroughCache(line, headers, name, false).join();
-            refreshed.body().discard().join();
-            RequestContextHeaders.bindToMdc(headers);
-            if (refreshed.status() == RsStatus.NOT_MODIFIED) {
-                // The stored list is current: fresh for another lifetime
-                this.lists.notModified(name);
-                EcsLogger.debug("com.auto1.pantera.composer")
-                    .message("Background refresh: list not modified")
-                    .eventCategory("database")
-                    .eventAction("stale_while_revalidate")
-                    .eventOutcome("success")
-                    .field("repository.name", this.rname)
-                    .field("package.name", name)
-                    .field("trace.id", trace)
-                    .field("log.source", "application")
-                    .log();
-            } else if (refreshed.status().success()) {
-                EcsLogger.debug("com.auto1.pantera.composer")
-                    .message("Background refresh completed")
-                    .eventCategory("database")
-                    .eventAction("stale_while_revalidate")
-                    .eventOutcome("success")
-                    .field("repository.name", this.rname)
-                    .field("package.name", name)
-                    .field("trace.id", trace)
-                    .field("log.source", "application")
-                    .log();
-            } else {
-                EcsLogger.warn("com.auto1.pantera.composer")
-                    .message(
-                        "Background refresh of stale metadata failed (status "
-                            + refreshed.status().code()
-                            + "); the cached copy stays served"
-                    )
-                    .eventCategory("database")
-                    .eventAction("stale_while_revalidate")
-                    .eventOutcome("failure")
-                    .field("event.reason", "upstream_unavailable")
-                    .field("repository.name", this.rname)
-                    .field("package.name", name)
-                    .field("trace.id", trace)
-                    .field("log.source", "application")
-                    .log();
+        return this.fetchThroughCache(line, headers, name, false).thenCompose(
+            refreshed -> refreshed.body().discard().thenApply(ignored -> refreshed)
+        ).handle(
+            (refreshed, err) -> {
+                // The outcome is logged on the thread that completed the
+                // refresh: the request context is bound for the log lines
+                // and that thread's own context put back afterwards.
+                final Map<String, String> previous = MDC.getCopyOfContextMap();
+                try {
+                    RequestContextHeaders.bindToMdc(headers);
+                    if (err != null) {
+                        this.refreshFailed(headers, name, trace, err);
+                    } else {
+                        this.refreshed(refreshed, name, trace);
+                    }
+                } finally {
+                    if (previous == null) {
+                        MDC.clear();
+                    } else {
+                        MDC.setContextMap(previous);
+                    }
+                }
+                return null;
             }
-        } catch (final Exception err) {
-            RequestContextHeaders.bindToMdc(headers);
-            EcsLogger.warn("com.auto1.pantera.composer")
-                .message("Background refresh of stale metadata failed; the cached copy stays served")
+        );
+    }
+
+    /**
+     * Record and log the outcome of a stale-while-revalidate refresh.
+     *
+     * @param refreshed Response of the refresh
+     * @param name Package name
+     * @param trace Trace id of the originating request, or null
+     */
+    private void refreshed(final Response refreshed, final String name, final String trace) {
+        if (refreshed.status() == RsStatus.NOT_MODIFIED) {
+            // The stored list is current: fresh for another lifetime
+            this.lists.notModified(name);
+            EcsLogger.debug("com.auto1.pantera.composer")
+                .message("Background refresh: list not modified")
                 .eventCategory("database")
                 .eventAction("stale_while_revalidate")
-                .eventOutcome("failure")
+                .eventOutcome("success")
                 .field("repository.name", this.rname)
                 .field("package.name", name)
                 .field("trace.id", trace)
-                .error(err)
+                .field("log.source", "application")
+                .log();
+        } else if (refreshed.status().success()) {
+            EcsLogger.debug("com.auto1.pantera.composer")
+                .message("Background refresh completed")
+                .eventCategory("database")
+                .eventAction("stale_while_revalidate")
+                .eventOutcome("success")
+                .field("repository.name", this.rname)
+                .field("package.name", name)
+                .field("trace.id", trace)
+                .field("log.source", "application")
+                .log();
+        } else {
+            EcsLogger.warn("com.auto1.pantera.composer")
+                .message(
+                    "Background refresh of stale metadata failed (status "
+                        + refreshed.status().code()
+                        + "); the cached copy stays served"
+                )
+                .eventCategory("database")
+                .eventAction("stale_while_revalidate")
+                .eventOutcome("failure")
+                .field("event.reason", "upstream_unavailable")
+                .field("repository.name", this.rname)
+                .field("package.name", name)
+                .field("trace.id", trace)
                 .field("log.source", "application")
                 .log();
         }
+    }
+
+    /**
+     * Log a stale-while-revalidate refresh that failed with an error.
+     *
+     * @param headers Request headers carrying the request context
+     * @param name Package name
+     * @param trace Trace id of the originating request, or null
+     * @param err Error
+     */
+    private void refreshFailed(
+        final Headers headers, final String name, final String trace, final Throwable err
+    ) {
+        RequestContextHeaders.bindToMdc(headers);
+        EcsLogger.warn("com.auto1.pantera.composer")
+            .message("Background refresh of stale metadata failed; the cached copy stays served")
+            .eventCategory("database")
+            .eventAction("stale_while_revalidate")
+            .eventOutcome("failure")
+            .field("repository.name", this.rname)
+            .field("package.name", name)
+            .field("trace.id", trace)
+            .error(err)
+            .field("log.source", "application")
+            .log();
     }
 
     /**

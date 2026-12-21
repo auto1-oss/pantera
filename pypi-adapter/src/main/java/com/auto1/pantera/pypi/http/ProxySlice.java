@@ -1064,9 +1064,9 @@ final class ProxySlice implements Slice {
     }
 
     /**
-     * Whether a stored page is fresh: stored within its lifetime, or a
-     * project page the upstream confirmed unchanged ({@code 304}) within it.
-     * The PEP 658 metadata of a file keeps its own, longer lifetime.
+     * Whether a stored page is fresh: stored within its lifetime, or
+     * confirmed unchanged by the upstream ({@code 304}) within it. The PEP
+     * 658 metadata of a file keeps its own, longer lifetime.
      *
      * @param line Client-shaped request line of the page
      * @param key Storage key of the page
@@ -1074,15 +1074,18 @@ final class ProxySlice implements Slice {
      */
     private CompletionStage<Boolean> fresh(final RequestLine line, final Key key) {
         final String path = line.uri().getPath();
-        final CompletionStage<Boolean> res;
+        final CacheControl control;
+        final Duration lifetime;
         if (path != null && path.endsWith(".metadata")) {
-            res = this.fileMetadataControl.validate(key, Remote.EMPTY);
+            control = this.fileMetadataControl;
+            lifetime = CacheTimeControl.FILE_METADATA_TTL;
         } else {
-            res = this.indexCacheControl.validate(key, Remote.EMPTY).thenApply(
-                stored -> stored || this.lists.confirmedWithin(key.string(), this.listLifetime)
-            );
+            control = this.indexCacheControl;
+            lifetime = this.listLifetime;
         }
-        return res;
+        return control.validate(key, Remote.EMPTY).thenApply(
+            stored -> stored || this.lists.confirmedWithin(key.string(), lifetime)
+        );
     }
 
     /**

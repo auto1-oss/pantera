@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import org.hamcrest.MatcherAssert;
@@ -66,13 +67,12 @@ final class ComposerListLifetimeTest {
     @Test
     @Timeout(20)
     void aListOlderThanTenMinutesIsRefreshed() throws Exception {
-        final InMemoryStorage mem = new InMemoryStorage();
-        mem.save(ComposerListLifetimeTest.LIST, new Content.From(ComposerListLifetimeTest.list()))
+        final Clocked storage = new Clocked(new InMemoryStorage());
+        storage.save(ComposerListLifetimeTest.LIST, new Content.From(ComposerListLifetimeTest.list()))
             .join();
+        storage.storedAgo(ComposerListLifetimeTest.LIST, Duration.ofMinutes(11));
         final Upstream upstream = new Upstream();
-        final Slice proxy = ComposerListLifetimeTest.proxy(
-            upstream, new Aged(mem, Duration.ofMinutes(11))
-        );
+        final Slice proxy = ComposerListLifetimeTest.proxy(upstream, storage);
         MatcherAssert.assertThat(ComposerListLifetimeTest.get(proxy), new IsEqual<>(200));
         upstream.await(1);
         MatcherAssert.assertThat("refreshed once", upstream.asked(), new IsEqual<>(1));
@@ -81,13 +81,12 @@ final class ComposerListLifetimeTest {
     @Test
     @Timeout(20)
     void aListYoungerThanTenMinutesIsServedWithoutAskingTheUpstream() throws Exception {
-        final InMemoryStorage mem = new InMemoryStorage();
-        mem.save(ComposerListLifetimeTest.LIST, new Content.From(ComposerListLifetimeTest.list()))
+        final Clocked storage = new Clocked(new InMemoryStorage());
+        storage.save(ComposerListLifetimeTest.LIST, new Content.From(ComposerListLifetimeTest.list()))
             .join();
+        storage.storedAgo(ComposerListLifetimeTest.LIST, Duration.ofMinutes(9));
         final Upstream upstream = new Upstream();
-        final Slice proxy = ComposerListLifetimeTest.proxy(
-            upstream, new Aged(mem, Duration.ofMinutes(9))
-        );
+        final Slice proxy = ComposerListLifetimeTest.proxy(upstream, storage);
         MatcherAssert.assertThat(ComposerListLifetimeTest.get(proxy), new IsEqual<>(200));
         TimeUnit.MILLISECONDS.sleep(300L);
         MatcherAssert.assertThat("not asked", upstream.asked(), new IsEqual<>(0));
@@ -97,32 +96,30 @@ final class ComposerListLifetimeTest {
     @Timeout(20)
     void theRefreshAsksWhetherTheListChangedAndANotModifiedAnswerStartsTheTenMinutesAgain()
         throws Exception {
-        final InMemoryStorage mem = new InMemoryStorage();
+        final Clocked storage = new Clocked(new InMemoryStorage());
         final Upstream upstream = new Upstream();
-        final Slice proxy = ComposerListLifetimeTest.proxy(
-            upstream, new Aged(mem, Duration.ofMinutes(11))
-        );
+        final Slice proxy = ComposerListLifetimeTest.proxy(upstream, storage);
         MatcherAssert.assertThat("first fetch", ComposerListLifetimeTest.get(proxy), new IsEqual<>(200));
-        final byte[] stored = mem.value(ComposerListLifetimeTest.LIST).join().asBytes();
+        final byte[] stored = storage.value(ComposerListLifetimeTest.LIST).join().asBytes();
+        storage.storedAgo(ComposerListLifetimeTest.LIST, Duration.ofMinutes(11));
         MatcherAssert.assertThat("stale copy", ComposerListLifetimeTest.get(proxy), new IsEqual<>(200));
         upstream.await(2);
         MatcherAssert.assertThat(
-            "the refresh asks with what the upstream sent with the stored list",
-            upstream.conditions(),
-            new IsEqual<>(
-                List.of(
-                    "|",
-                    ComposerListLifetimeTest.ETAG + "|" + ComposerListLifetimeTest.MODIFIED
-                )
-            )
+            "the refresh asks with the Last-Modified the upstream sent with the stored list",
+            upstream.since(), new IsEqual<>(List.of("", ComposerListLifetimeTest.MODIFIED))
         );
-        TimeUnit.MILLISECONDS.sleep(300L);
-        MatcherAssert.assertThat("confirmed copy", ComposerListLifetimeTest.get(proxy), new IsEqual<>(200));
-        TimeUnit.MILLISECONDS.sleep(300L);
+        // Requests keep coming after the 304: a list the 304 did not make
+        // fresh again would start another refresh once the first one ended.
+        for (int idx = 0; idx < 20; idx += 1) {
+            MatcherAssert.assertThat(
+                "confirmed copy", ComposerListLifetimeTest.get(proxy), new IsEqual<>(200)
+            );
+            TimeUnit.MILLISECONDS.sleep(50L);
+        }
         MatcherAssert.assertThat("no refresh after the 304", upstream.asked(), new IsEqual<>(2));
         MatcherAssert.assertThat(
             "the stored list is kept as it was",
-            mem.value(ComposerListLifetimeTest.LIST).join().asBytes(), new IsEqual<>(stored)
+            storage.value(ComposerListLifetimeTest.LIST).join().asBytes(), new IsEqual<>(stored)
         );
     }
 
@@ -168,8 +165,10 @@ final class ComposerListLifetimeTest {
             return this.asked.size();
         }
 
-        List<String> conditions() {
-            return List.copyOf(this.asked);
+        List<String> since() {
+            return this.asked.stream()
+                .map(condition -> condition.substring(condition.indexOf('|') + 1))
+                .toList();
         }
 
         void await(final int expected) throws InterruptedException {
@@ -212,17 +211,28 @@ final class ComposerListLifetimeTest {
     }
 
     /**
-     * Storage whose metadata reports every entry as last updated some time ago.
+     * Storage that reports when each entry was saved, and lets the test make
+     * an entry look saved some time ago.
      */
-    private static final class Aged extends Storage.Wrap {
+    private static final class Clocked extends Storage.Wrap {
         /**
-         * Reported age.
+         * Save time by key.
          */
-        private final Duration age;
+        private final Map<String, Instant> saved = new ConcurrentHashMap<>();
 
-        Aged(final Storage delegate, final Duration age) {
+        Clocked(final Storage delegate) {
             super(delegate);
-            this.age = age;
+        }
+
+        void storedAgo(final Key key, final Duration age) {
+            this.saved.put(key.string(), Instant.now().minus(age));
+        }
+
+        @Override
+        public CompletableFuture<Void> save(final Key key, final Content content) {
+            return super.save(key, content).thenRun(
+                () -> this.saved.put(key.string(), Instant.now())
+            );
         }
 
         @Override
@@ -231,7 +241,10 @@ final class ComposerListLifetimeTest {
                 @Override
                 public <T> T read(final ReadOperator<T> opr) {
                     final Map<String, String> raw = new HashMap<>(meta.read(Map::copyOf));
-                    raw.put("updated-at", Instant.now().minus(Aged.this.age).toString());
+                    final Instant at = Clocked.this.saved.get(key.string());
+                    if (at != null) {
+                        raw.put("updated-at", at.toString());
+                    }
                     return opr.take(raw);
                 }
             });
