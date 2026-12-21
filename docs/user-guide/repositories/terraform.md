@@ -103,7 +103,7 @@ in lower case, for example `terraform:registry.terraform.io/hashicorp`. The regi
 - **Pinned on first use.** A scope that has no key yet pins the first key the registry advertises for it, if that key made the signature. It is then trusted for every later version.
 - **A changed key waits.** When the registry later advertises a different key, it is stored `pending` and the version is refused with `403` (`event.reason: untrusted_key`) until an administrator approves the key on the **PGP Keyring** page. A key a publisher rotated shows up this way; check it with the publisher before approving.
 - **Pre-seed keys you rely on.** Pin on first use trusts whichever key the registry names first, which is exactly what an attacker in control of the registry would exploit. An administrator can add the publisher's key before the first fetch, taken from the publisher over a channel you trust. See [Pre-seeding a publisher's key](../../admin-guide/pgp-keyring.md#pre-seeding-a-publishers-key).
-- **Unsigned namespaces.** A namespace whose publisher does not sign its packages is refused with `403` (`unsigned`) and listed on the PGP Keyring page as waiting. An administrator marks it **no signature expected**; its packages are then accepted, and the first sum Pantera sees for a package is pinned, so a later zip with other bytes is refused (`tampered`). A package that carries a signature is still verified against the keys of the scope, as long as there is a key to check it with: when the registry names no key for the namespace and the scope trusts none, the package is treated as unsigned and its signature file is stored without being checked.
+- **Unsigned namespaces.** A namespace whose publisher does not sign its packages is refused with `403` (`unsigned`) and listed on the PGP Keyring page as waiting. An administrator chooses **Allow unsigned** for it; its packages are then accepted, and the first sum Pantera sees for a package is pinned, so a later zip with other bytes is refused (`tampered`). A package that carries a signature is still verified against the keys of the scope, as long as there is a key to check it with: when the registry names no key for the namespace and the scope trusts none, the package is treated as unsigned and its signature file is stored without being checked.
 
 Revoking or dropping a key does not remove what was already cached: files stored while the key was trusted stay and are served. Evict them if they must no longer be served (see [Cache eviction](#cache-eviction)).
 
@@ -200,7 +200,7 @@ Beside each provider zip, the cache writer stores `<zip>.sha256` with the verifi
 | `cooldown_active` | the version is inside the cooldown window |
 | `cooldown_unavailable` | cooldown cannot check the version right now and it is not stored yet; retry later |
 | `untrusted_key` | the signature is not by a key trusted for the scope (a new key waits for approval; for `/releases/` pre-seed HashiCorp's key) |
-| `unsigned` | no signature, and the scope is not marked "no signature expected" |
+| `unsigned` | no signature, and unsigned packages are not allowed for the scope |
 | `tampered` | the signature or the package does not match the verified sums |
 | `malformed` | a signature or `SHA256SUMS` that cannot be read |
 | `download_host_not_allowed` | the registry or a redirect names a host outside `download_hosts` |
