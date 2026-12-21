@@ -26,6 +26,8 @@ import com.auto1.pantera.http.headers.Login;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.log.RequestReasons;
 import com.auto1.pantera.scheduling.ArtifactEvent;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -73,9 +75,26 @@ final class ModuleCooldown {
     private static final String COOLDOWN = "cooldown_active";
 
     /**
+     * How long the dates a stored archive is judged by are kept, as the
+     * registry client keeps its v2 dates.
+     */
+    private static final Duration DATES_TTL = Duration.ofMinutes(10);
+
+    /**
+     * How long a failed lookup of those dates is kept.
+     */
+    private static final Duration DATES_FAIL_TTL = Duration.ofSeconds(60);
+
+    /**
      * Registry.
      */
     private final RegistryClient registry;
+
+    /**
+     * Versions of a module as the registry listed them, by
+     * {@code ns/name/provider}, for the judgment of stored archives only.
+     */
+    private final Cache<String, Dated> dates;
 
     /**
      * Cooldown.
@@ -122,6 +141,7 @@ final class ModuleCooldown {
         this.rname = rname;
         this.clock = clock;
         this.responses = new TerraformCooldownResponseFactory();
+        this.dates = Caffeine.newBuilder().maximumSize(10_000L).build();
     }
 
     /**
@@ -185,6 +205,96 @@ final class ModuleCooldown {
                 ).thenCompose(next -> next);
         }
         return res;
+    }
+
+    /**
+     * Cooldown of a version whose archive is stored: the refusal when the
+     * version is inside the window, by the date the registry's versions list
+     * gives it. Where cooldown does not apply nothing is asked of anybody. A
+     * list that cannot be read, a version it no longer has, a version
+     * without a date or a check that cannot be made admits the archive, as it
+     * was when it was stored, and says nothing: only a block refuses.
+     *
+     * @param module Module version
+     * @param headers Request headers: reason slot, login
+     * @return The refusal, empty to serve the archive; never fails
+     */
+    CompletableFuture<Optional<Response>> blockedStored(
+        final ModuleCoordinates module, final Headers headers
+    ) {
+        final CooldownRequest request = new CooldownRequest(
+            ModuleCooldown.TYPE, this.rname, module.artifact(), module.version(),
+            ModuleCooldown.user(headers), this.clock.instant()
+        );
+        final Duration span = this.window.get();
+        CompletableFuture<Optional<Response>> res;
+        if (span == null || span.isZero() || span.isNegative()
+            || !this.cooldown.applies(request)) {
+            res = CompletableFuture.completedFuture(Optional.empty());
+        } else {
+            try {
+                res = this.listed(module)
+                    .thenCompose(
+                        versions -> {
+                            final Optional<Instant> date = versions.stream()
+                                .filter(ver -> ver.version().equals(module.version()))
+                                .findFirst().flatMap(ModuleVersion::released);
+                            final CompletableFuture<Optional<Response>> next;
+                            if (date.isPresent()) {
+                                next = this.judged(
+                                    request, module, date.get(), headers,
+                                    () -> CompletableFuture.completedFuture(true)
+                                ).thenApply(
+                                    verdict -> verdict.cooled() ? verdict.refusal()
+                                        : Optional.<Response>empty()
+                                );
+                            } else {
+                                next = CompletableFuture.completedFuture(Optional.empty());
+                            }
+                            return next;
+                        }
+                    ).exceptionally(err -> Optional.empty());
+            } catch (final IllegalArgumentException err) {
+                res = CompletableFuture.completedFuture(Optional.empty());
+            }
+        }
+        return res;
+    }
+
+    /**
+     * Versions of a module for the judgment of a stored archive: kept for
+     * ten minutes, a failed lookup for sixty seconds, so an outage costs one
+     * wait and not one per archive. What the versions list and the download
+     * answer see is not touched.
+     *
+     * @param module Module version
+     * @return The versions; fails as the registry's listing does
+     */
+    private CompletableFuture<List<ModuleVersion>> listed(final ModuleCoordinates module) {
+        final String key = String.join(
+            "/", module.ns().toLowerCase(java.util.Locale.ROOT),
+            module.name().toLowerCase(java.util.Locale.ROOT),
+            module.provider().toLowerCase(java.util.Locale.ROOT)
+        );
+        final Instant now = this.clock.instant();
+        final Dated kept = this.dates.asMap().compute(
+            key,
+            (none, old) -> {
+                final Dated res;
+                if (old != null && old.fresh(now)) {
+                    res = old;
+                } else {
+                    res = new Dated(
+                        this.registry.moduleListing(
+                            module.ns(), module.name(), module.provider()
+                        ),
+                        now
+                    );
+                }
+                return res;
+            }
+        );
+        return kept.listing().thenApply(RegistryClient.Listing::versions);
     }
 
     /**
@@ -427,6 +537,37 @@ final class ModuleCooldown {
                 return CompletableFuture.completedFuture(List.of());
             }
         };
+    }
+
+    /**
+     * Versions of a module as listed, and when they were asked for.
+     *
+     * @param listing The lookup
+     * @param since When it was started
+     * @since 2.2.21
+     */
+    private record Dated(
+        CompletableFuture<RegistryClient.Listing<ModuleVersion>> listing, Instant since
+    ) {
+
+        /**
+         * Whether it is still kept.
+         *
+         * @param now Now
+         * @return True while within its time to live
+         */
+        boolean fresh(final Instant now) {
+            final Duration span;
+            if (this.listing.isCompletedExceptionally()
+                || this.listing.isDone() && !this.listing.join().dated()) {
+                // A lookup that failed, or a list whose dates could not be
+                // had, is not kept for long.
+                span = ModuleCooldown.DATES_FAIL_TTL;
+            } else {
+                span = ModuleCooldown.DATES_TTL;
+            }
+            return this.since.plus(span).isAfter(now);
+        }
     }
 
     /**

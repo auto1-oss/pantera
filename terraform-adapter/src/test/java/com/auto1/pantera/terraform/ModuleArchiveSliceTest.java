@@ -123,6 +123,7 @@ final class ModuleArchiveSliceTest {
             new Tgz().dir(ModuleFixture.TOP).file(ModuleFixture.TOP + "main.tf", "moved tag\n")
                 .bytes()
         );
+        fix.window = Duration.ZERO;
         final int registry = fix.hosts.asked().size();
         final ModuleFixture.Answer again = fix.ask(ModuleArchiveSliceTest.PATH);
         MatcherAssert.assertThat(
@@ -260,6 +261,7 @@ final class ModuleArchiveSliceTest {
         fix.storage.origin().save(ModuleFixture.KEY, new Content.From(new byte[] {1, 2, 3}))
             .join();
         fix.cooldown.breakDown();
+        fix.window = Duration.ZERO;
         final ModuleFixture.Answer res = fix.ask(ModuleArchiveSliceTest.PATH);
         MatcherAssert.assertThat("served", res.status(), new IsEqual<>(RsStatus.OK));
         MatcherAssert.assertThat(
@@ -268,6 +270,85 @@ final class ModuleArchiveSliceTest {
         );
         MatcherAssert.assertThat(
             "nobody is asked", fix.hosts.asked().isEmpty(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void storedArchiveWithCooldownOffAsksNobodyAndReadsOnce() throws Exception {
+        final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
+        fix.window = Duration.ZERO;
+        fix.released = Optional.of(ModuleFixture.NOW.minus(Duration.ofDays(2)));
+        fix.storage.origin().save(ModuleFixture.KEY, new Content.From(new byte[] {1, 2, 3}))
+            .join();
+        fix.storage.reset();
+        MatcherAssert.assertThat(
+            "served", fix.ask(ModuleArchiveSliceTest.PATH).status(), new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat("one storage read", fix.storage.calls(), new IsEqual<>(1));
+        MatcherAssert.assertThat(
+            "nobody is asked", fix.hosts.asked().isEmpty(), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void storedArchiveRefusedWhenItsVersionIsInsideTheWindowNow() throws Exception {
+        final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
+        fix.released = Optional.of(ModuleFixture.NOW.minus(Duration.ofDays(2)));
+        fix.storage.origin().save(ModuleFixture.KEY, new Content.From(new byte[] {1, 2, 3}))
+            .join();
+        final ModuleFixture.Answer res = fix.ask(ModuleArchiveSliceTest.PATH);
+        MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
+        MatcherAssert.assertThat(
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_active"))
+        );
+        MatcherAssert.assertThat(
+            "cooldown marker", res.header("X-Pantera-Cooldown"),
+            new IsEqual<>(Optional.of("blocked"))
+        );
+        MatcherAssert.assertThat(
+            "the stored archive stays",
+            fix.storage.origin().exists(ModuleFixture.KEY).join(), new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the archive is not fetched", fix.hosts.count(ModuleFixture.ARCHIVE),
+            new IsEqual<>(0L)
+        );
+    }
+
+    @Test
+    void storedArchiveOfUndatedVersionServed() throws Exception {
+        final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
+        fix.released = Optional.empty();
+        fix.storage.origin().save(ModuleFixture.KEY, new Content.From(new byte[] {1, 2, 3}))
+            .join();
+        MatcherAssert.assertThat(
+            "no date: allowed",
+            fix.ask(ModuleArchiveSliceTest.PATH).status(), new IsEqual<>(RsStatus.OK)
+        );
+    }
+
+    @Test
+    void storedArchiveServedWhenCooldownCannotCheck() throws Exception {
+        final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
+        fix.released = Optional.of(ModuleFixture.NOW.minus(Duration.ofDays(2)));
+        fix.cooldown.openBreaker();
+        fix.storage.origin().save(ModuleFixture.KEY, new Content.From(new byte[] {1, 2, 3}))
+            .join();
+        MatcherAssert.assertThat(
+            "an unchecked verdict serves a stored archive",
+            fix.ask(ModuleArchiveSliceTest.PATH).status(), new IsEqual<>(RsStatus.OK)
+        );
+    }
+
+    @Test
+    void storedArchiveServedWhenRegistryDatesAreDown() throws Exception {
+        final ModuleFixture fix = new ModuleFixture(new InMemoryStorage());
+        fix.v2Down = true;
+        fix.storage.origin().save(ModuleFixture.KEY, new Content.From(new byte[] {1, 2, 3}))
+            .join();
+        MatcherAssert.assertThat(
+            "dates that cannot be had serve a stored archive",
+            fix.ask(ModuleArchiveSliceTest.PATH).status(), new IsEqual<>(RsStatus.OK)
         );
     }
 

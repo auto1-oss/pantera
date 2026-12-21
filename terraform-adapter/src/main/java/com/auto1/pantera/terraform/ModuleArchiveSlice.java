@@ -55,7 +55,9 @@ import java.util.function.Function;
  * the download answer ({@link ModuleDownloadSlice}).
  *
  * <ul>
- *   <li><b>Stored:</b> served with one storage read and no other check. The
+ *   <li><b>Stored:</b> served with one storage read, after cooldown judged
+ *   the version again by its date (nothing is asked where cooldown does not
+ *   apply): only a block refuses it. The
  *   archive stored is the one fetched first: a tag moved upstream later does
  *   not change what clients get, until the archive is evicted. The request
  *   that takes the writer's slot reads storage again first, and its commit
@@ -217,7 +219,7 @@ public final class ModuleArchiveSlice implements Slice {
             found -> {
                 final CompletableFuture<Response> res;
                 if (found.isPresent()) {
-                    res = CompletableFuture.completedFuture(this.hit(asked, found.get()));
+                    res = this.judged(asked, found.get());
                 } else if (asked.replay()) {
                     res = this.fill(asked, false).thenApply(Fill::response);
                 } else {
@@ -234,6 +236,38 @@ public final class ModuleArchiveSlice implements Slice {
                     .failure(err)
                     .error("A module archive could not be served");
                 return ResponseBuilder.internalError().build();
+            }
+        );
+    }
+
+    /**
+     * A stored archive: judged again by cooldown by the date of its version
+     * ({@link ModuleCooldown#blockedStored}), then served. Where cooldown
+     * does not apply nothing is asked of anybody. Only a block refuses it: a
+     * version cooldown cannot check, a versions list that cannot be read or
+     * a version the list no longer has serves the archive, which was
+     * admitted when it was stored.
+     *
+     * @param asked What was asked
+     * @param content Stored content
+     * @return Answer
+     */
+    private CompletableFuture<Response> judged(final Asked asked, final Content content) {
+        final ModuleCoordinates module = asked.module();
+        return this.gate.blockedStored(module, asked.headers()).thenApply(
+            refusal -> {
+                final Response res;
+                if (refusal.isPresent()) {
+                    AuditLogger.access(
+                        asked.audit(), ModuleArchiveSlice.TYPE, this.rname,
+                        module.artifact(), module.version(), 0L, asked.user(),
+                        AuditLogger.OUTCOME_FAILURE, AuditLogger.REASON_COOLDOWN_ACTIVE
+                    );
+                    res = refusal.get();
+                } else {
+                    res = this.hit(asked, content);
+                }
+                return res;
             }
         );
     }

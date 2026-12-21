@@ -99,7 +99,8 @@ import java.util.function.Supplier;
  *   <li>Any other path is 404 {@code not_found}.</li>
  * </ul>
  *
- * <p>A stored file is served with one storage read: it was checked when it
+ * <p>A stored file is served with one storage read, after cooldown judged its
+ * release again (only a block refuses it): it was checked when it
  * was stored. Product and version segments are validated before any key or
  * URL is built from them. A Troubleshoot replay is answered as a client's
  * request would be, and stores nothing, refreshes nothing and queues no
@@ -255,7 +256,7 @@ public final class ReleasesSlice implements Slice {
     ) {
         this.hosts = hosts;
         this.storage = storage;
-        this.sums = new ReleaseSums(hosts, storage, trust, rname, StorageExecutors.READ);
+        this.sums = new ReleaseSums(hosts, storage, trust, rname, StorageExecutors.READ, clock);
         this.cooldown = new ReleaseCooldown(cooldown, window, rname, clock);
         this.events = events;
         this.rname = rname;
@@ -306,7 +307,9 @@ public final class ReleasesSlice implements Slice {
         return FirstCommit.stored(this.storage, asked.file().key()).thenCompose(
             found -> {
                 final CompletableFuture<Response> res;
-                if (found.isPresent()) {
+                if (found.isPresent() && asked.file().kind() == ReleasePath.Kind.FILE) {
+                    res = this.judged(asked, found.get());
+                } else if (found.isPresent()) {
                     res = CompletableFuture.completedFuture(this.hit(asked, found.get()));
                 } else if (!this.hosts.allowed(asked.file().upstream())) {
                     res = CompletableFuture.completedFuture(
@@ -334,6 +337,38 @@ public final class ReleasesSlice implements Slice {
                     .failure(err)
                     .error("A file of a HashiCorp release could not be served");
                 return ResponseBuilder.internalError().build();
+            }
+        );
+    }
+
+    /**
+     * A stored file of a release: judged again by cooldown as a file that is
+     * not stored is ({@link ReleaseCooldown}, by the date of the stored
+     * {@code SHA256SUMS}, no signature check), then served. Where cooldown
+     * does not apply nothing is asked of anybody. Only a block refuses it: a
+     * date that cannot be had now, or a check that cannot be made, serves the
+     * file, which was admitted when it was stored.
+     *
+     * @param asked What was asked
+     * @param content Stored content
+     * @return Answer
+     */
+    private CompletableFuture<Response> judged(final Asked asked, final Content content) {
+        final ReleasePath sums = asked.file().signature().sums();
+        return this.cooldown.check(
+            asked.file(),
+            () -> this.sums.storedRelease(sums).exceptionally(err -> Optional.empty()),
+            asked.headers(), true
+        ).thenApply(
+            verdict -> {
+                final Response res;
+                if (verdict.cooled()) {
+                    this.denied(asked, verdict.reason());
+                    res = verdict.refusal().get();
+                } else {
+                    res = this.hit(asked, content);
+                }
+                return res;
             }
         );
     }

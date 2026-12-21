@@ -28,6 +28,7 @@ import com.auto1.pantera.http.log.ServerErrorLog;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import java.net.URI;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -123,6 +124,18 @@ final class ReleaseSums {
     private final Cache<String, Instant> modified;
 
     /**
+     * Lookups of the date of a stored {@code SHA256SUMS}, by storage key:
+     * one at a time, and one that failed or found no date is not repeated
+     * for a minute.
+     */
+    private final Cache<String, Lookup> looked;
+
+    /**
+     * Clock.
+     */
+    private final Clock clock;
+
+    /**
      * Ctor.
      *
      * @param hosts Hosts files may be fetched from
@@ -130,11 +143,15 @@ final class ReleaseSums {
      * @param trust Signature check; only its read-only form is used
      * @param rname Repository name
      * @param executor Where the keyring is read
+     * @param clock Clock
+     * @checkstyle ParameterNumberCheck (10 lines)
      */
     ReleaseSums(
         final DownloadHosts hosts, final Storage storage, final ProviderTrust trust,
-        final String rname, final Executor executor
+        final String rname, final Executor executor, final Clock clock
     ) {
+        this.clock = clock;
+        this.looked = Caffeine.newBuilder().maximumSize(10_000L).build();
         this.hosts = hosts;
         this.storage = storage;
         this.trust = trust.readOnly();
@@ -252,6 +269,83 @@ final class ReleaseSums {
             );
         }
         return res;
+    }
+
+    /**
+     * Release date of a stored {@code SHA256SUMS}, without checking it: the
+     * {@code Last-Modified} remembered for it; when none is remembered (after
+     * a restart) and the file is stored, releases.hashicorp.com is asked for
+     * it again (its bytes are not used) and the date is remembered. A
+     * {@code SHA256SUMS} that is not stored has no date.
+     *
+     * @param sums The {@code SHA256SUMS}
+     * @return Date, when known; fails when it cannot be asked for
+     */
+    CompletableFuture<Optional<Instant>> storedRelease(final ReleasePath sums) {
+        final Optional<Instant> known = Optional.ofNullable(
+            this.modified.getIfPresent(sums.key().string())
+        );
+        final CompletableFuture<Optional<Instant>> res;
+        if (known.isPresent()) {
+            res = CompletableFuture.completedFuture(known);
+        } else {
+            final Instant now = this.clock.instant();
+            res = this.looked.asMap().compute(
+                sums.key().string(),
+                (key, old) -> {
+                    final Lookup next;
+                    if (old != null && old.fresh(now)) {
+                        next = old;
+                    } else {
+                        next = new Lookup(this.dateOf(sums), now);
+                    }
+                    return next;
+                }
+            ).date();
+        }
+        return res;
+    }
+
+    /**
+     * Last-Modified of a stored {@code SHA256SUMS}, asked of the release
+     * host with a HEAD: no bytes are read. Remembered when found.
+     *
+     * @param sums The {@code SHA256SUMS}
+     * @return Date, when the file is stored and the host gives one
+     */
+    private CompletableFuture<Optional<Instant>> dateOf(final ReleasePath sums) {
+        return this.storage.exists(sums.key()).thenCompose(
+            held -> {
+                final CompletableFuture<Optional<Instant>> next;
+                if (held) {
+                    next = this.hosts.head(sums.upstream()).thenCompose(
+                        res -> res.body().discard().handle((none, err) -> null).thenCompose(
+                            none -> {
+                                final CompletableFuture<Optional<Instant>> out;
+                                if (res.status().success()) {
+                                    final Optional<Instant> when =
+                                        ProviderShasums.lastModified(res.headers());
+                                    when.ifPresent(
+                                        found -> this.modified.put(sums.key().string(), found)
+                                    );
+                                    out = CompletableFuture.completedFuture(when);
+                                } else {
+                                    out = CompletableFuture.failedFuture(
+                                        new UpstreamStatusException(
+                                            res.status().code(), res.headers()
+                                        )
+                                    );
+                                }
+                                return out;
+                            }
+                        )
+                    );
+                } else {
+                    next = CompletableFuture.completedFuture(Optional.empty());
+                }
+                return next;
+            }
+        );
     }
 
     /**
@@ -624,6 +718,26 @@ final class ReleaseSums {
      * @since 2.2.21
      */
     sealed interface Outcome permits Ready, Refused {
+    }
+
+    /**
+     * A lookup of a date, and when it was started.
+     *
+     * @param date The lookup
+     * @param since When it started
+     */
+    private record Lookup(CompletableFuture<Optional<Instant>> date, Instant since) {
+
+        /**
+         * Whether it is shared: one under way is, one that failed or found no
+         * date for a minute.
+         *
+         * @param now Now
+         * @return True to reuse it
+         */
+        boolean fresh(final Instant now) {
+            return !this.date.isDone() || this.since.plusSeconds(60L).isAfter(now);
+        }
     }
 
     /**

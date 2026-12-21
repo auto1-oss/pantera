@@ -573,6 +573,84 @@ final class ProviderPackageSliceTest {
     }
 
     @Test
+    void storedZipWithCooldownOffAsksNobodyAndReadsOnce() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.ask(ZIP);
+        fix.awaitStored(ZIP);
+        final Fixture node = this.fixture(fix);
+        node.window = Duration.ZERO;
+        node.released = Optional.of(NOW.minus(Duration.ofDays(2)));
+        node.storage.reset();
+        MatcherAssert.assertThat(
+            "served", node.ask(ZIP).status(), new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat(
+            "one storage read", node.storage.calls(), new IsEqual<>(1)
+        );
+        MatcherAssert.assertThat(
+            "neither the registry nor a download host is asked",
+            node.hosts.asked(), new IsEqual<>(List.of())
+        );
+    }
+
+    @Test
+    void storedZipRefusedWhenItsVersionIsInsideTheWindowNow() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.ask(ZIP);
+        fix.awaitStored(ZIP);
+        fix.released = Optional.of(NOW.minus(Duration.ofDays(2)));
+        final Fixture node = this.fixture(fix);
+        final Answer res = node.ask(ZIP);
+        MatcherAssert.assertThat("refused", res.status(), new IsEqual<>(RsStatus.FORBIDDEN));
+        MatcherAssert.assertThat(
+            "why", res.reason(), new IsEqual<>(Optional.of("cooldown_active"))
+        );
+        MatcherAssert.assertThat(
+            "cooldown marker",
+            res.response().headers().values("X-Pantera-Cooldown"),
+            new IsEqual<>(List.of("blocked"))
+        );
+        MatcherAssert.assertThat(
+            "the stored package stays", node.stored(ZIP),
+            new IsEqual<>(Optional.of(Fixture.content(ZIP)))
+        );
+        MatcherAssert.assertThat(
+            "the package is not fetched again", node.hosts.count(FILES + ZIP),
+            new IsEqual<>(0L)
+        );
+    }
+
+    @Test
+    void storedZipOfUndatedVersionServed() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.released = Optional.empty();
+        fix.ask(ZIP);
+        fix.awaitStored(ZIP);
+        MatcherAssert.assertThat(
+            "no date: allowed", this.fixture(fix).ask(ZIP).status(), new IsEqual<>(RsStatus.OK)
+        );
+    }
+
+    @Test
+    void storedZipServedWhenCooldownCannotCheck() throws Exception {
+        final Fixture fix = this.fixture();
+        fix.ask(ZIP);
+        fix.awaitStored(ZIP);
+        fix.released = Optional.of(NOW.minus(Duration.ofDays(2)));
+        final Fixture failed = this.fixture(fix);
+        failed.cooldown.breakDown();
+        MatcherAssert.assertThat(
+            "a failed check serves a stored package",
+            failed.ask(ZIP).status(), new IsEqual<>(RsStatus.OK)
+        );
+        final Fixture open = this.fixture(fix);
+        open.cooldown.openBreaker();
+        MatcherAssert.assertThat(
+            "so does an open breaker", open.ask(ZIP).status(), new IsEqual<>(RsStatus.OK)
+        );
+    }
+
+    @Test
     void blockedVersionZip403() throws Exception {
         final Fixture fix = this.fixture();
         fix.released = Optional.of(NOW.minus(Duration.ofDays(2)));
@@ -961,6 +1039,21 @@ final class ProviderPackageSliceTest {
     }
 
     /**
+     * Another fixture over the storage of one, as a node that restarted sees
+     * it: the key of the publisher is pinned, the release date is the
+     * given one.
+     *
+     * @param fix Fixture
+     * @return Fixture
+     */
+    private Fixture fixture(final Fixture fix) {
+        final Fixture res = new Fixture(fix.storage.origin());
+        res.released = fix.released;
+        res.pinPublisher();
+        return res;
+    }
+
+    /**
      * A forged package of 3000 bytes in three chunks, ending with the empty
      * chunk the Jetty client sends at the end of every body.
      *
@@ -1039,6 +1132,11 @@ final class ProviderPackageSliceTest {
          * Release date the registry gives, and the Last-Modified of the sums.
          */
         Optional<Instant> released = Optional.of(NOW.minus(Duration.ofDays(30)));
+
+        /**
+         * Cooldown window in force.
+         */
+        Duration window = Duration.ofDays(7);
 
         /**
          * Sums the publisher signed, by package name.
@@ -1239,7 +1337,7 @@ final class ProviderPackageSliceTest {
                 this.built = new TerraformProxySlice(
                     this.hosts, URI.create("https://registry.example.com"), this.storage, "tf",
                     this.cooldown, this.keyring, this.pins, Set.of("releases.example.com"),
-                    Optional.of(this.events), () -> Duration.ofDays(7)
+                    Optional.of(this.events), () -> this.window
                 );
             }
             return this.built;

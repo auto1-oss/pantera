@@ -116,6 +116,24 @@ final class ReleaseCooldown {
         final ReleasePath file, final Supplier<CompletableFuture<Optional<Instant>>> date,
         final Headers headers
     ) {
+        return this.check(file, date, headers, false);
+    }
+
+    /**
+     * Judge a release whose file may be stored.
+     *
+     * @param file A file of the release
+     * @param date Its release date, asked for only when cooldown applies
+     * @param headers Request headers: reason slot, login
+     * @param stored Whether the file is stored: a release cooldown cannot
+     *  check is then allowed
+     * @return The verdict; never fails
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    CompletableFuture<ModuleCooldown.Verdict> check(
+        final ReleasePath file, final Supplier<CompletableFuture<Optional<Instant>>> date,
+        final Headers headers, final boolean stored
+    ) {
         final CooldownRequest request = new CooldownRequest(
             ReleaseCooldown.TYPE, this.rname, file.artifact(), file.version(),
             ModuleCooldown.user(headers), this.clock.instant()
@@ -146,7 +164,7 @@ final class ReleaseCooldown {
                             ModuleCooldown.Verdict.allowed(Optional.empty())
                         );
                     } else {
-                        next = this.judged(request, file, found.get(), headers);
+                        next = this.judged(request, file, found.get(), headers, stored);
                     }
                     return next;
                 }
@@ -162,12 +180,14 @@ final class ReleaseCooldown {
      * @param file A file of the release
      * @param date Release date
      * @param headers Request headers
-     * @return Verdict; a failed or unchecked evaluation refuses the file,
-     *  which is not stored
+     * @param stored Whether the file is stored
+     * @return Verdict; a failed or unchecked evaluation refuses the file
+     *  unless it is stored
+     * @checkstyle ParameterNumberCheck (10 lines)
      */
     private CompletableFuture<ModuleCooldown.Verdict> judged(
         final CooldownRequest request, final ReleasePath file, final Instant date,
-        final Headers headers
+        final Headers headers, final boolean stored
     ) {
         CompletableFuture<CooldownResult> res;
         try {
@@ -204,7 +224,7 @@ final class ReleaseCooldown {
                     );
                 } else {
                     out = ModuleCooldown.unchecked(
-                        request, headers, () -> CompletableFuture.completedFuture(false),
+                        request, headers, () -> CompletableFuture.completedFuture(stored),
                         Optional.of(date)
                     );
                 }

@@ -110,7 +110,18 @@ public final class DownloadHosts {
      *  caller's to consume
      */
     public CompletableFuture<Response> get(final URI url) {
-        return this.hop(url, 0);
+        return this.hop(url, 0, RqMethod.GET);
+    }
+
+    /**
+     * HEAD a URL, following redirects to allowed hosts only, as
+     * {@link #get(URI)} does.
+     *
+     * @param url Absolute URL
+     * @return The answer of the last hop, any status; no body to read
+     */
+    public CompletableFuture<Response> head(final URI url) {
+        return this.hop(url, 0, RqMethod.HEAD);
     }
 
     /**
@@ -153,23 +164,26 @@ public final class DownloadHosts {
      *
      * @param url URL of the hop
      * @param hops Redirects followed so far
+     * @param method Method
      * @return Answer
      */
-    private CompletableFuture<Response> hop(final URI url, final int hops) {
+    private CompletableFuture<Response> hop(
+        final URI url, final int hops, final RqMethod method
+    ) {
         if (!this.allowed(url)) {
             return CompletableFuture.failedFuture(
                 new NotAllowed(url, "the host is not in download_hosts")
             );
         }
         return this.slice(url).response(
-            DownloadHosts.line(url), Headers.from(ClientSlices.NO_REDIRECTS, "true"), Content.EMPTY
+            DownloadHosts.line(url, method), Headers.from(ClientSlices.NO_REDIRECTS, "true"), Content.EMPTY
         ).thenCompose(
             res -> {
                 final List<String> location = res.headers().values("Location");
                 final CompletableFuture<Response> next;
                 if (DownloadHosts.REDIRECTS.contains(res.status().code()) && !location.isEmpty()) {
                     next = res.body().discard().handle((none, err) -> null).thenCompose(
-                        none -> this.redirect(url, location.get(0), hops)
+                        none -> this.redirect(url, location.get(0), hops, method)
                     );
                 } else {
                     next = CompletableFuture.completedFuture(res);
@@ -185,10 +199,11 @@ public final class DownloadHosts {
      * @param from URL that redirected
      * @param location Its {@code Location}
      * @param hops Redirects followed before this one
+     * @param method Method
      * @return Answer of the next hop
      */
     private CompletableFuture<Response> redirect(
-        final URI from, final String location, final int hops
+        final URI from, final String location, final int hops, final RqMethod method
     ) {
         CompletableFuture<Response> res;
         if (hops >= DownloadHosts.MAX_HOPS) {
@@ -197,7 +212,7 @@ public final class DownloadHosts {
             );
         } else {
             try {
-                res = this.hop(from.resolve(URI.create(location.trim())), hops + 1);
+                res = this.hop(from.resolve(URI.create(location.trim())), hops + 1, method);
             } catch (final IllegalArgumentException err) {
                 res = CompletableFuture.failedFuture(
                     new NotAllowed(from, "a redirect to a malformed location")
@@ -229,13 +244,14 @@ public final class DownloadHosts {
      * Request line of a URL: its path and query as they are encoded.
      *
      * @param url URL
-     * @return GET line
+     * @param method Method
+     * @return Request line
      */
-    private static RequestLine line(final URI url) {
+    private static RequestLine line(final URI url, final RqMethod method) {
         final String path = url.getRawPath() == null || url.getRawPath().isEmpty()
             ? "/" : url.getRawPath();
         final String query = url.getRawQuery() == null ? "" : "?" + url.getRawQuery();
-        return new RequestLine(RqMethod.GET, URI.create(path + query), "HTTP/1.1");
+        return new RequestLine(method, URI.create(path + query), "HTTP/1.1");
     }
 
     /**
