@@ -3,6 +3,7 @@ import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import PrimeVue from 'primevue/config'
 import Aura from '@primeuix/themes/aura'
+import SelectButton from 'primevue/selectbutton'
 import PgpKeyringView from '../PgpKeyringView.vue'
 import { useNotificationStore } from '@/stores/notifications'
 import type { PgpKey, PgpScopeMark } from '@/types'
@@ -93,15 +94,78 @@ afterEach(() => {
 })
 
 describe('PgpKeyringView', () => {
-  it('scopeHintListsTwoForms: the page and the add dialog name the maven and terraform scopes and no releases scope', async () => {
+  it('pageHelpInTooltip: the page help names both scope forms in a tooltip, not as text on the page', async () => {
     await mountPage([TRUSTED_MAVEN])
-    const forms = ['maven', 'terraform:<registry host>/<namespace>']
+    const help = qa('[data-testid="info-tip"]').map(t => t.getAttribute('aria-label') ?? '').join(' ')
+    for (const f of ['maven', 'terraform:<registry host>/<namespace>', 'terraform:registry.terraform.io/hashicorp']) {
+      expect(help, f).toContain(f)
+    }
     const page = document.body.textContent ?? ''
-    for (const f of forms) expect(page, f).toContain(f)
+    expect(page, 'no scope syntax written on the page').not.toContain('<registry host>')
+    expect(page + help).not.toContain('releases:releases')
+  })
+
+  it('addKeyStaysOnOneLine: the Add key button neither shrinks nor wraps beside the title', async () => {
+    await mountPage([])
+    const cls = q('pgp-add')!.className
+    expect(cls).toContain('shrink-0')
+    expect(cls).toContain('whitespace-nowrap')
+  })
+
+  async function openAddAs(kind: 'maven' | 'terraform', armor = '-----BEGIN PGP PUBLIC KEY BLOCK-----') {
     await click(q('pgp-add'))
-    const dialog = q('pgp-scope')!.parentElement!.textContent ?? ''
-    for (const f of forms) expect(dialog, f).toContain(f)
-    expect(page + dialog).not.toContain('releases:releases')
+    wrapper!.findComponent(SelectButton).vm.$emit('update:modelValue', kind)
+    await flushPromises()
+    const ta = q('pgp-armor') as HTMLTextAreaElement
+    ta.value = armor
+    ta.dispatchEvent(new Event('input'))
+    await flushPromises()
+  }
+
+  async function typeNamespace(value: string) {
+    const input = q('pgp-namespace') as HTMLInputElement
+    input.value = value
+    input.dispatchEvent(new Event('input'))
+    await flushPromises()
+  }
+
+  it('terraformScopeBuiltFromNamespace: a Terraform key goes to terraform:<registry host>/<namespace>', async () => {
+    uploadPgpKeyMock.mockResolvedValue([TRUSTED_EXAMPLE])
+    await mountPage([])
+    await openAddAs('terraform')
+    expect(q('pgp-namespace'), 'the namespace field shows for Terraform').not.toBeNull()
+    expect((q('pgp-add-submit') as HTMLButtonElement).disabled, 'no namespace yet').toBe(true)
+    await typeNamespace('registry.example.com')
+    expect((q('pgp-add-submit') as HTMLButtonElement).disabled, 'a host alone is no namespace').toBe(true)
+    await typeNamespace(' registry.example.com/example ')
+    await click(q('pgp-add-submit'))
+    expect(uploadPgpKeyMock).toHaveBeenCalledWith(EXAMPLE, '-----BEGIN PGP PUBLIC KEY BLOCK-----', '')
+  })
+
+  it('terraformScopeBuiltFromNamespace: a namespace pasted with its terraform: prefix is not prefixed twice', async () => {
+    uploadPgpKeyMock.mockResolvedValue([TRUSTED_EXAMPLE])
+    await mountPage([])
+    await openAddAs('terraform')
+    await typeNamespace(EXAMPLE)
+    await click(q('pgp-add-submit'))
+    expect(uploadPgpKeyMock).toHaveBeenCalledWith(EXAMPLE, '-----BEGIN PGP PUBLIC KEY BLOCK-----', '')
+  })
+
+  it('mavenNeedsNoNamespace: a Maven key goes to the maven scope with no namespace field', async () => {
+    uploadPgpKeyMock.mockResolvedValue([TRUSTED_MAVEN])
+    await mountPage([])
+    await openAddAs('maven')
+    expect(q('pgp-namespace')).toBeNull()
+    await click(q('pgp-add-submit'))
+    expect(uploadPgpKeyMock).toHaveBeenCalledWith('maven', '-----BEGIN PGP PUBLIC KEY BLOCK-----', '')
+  })
+
+  it('firstUseKeyShownAsAutomatic: a key trusted on first use reads as added automatically', async () => {
+    await mountPage([{ ...TRUSTED_EXAMPLE, uploaded_by: 'first-use' }, TRUSTED_MAVEN])
+    const trusted = q('pgp-trusted')!.textContent ?? ''
+    expect(trusted).toContain('Automatic')
+    expect(trusted).not.toContain('first-use')
+    expect(trusted).toContain('admin')
   })
 
 
@@ -126,7 +190,7 @@ describe('PgpKeyringView', () => {
     expect(listPgpKeysMock).toHaveBeenCalledTimes(2)
   })
 
-  it('markUnsignedCallsApi: "no signature expected" marks the waiting scope as allowed', async () => {
+  it('markUnsignedCallsApi: "Allow unsigned" marks the waiting scope as allowed', async () => {
     await mountPage([], [WAITING])
     await click(q('pgp-mark-allowed'))
     await click(q('pgp-mark-accept'))
@@ -138,6 +202,9 @@ describe('PgpKeyringView', () => {
     const headers = qa('[data-testid="pgp-group-header"]').map(h => h.textContent!.trim())
     expect(headers).toEqual(['maven', EXAMPLE, OTHER])
     expect(qa('[data-testid="pgp-trusted"] [data-testid="pgp-key-id"]')).toHaveLength(4)
+    const span = Number(q('pgp-trusted')!.querySelector('[data-pc-section="rowgroupheadercell"]')!.getAttribute('colspan'))
+    const cells = q('pgp-trusted')!.querySelector('[data-pc-section="bodyrow"]')!.querySelectorAll('td').length
+    expect(span, 'a scope header spans every column').toBe(cells)
   })
 
   it('dropLastTrustedKeyAsksThenForces: a 409 last_trusted_key opens a second confirm, force only on accept', async () => {
@@ -151,10 +218,19 @@ describe('PgpKeyringView', () => {
     expect(deletePgpKeyMock).toHaveBeenLastCalledWith(EXAMPLE, TRUSTED_EXAMPLE.key_id_hex, false)
     const force = q('pgp-force-dialog')
     expect(force, 'force dialog').not.toBeNull()
-    expect(force!.textContent).toContain('first use')
+    expect(force!.textContent).toContain('trusted automatically')
     await click(q('pgp-force-accept'))
     expect(deletePgpKeyMock).toHaveBeenCalledTimes(2)
     expect(deletePgpKeyMock).toHaveBeenLastCalledWith(EXAMPLE, TRUSTED_EXAMPLE.key_id_hex, true)
+  })
+
+  it('rejectPendingKey: a waiting key is rejected, not removed, and the API drops it', async () => {
+    await mountPage([PENDING])
+    await click(q('pgp-drop-pending'))
+    expect(document.body.textContent).toContain('Reject key')
+    await click(q('pgp-drop-accept'))
+    expect(deletePgpKeyMock).toHaveBeenCalledWith(EXAMPLE, PENDING.key_id_hex, false)
+    expect(toasts().some(t => t.summary === 'Key rejected')).toBe(true)
   })
 
   it('dropLastTrustedKeyAsksThenForces: cancelling the force dialog does not retry', async () => {
@@ -217,7 +293,7 @@ describe('PgpKeyringView', () => {
     await mountPage([], [WAITING])
     await click(q('pgp-mark-allowed'))
     expect(markPgpScopeMock).not.toHaveBeenCalled()
-    expect(q('pgp-mark-dialog')!.textContent).toContain(`Packages of ${OTHER} without a signature will be accepted`)
+    expect(q('pgp-mark-dialog')!.textContent).toContain(`Packages from ${OTHER} will be served without a signature`)
     await click(q('pgp-mark-accept'))
     expect(markPgpScopeMock).toHaveBeenCalledTimes(1)
     expect(markPgpScopeMock).toHaveBeenCalledWith(OTHER, 'unsigned_allowed')
@@ -236,7 +312,7 @@ describe('PgpKeyringView', () => {
     expect(markPgpScopeMock).toHaveBeenCalledWith(OTHER, 'none')
   })
 
-  it('Expect a signature clears an allowed mark', async () => {
+  it('Require signature clears an allowed mark', async () => {
     await mountPage([], [{ ...WAITING, mark: 'unsigned_allowed', marked_by: 'admin' }])
     await click(q('pgp-unmark'))
     expect(markPgpScopeMock).toHaveBeenCalledWith(OTHER, 'none')
