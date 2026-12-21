@@ -7,7 +7,9 @@
 # clients do against the running local stack, so that a status that changes
 # shape fails here rather than being discovered months later. The cooldown
 # section checks that a version published upstream inside the cooldown
-# window is hidden from, and refused by, npm_proxy and npm_group.
+# window is hidden from, and refused by, npm_proxy and npm_group, and that
+# a proxy refuses its tarball when asked for it before the packument (as
+# `npm ci` does), on temporary proxies the script creates and deletes.
 #
 # Prerequisites: the local Pantera stack (nginx on :8081, Pantera on :8088,
 # with npm, npm_proxy, npm_group), npm; yarn, pnpm and corepack for their
@@ -22,6 +24,7 @@
 #   ./test.sh --rev           # packument revision lifecycle only
 #   ./test.sh --unpublish     # single-version unpublish via the npm CLI only
 #   ./test.sh --cooldown      # cooldown only: a fresh upstream version is hidden and blocked
+#   ./test.sh --firstfetch    # cooldown of a tarball asked for before its packument only
 # =================================================================
 set -euo pipefail
 
@@ -399,6 +402,7 @@ npm_client() {
   {
     printf 'registry=%s\n' "$reg"
     printf 'cache=%s/.cache\n' "$dir"
+    printf 'update-notifier=false\n'
     printf '//%s:_auth=%s\n' "${reg#*://}" "$(base64_creds "$CREDS")"
   } > "$dir/.npmrc"
   ( cd "$dir" && NPM_CONFIG_USERCONFIG="$dir/.npmrc" npm "$@" --ignore-scripts --no-audit --no-fund ) \
@@ -428,19 +432,22 @@ cooldown_one() {
   else
     fail "$label: a dist-tag points at fresh $CD_FRESH"
   fi
-  # A tarball that is already stored is served (cooldown judges what is not
-  # cached yet), so look for a fresh version nobody has fetched: the newest
-  # first, up to eight.
-  local entry v t code blocked=0 hdr="$SCRATCH/cd-hdr"
+  # The tarball of every fresh version (the newest eight) is refused. A
+  # stored tarball is served without a check, so a 200 means the proxy
+  # cached it: before 2.2.21 a tarball asked for before its packument was
+  # fetched without a date and cached, or the version was unblocked.
+  local entry v t code hdr="$SCRATCH/cd-hdr"
   for entry in $CD_FRESH_ALL; do
     v=${entry%%|*}; t=${entry#*|}
     code=$(curl -s -o /dev/null -D "$hdr" -w '%{http_code}' --max-time 60 -u "$CREDS" "$CLIENT_HOST/$repo/$t" || echo 000)
     if [ "$code" = "403" ] && grep -qi '^x-pantera-cooldown: blocked' "$hdr"; then
-      pass "$label: tarball of fresh $v (403, X-Pantera-Cooldown: blocked)"; blocked=1; break
+      pass "$label: tarball of fresh $v (403, X-Pantera-Cooldown: blocked)"
+    elif [ "$code" = "200" ]; then
+      fail "$label: tarball of fresh $CD_PKG@$v answered 200: it is served from the cache (stored before the upgrade to 2.2.21, or unblocked); to find and delete such files see docs/admin-guide/upgrade-procedures.md, \"Upgrading to 2.2.21\""
+    else
+      fail "$label: tarball of fresh $v: expected 403 with X-Pantera-Cooldown: blocked, got $code"
     fi
-    info "$label: tarball of fresh $v answered $code (already stored?); trying the next"
   done
-  [ "$blocked" = 1 ] || fail "$label: no tarball of a fresh version answered 403 blocked"
   expect_code "$label: tarball of old $CD_OLD" GET "$CLIENT_HOST/$repo/$CD_OLD_TGZ" 200
   # The real client.
   if npm_client "$SCRATCH/cd-$repo-fresh" "$CLIENT_HOST/$repo/" install "$CD_PKG@$CD_FRESH"; then
@@ -469,20 +476,172 @@ cooldown_one() {
   fi
 }
 
+# ---------------------------------------------------------------
+# Cooldown of a tarball asked for before its packument
+#
+# `npm ci` takes the tarball URL from package-lock.json and asks for it
+# without reading the packument. A proxy that has no packument of the
+# package dates the version from the packument it fetches first, and
+# refuses a fresh one. Checked on new proxies made from repo/npm_proxy.yaml
+# (nothing stored), which the run deletes at the end, with a package whose
+# versions have no dependencies, so that a lock file of one package is
+# complete. The tarball path is built here: a url: setting of the sample
+# would make packuments link tarballs elsewhere.
+# ---------------------------------------------------------------
+NPM_FIRSTFETCH_CANDIDATES="${NPM_FIRSTFETCH_CANDIDATES:-electron-to-chromium caniuse-lite @types/aws-lambda}"
+
+# npm_find_nodeps <window secs>: sets FF_PKG, FF_FRESH, FF_FRESH_ISO,
+# FF_FRESH_TGZ (tarball path), FF_FRESH_INT (dist.integrity), and FF_OLD,
+# FF_OLD_TGZ, FF_OLD_INT, FF_OLD_SHA1 (dist.shasum) for a fresh version and
+# an old release, both without dependencies; false with one SKIP when no
+# candidate has both.
+npm_find_nodeps() {
+  local window=$1 pkg enc json out notes=""
+  FF_PKG="" FF_FRESH="" FF_FRESH_ISO="" FF_FRESH_TGZ="" FF_FRESH_INT=""
+  FF_OLD="" FF_OLD_TGZ="" FF_OLD_INT="" FF_OLD_SHA1=""
+  for pkg in $NPM_FIRSTFETCH_CANDIDATES; do
+    enc=$(printf '%s' "$pkg" | sed 's#/#%2f#')
+    json="$SCRATCH/ff-upstream-$(printf '%s' "$pkg" | tr '/@' '__').json"
+    upstream "https://registry.npmjs.org/$enc" --compressed > "$json"
+    if [ ! -s "$json" ]; then notes="$notes $pkg(no answer)"; continue; fi
+    out=$(python3 -I - "$json" "$(now_epoch)" "$window" "$COOLDOWN_MARGIN_SECS" "$NPM_FRESH_MIN_AGE_SECS" <<'PY'
+import base64, datetime, json, sys
+path, now, window, margin, minage = sys.argv[1], *map(int, sys.argv[2:6])
+d = json.load(open(path))
+def ts(s):
+    return int(datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+def alone(v):
+    m = d["versions"][v]
+    return not any(m.get(k) for k in ("dependencies", "optionalDependencies", "peerDependencies",
+                                      "bundleDependencies", "bundledDependencies"))
+def row(tag, v):
+    dist = d["versions"][v]["dist"]
+    sha1 = dist.get("shasum", "")
+    integrity = dist.get("integrity") or ("sha1-" + base64.b64encode(bytes.fromhex(sha1)).decode())
+    return "\t".join((tag, v, d["time"][v], dist["tarball"].split("://", 1)[1].split("/", 1)[1],
+                      integrity, sha1))
+vers = sorted(((ts(t), v) for v, t in d["time"].items()
+               if v not in ("created", "modified") and v in d["versions"]), reverse=True)
+fresh = [v for t, v in vers if minage <= now - t < window - margin and alone(v)]
+old = [v for t, v in vers if now - t > window + margin and "-" not in v and alone(v)]
+if vers:
+    print("NEWEST\t%s\t%d" % (vers[0][1], now - vers[0][0]))
+if fresh and old:
+    print(row("FRESH", fresh[0]))
+    print(row("OLD", old[0]))
+PY
+    ) || out=""
+    if printf '%s\n' "$out" | grep -q '^FRESH'; then
+      FF_PKG=$pkg
+      IFS="$(printf '\t')" read -r _ FF_FRESH FF_FRESH_ISO FF_FRESH_TGZ FF_FRESH_INT _ <<EOF
+$(printf '%s\n' "$out" | grep '^FRESH')
+EOF
+      IFS="$(printf '\t')" read -r _ FF_OLD _ FF_OLD_TGZ FF_OLD_INT FF_OLD_SHA1 <<EOF
+$(printf '%s\n' "$out" | grep '^OLD')
+EOF
+      info "package without dependencies: $pkg@$FF_FRESH, published $FF_FRESH_ISO ($(age_of "$FF_FRESH_ISO") ago); old: $FF_OLD"
+      return 0
+    fi
+    notes="$notes $pkg(newest $(printf '%s\n' "$out" | awk -F'\t' '$1=="NEWEST"{print $2 ", " int($3/3600) "h old"}'))"
+  done
+  skip "no version without dependencies inside the cooldown window among:$notes"
+  return 1
+}
+
+# npm_bytes_match <file> <integrity> <sha1 hex>: true when the file hashes to
+# the upstream's dist.integrity and dist.shasum.
+npm_bytes_match() {
+  python3 -I - "$1" "$2" "$3" <<'PY'
+import base64, hashlib, sys
+data = open(sys.argv[1], "rb").read()
+ok = bool(data)
+for item in sys.argv[2].split():
+    algo, _, digest = item.partition("-")
+    if algo in ("sha1", "sha256", "sha384", "sha512"):
+        ok = ok and base64.b64encode(hashlib.new(algo, data).digest()).decode() == digest
+if sys.argv[3]:
+    ok = ok and hashlib.sha1(data).hexdigest() == sys.argv[3]
+sys.exit(0 if ok else 1)
+PY
+}
+
+# npm_lock_project <dir> <package> <version> <resolved URL> <integrity>: a
+# project whose package-lock.json (lockfileVersion 3) pins the version at
+# that URL, as `npm install` writes it.
+npm_lock_project() {
+  rm -rf "$1"; mkdir -p "$1"
+  jq -n --arg p "$2" --arg v "$3" \
+    '{name: "ff-probe", version: "1.0.0", private: true, dependencies: {($p): $v}}' > "$1/package.json"
+  jq -n --arg p "$2" --arg v "$3" --arg r "$4" --arg i "$5" '{
+    name: "ff-probe", version: "1.0.0", lockfileVersion: 3, requires: true,
+    packages: {
+      "": {name: "ff-probe", version: "1.0.0", dependencies: {($p): $v}},
+      ("node_modules/" + $p): {version: $v, resolved: $r, integrity: $i}
+    }}' > "$1/package-lock.json"
+}
+
+# npm_log_tail: the last lines of the npm log, masked, on one line.
+npm_log_tail() { tail -3 "$SCRATCH/npm.log" | mask | cut -c1-200 | tr '\n' ' '; }
+
+section_firstfetch() {
+  echo "--- 6. Cooldown: a tarball asked for before its packument (temporary proxies) ---"
+  command -v npm >/dev/null 2>&1 || { skip "npm not installed"; return; }
+  local ffcurl="" ffnpm="" code dir
+  # curl: nothing stored on the proxy, the tarballs are the first requests.
+  temp_proxy_repo npm_proxy ffcurl || return 0
+  cooldown_start "$ffcurl" || return 0
+  npm_find_nodeps "$COOLDOWN_WINDOW" || return 0
+  expect_cooldown_block "$ffcurl: tarball of fresh $FF_PKG@$FF_FRESH asked for first" \
+    "$CLIENT_HOST/$ffcurl/$FF_FRESH_TGZ"
+  expect_cooldown_block "$ffcurl: same tarball asked for again (nothing was stored)" \
+    "$CLIENT_HOST/$ffcurl/$FF_FRESH_TGZ"
+  code=$(fetch "$CLIENT_HOST/$ffcurl/$FF_OLD_TGZ" "$SCRATCH/ff-old.tgz")
+  if [ "$code" != "200" ]; then
+    fail "$ffcurl: tarball of old $FF_PKG@$FF_OLD asked for first: expected 200, got $code"
+  elif npm_bytes_match "$SCRATCH/ff-old.tgz" "$FF_OLD_INT" "$FF_OLD_SHA1"; then
+    pass "$ffcurl: tarball of old $FF_PKG@$FF_OLD asked for first (200, sha512 and sha1 as upstream)"
+  else
+    fail "$ffcurl: tarball of old $FF_PKG@$FF_OLD: the bytes do not match the upstream dist.integrity/shasum"
+  fi
+
+  # npm ci: the real client is the first to ask this proxy for the tarballs.
+  temp_proxy_repo npm_proxy ffnpm || return 0
+  dir="$SCRATCH/ff-ci-fresh"
+  npm_lock_project "$dir" "$FF_PKG" "$FF_FRESH" "$CLIENT_HOST/$ffnpm/$FF_FRESH_TGZ" "$FF_FRESH_INT"
+  if npm_client "$dir" "$CLIENT_HOST/$ffnpm/" ci; then
+    fail "$ffnpm: npm ci of a lock file with fresh $FF_PKG@$FF_FRESH succeeded"
+  elif grep -q 'E403' "$SCRATCH/npm.log"; then
+    pass "$ffnpm: npm ci of a lock file with fresh $FF_PKG@$FF_FRESH fails with E403"
+  else
+    fail "$ffnpm: npm ci of a lock file with fresh $FF_PKG@$FF_FRESH failed without E403: $(npm_log_tail)"
+  fi
+  expect_cooldown_block "$ffnpm: tarball of fresh $FF_PKG@$FF_FRESH after npm ci (nothing was stored)" \
+    "$CLIENT_HOST/$ffnpm/$FF_FRESH_TGZ"
+  dir="$SCRATCH/ff-ci-old"
+  npm_lock_project "$dir" "$FF_PKG" "$FF_OLD" "$CLIENT_HOST/$ffnpm/$FF_OLD_TGZ" "$FF_OLD_INT"
+  if npm_client "$dir" "$CLIENT_HOST/$ffnpm/" ci \
+     && [ "$(jq -r '.version' "$dir/node_modules/$FF_PKG/package.json" 2>/dev/null)" = "$FF_OLD" ]; then
+    pass "$ffnpm: npm ci of a lock file with old $FF_PKG@$FF_OLD installs it"
+  else
+    fail "$ffnpm: npm ci of a lock file with old $FF_PKG@$FF_OLD: $(npm_log_tail)"
+  fi
+}
+
 section_cooldown() {
   echo "--- 5. Cooldown: a version published inside the window is hidden and blocked ---"
   command -v npm >/dev/null 2>&1 || { skip "npm not installed"; return; }
   ensure_repo npm_proxy npm_group || return
-  cooldown_start npm_proxy || return 0
-  npm_find_fresh "$COOLDOWN_WINDOW" || return 0
-  # Control: the upstream does offer the fresh version.
-  if upstream "https://registry.npmjs.org/$(printf '%s' "$CD_PKG" | sed 's#/#%2f#')/$CD_FRESH" | jq -e '.version' >/dev/null 2>&1; then
-    pass "control: registry.npmjs.org serves $CD_PKG@$CD_FRESH"
-  else
-    fail "control: registry.npmjs.org does not serve $CD_PKG@$CD_FRESH"
+  if cooldown_start npm_proxy && npm_find_fresh "$COOLDOWN_WINDOW"; then
+    # Control: the upstream does offer the fresh version.
+    if upstream "https://registry.npmjs.org/$(printf '%s' "$CD_PKG" | sed 's#/#%2f#')/$CD_FRESH" | jq -e '.version' >/dev/null 2>&1; then
+      pass "control: registry.npmjs.org serves $CD_PKG@$CD_FRESH"
+    else
+      fail "control: registry.npmjs.org does not serve $CD_PKG@$CD_FRESH"
+    fi
+    cooldown_one "npm_proxy" "npm_proxy"
+    cooldown_one "npm_group" "npm_group"
   fi
-  cooldown_one "npm_proxy" "npm_proxy"
-  cooldown_one "npm_group" "npm_group"
+  section_firstfetch
 }
 
 RUN_ALL=1
@@ -493,6 +652,7 @@ case "${1:-}" in
   --rev)       RUN_ALL=0; section_rev ;;
   --unpublish) RUN_ALL=0; section_unpublish ;;
   --cooldown)  RUN_ALL=0; section_cooldown ;;
+  --firstfetch) RUN_ALL=0; section_firstfetch ;;
 esac
 if [ "$RUN_ALL" = "1" ]; then
   section_endpoints; section_rev; section_unpublish; section_clients; section_corepack; section_cooldown

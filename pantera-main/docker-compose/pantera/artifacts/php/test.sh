@@ -28,7 +28,13 @@
 #               the window is listed), `composer require` of it fails and
 #               an install from a lock file that names it gets 403. An old
 #               version of the same package is listed, downloads and
-#               installs.
+#               installs. Then --firstfetch.
+#   --firstfetch  on temporary proxies made from php_proxy (created and
+#               deleted by the run, nothing stored): the dist archive of
+#               a fresh version asked for before the package list answers
+#               403 blocked (not 404), also when asked again, and an old
+#               one 200; `composer install` from a lock file that names the
+#               fresh version fails with 403, the old one installs.
 #
 # Pantera dates a Packagist version by its `time` in the stored package
 # list (p2/<vendor>/<package>.json); this script reads the same field from
@@ -40,7 +46,8 @@
 #
 # Usage:
 #   ./test.sh                # everything
-#   ./test.sh --upload | --install | --metadata | --cooldown   (can be combined)
+#   ./test.sh --upload | --install | --metadata | --cooldown | --firstfetch
+#                            # (can be combined)
 # =================================================================
 set -euo pipefail
 
@@ -48,14 +55,15 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=../lib/common.sh
 . "$SCRIPT_DIR/../lib/common.sh"
 
-RUN_UPLOAD=0; RUN_INSTALL=0; RUN_METADATA=0; RUN_COOLDOWN=0
-if [ $# -eq 0 ]; then RUN_UPLOAD=1; RUN_INSTALL=1; RUN_METADATA=1; RUN_COOLDOWN=1; fi
+RUN_UPLOAD=0; RUN_INSTALL=0; RUN_METADATA=0; RUN_COOLDOWN=0; RUN_FIRSTFETCH=0
+if [ $# -eq 0 ]; then RUN_UPLOAD=1; RUN_INSTALL=1; RUN_METADATA=1; RUN_COOLDOWN=1; RUN_FIRSTFETCH=1; fi
 for a in "$@"; do
   case "$a" in
     --upload) RUN_UPLOAD=1 ;;
     --install) RUN_INSTALL=1 ;;
     --metadata) RUN_METADATA=1 ;;
-    --cooldown) RUN_COOLDOWN=1 ;;
+    --cooldown) RUN_COOLDOWN=1; RUN_FIRSTFETCH=1 ;;
+    --firstfetch) RUN_FIRSTFETCH=1 ;;
     *) echo "unknown option $a" >&2; exit 2 ;;
   esac
 done
@@ -266,6 +274,43 @@ status_anon() {
 # stable <version>: a release version (no -alpha/-beta/-RC/dev).
 stable() { printf '%s' "$1" | grep -qE '^v?[0-9]+(\.[0-9]+){1,3}$'; }
 
+# php_find_fresh <window secs>: the first of $CANDIDATES with a version
+# inside the window (a stable one when there is one) and a stable version
+# older than the window. Sets CPKG FRESH FRESH_T OLDV OLDV_T, and
+# $SCRATCH/chosen.tsv (packagist_tsv) and $SCRATCH/chosen.json (its p2);
+# false with one SKIP when no candidate has both.
+CPKG=""
+php_find_fresh() {
+  local window=$1 cand newest f ft fs fst o ot t v ages=""
+  CPKG=""; FRESH=""; FRESH_T=""; OLDV=""; OLDV_T=""
+  for cand in $CANDIDATES; do
+    upstream "https://repo.packagist.org/p2/$cand.json" > "$SCRATCH/up.json"
+    packagist_tsv "$SCRATCH/up.json" "$cand" > "$SCRATCH/up.tsv" 2>/dev/null || true
+    if [ ! -s "$SCRATCH/up.tsv" ]; then ages="$ages $cand (no answer from Packagist)"; continue; fi
+    newest=$(head -1 "$SCRATCH/up.tsv" | cut -f2)
+    ages="$ages $cand $(head -1 "$SCRATCH/up.tsv" | cut -f3) ($(age_of "$newest") old);"
+    f=""; ft=""; fs=""; fst=""; o=""; ot=""
+    while IFS="$(printf '\t')" read -r _ t v; do
+      if fresh_in_window "$t" "$window"; then
+        [ -n "$f" ] || { f=$v; ft=$t; }
+        if [ -z "$fs" ] && stable "$v"; then fs=$v; fst=$t; fi
+      elif old_enough "$t" "$window" && stable "$v"; then
+        o=$v; ot=$t; break
+      fi
+    done < "$SCRATCH/up.tsv"
+    if [ -n "$fs" ]; then f=$fs; ft=$fst; fi
+    if [ -n "$f" ] && [ -n "$o" ]; then
+      CPKG=$cand; FRESH=$f; FRESH_T=$ft; OLDV=$o; OLDV_T=$ot
+      cp "$SCRATCH/up.tsv" "$SCRATCH/chosen.tsv"
+      cp "$SCRATCH/up.json" "$SCRATCH/chosen.json"
+      info "package $CPKG: fresh $FRESH (released $FRESH_T, $(age_of "$FRESH_T") ago), old $OLDV (released $OLDV_T, $(age_of "$OLDV_T") ago)"
+      return 0
+    fi
+  done
+  skip "no candidate has a version inside the window on Packagist:$ages"
+  return 1
+}
+
 # ---------------------------------------------------------------
 # Upload to the hosted repository
 # ---------------------------------------------------------------
@@ -470,35 +515,7 @@ fi
 if [ "$RUN_COOLDOWN" = 1 ]; then
   section "Cooldown (php_proxy, php_group)"
   if cooldown_start php_proxy; then
-    CPKG=""; FRESH=""; FRESH_T=""; OLDV=""; OLDV_T=""; ages=""
-    for cand in $CANDIDATES; do
-      upstream "https://repo.packagist.org/p2/$cand.json" > "$SCRATCH/up.json"
-      packagist_tsv "$SCRATCH/up.json" "$cand" > "$SCRATCH/up.tsv" 2>/dev/null || true
-      if [ ! -s "$SCRATCH/up.tsv" ]; then ages="$ages $cand (no answer from Packagist)"; continue; fi
-      newest=$(head -1 "$SCRATCH/up.tsv" | cut -f2)
-      ages="$ages $cand $(head -1 "$SCRATCH/up.tsv" | cut -f3) ($(age_of "$newest") old);"
-      f=""; ft=""; fs=""; fst=""; o=""; ot=""
-      while IFS="$(printf '\t')" read -r _ t v; do
-        if fresh_in_window "$t" "$COOLDOWN_WINDOW"; then
-          [ -n "$f" ] || { f=$v; ft=$t; }
-          if [ -z "$fs" ] && stable "$v"; then fs=$v; fst=$t; fi
-        elif old_enough "$t" "$COOLDOWN_WINDOW" && stable "$v"; then
-          o=$v; ot=$t; break
-        fi
-      done < "$SCRATCH/up.tsv"
-      if [ -n "$fs" ]; then f=$fs; ft=$fst; fi
-      if [ -n "$f" ] && [ -n "$o" ]; then
-        CPKG=$cand; FRESH=$f; FRESH_T=$ft; OLDV=$o; OLDV_T=$ot
-        cp "$SCRATCH/up.tsv" "$SCRATCH/chosen.tsv"
-        break
-      fi
-    done
-
-    if [ -z "$CPKG" ]; then
-      skip "no candidate has a version inside the window on Packagist:$ages"
-    else
-      info "package $CPKG: fresh $FRESH (released $FRESH_T, $(age_of "$FRESH_T") ago), old $OLDV (released $OLDV_T, $(age_of "$OLDV_T") ago)"
-
+    if php_find_fresh "$COOLDOWN_WINDOW"; then
       # (b) Asked for directly, before this run reads the package list. When
       # the proxy has not stored the list of the package yet, this is the
       # archive request that comes before any list request.
@@ -582,6 +599,126 @@ EOT
         pass "composer require $CPKG:$OLDV installs the old version through php_group"
       else
         fail "composer require $CPKG:$OLDV through php_group"; last_lines "$SCRATCH/cd-old.log" 6
+      fi
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------
+# Cooldown of a dist archive asked for before its package list
+#
+# `composer install` takes the dist URL from composer.lock and asks for
+# the archive without reading the package list. A proxy that has no list
+# of the package dates the version from the list it fetches first, and
+# refuses a fresh one with 403 (up to 2.2.20 it answered 404). Checked on
+# new proxies made from repo/php_proxy.yaml, which the run deletes at the
+# end. The dist URL is built here (/<repo>/dist/<vendor>/<package>/<version>.zip,
+# ProxyDownloadSlice): the sample's url: setting names php_proxy.
+# ---------------------------------------------------------------
+
+# packagist_dist <p2 file> <package> <version>: "url<TAB>reference" of the
+# version's dist in an upstream (possibly minified) list.
+packagist_dist() {
+  python3 -I -c '
+import json, sys
+doc = json.load(open(sys.argv[1]))
+entries = doc.get("packages", {}).get(sys.argv[2], [])
+if isinstance(entries, dict):
+    entries = list(entries.values())
+prev = {}
+for e in entries:
+    cur = dict(prev) if doc.get("minified") else {}
+    for k, v in e.items():
+        if v == "__unset":
+            cur.pop(k, None)
+        else:
+            cur[k] = v
+    prev = cur
+    if cur.get("version") == sys.argv[3]:
+        dist = cur.get("dist") or {}
+        print("%s\t%s" % (dist.get("url", ""), dist.get("reference", "")))
+        break
+' "$1" "$2" "$3"
+}
+
+# locked_project <dir> <repository url> <package> <version> <dist url> <reference>:
+# a project whose composer.lock names the version with that dist URL, as a
+# lock file made elsewhere does.
+locked_project() {
+  new_project "$1" "$2"
+  jq --arg p "$3" --arg v "$4" '. + {require: {($p): $v}}' "$1/composer.json" > "$1/c.json" \
+    && mv "$1/c.json" "$1/composer.json"
+  jq -n --arg p "$3" --arg v "$4" --arg url "$5" --arg ref "$6" '{
+    "_readme": ["Lock file of the Pantera client test"],
+    "content-hash": "00000000000000000000000000000000",
+    packages: [{name: $p, version: $v, type: "library",
+                dist: {type: "zip", url: $url, reference: $ref, shasum: ""}}],
+    "packages-dev": [], aliases: [], "minimum-stability": "stable", "stability-flags": {},
+    "prefer-stable": false, "prefer-lowest": false, platform: {}, "platform-dev": {},
+    "plugin-api-version": "2.6.0"
+  }' > "$1/composer.lock"
+}
+
+# zip_package <zip>: the name in the archive's top composer.json.
+zip_package() {
+  python3 -I -c '
+import json, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+names = sorted((n for n in z.namelist() if n.endswith("composer.json")), key=len)
+print(json.load(z.open(names[0])).get("name", "") if names else "")
+' "$1" 2>/dev/null || true
+}
+
+if [ "$RUN_FIRSTFETCH" = 1 ]; then
+  section "Cooldown: a dist archive asked for before its package list (temporary proxies)"
+  ffcurl=""; ffcomposer=""
+  if temp_proxy_repo php_proxy ffcurl && cooldown_start "$ffcurl" \
+     && { [ -n "$CPKG" ] || php_find_fresh "$COOLDOWN_WINDOW"; }; then
+    IFS="$(printf '\t')" read -r _ old_ref <<EOT
+$(packagist_dist "$SCRATCH/chosen.json" "$CPKG" "$OLDV")
+EOT
+    IFS="$(printf '\t')" read -r _ fresh_ref <<EOT
+$(packagist_dist "$SCRATCH/chosen.json" "$CPKG" "$FRESH")
+EOT
+    # curl: nothing stored on the proxy, the archives are the first requests.
+    expect_cooldown_block "$ffcurl: dist archive of $CPKG $FRESH asked for first" \
+      "$PANTERA_URL/$ffcurl/dist/$CPKG/$FRESH.zip"
+    expect_cooldown_block "$ffcurl: same archive asked for again (nothing was stored)" \
+      "$PANTERA_URL/$ffcurl/dist/$CPKG/$FRESH.zip"
+    code=$(fetch "$PANTERA_URL/$ffcurl/dist/$CPKG/$OLDV.zip" "$SCRATCH/ff-old.zip")
+    if [ "$code" = 200 ] && is_zip "$SCRATCH/ff-old.zip" \
+       && [ "$(zip_package "$SCRATCH/ff-old.zip")" = "$CPKG" ]; then
+      pass "$ffcurl: dist archive of old $CPKG $OLDV asked for first (200, a zip of $CPKG)"
+    else
+      fail "$ffcurl: dist archive of old $CPKG $OLDV asked for first: $code, not a zip of $CPKG"
+    fi
+
+    # composer install: the real client is the first to ask this proxy.
+    if temp_proxy_repo php_proxy ffcomposer; then
+      P5="$SCRATCH/project-ff-fresh"
+      locked_project "$P5" "$PANTERA_URL/$ffcomposer" "$CPKG" "$FRESH" \
+        "$PANTERA_URL/$ffcomposer/dist/$CPKG/$FRESH.zip" "${fresh_ref:-}"
+      if COMPOSER_CACHE_DIR="$SCRATCH/composer-ff-cache-1" \
+           composer_in "$P5" "$SCRATCH/ff-fresh.log" install --no-progress; then
+        fail "$ffcomposer: composer install of a lock file with fresh $CPKG $FRESH succeeded"
+      elif grep -q '403' "$SCRATCH/ff-fresh.log"; then
+        pass "$ffcomposer: composer install of a lock file with fresh $CPKG $FRESH fails with 403"
+      else
+        fail "$ffcomposer: composer install of a lock file with fresh $CPKG $FRESH failed without a 403"
+        last_lines "$SCRATCH/ff-fresh.log"
+      fi
+      expect_cooldown_block "$ffcomposer: dist archive of $FRESH after composer (nothing was stored)" \
+        "$PANTERA_URL/$ffcomposer/dist/$CPKG/$FRESH.zip"
+      P6="$SCRATCH/project-ff-old"
+      locked_project "$P6" "$PANTERA_URL/$ffcomposer" "$CPKG" "$OLDV" \
+        "$PANTERA_URL/$ffcomposer/dist/$CPKG/$OLDV.zip" "${old_ref:-}"
+      if COMPOSER_CACHE_DIR="$SCRATCH/composer-ff-cache-2" \
+           composer_in "$P6" "$SCRATCH/ff-old.log" install --no-progress \
+         && [ "$(installed_version "$P6" "$CPKG")" = "$OLDV" ]; then
+        pass "$ffcomposer: composer install of a lock file with old $CPKG $OLDV installs it"
+      else
+        fail "$ffcomposer: composer install of a lock file with old $CPKG $OLDV"
+        last_lines "$SCRATCH/ff-old.log" 6
       fi
     fi
   fi

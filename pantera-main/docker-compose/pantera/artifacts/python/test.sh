@@ -13,7 +13,14 @@
 #   --cooldown  a version released upstream inside the cooldown window is
 #               hidden by `pypi_proxy` and `pypi_group` (HTML and JSON pages),
 #               its file answers 403 blocked, pip cannot download it, while
-#               an old version of the same project is listed and downloads
+#               an old version of the same project is listed and downloads;
+#               then --firstfetch
+#   --firstfetch  on temporary proxies made from pypi_proxy (created and
+#               deleted by the run, nothing stored): the file of a fresh
+#               version asked for before the project page answers 403
+#               blocked, also when asked again, and an old file 200 with the
+#               upstream sha256; pip installing the fresh file by its URL (as
+#               from a lock file) fails with 403, the old one installs
 #
 # Prerequisites:
 #   - the local Pantera stack (nginx on $PANTERA_URL), python3 with venv, curl, jq
@@ -25,7 +32,8 @@
 # Usage:
 #   ./test.sh               # everything
 #   ./test.sh --hosted      # hosted upload / install only
-#   ./test.sh --cooldown    # cooldown only
+#   ./test.sh --cooldown    # cooldown only (with --firstfetch)
+#   ./test.sh --firstfetch  # a file asked for before its project page only
 # =================================================================
 set -euo pipefail
 
@@ -34,7 +42,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/pypi-fresh.sh"
 
 SECTION="${1:-all}"
-case "$SECTION" in all|--hosted|--cooldown) ;; *) echo "unknown option $SECTION" >&2; exit 2 ;; esac
+case "$SECTION" in all|--hosted|--cooldown|--firstfetch) ;; *) echo "unknown option $SECTION" >&2; exit 2 ;; esac
 
 HOSTED="$PANTERA_URL/pypi"
 GROUP_SIMPLE="$PANTERA_URL/pypi_group/simple"
@@ -265,13 +273,77 @@ section_cooldown() {
   cooldown_check "pypi_group" "$GROUP_SIMPLE" "$PANTERA_URL/pypi_group"
 }
 
-if [ "$SECTION" = "--hosted" ] || [ "$SECTION" = "all" ] || [ "$SECTION" = "--cooldown" ]; then
-  if bootstrap_venv; then
-    case "$SECTION" in
-      --hosted) section_hosted ;;
-      --cooldown) section_cooldown ;;
-      *) section_hosted; section_cooldown ;;
-    esac
+# ---------------------------------------------------------------
+# Cooldown of a file asked for before its project page
+#
+# A lock or requirements file holds the file URLs, so pip and uv can ask
+# for a file without reading the project page. A proxy that has no page of
+# the project dates the version from the page it fetches first and refuses
+# a fresh one. Checked on new proxies made from repo/pypi_proxy.yaml, which
+# the run deletes at the end. The proxy serves a file at
+# /<repo>/packages/<path below files.pythonhosted.org/packages/>, the link
+# its project pages carry (ProxySlice.rewriteJsonLinks).
+# ---------------------------------------------------------------
+
+# direct_req <file> <project> <file URL> <sha256>: a requirements file that
+# pins the file by URL and hash; the URL carries the credentials (never printed).
+direct_req() {
+  printf '%s @ %s --hash=sha256:%s\n' "$2" "$(index_url "$3")" "$4" > "$1"
+}
+
+section_firstfetch() {
+  section "cooldown: a file asked for before its project page (temporary proxies)"
+  local ffcurl="" ffpip="" code base req
+  # curl: nothing stored on the proxy, the files are the first requests.
+  temp_proxy_repo pypi_proxy ffcurl || return 0
+  cooldown_start "$ffcurl" || return 0
+  if [ -z "${FRESH_PKG:-}" ]; then pypi_find_fresh "$COOLDOWN_WINDOW" || return 0; fi
+  if [ -z "$FRESH_WHEEL_PATH" ] || [ -z "$OLD_PATH" ] || [ -z "$OLD_SHA256" ]; then
+    fail "pypi.org gave no file path or sha256 for $FRESH_PKG $FRESH_VER / $OLD_VER"; return 0
   fi
+  base="$PANTERA_URL/$ffcurl/packages"
+  expect_cooldown_block "$ffcurl: file $FRESH_WHEEL asked for first" "$base/$FRESH_WHEEL_PATH"
+  expect_cooldown_block "$ffcurl: same file asked for again (nothing was stored)" "$base/$FRESH_WHEEL_PATH"
+  code=$(fetch "$base/$OLD_PATH" "$SCRATCH/ff-old-file")
+  if [ "$code" != "200" ]; then
+    fail "$ffcurl: old file $OLD_FILE asked for first: expected 200, got $code"
+  elif [ "$(shasum -a 256 "$SCRATCH/ff-old-file" | awk '{print $1}')" = "$OLD_SHA256" ]; then
+    pass "$ffcurl: old file $OLD_FILE asked for first (200, sha256 as upstream)"
+  else
+    fail "$ffcurl: old file $OLD_FILE: the bytes do not match the upstream sha256"
+  fi
+
+  # pip: the real client is the first to ask this proxy for the files.
+  temp_proxy_repo pypi_proxy ffpip || return 0
+  base="$PANTERA_URL/$ffpip/packages"
+  req="$SCRATCH/ff-fresh.txt"
+  direct_req "$req" "$FRESH_PKG" "$base/$FRESH_WHEEL_PATH" "$FRESH_WHEEL_SHA256"
+  if pip_in "$PANTERA_URL/$ffpip/simple/" install --no-index --no-deps --require-hashes --no-cache-dir \
+       --target "$SCRATCH/ff-target-fresh" -r "$req"; then
+    fail "$ffpip: pip installed fresh $FRESH_WHEEL by its URL"
+  elif grep -q '403' "$SCRATCH/pip.log"; then
+    pass "$ffpip: pip install of fresh $FRESH_WHEEL by its URL fails with 403"
+  else
+    fail "$ffpip: pip install of fresh $FRESH_WHEEL failed without a 403: $(pip_tail)"
+  fi
+  expect_cooldown_block "$ffpip: file $FRESH_WHEEL after pip (nothing was stored)" "$base/$FRESH_WHEEL_PATH"
+  req="$SCRATCH/ff-old.txt"
+  direct_req "$req" "$FRESH_PKG" "$base/$OLD_PATH" "$OLD_SHA256"
+  if pip_in "$PANTERA_URL/$ffpip/simple/" install --no-index --no-deps --require-hashes --no-cache-dir \
+       --target "$SCRATCH/ff-target-old" -r "$req" \
+     && ls -d "$SCRATCH/ff-target-old/"*"-$OLD_VER.dist-info" >/dev/null 2>&1; then
+    pass "$ffpip: pip installs old $OLD_FILE by its URL (hash checked)"
+  else
+    fail "$ffpip: pip install of old $OLD_FILE by its URL: $(pip_tail)"
+  fi
+}
+
+if bootstrap_venv; then
+  case "$SECTION" in
+    --hosted) section_hosted ;;
+    --cooldown) section_cooldown; section_firstfetch ;;
+    --firstfetch) section_firstfetch ;;
+    *) section_hosted; section_cooldown; section_firstfetch ;;
+  esac
 fi
 summary "python"

@@ -20,7 +20,13 @@
 #   ./test.sh --json-only    # just the raw JSON endpoint
 #   ./test.sh --lock-only    # JSON + uv lock + exclude-newer checks (no install)
 #   ./test.sh --cooldown     # cooldown only: a fresh upstream version is not
-#                            # resolved through pypi_group, an old one is
+#                            # resolved through pypi_group, an old one is;
+#                            # then --firstfetch
+#   ./test.sh --firstfetch   # on a temporary proxy made from pypi_proxy
+#                            # (created and deleted by the run, nothing
+#                            # stored) `uv pip install` of a fresh file by
+#                            # its URL, as from a lock file, fails with 403
+#                            # and the file stays refused; the old one installs
 #
 # (The pytest suite in tests/ reads the index from the environment variable
 # PANTERA_URL as a full index URL, so it is run here with that set.)
@@ -32,7 +38,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/../python/pypi-fresh.sh"
 
 MODE="${1:-all}"
-case "$MODE" in all|--json-only|--lock-only|--cooldown) ;; *) echo "unknown option $MODE" >&2; exit 2 ;; esac
+case "$MODE" in all|--json-only|--lock-only|--cooldown|--firstfetch) ;; *) echo "unknown option $MODE" >&2; exit 2 ;; esac
 
 HOSTED="$PANTERA_URL/pypi"
 UP_USER=$(python3 -I -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PANTERA_USER")
@@ -234,8 +240,55 @@ PYPROJECT
   INDEX_URL="$saved"
 }
 
+# ---------------------------------------------------------------
+# Cooldown of a file asked for before its project page
+#
+# uv installs from a lock or requirements file by the file URL, without
+# reading the project page. A proxy that has no page of the project dates
+# the version from the page it fetches first and refuses a fresh one.
+# Checked with uv as the first client of a new proxy made from
+# repo/pypi_proxy.yaml, which the run deletes at the end. The file URL is
+# /<repo>/packages/<path below files.pythonhosted.org/packages/>, the link
+# the proxy's project pages carry.
+# ---------------------------------------------------------------
+test_firstfetch() {
+  section "Cooldown: uv asks a temporary proxy for a file before its project page"
+  local ff="" base url d="$SCRATCH/firstfetch" ver path sha
+  temp_proxy_repo pypi_proxy ff || return 0
+  cooldown_start "$ff" || return 0
+  if [ -z "${FRESH_PKG:-}" ]; then pypi_find_fresh "$COOLDOWN_WINDOW" || return 0; fi
+  if [ -z "$FRESH_WHEEL_PATH" ] || [ -z "$FRESH_WHEEL_SHA256" ] || [ -z "$OLD_PATH" ] || [ -z "$OLD_SHA256" ]; then
+    fail "pypi.org gave no file path or sha256 for $FRESH_PKG $FRESH_VER / $OLD_VER"; return 0
+  fi
+  base="$PANTERA_URL/$ff/packages"
+  mkdir -p "$d"
+  for ver in fresh old; do
+    if [ "$ver" = fresh ]; then path=$FRESH_WHEEL_PATH; sha=$FRESH_WHEEL_SHA256; else path=$OLD_PATH; sha=$OLD_SHA256; fi
+    # The URL carries the credentials (never printed).
+    url=$(printf '%s' "$base/$path" | sed "s#^\(https\{0,1\}://\)#\1$UP_USER:$UP_PASS@#")
+    printf '%s @ %s --hash=sha256:%s\n' "$FRESH_PKG" "$url" "$sha" > "$d/$ver.txt"
+  done
+  if uv_in "$d" pip install --no-index --no-deps --require-hashes --no-cache \
+       --target "$d/target-fresh" -r "$d/fresh.txt"; then
+    fail "$ff: uv installed fresh $FRESH_WHEEL by its URL"
+  elif grep -q '403' "$SCRATCH/uv.log"; then
+    pass "$ff: uv pip install of fresh $FRESH_WHEEL by its URL fails with 403"
+  else
+    fail "$ff: uv pip install of fresh $FRESH_WHEEL failed without a 403: $(uv_tail)"
+  fi
+  expect_cooldown_block "$ff: file $FRESH_WHEEL after uv (nothing was stored)" "$base/$FRESH_WHEEL_PATH"
+  if uv_in "$d" pip install --no-index --no-deps --require-hashes --no-cache \
+       --target "$d/target-old" -r "$d/old.txt" \
+     && ls -d "$d/target-old/"*"-$OLD_VER.dist-info" >/dev/null 2>&1; then
+    pass "$ff: uv pip install of old $OLD_FILE by its URL works (hash checked)"
+  else
+    fail "$ff: uv pip install of old $OLD_FILE by its URL: $(uv_tail)"
+  fi
+}
+
 case "$MODE" in
-  --cooldown) test_cooldown ;;
+  --cooldown) test_cooldown; test_firstfetch ;;
+  --firstfetch) test_firstfetch ;;
   --json-only) publish_hello && test_json; delete_hello ;;
   *)
     if publish_hello; then
@@ -243,7 +296,7 @@ case "$MODE" in
       test_lock
     fi
     delete_hello
-    if [ "$MODE" = "all" ]; then test_cooldown; fi
+    if [ "$MODE" = "all" ]; then test_cooldown; test_firstfetch; fi
     ;;
 esac
 summary "python-uv"

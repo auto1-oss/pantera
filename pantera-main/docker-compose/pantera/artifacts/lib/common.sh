@@ -58,8 +58,10 @@ skip() { printf '  \033[33mSKIP\033[0m %s\n' "$1"; SKIPS=$((SKIPS + 1)); }
 info() { printf '       %s\n' "$1"; }
 section() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
 
-# summary <name>: prints the totals and exits 1 when anything failed.
+# summary <name>: deletes the temporary repositories of temp_proxy_repo,
+# prints the totals and exits 1 when anything failed.
 summary() {
+  cleanup_temp_repos
   printf '\n%s: %d passed, %d failed, %d skipped\n' "${1:-result}" "$PASSES" "$FAILURES" "$SKIPS"
   if [ "$FAILURES" -gt 0 ]; then exit 1; fi
   exit 0
@@ -78,10 +80,15 @@ need_cmd() {
   return 0
 }
 
-# Scratch directory, removed on exit. Scripts that need their own EXIT
-# trap call cleanup_scratch from it.
+# Scratch directory, removed on exit together with the temporary
+# repositories of temp_proxy_repo. Scripts that need their own EXIT trap
+# call cleanup_scratch from it.
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/pantera-ct.XXXXXX")"
-cleanup_scratch() { rm -rf "$SCRATCH"; }
+_TEMP_REPOS=""
+cleanup_scratch() {
+  if [ -n "$_TEMP_REPOS" ]; then cleanup_temp_repos; fi
+  rm -rf "$SCRATCH"
+}
 trap cleanup_scratch EXIT
 
 # ---------------------------------------------------------------
@@ -196,6 +203,66 @@ ensure_repo() {
     esac
   done
   return 0
+}
+
+# temp_proxy_repo <sample> <var>: creates a new repository named
+# <sample>_ff<epoch><4 random digits> from ../repo/<sample>.yaml (the
+# configuration ensure_repo uses, cooldown block included) and stores its
+# name in the caller's variable <var>. The repository has nothing stored
+# yet: no version list, no file. It is deleted at the end of the run
+# (summary, or the EXIT trap) with its data purged at once. Call it directly,
+# not inside $(...): the name and the list of repositories to delete must
+# stay in the script's shell. False, with one FAIL, when it cannot be created.
+temp_proxy_repo() {
+  # Locals carry a prefix, so that <var> never names one of them.
+  local _tp_sample=$1 _tp_var=$2 _tp_file _tp_json _tp_name _tp_code _tp_try
+  case "$_tp_var" in
+    ''|[0-9]*|*[!A-Za-z0-9_]*) fail "temp_proxy_repo: '$_tp_var' is not a variable name"; return 1 ;;
+  esac
+  eval "$_tp_var=''"
+  _tp_file="$REPO_DIR/$_tp_sample.yaml"
+  if [ ! -f "$_tp_file" ]; then
+    fail "temp_proxy_repo: there is no $_tp_file"; return 1
+  fi
+  _tp_json=$(yaml_to_json "$_tp_file") || { fail "temp_proxy_repo: cannot read $_tp_file"; return 1; }
+  api_login || { fail "temp_proxy_repo: cannot sign in to the management API"; return 1; }
+  for _tp_try in 1 2 3; do
+    _tp_name="${_tp_sample}_ff$(date +%s)$(printf '%04d' $((RANDOM % 10000)))"
+    # Never PUT over a repository that exists.
+    [ "$(api_status GET "/api/v1/repositories/$_tp_name")" = "404" ] || continue
+    _tp_code=$(printf '%s' "$_tp_json" | api_status PUT "/api/v1/repositories/$_tp_name" \
+      -H 'Content-Type: application/json' --data-binary @-)
+    case "$_tp_code" in
+      200|201) ;;
+      *)
+        # A request that timed out may still have created it.
+        if [ "$(api_status GET "/api/v1/repositories/$_tp_name")" = "200" ]; then
+          _TEMP_REPOS="$_TEMP_REPOS $_tp_name"
+        fi
+        fail "creating temporary repository $_tp_name from repo/$_tp_sample.yaml: API answered $_tp_code"
+        return 1 ;;
+    esac
+    _TEMP_REPOS="$_TEMP_REPOS $_tp_name"
+    eval "$_tp_var=\$_tp_name"
+    info "created temporary repository $_tp_name from repo/$_tp_sample.yaml (deleted at the end)"
+    return 0
+  done
+  fail "temp_proxy_repo: no free name for $_tp_sample after 3 tries"
+  return 1
+}
+
+# cleanup_temp_repos: deletes the repositories temp_proxy_repo created, data
+# purged at once (retention_hours=0); a delete that is refused is a FAIL.
+cleanup_temp_repos() {
+  local name code list=$_TEMP_REPOS
+  _TEMP_REPOS=""
+  for name in $list; do
+    code=$(api_status DELETE "/api/v1/repositories/$name?retention_hours=0")
+    case "$code" in
+      200|202|204) info "deleted temporary repository $name ($code)" ;;
+      *) fail "deleting temporary repository $name: API answered $code; delete it by hand" ;;
+    esac
+  done
 }
 
 # ---------------------------------------------------------------
