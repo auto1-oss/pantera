@@ -1428,6 +1428,75 @@ final class JdbcCooldownServiceTest {
         }
     }
 
+    /**
+     * A download asked for a version before a list showed it, and nothing
+     * knew its release date: it was allowed, and that was remembered. A list
+     * then knows the date, and it is inside the window: the version is
+     * blocked and the block is recorded, so the Cooldown page shows it and
+     * the next download is refused.
+     */
+    @Test
+    void datedListingBlocksAVersionAnUndatedDownloadAllowed() {
+        final Instant now = Instant.now();
+        final CooldownRequest download = new CooldownRequest(
+            "php-proxy", "php_dated", "vendor/pkg", "v1.1.2", "carol", now
+        );
+        MatcherAssert.assertThat(
+            "without a date the download is allowed",
+            this.service.evaluate(download, JdbcCooldownServiceTest.noDate()).join().blocked(),
+            new IsEqual<>(false)
+        );
+        final CooldownRequest listing = new CooldownRequest(
+            "php-proxy", "php_dated", "vendor/pkg", "v1.1.2", "composer-metadata", now
+        );
+        MatcherAssert.assertThat(
+            "the list knows the version is an hour old",
+            this.service.evaluateWithKnownDate(
+                listing, Optional.of(now.minus(Duration.ofHours(1)))
+            ).join().blocked(),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the block is recorded",
+            this.statusOf("php_dated", "vendor/pkg", "v1.1.2"),
+            new IsEqual<>(Optional.of("ACTIVE"))
+        );
+        MatcherAssert.assertThat(
+            "the next download is refused",
+            this.service.evaluate(download, JdbcCooldownServiceTest.noDate()).join().blocked(),
+            new IsEqual<>(true)
+        );
+    }
+
+    /**
+     * An admin unblocked a version inside its window: a list that knows the
+     * date keeps it, and no new block is written.
+     */
+    @Test
+    void datedListingKeepsAVersionAnAdminUnblocked() {
+        final Instant now = Instant.now();
+        final Optional<Instant> hourOld = Optional.of(now.minus(Duration.ofHours(1)));
+        final CooldownRequest listing = new CooldownRequest(
+            "php-proxy", "php_released", "vendor/pkg", "v2.0.0", "composer-metadata", now
+        );
+        MatcherAssert.assertThat(
+            "blocked first",
+            this.service.evaluateWithKnownDate(listing, hourOld).join().blocked(),
+            new IsEqual<>(true)
+        );
+        this.service.unblock("php-proxy", "php_released", "vendor/pkg", "v2.0.0", "admin").join();
+        MatcherAssert.assertThat(
+            "kept after the unblock",
+            this.service.evaluateWithKnownDate(listing, hourOld).join().blocked(),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "the row stays released",
+            this.statusOf("php_released", "vendor/pkg", "v2.0.0"),
+            Matchers.not(new IsEqual<>(Optional.of("ACTIVE")))
+        );
+    }
+
     private static CooldownRequest fileRequest(
         final String repo, final String path, final String version
     ) {

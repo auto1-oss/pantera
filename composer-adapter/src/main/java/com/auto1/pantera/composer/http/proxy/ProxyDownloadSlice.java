@@ -15,6 +15,7 @@ import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
+import com.auto1.pantera.composer.MinifiedMetadata;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -39,6 +40,7 @@ import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
 import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.cooldown.api.CooldownService;
@@ -65,6 +67,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.net.URI;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 
 /**
  * Slice for downloading actual package zip files through proxy.
@@ -316,8 +320,14 @@ public final class ProxyDownloadSlice implements Slice {
                     // publish. No ProxyArtifactEvent here; audit as access.
                     return this.serveCacheHit(foundKey, ctx, packageName, version, headers);
                 }
-                // Cache miss — evaluate cooldown, then fetch from upstream
-                return this.cooldown.evaluate(cdreq, this.inspector).thenCompose(result -> {
+                // Cache miss — evaluate cooldown, then fetch from upstream.
+                // The version is judged by the release date of the stored
+                // package list: the download can come before any list
+                // request judged it (the list was refreshed in the
+                // background, or the archive is asked for directly), and
+                // Composer has no other source of the date.
+                return this.resolveDist(packageName, version, ref).thenCompose(
+                    located -> this.judge(cdreq, located).thenCompose(result -> {
                     if (result.blocked()) {
                         EcsLogger.info("com.auto1.pantera.composer")
                             .message("Cooldown blocked download")
@@ -345,11 +355,32 @@ public final class ProxyDownloadSlice implements Slice {
                         );
                     }
                     return this.fetchAndCache(
-                        line, headers, ctx, packageName, version, distKey, ref
+                        line, headers, ctx, packageName, version, distKey, located
                     );
-                });
+                }));
             });
         });
+    }
+
+    /**
+     * Cooldown verdict on a download: by the release date of the stored
+     * package list when it gives one, otherwise by the inspector.
+     *
+     * @param request Cooldown request
+     * @param located The version in the stored package list, if it is there
+     * @return Verdict
+     */
+    private CompletableFuture<CooldownResult> judge(
+        final CooldownRequest request, final Optional<DistLocation> located
+    ) {
+        final Optional<Instant> released = located.flatMap(DistLocation::released);
+        final CompletableFuture<CooldownResult> verdict;
+        if (released.isPresent()) {
+            verdict = this.cooldown.evaluateWithKnownDate(request, released);
+        } else {
+            verdict = this.cooldown.evaluate(request, this.inspector);
+        }
+        return verdict;
     }
 
     /**
@@ -385,10 +416,10 @@ public final class ProxyDownloadSlice implements Slice {
         final String packageName,
         final String version,
         final Key distKey,
-        final Optional<String> ref
+        final Optional<DistLocation> located
     ) {
         final String owner = new Login(headers).getValue();
-        return this.resolveDist(packageName, version, ref).thenCompose(dist -> {
+        return CompletableFuture.completedFuture(located).thenCompose(dist -> {
             if (dist.isEmpty()) {
                 EcsLogger.error("com.auto1.pantera.composer")
                     .message("Could not find original URL for package")
@@ -950,8 +981,12 @@ public final class ProxyDownloadSlice implements Slice {
      * @param url Upstream URL to fetch the archive from
      * @param shasum Declared {@code dist.shasum} (SHA-1 hex), when present
      *  and non-blank
+     * @param released Release date of the version (its {@code time}), when
+     *  the list gives one
      */
-    private record DistLocation(String url, Optional<String> shasum) {
+    private record DistLocation(
+        String url, Optional<String> shasum, Optional<Instant> released
+    ) {
     }
 
     /**
@@ -1032,9 +1067,16 @@ public final class ProxyDownloadSlice implements Slice {
         final Optional<String> ref
     ) {
         try {
-            final String json = new String(bytes, StandardCharsets.UTF_8);
+            // A composer/2.0 minified list leaves out of an entry what
+            // equals the entry before it, the release time included.
+            final String json = new String(
+                new MinifiedMetadata().expandBytes(bytes), StandardCharsets.UTF_8
+            );
             final JsonObject metadata = Json.createReader(new StringReader(json)).readObject();
-            final Optional<JsonObject> dist = ProxyDownloadSlice.distObject(metadata, packageName, version);
+            final Optional<JsonObject> entry =
+                ProxyDownloadSlice.versionEntry(metadata, packageName, version);
+            final Optional<JsonObject> dist =
+                entry.flatMap(found -> Optional.ofNullable(found.getJsonObject("dist")));
             if (dist.isEmpty()) {
                 return Optional.empty();
             }
@@ -1050,7 +1092,12 @@ public final class ProxyDownloadSlice implements Slice {
                     .log();
                 return Optional.empty();
             }
-            return this.distLocation(dist.get(), packageName, version);
+            return this.distLocation(dist.get(), packageName, version)
+                .map(
+                    loc -> new DistLocation(
+                        loc.url(), loc.shasum(), ProxyDownloadSlice.released(entry.get())
+                    )
+                );
         } catch (final Exception ex) {
             EcsLogger.error("com.auto1.pantera.composer")
                 .message("Failed to parse metadata")
@@ -1066,11 +1113,10 @@ public final class ProxyDownloadSlice implements Slice {
     }
 
     /**
-     * Locate the {@code dist} object for {@code packageName}@{@code version}
-     * inside a packument, handling both v2 minified (array) and v1 (object)
-     * version layouts.
+     * Locate the entry of {@code packageName}@{@code version} inside a
+     * packument, handling both v2 (array) and v1 (object) version layouts.
      */
-    private static Optional<JsonObject> distObject(
+    private static Optional<JsonObject> versionEntry(
         final JsonObject metadata, final String packageName, final String version
     ) {
         final JsonObject packages = metadata.getJsonObject("packages");
@@ -1098,9 +1144,26 @@ public final class ProxyDownloadSlice implements Slice {
                 versionData = versions.getJsonObject(stripV(version));
             }
         }
-        return versionData == null
-            ? Optional.empty()
-            : Optional.ofNullable(versionData.getJsonObject("dist"));
+        return Optional.ofNullable(versionData);
+    }
+
+    /**
+     * Release date of a version entry: its {@code time}, when it reads.
+     *
+     * @param entry Version entry of the package list
+     * @return Release date, empty when absent or unreadable
+     */
+    private static Optional<Instant> released(final JsonObject entry) {
+        final javax.json.JsonValue time = entry.get("time");
+        Optional<Instant> res = Optional.empty();
+        if (time instanceof javax.json.JsonString str) {
+            try {
+                res = Optional.of(OffsetDateTime.parse(str.getString()).toInstant());
+            } catch (final DateTimeParseException ex) {
+                res = Optional.empty();
+            }
+        }
+        return res;
     }
 
     /**
@@ -1167,7 +1230,7 @@ public final class ProxyDownloadSlice implements Slice {
             .field("url.original", originalUrl)
             .field("log.source", "application")
             .log();
-        return Optional.of(new DistLocation(originalUrl, shasum));
+        return Optional.of(new DistLocation(originalUrl, shasum, Optional.empty()));
     }
 
     /**

@@ -43,6 +43,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 
@@ -792,36 +793,36 @@ final class JdbcCooldownService implements CooldownService {
      * The release date is supplied by the caller (extracted from the
      * already-parsed upstream packument) so the {@code orTimeout(1.7s)}
      * inspector path is avoided entirely on metadata-filter hot paths.
+     *
+     * <p>A remembered "allowed" does not decide a version the caller dates
+     * inside the window: it may have been decided without the date (a
+     * download that could not date the version is allowed and remembered),
+     * and it would then keep the version out of cooldown with no block
+     * recorded. The stored row decides such a version (an unblock keeps it
+     * allowed), and without a row its date does.</p>
      */
     private CompletableFuture<CooldownResult> evaluateCoalescedKnownDate(
         final CooldownRequest request,
         final Optional<Instant> knownReleaseDate
     ) {
+        final AtomicBoolean decided = new AtomicBoolean();
         return this.cache.isBlocked(
             request.repoName(),
             request.artifact(),
             request.version(),
-            () -> CompletableFuture.supplyAsync(
-                () -> this.checkExistingBlockWithTimestamp(request), this.executor
-            ).thenCompose(existing -> {
-                if (existing.isPresent()) {
-                    final BlockCacheEntry entry = existing.get();
-                    if (entry.blocked && entry.blockedUntil != null) {
-                        this.cache.putBlocked(
-                            request.repoName(), request.artifact(),
-                            request.version(), entry.blockedUntil
-                        );
-                    } else {
-                        this.cache.put(
-                            request.repoName(), request.artifact(),
-                            request.version(), entry.blocked
-                        );
-                    }
-                    return CompletableFuture.completedFuture(entry.blocked);
-                }
-                return this.shouldBlockNewArtifact(request, knownReleaseDate);
-            })
+            () -> {
+                decided.set(true);
+                return this.decideWithKnownDate(request, knownReleaseDate);
+            }
         ).thenCompose(blocked -> {
+            final CompletableFuture<Boolean> verdict;
+            if (blocked || decided.get() || !this.inWindow(request, knownReleaseDate)) {
+                verdict = CompletableFuture.completedFuture(blocked);
+            } else {
+                verdict = this.decideWithKnownDate(request, knownReleaseDate);
+            }
+            return verdict;
+        }).thenCompose(blocked -> {
             if (blocked) {
                 this.recordVersionBlockedMetric(request.repoType(), request.repoName());
                 return this.getBlockResult(request);
@@ -829,6 +830,53 @@ final class JdbcCooldownService implements CooldownService {
             this.recordVersionAllowedMetric(request.repoType(), request.repoName());
             return CompletableFuture.completedFuture(CooldownResult.allowed());
         }).handle((result, error) -> this.settled(request, result, error));
+    }
+
+    /**
+     * Decide a version from its stored row, or without one from the release
+     * date the caller supplied, and remember the decision.
+     *
+     * @param request Cooldown request
+     * @param knownReleaseDate Release date from the caller, empty if unknown
+     * @return True when the version is blocked
+     */
+    private CompletableFuture<Boolean> decideWithKnownDate(
+        final CooldownRequest request,
+        final Optional<Instant> knownReleaseDate
+    ) {
+        return CompletableFuture.supplyAsync(
+            () -> this.checkExistingBlockWithTimestamp(request), this.executor
+        ).thenCompose(existing -> {
+            if (existing.isPresent()) {
+                final BlockCacheEntry entry = existing.get();
+                if (entry.blocked && entry.blockedUntil != null) {
+                    this.cache.putBlocked(
+                        request.repoName(), request.artifact(),
+                        request.version(), entry.blockedUntil
+                    );
+                } else {
+                    this.cache.put(
+                        request.repoName(), request.artifact(),
+                        request.version(), entry.blocked
+                    );
+                }
+                return CompletableFuture.completedFuture(entry.blocked);
+            }
+            return this.shouldBlockNewArtifact(request, knownReleaseDate);
+        });
+    }
+
+    /**
+     * Whether a release date lies inside the request's cooldown window.
+     *
+     * @param request Cooldown request
+     * @param release Release date, empty if unknown
+     * @return True when the date is known and the window has not ended
+     */
+    private boolean inWindow(final CooldownRequest request, final Optional<Instant> release) {
+        final Duration fresh = this.effectiveDuration(request);
+        return release.isPresent() && !fresh.isZero() && !fresh.isNegative()
+            && release.get().plus(fresh).isAfter(request.requestedAt());
     }
 
     /**
