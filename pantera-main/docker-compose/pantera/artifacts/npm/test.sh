@@ -2,10 +2,17 @@
 # =================================================================
 # npm / yarn / pnpm / corepack conformance harness.
 #
-# Guards the endpoint matrix in
-#   docs/superpowers/specs/2026-08-26-npm-cli-conformance-design.md
-# against the running local stack. A status that changes shape fails
-# here rather than being discovered months later.
+# Guards the status codes of the npm endpoints (registry root, ping, search,
+# keys, audit, packuments, dist-tags, declined endpoints) and what the real
+# clients do against the running local stack, so that a status that changes
+# shape fails here rather than being discovered months later. The cooldown
+# section checks that a version published upstream inside the cooldown
+# window is hidden from, and refused by, npm_proxy and npm_group.
+#
+# Prerequisites: the local Pantera stack (nginx on :8081, Pantera on :8088,
+# with npm, npm_proxy, npm_group), npm; yarn, pnpm and corepack for their
+# sections; curl, jq, python3; internet access to registry.npmjs.org for the
+# cooldown section. npm runs with a temp user config and cache.
 #
 # Usage:
 #   ./test.sh                 # everything
@@ -14,17 +21,21 @@
 #   ./test.sh --corepack      # corepack only
 #   ./test.sh --rev           # packument revision lifecycle only
 #   ./test.sh --unpublish     # single-version unpublish via the npm CLI only
+#   ./test.sh --cooldown      # cooldown only: a fresh upstream version is hidden and blocked
 # =================================================================
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
+. "$SCRIPT_DIR/../lib/common.sh"
+api_login
+
 # Backend directly, bypassing the nginx artifact cache.
-HOST="${PANTERA_HOST:-http://localhost:8088}"
+HOST="${PANTERA_HOST:-$PANTERA_BACKEND}"
 # Clients need port 8081 for correct tarball URLs (in client_base_host_allowlist)
-CLIENT_HOST="${PANTERA_CLIENT_HOST:-http://localhost:8081}"
-CREDS="${PANTERA_CREDS:-ayd:ayd}"
+CLIENT_HOST="${PANTERA_CLIENT_HOST:-$PANTERA_URL}"
+CREDS="$PANTERA_CREDS"
 LOCAL="$HOST/test_prefix/api/npm"
 PROXY="$HOST/npm_proxy"
 GROUP="$HOST/npm_group"
@@ -33,20 +44,13 @@ PKG='@ayd/npm-proxy-test'
 PKG_ENC='@ayd%2fnpm-proxy-test'
 UPSTREAM_PKG='lodash'
 
-FAILURES=0
-SCRATCH="$(mktemp -d)"
-trap 'rm -rf "$SCRATCH"' EXIT
-
-pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
-fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAILURES=$((FAILURES + 1)); }
-
 # Encode credentials as base64 for .npmrc
 base64_creds() {
   printf '%s' "$1" | base64
 }
 
-# expect_status <label> <method> <url> <expected-code> [json-body]
-expect_status() {
+# expect_code <label> <method> <url> <expected-code> [json-body]
+expect_code() {
   local label=$1 method=$2 url=$3 want=$4 body=${5:-} got
   if [ -n "$body" ]; then
     got=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
@@ -79,24 +83,45 @@ expect_declined() {
   fi
 }
 
+# ensure_local_pkg: publishes this folder's package ($PKG) to the hosted npm
+# repository when it is not there yet; the checks below read it.
+ensure_local_pkg() {
+  command -v npm >/dev/null 2>&1 || return 0
+  [ "$(http_status GET "$LOCAL/$PKG")" = "200" ] && return 0
+  local dir="$SCRATCH/seed"
+  mkdir -p "$dir"
+  cp "$SCRIPT_DIR/package.json" "$dir/package.json"
+  {
+    printf 'registry=%s/test_prefix/api/npm/\n' "$CLIENT_HOST"
+    printf 'cache=%s/.cache\n' "$dir"
+    printf '//%s/test_prefix/api/npm/:_auth=%s\n' "${CLIENT_HOST#*://}" "$(base64_creds "$CREDS")"
+  } > "$dir/.npmrc"
+  if ( cd "$dir" && NPM_CONFIG_USERCONFIG="$dir/.npmrc" npm publish --registry "$CLIENT_HOST/test_prefix/api/npm/" --access public --silent >/dev/null 2>&1 ); then
+    info "published $PKG to the hosted npm repository (it was missing)"
+  else
+    info "could not publish $PKG; the checks on it will fail"
+  fi
+}
+
 section_endpoints() {
   echo "--- 1. Endpoint matrix ---"
+  ensure_local_pkg
   for base in "$LOCAL" "$PROXY" "$GROUP"; do
-    expect_status "registry root      $base" GET "$base/" 200
-    expect_status "ping               $base" GET "$base/-/ping" 200
-    expect_status "search             $base" GET "$base/-/v1/search?text=lodash" 200
-    expect_status "keys               $base" GET "$base/-/npm/v1/keys" 200
-    expect_status "audit bulk         $base" POST \
+    expect_code "registry root      $base" GET "$base/" 200
+    expect_code "ping               $base" GET "$base/-/ping" 200
+    expect_code "search             $base" GET "$base/-/v1/search?text=lodash" 200
+    expect_code "keys               $base" GET "$base/-/npm/v1/keys" 200
+    expect_code "audit bulk         $base" POST \
       "$base/-/npm/v1/security/advisories/bulk" 200 '{"lodash":["4.17.21"]}'
   done
 
   # Package resolution: each mode against a package it owns.
-  expect_status "local packument"  GET "$LOCAL/$PKG" 200
-  expect_status "proxy packument"  GET "$PROXY/$UPSTREAM_PKG" 200
-  expect_status "group packument"  GET "$GROUP/$UPSTREAM_PKG" 200
-  expect_status "group local pkg"  GET "$GROUP/$PKG" 200
-  expect_status "local dist-tags"  GET "$LOCAL/-/package/$PKG_ENC/dist-tags" 200
-  expect_status "group dist-tags"  GET "$GROUP/-/package/$PKG_ENC/dist-tags" 200
+  expect_code "local packument"  GET "$LOCAL/$PKG" 200
+  expect_code "proxy packument"  GET "$PROXY/$UPSTREAM_PKG" 200
+  expect_code "group packument"  GET "$GROUP/$UPSTREAM_PKG" 200
+  expect_code "group local pkg"  GET "$GROUP/$PKG" 200
+  expect_code "local dist-tags"  GET "$LOCAL/-/package/$PKG_ENC/dist-tags" 200
+  expect_code "group dist-tags"  GET "$GROUP/-/package/$PKG_ENC/dist-tags" 200
 
   # Abbreviated (corgi) packument must be honoured in every mode.
   for base in "$LOCAL/$PKG" "$PROXY/$UPSTREAM_PKG" "$GROUP/$UPSTREAM_PKG"; do
@@ -110,8 +135,8 @@ section_endpoints() {
   # Identity is answered from the caller's own credentials in every mode
   # (no member walk, no upstream call).
   for base in "$LOCAL" "$PROXY" "$GROUP"; do
-    expect_status "whoami             $base" GET "$base/-/whoami" 200
-    expect_status "profile get        $base" GET "$base/-/npm/v1/user" 200
+    expect_code "whoami             $base" GET "$base/-/whoami" 200
+    expect_code "profile get        $base" GET "$base/-/npm/v1/user" 200
   done
 
   # Declined endpoints: fast, explicit, never 5xx.
@@ -125,18 +150,21 @@ section_endpoints() {
 section_rev() {
   echo "--- 2. Packument revision lifecycle ---"
   local rev
+  ensure_local_pkg
   rev=$(curl -s --max-time 30 -u "$CREDS" "$LOCAL/$PKG" \
-        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("_rev",""))')
+        | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("_rev",""))
+except Exception: print("")')
   if [ -z "$rev" ]; then
     fail "packument carries no _rev; unpublish cannot be validated"
     return
   fi
   pass "packument carries _rev ($rev)"
-  expect_status "unpublish with literal 'undefined' is refused" DELETE \
+  expect_code "unpublish with literal 'undefined' is refused" DELETE \
     "$LOCAL/$PKG/-rev/undefined" 428
-  expect_status "unpublish with a stale revision is refused" DELETE \
+  expect_code "unpublish with a stale revision is refused" DELETE \
     "$LOCAL/$PKG/-rev/9-0000000000000000000000000000000" 409
-  expect_status "package survived both refusals" GET "$LOCAL/$PKG" 200
+  expect_code "package survived both refusals" GET "$LOCAL/$PKG" 200
 }
 
 section_unpublish() {
@@ -193,14 +221,14 @@ except Exception: print("")')
   if [ "$has" = "False" ]; then pass "1.0.0 is gone from the packument"; else
     fail "1.0.0 is still in the packument"
   fi
-  expect_status "1.0.0 tarball removed"  GET "$LOCAL/$probe/-/$probe-1.0.0.tgz" 404
-  expect_status "2.0.0 tarball survives" GET "$LOCAL/$probe/-/$probe-2.0.0.tgz" 200
+  expect_code "1.0.0 tarball removed"  GET "$LOCAL/$probe/-/$probe-1.0.0.tgz" 404
+  expect_code "2.0.0 tarball survives" GET "$LOCAL/$probe/-/$probe-2.0.0.tgz" 200
   if ( cd "$dir" && env "$npm_env" npm unpublish "$probe" --force --silent >/dev/null 2>&1 ); then
     pass "npm unpublish $probe --force (cleanup)"
   else
     fail "npm unpublish $probe --force (cleanup)"
   fi
-  expect_status "probe package fully removed" GET "$LOCAL/$probe" 404
+  expect_code "probe package fully removed" GET "$LOCAL/$probe" 404
 }
 
 section_clients() {
@@ -265,7 +293,7 @@ section_clients() {
       pass "$client resolved through Pantera"
     fi
   done
-  expect_status "npm search via group" GET "$GROUP/-/v1/search?text=is-positive" 200
+  expect_code "npm search via group" GET "$GROUP/-/v1/search?text=is-positive" 200
 }
 
 section_corepack() {
@@ -300,6 +328,163 @@ section_corepack() {
   fi
 }
 
+# ---------------------------------------------------------------
+# Cooldown
+#
+# Date source: Pantera judges an npm version by the packument's `time` map
+# (NpmMetadataParser.releaseDates, the upstream publish time of each version).
+# This section reads the same map from registry.npmjs.org and takes the newest
+# version published inside the window, so it is fresh whenever it runs.
+# ---------------------------------------------------------------
+NPM_COOLDOWN_CANDIDATES="${NPM_COOLDOWN_CANDIDATES:-typescript @aws-sdk/client-s3 @aws-sdk/client-sts @aws-sdk/client-dynamodb @types/aws-lambda}"
+# A fresh version must be older than this, so the proxy's cached packument
+# (kept 10 minutes) knows it and its absence is the cooldown filter's doing.
+NPM_FRESH_MIN_AGE_SECS="${NPM_FRESH_MIN_AGE_SECS:-1200}"
+
+# npm_find_fresh <window secs>: sets CD_PKG CD_FRESH CD_FRESH_ISO CD_FRESH_TGZ
+# (path of the tarball) CD_OLD CD_OLD_TGZ; false with one SKIP when no
+# candidate has a version inside the window.
+npm_find_fresh() {
+  local window=$1 pkg enc json out notes=""
+  CD_PKG="" CD_FRESH="" CD_FRESH_ISO="" CD_FRESH_TGZ="" CD_FRESH_ALL="" CD_OLD="" CD_OLD_TGZ="" CD_OLD_DEPS=0
+  for pkg in $NPM_COOLDOWN_CANDIDATES; do
+    enc=$(printf '%s' "$pkg" | sed 's#/#%2f#')
+    json="$SCRATCH/upstream-$(printf '%s' "$pkg" | tr '/@' '__').json"
+    upstream "https://registry.npmjs.org/$enc" --compressed > "$json"
+    if [ ! -s "$json" ]; then notes="$notes $pkg(no answer)"; continue; fi
+    out=$(python3 -I - "$json" "$(now_epoch)" "$window" "$COOLDOWN_MARGIN_SECS" "$NPM_FRESH_MIN_AGE_SECS" <<'PY'
+import datetime, json, sys
+path, now, window, margin, minage = sys.argv[1], *map(int, sys.argv[2:6])
+d = json.load(open(path))
+def ts(s):
+    return int(datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+vers = sorted(((ts(t), v, t) for v, t in d["time"].items()
+               if v not in ("created", "modified") and v in d["versions"]), reverse=True)
+def tgz(v):
+    return d["versions"][v]["dist"]["tarball"].split("://", 1)[1].split("/", 1)[1]
+fresh = [x for x in vers if minage <= now - x[0] < window - margin]
+old = [x for x in vers if now - x[0] > window + margin and "-" not in x[1]]
+if vers:
+    print("NEWEST\t%s\t%d" % (vers[0][1], now - vers[0][0]))
+if fresh and old:
+    for x in fresh[:8]:
+        print("FRESH\t%s\t%s\t%s" % (x[1], x[2], tgz(x[1])))
+    print("OLD\t%s\t%s\t%d" % (old[0][1], tgz(old[0][1]), len(d["versions"][old[0][1]].get("dependencies", {}))))
+PY
+    ) || out=""
+    if printf '%s\n' "$out" | grep -q '^FRESH'; then
+      CD_PKG=$pkg
+      CD_FRESH=$(printf '%s\n' "$out" | awk -F'\t' '$1=="FRESH"{print $2; exit}')
+      CD_FRESH_ISO=$(printf '%s\n' "$out" | awk -F'\t' '$1=="FRESH"{print $3; exit}')
+      CD_FRESH_TGZ=$(printf '%s\n' "$out" | awk -F'\t' '$1=="FRESH"{print $4; exit}')
+      CD_FRESH_ALL=$(printf '%s\n' "$out" | awk -F'\t' '$1=="FRESH"{print $2 "|" $4}')
+      CD_OLD_DEPS=$(printf '%s\n' "$out" | awk -F'\t' '$1=="OLD"{print $4}')
+      CD_OLD=$(printf '%s\n' "$out" | awk -F'\t' '$1=="OLD"{print $2}')
+      CD_OLD_TGZ=$(printf '%s\n' "$out" | awk -F'\t' '$1=="OLD"{print $3}')
+      info "fresh candidate: $pkg@$CD_FRESH, published $CD_FRESH_ISO ($(age_of "$CD_FRESH_ISO") ago); old: $CD_OLD"
+      return 0
+    fi
+    notes="$notes $pkg(newest $(printf '%s\n' "$out" | awk -F'\t' '$1=="NEWEST"{print $2 ", " int($3/3600) "h old"}'))"
+  done
+  skip "no version inside the cooldown window among:$notes"
+  return 1
+}
+
+# npm_client <dir> <registry> <npm args...>: npm with a temp user config and
+# cache, credentials scoped to the registry path; output in $SCRATCH/npm.log.
+npm_client() {
+  local dir=$1 reg=$2 rc
+  shift 2
+  mkdir -p "$dir"
+  {
+    printf 'registry=%s\n' "$reg"
+    printf 'cache=%s/.cache\n' "$dir"
+    printf '//%s:_auth=%s\n' "${reg#*://}" "$(base64_creds "$CREDS")"
+  } > "$dir/.npmrc"
+  ( cd "$dir" && NPM_CONFIG_USERCONFIG="$dir/.npmrc" npm "$@" --ignore-scripts --no-audit --no-fund ) \
+    > "$SCRATCH/npm.log" 2>&1 && rc=0 || rc=$?
+  return $rc
+}
+
+cooldown_one() {
+  local label=$1 repo=$2 enc packument vs
+  enc=$(printf '%s' "$CD_PKG" | sed 's#/#%2f#')
+  packument=$(curl -s --max-time 120 -u "$CREDS" "$CLIENT_HOST/$repo/$enc")
+  if ! printf '%s' "$packument" | jq -e '.versions' >/dev/null 2>&1; then
+    fail "$label: no packument for $CD_PKG"; return
+  fi
+  if printf '%s' "$packument" | jq -e --arg v "$CD_OLD" '.versions[$v] != null' >/dev/null; then
+    pass "$label: packument lists old $CD_PKG@$CD_OLD"
+  else
+    fail "$label: packument does not list old $CD_PKG@$CD_OLD"
+  fi
+  if printf '%s' "$packument" | jq -e --arg v "$CD_FRESH" '.versions[$v] == null' >/dev/null; then
+    pass "$label: packument versions hide fresh $CD_FRESH"
+  else
+    fail "$label: packument versions list fresh $CD_FRESH"
+  fi
+  if printf '%s' "$packument" | jq -e --arg v "$CD_FRESH" '[."dist-tags"[]] | index($v) == null' >/dev/null; then
+    pass "$label: no dist-tag points at fresh $CD_FRESH (latest: $(printf '%s' "$packument" | jq -r '."dist-tags".latest // "none"'))"
+  else
+    fail "$label: a dist-tag points at fresh $CD_FRESH"
+  fi
+  # A tarball that is already stored is served (cooldown judges what is not
+  # cached yet), so look for a fresh version nobody has fetched: the newest
+  # first, up to eight.
+  local entry v t code blocked=0 hdr="$SCRATCH/cd-hdr"
+  for entry in $CD_FRESH_ALL; do
+    v=${entry%%|*}; t=${entry#*|}
+    code=$(curl -s -o /dev/null -D "$hdr" -w '%{http_code}' --max-time 60 -u "$CREDS" "$CLIENT_HOST/$repo/$t" || echo 000)
+    if [ "$code" = "403" ] && grep -qi '^x-pantera-cooldown: blocked' "$hdr"; then
+      pass "$label: tarball of fresh $v (403, X-Pantera-Cooldown: blocked)"; blocked=1; break
+    fi
+    info "$label: tarball of fresh $v answered $code (already stored?); trying the next"
+  done
+  [ "$blocked" = 1 ] || fail "$label: no tarball of a fresh version answered 403 blocked"
+  expect_code "$label: tarball of old $CD_OLD" GET "$CLIENT_HOST/$repo/$CD_OLD_TGZ" 200
+  # The real client.
+  if npm_client "$SCRATCH/cd-$repo-fresh" "$CLIENT_HOST/$repo/" install "$CD_PKG@$CD_FRESH"; then
+    fail "$label: npm install $CD_PKG@$CD_FRESH succeeded"
+  elif grep -qE 'ETARGET|No matching version|notarget' "$SCRATCH/npm.log"; then
+    pass "$label: npm install $CD_PKG@$CD_FRESH fails (no matching version)"
+  else
+    fail "$label: npm install of the fresh version failed, but not as 'no matching version': $(tail -2 "$SCRATCH/npm.log" | cut -c1-160 | tr '\n' ' ')"
+  fi
+  # A package with dependencies is fetched with `npm pack` (its own
+  # packument and tarball only): an older release may depend on a newer
+  # release of a sibling that cooldown hides, which is the filter working.
+  if ! printf '%s' "$packument" | jq -e --arg v "$CD_OLD" --arg h "$CLIENT_HOST/" '.versions[$v].dist.tarball | startswith($h)' >/dev/null; then
+    skip "$label: npm install of old $CD_OLD: the packument links its tarballs outside $CLIENT_HOST (a url: setting of the repository), so the client would bypass Pantera"
+  elif [ "${CD_OLD_DEPS:-0}" = "0" ]; then
+    if npm_client "$SCRATCH/cd-$repo-old" "$CLIENT_HOST/$repo/" install "$CD_PKG@$CD_OLD" \
+       && [ "$(jq -r '.version' "$SCRATCH/cd-$repo-old/node_modules/$CD_PKG/package.json" 2>/dev/null)" = "$CD_OLD" ]; then
+      pass "$label: npm install $CD_PKG@$CD_OLD works"
+    else
+      fail "$label: npm install of old $CD_PKG@$CD_OLD: $(tail -2 "$SCRATCH/npm.log" | cut -c1-160 | tr '\n' ' ')"
+    fi
+  elif npm_client "$SCRATCH/cd-$repo-old" "$CLIENT_HOST/$repo/" pack "$CD_PKG@$CD_OLD" && ls "$SCRATCH/cd-$repo-old"/*.tgz >/dev/null 2>&1; then
+    pass "$label: npm pack $CD_PKG@$CD_OLD works (it has dependencies, so no full install)"
+  else
+    fail "$label: npm pack of old $CD_PKG@$CD_OLD: $(tail -2 "$SCRATCH/npm.log" | cut -c1-160 | tr '\n' ' ')"
+  fi
+}
+
+section_cooldown() {
+  echo "--- 5. Cooldown: a version published inside the window is hidden and blocked ---"
+  command -v npm >/dev/null 2>&1 || { skip "npm not installed"; return; }
+  ensure_repo npm_proxy npm_group || return
+  cooldown_start npm_proxy || return 0
+  npm_find_fresh "$COOLDOWN_WINDOW" || return 0
+  # Control: the upstream does offer the fresh version.
+  if upstream "https://registry.npmjs.org/$(printf '%s' "$CD_PKG" | sed 's#/#%2f#')/$CD_FRESH" | jq -e '.version' >/dev/null 2>&1; then
+    pass "control: registry.npmjs.org serves $CD_PKG@$CD_FRESH"
+  else
+    fail "control: registry.npmjs.org does not serve $CD_PKG@$CD_FRESH"
+  fi
+  cooldown_one "npm_proxy" "npm_proxy"
+  cooldown_one "npm_group" "npm_group"
+}
+
 RUN_ALL=1
 case "${1:-}" in
   --endpoints) RUN_ALL=0; section_endpoints ;;
@@ -307,15 +492,10 @@ case "${1:-}" in
   --corepack)  RUN_ALL=0; section_corepack ;;
   --rev)       RUN_ALL=0; section_rev ;;
   --unpublish) RUN_ALL=0; section_unpublish ;;
+  --cooldown)  RUN_ALL=0; section_cooldown ;;
 esac
 if [ "$RUN_ALL" = "1" ]; then
-  section_endpoints; section_rev; section_unpublish; section_clients; section_corepack
+  section_endpoints; section_rev; section_unpublish; section_clients; section_corepack; section_cooldown
 fi
 
-echo
-if [ "$FAILURES" -eq 0 ]; then
-  echo "=== all checks passed ==="
-else
-  echo "=== $FAILURES check(s) failed ==="
-  exit 1
-fi
+summary "npm"

@@ -20,18 +20,18 @@ package resolver that requires valid JSON index responses with PEP 700
 # Install uv (if not already)
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Upload the hello package to the hosted repo
+# Nothing else: test.sh builds, uploads and removes its own hello package
 cd ../python
 python -m build
 twine upload --repository-url http://localhost:8081/test_prefix/api/pypi/pypi \
-    -u ayd -p ayd dist/*
+    -u "$PANTERA_USER" -p "$PANTERA_PASS" dist/*
 ```
 
 ## Running
 
-`test.sh` and the pytest suite both read the index from `PANTERA_URL`
-(default: the dev stack's `pypi_group` with the sample credentials), e.g.
-`PANTERA_URL=http://user:token@localhost:8081/test_prefix/api/pypi/pypi_group/simple/ ./test.sh`.
+`test.sh` signs in like the other client tests (see `../lib/common.sh`:
+`PANTERA_URL`, `PANTERA_CREDS`) and hands the pytest suite the `pypi_group`
+index with credentials in `PANTERA_URL`.
 
 ```bash
 cd pantera-main/docker-compose/pantera/artifacts/python-uv

@@ -1068,9 +1068,24 @@ mvn test -pl pantera-core -Dtest=NegativeCacheTest
 mvn install -DskipTests
 ```
 
-### Manual Conformance Scripts
+### Client Test Suite
 
-Some format adapters also ship a `test.sh` fixture under `pantera-main/docker-compose/pantera/artifacts/<format>/` -- a script that drives the real client (not a mock) against a running local stack, covering client-level behavior the Maven test suite doesn't reach (CLI retry/backoff, `.npmrc`-style auth file formats, and similar). These run manually, on demand, and are not part of any CI job. `pantera-main/docker-compose/pantera/artifacts/npm/test.sh` exercises the npm, yarn, pnpm, and corepack client surface.
+Each format with a common client has a `test.sh` under `pantera-main/docker-compose/pantera/artifacts/<format>/`: npm (with yarn, pnpm and corepack), PyPI with pip and twine, PyPI with uv, Maven, Gradle, Go, Composer, Docker, Helm, RubyGems, generic files, and Terraform with OpenTofu. A script drives the real client, not a mock, against the running local stack, and checks what the Maven tests do not reach: uploads and installs end to end, the client's auth files, and cooldown as a client sees it. The scripts run by hand and are not part of any CI job.
+
+```bash
+cd pantera-main/docker-compose/pantera/artifacts
+./run-all.sh                  # every format, one result line each
+./run-all.sh maven php        # only these formats
+./maven/test.sh --cooldown    # one section of one format
+```
+
+- **Repositories.** A script creates the sample repositories it uses (`pantera-main/docker-compose/pantera/repo/<name>.yaml`) through the management API when the server does not have them. It never changes or deletes a repository that exists.
+- **Login.** The scripts sign in as the `pantera` user of `pantera-main/docker-compose/pantera/security/users/pantera.yaml`, the local stack's fixture. Set `PANTERA_CREDS=user:password` to use another user, and `PANTERA_URL`, `PANTERA_BACKEND` and `PANTERA_API` to test another server.
+- **Cooldown.** Every sample proxy has its own 7-day `cooldown` block. A script asks the upstream registry for a version published inside the window, from a short list of packages that publish nearly every day. It checks that Pantera leaves that version out of the version list and refuses its files with `403` and `X-Pantera-Cooldown: blocked`, that the client cannot install it, and that an older version installs. When no candidate has a version young enough, the check is reported as skipped, never as passed.
+- **Results.** A script exits `1` when a check failed. Skipped checks, such as a client that is not installed, do not fail it.
+- **Your machine.** Client settings and caches go to a temporary directory; `~/.m2`, `~/.npmrc`, `~/.docker`, `~/.terraformrc` and the like are neither read nor changed.
+
+NuGet, Conan, Conda, Debian, RPM and Hex have no client script; their clients are covered by the integration tests (`mvn verify -Pitcase`, see `test_images/README.md`).
 
 ---
 
