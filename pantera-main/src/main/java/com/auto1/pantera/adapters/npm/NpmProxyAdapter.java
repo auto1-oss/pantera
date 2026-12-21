@@ -88,7 +88,7 @@ public final class NpmProxyAdapter implements Slice {
                         GenericAuthenticator.create(client, remote.uri(), remote.username(), remote.pwd())
                     );
                     
-                    // Create NpmProxy for this remote with 12h metadata TTL.
+                    // Create NpmProxy for this remote with the 10-minute packument lifetime.
                     // The cache-write hook is passed as null: its only
                     // previous consumer was the speculative prefetch
                     // subsystem, deleted wholesale in M2 (analysis/plan/v1/PLAN.md).

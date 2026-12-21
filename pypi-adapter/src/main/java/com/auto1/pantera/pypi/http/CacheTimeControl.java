@@ -34,9 +34,19 @@ import java.util.concurrent.CompletionStage;
 public final class CacheTimeControl implements CacheControl {
 
     /**
-     * Default metadata TTL: 12 hours.
+     * Default lifetime of a project page (the version list): 10 minutes.
+     * A stale page is still served; the request that finds it stale
+     * refreshes it in the background with a conditional request, so a new
+     * version is seen within minutes and an unchanged page costs a
+     * {@code 304}.
      */
-    public static final Duration DEFAULT_TTL = Duration.ofHours(12);
+    public static final Duration DEFAULT_TTL = Duration.ofMinutes(10);
+
+    /**
+     * Lifetime of the PEP 658 metadata of a file: 12 hours. It describes
+     * one file and does not change.
+     */
+    public static final Duration FILE_METADATA_TTL = Duration.ofHours(12);
 
     /**
      * Time during which the cached content is valid.
@@ -49,7 +59,7 @@ public final class CacheTimeControl implements CacheControl {
     private final Storage storage;
 
     /**
-     * Ctor with default TTL of 12 hours.
+     * Ctor with the default lifetime of a project page.
      * @param storage Storage
      */
     public CacheTimeControl(final Storage storage) {

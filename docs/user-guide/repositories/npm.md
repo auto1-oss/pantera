@@ -112,6 +112,8 @@ npm ci
 
 All requests are routed through the group repository, which resolves from your local repository first and then from proxied upstream registries (npmjs.org).
 
+A version published upstream is listed by a proxy within about 10 minutes. The proxy keeps each package document (packument) for 10 minutes; the first request after that is answered from the kept document and refreshes it in the background, asking the registry whether it changed (`If-None-Match`). An unchanged document costs the registry a `304` and is kept for another 10 minutes.
+
 ---
 
 ## Publish Packages

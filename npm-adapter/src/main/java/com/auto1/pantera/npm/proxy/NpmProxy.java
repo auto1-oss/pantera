@@ -40,11 +40,13 @@ import java.util.function.Consumer;
 public class NpmProxy {
 
     /**
-     * Default metadata TTL (12 hours).
-     * Metadata (package.json with version lists) should be refreshed periodically
-     * to pick up new package versions from upstream.
+     * Default metadata TTL (10 minutes): how long a stored packument (the
+     * version list) is used before the next request refreshes it. The
+     * refresh runs in the background, sends the stored ETag
+     * ({@code If-None-Match}) and costs a {@code 304} when nothing changed,
+     * so a new version is seen within minutes.
      */
-    public static final Duration DEFAULT_METADATA_TTL = Duration.ofHours(12);
+    public static final Duration DEFAULT_METADATA_TTL = Duration.ofMinutes(10);
 
     /**
      * The storage.
