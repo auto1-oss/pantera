@@ -16,6 +16,10 @@
 # Works with the bash 3.2 that macOS ships: no associative arrays.
 # =================================================================
 
+# No client may wait on the terminal: a prompt (a sign-in, a confirmation)
+# reads end of file and fails at once, and the check reports it.
+exec </dev/null
+
 ARTIFACTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_PANTERA_DIR="$(cd "$ARTIFACTS_DIR/.." && pwd)"
 REPO_DIR="$COMPOSE_PANTERA_DIR/repo"

@@ -1139,6 +1139,7 @@ cd pantera-main/docker-compose/pantera/artifacts
 - **Cooldown.** Every sample proxy has its own 7-day `cooldown` block. A script asks the upstream registry for a version published inside the window, from a short list of packages that publish nearly every day. It checks that Pantera leaves that version out of the version list and refuses its files with `403` and `X-Pantera-Cooldown: blocked`, that the client cannot install it, and that an older version installs. When no candidate has a version young enough, the check is reported as skipped, never as passed.
 - **A file asked for first.** The npm, PyPI (pip and uv) and Composer cooldown checks also ask for the file of a fresh version before its version list, as an install from a lock file does, on a temporary proxy repository that the script creates from the sample and deletes, with its data, at the end of the run.
 - **Results.** A script exits `1` when a check failed. Skipped checks, such as a client that is not installed, do not fail it.
+- **No prompts.** A script never reads the terminal: a client that asks for input (a sign-in, a confirmation) gets end of file and fails at once, and its check reports the failure.
 - **Your machine.** Client settings and caches go to a temporary directory; `~/.m2`, `~/.npmrc`, `~/.docker`, `~/.terraformrc` and the like are neither read nor changed.
 
 NuGet, Conan, Conda, Debian, RPM and Hex have no client script; their clients are covered by the integration tests (`mvn verify -Pitcase`, see `test_images/README.md`).
