@@ -139,8 +139,13 @@ c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$HOST_GEM/gems/$NAME-$
 if [ "$c" = 401 ]; then pass "download without credentials is refused (401)"; else fail "download without credentials: $c"; fi
 c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 --data-binary @"$GEMFILE" "$HOST_GEM/api/v1/gems" || echo 000)
 if [ "$c" = 401 ]; then pass "push without credentials is refused (401)"; else fail "push without credentials: $c"; fi
-rm -f "$HOME/.gem/credentials"
+# An empty key for the host: gem sends the push without credentials. With no
+# key at all it would ask for an e-mail and password instead of pushing.
+printf -- '---\n%s: ""\n' "$HOST_GEM" > "$HOME/.gem/credentials"
+chmod 0600 "$HOME/.gem/credentials"
 if gem push "$GEMFILE" --host "$HOST_GEM" >"$SCRATCH/anon.out" 2>&1; then fail "gem push without credentials succeeded"
-else pass "gem push without credentials fails"; fi
+elif grep -q "Enter your" "$SCRATCH/anon.out" || ! grep -q "Pushing gem to" "$SCRATCH/anon.out"; then
+  fail "gem push without credentials did not reach Pantera: $(tail -3 "$SCRATCH/anon.out" | mask | tr '\n' ' ')"
+else pass "gem push without credentials is refused"; fi
 
 summary "gem"
