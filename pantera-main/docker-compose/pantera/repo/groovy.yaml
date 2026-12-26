@@ -5,3 +5,5 @@ repo:
     path: /var/pantera/data
   remotes:
     - url: https://groovy.jfrog.io/artifactory/plugins-release
+  cooldown:
+    duration: P7D

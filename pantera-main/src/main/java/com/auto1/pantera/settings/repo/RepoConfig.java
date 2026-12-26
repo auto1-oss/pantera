@@ -15,6 +15,7 @@ import com.amihaiemil.eoyaml.YamlMapping;
 import com.amihaiemil.eoyaml.YamlNode;
 import com.amihaiemil.eoyaml.YamlSequence;
 import com.auto1.pantera.adapters.docker.DockerTagRefreshSettingsLoader;
+import com.auto1.pantera.api.v1.RepoKind;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.SubStorage;
@@ -35,6 +36,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
@@ -132,6 +134,11 @@ public final class RepoConfig {
      */
     private final AtomicReference<Optional<Duration>> tagRefresh = new AtomicReference<>();
 
+    /**
+     * Set once the ignored {@code anonymous_write} of this config was logged.
+     */
+    private final AtomicBoolean writeIgnored = new AtomicBoolean();
+
     RepoConfig(YamlMapping repoYaml, String name, String type, Storage storage) {
         this(repoYaml, name, name, type, storage);
     }
@@ -184,11 +191,24 @@ public final class RepoConfig {
     }
 
     /**
-     * Start repo on http3 version?
+     * Whether the configuration asks for HTTP/3 ({@code http3: true}). HTTP/3
+     * is not available: the key is read only to warn that it is ignored, and
+     * {@code http3_ssl} is never read.
      * @return True if so
      */
-    public boolean startOnHttp3() {
+    public boolean http3Requested() {
         return Boolean.parseBoolean(this.repoYaml().string("http3"));
+    }
+
+    /**
+     * Whether the repository's HTTP client settings ask for HTTP/3
+     * ({@code http_client.http3: true}). HTTP/3 is not available: the key is
+     * read only to warn that it is ignored.
+     * @return True if so
+     */
+    public boolean http3ClientRequested() {
+        final YamlMapping client = this.repoYaml().yamlMapping("http_client");
+        return client != null && Boolean.parseBoolean(client.string("http3"));
     }
 
     /**
@@ -454,6 +474,49 @@ public final class RepoConfig {
                 .log();
         }
         return this.tagRefresh.get();
+    }
+
+    /**
+     * Whether {@code anonymous_write} is on and in force: only a hosted
+     * repository ({@link RepoKind}, the rule the repository API and the bulk
+     * policy apply) takes it. The API refuses it on a proxy or a group; a
+     * config that carries it anyway (a YAML file, a config saved before the
+     * rule) is loaded with the flag ignored and one WARN per loaded config.
+     *
+     * @return True when uploads without credentials are allowed
+     */
+    public boolean anonymousWrite() {
+        final String raw = this.repoYaml.string("anonymous_write");
+        final boolean set = raw != null && Boolean.parseBoolean(raw);
+        boolean res = set;
+        if (set) {
+            final YamlSequence remotes = this.repoYaml.yamlSequence("remotes");
+            final RepoKind kind = RepoKind.of(
+                this.type, remotes != null && !remotes.isEmpty()
+            );
+            if (kind != RepoKind.HOSTED) {
+                res = false;
+                if (this.writeIgnored.compareAndSet(false, true)) {
+                    EcsLogger.warn("com.auto1.pantera.settings")
+                        .message(
+                            String.format(
+                                "Repository '%s' ignores anonymous_write: it is a %s "
+                                    + "repository and the flag is allowed on hosted ones only",
+                                this.name, kind.name().toLowerCase(java.util.Locale.ROOT)
+                            )
+                        )
+                        .eventCategory("configuration")
+                        .eventAction("repository_config_invalid")
+                        .eventOutcome("failure")
+                        .field("event.reason", "anonymous_write_not_hosted")
+                        .field("repository.name", this.name)
+                        .field("repository.type", this.type)
+                        .field("log.source", "application")
+                        .log();
+                }
+            }
+        }
+        return res;
     }
 
     /**

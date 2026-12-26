@@ -70,7 +70,7 @@ final class CooldownUnblockRecordsTest {
         try (LogCapture logs = LogCapture.of(CooldownUnblockRecordsTest.LOGGER)) {
             final HttpResponse<Buffer> res = WebClient.create(vertx)
                 .post(
-                    CooldownUnblockRecordsTest.serve(vertx), "localhost",
+                    CooldownUnblockRecordsTest.serve(vertx), "127.0.0.1",
                     "/api/v1/repositories/docker_mirror/cooldown/unblock"
                 )
                 .sendJsonObject(
@@ -91,7 +91,7 @@ final class CooldownUnblockRecordsTest {
         try (LogCapture logs = LogCapture.of(CooldownUnblockRecordsTest.LOGGER)) {
             final HttpResponse<Buffer> res = WebClient.create(vertx)
                 .post(
-                    CooldownUnblockRecordsTest.serve(vertx), "localhost",
+                    CooldownUnblockRecordsTest.serve(vertx), "127.0.0.1",
                     "/api/v1/repositories/docker_mirror/cooldown/unblock-all"
                 )
                 .send()
@@ -110,7 +110,7 @@ final class CooldownUnblockRecordsTest {
         try (LogCapture logs = LogCapture.of(CooldownUnblockRecordsTest.LOGGER)) {
             final HttpResponse<Buffer> res = WebClient.create(vertx)
                 .post(
-                    CooldownUnblockRecordsTest.serve(vertx), "localhost",
+                    CooldownUnblockRecordsTest.serve(vertx), "127.0.0.1",
                     "/api/v1/cooldown/unblock"
                 )
                 .sendJsonObject(
@@ -182,7 +182,7 @@ final class CooldownUnblockRecordsTest {
             new CooldownSettings(true, Duration.ofDays(7)), null, Policy.FREE
         ).register(router);
         final HttpServer server = vertx.createHttpServer().requestHandler(router)
-            .listen(0).toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            .listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
         return server.actualPort();
     }
 

@@ -33,6 +33,7 @@ import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.UpstreamCircuitOpenException;
+import com.auto1.pantera.http.cache.ListRevalidation;
 import com.auto1.pantera.http.cache.ProxyCacheWriter;
 import com.auto1.pantera.http.context.ContextualExecutor;
 import com.auto1.pantera.http.context.RequestContext;
@@ -41,6 +42,7 @@ import com.auto1.pantera.http.fault.Fault.ChecksumAlgo;
 import com.auto1.pantera.http.fault.Result;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.headers.Login;
+import com.auto1.pantera.http.resilience.InFlightGuard;
 import com.auto1.pantera.http.resilience.SingleFlight;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
@@ -63,8 +65,9 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -96,6 +99,13 @@ final class CachedProxySlice implements Slice {
         ".zip", ".tar", ".phar"
     );
 
+    /**
+     * A stored list this young is taken as the upstream's current one by a
+     * download whose version it does not hold ({@link #current}): the
+     * upstream is not asked again for it.
+     */
+    static final Duration RECHECK = Duration.ofMinutes(1);
+
     private final Slice remote;
     private final Cache cache;
     private final Repository repo;
@@ -122,13 +132,16 @@ final class CachedProxySlice implements Slice {
 
     /**
      * Packages currently being refreshed in background (stale-while-revalidate).
+     * An entry older than ten minutes is taken as abandoned, so a refresh
+     * that never completes does not stop the list from being refreshed.
      */
-    private final ConcurrentHashMap.KeySetView<String, Boolean> refreshing;
+    private final InFlightGuard refreshing;
 
     /**
-     * Store for upstream Last-Modified headers (conditional requests).
+     * Validators of the stored lists and the upstream's {@code 304}
+     * answers, for conditional refreshes.
      */
-    private final ConcurrentHashMap<String, String> lastModifiedStore;
+    private final ListRevalidation lists;
 
     /**
      * Single-source-of-truth cache writer introduced by WI-07 (§9.5 of the
@@ -146,6 +159,12 @@ final class CachedProxySlice implements Slice {
      * {@link #verifyAndServePrimary} which hits the now-warm cache.
      */
     private final SingleFlight<Key, Void> primarySingleFlight;
+
+    /**
+     * Lists fetched for downloads ({@link #current}), by list name:
+     * concurrent downloads of one package wait on one fetch.
+     */
+    private final SingleFlight<String, Fetched> fetches;
 
     /**
      * @param remote Remote slice
@@ -233,8 +252,8 @@ final class CachedProxySlice implements Slice {
         this.rname = rname;
         this.base = base;
         this.upstreamUrl = upstreamUrl;
-        this.refreshing = ConcurrentHashMap.newKeySet();
-        this.lastModifiedStore = new ConcurrentHashMap<>();
+        this.refreshing = new InFlightGuard(Duration.ofMinutes(10));
+        this.lists = new ListRevalidation();
         final Storage storage = repo.storage();
         this.cacheWriter = storage == null
             ? null
@@ -244,6 +263,97 @@ final class CachedProxySlice implements Slice {
             10_000,
             ContextualExecutor.contextualize(ForkJoinPool.commonPool())
         );
+        this.fetches = new SingleFlight<>(
+            Duration.ofMinutes(5),
+            10_000,
+            ContextualExecutor.contextualize(ForkJoinPool.commonPool())
+        );
+    }
+
+    /**
+     * The package list {@code name} ({@code vendor/pkg}, or
+     * {@code vendor/pkg~dev} for the dev branches) as the upstream has it
+     * now, for a dist download whose version the stored list does not hold
+     * (or with no list stored): the archive is judged by the release date
+     * of its version, which only the list gives. The list is fetched and
+     * stored as for a client's list request ({@link #fetchThroughCache}),
+     * conditionally when a list is stored, and is not stored for a
+     * Troubleshoot replay. A stored list younger than {@link #RECHECK}, or
+     * confirmed unchanged by the upstream within it, is taken as current
+     * without asking the upstream. Concurrent calls for one list share one
+     * fetch.
+     *
+     * @param name List name
+     * @param rqheaders Headers of the download request
+     * @return 200 with the list fetched; 304 when the stored list is the
+     *  current one (read it from storage); 404 when the upstream has no such
+     *  package; another status (502 with the upstream breaker's marker kept)
+     *  when the upstream could not answer
+     */
+    CompletableFuture<Response> current(final String name, final Headers rqheaders) {
+        final Headers headers = CachedProxySlice.withRequestContext(rqheaders);
+        final CompletableFuture<Fetched> fetched;
+        if (!CachedProxySlice.isStorableName(name)) {
+            fetched = CompletableFuture.completedFuture(new Fetched(RsStatus.NOT_FOUND));
+        } else if (RequestTrace.instance().traced(headers)) {
+            // A replay fetches for itself: what it fetched is not stored,
+            // so another download must not take it for the stored list.
+            fetched = this.fetchCurrent(name, headers);
+        } else {
+            fetched = this.fetches.load(name, () -> this.fetchCurrent(name, headers));
+        }
+        return fetched.thenApply(Fetched::response);
+    }
+
+    /**
+     * Fetch the list {@code name} for {@link #current}, unless the stored one
+     * is young enough to be taken as current.
+     *
+     * @param name List name
+     * @param headers Request headers carrying the request context
+     * @return What the upstream answered, the body read
+     */
+    private CompletableFuture<Fetched> fetchCurrent(final String name, final Headers headers) {
+        final Storage storage = this.repo.storage();
+        final Key stored = new Key.From(name + ".json");
+        final RequestLine line = new RequestLine(RqMethod.GET, "/p2/" + name + ".json");
+        return storage.exists(stored).thenCompose(exists -> {
+            final CompletableFuture<Boolean> recent;
+            if (exists) {
+                recent = new CacheTimeControl(storage, CachedProxySlice.RECHECK)
+                    .validate(stored, Remote.EMPTY).toCompletableFuture()
+                    .thenApply(
+                        young -> young
+                            || this.lists.confirmedWithin(name, CachedProxySlice.RECHECK)
+                    );
+            } else {
+                recent = CompletableFuture.completedFuture(false);
+            }
+            return recent.thenCompose(current -> {
+                final CompletableFuture<Fetched> res;
+                if (current) {
+                    res = CompletableFuture.completedFuture(new Fetched(RsStatus.NOT_MODIFIED));
+                } else {
+                    // Conditional only against a stored list: without one a
+                    // 304 would leave nothing to read the version from.
+                    res = this.fetchThroughCache(
+                        line, headers, name, false,
+                        exists ? this.lists.conditional(name) : Headers.EMPTY,
+                        CacheControl.Standard.NO_CACHE
+                    ).thenCompose(
+                        resp -> resp.body().asBytesFuture().thenApply(bytes -> {
+                            if (resp.status() == RsStatus.NOT_MODIFIED
+                                && !RequestTrace.instance().traced(headers)) {
+                                // The stored list is current: fresh for another lifetime
+                                this.lists.notModified(name);
+                            }
+                            return new Fetched(resp.status(), resp.headers(), bytes);
+                        })
+                    );
+                }
+                return res;
+            });
+        });
     }
 
     @Override
@@ -329,8 +439,13 @@ final class CachedProxySlice implements Slice {
                     .log();
                 return cached.get().asBytesFuture().thenCompose(bytes -> {
                     // Stale-while-revalidate: check freshness, trigger background refresh if stale
+                    // Fresh when stored within the lifetime, or confirmed
+                    // unchanged by the upstream (304) within it.
                     return new CacheTimeControl(this.repo.storage()).validate(
                         cachedKey, Remote.EMPTY
+                    ).thenApply(
+                        stored -> stored
+                            || this.lists.confirmedWithin(name, CacheTimeControl.LIFETIME)
                     ).thenCompose(fresh -> {
                         // A Troubleshoot replay is served the stale copy as a
                         // client is, but starts no refresh: the refresh
@@ -384,19 +499,24 @@ final class CachedProxySlice implements Slice {
         final Headers headers,
         final String name
     ) {
-        if (this.refreshing.add(name)) {
+        if (this.refreshing.tryBegin(name)) {
             // The headers carry the request context captured in response();
             // the pool worker that runs the refresh may still hold an
             // earlier, unrelated request's MDC, so that is cleared first.
+            // The refresh holds no thread while it waits on the upstream.
             final String trace = CachedProxySlice.traceId(headers);
             CompletableFuture.runAsync(() -> {
                 MDC.remove(EcsMdc.TRACE_ID);
                 MDC.remove(EcsMdc.CLIENT_IP);
                 RequestContextHeaders.bindToMdc(headers);
                 try {
-                    this.refresh(line, headers, name, trace);
+                    this.refresh(line, headers, name, trace).whenComplete(
+                        (ignored, err) -> this.refreshing.end(name)
+                    );
+                } catch (final RuntimeException err) {
+                    this.refreshing.end(name);
+                    this.refreshFailed(headers, name, trace, err);
                 } finally {
-                    this.refreshing.remove(name);
                     MDC.remove(EcsMdc.TRACE_ID);
                     MDC.remove(EcsMdc.CLIENT_IP);
                 }
@@ -405,66 +525,122 @@ final class CachedProxySlice implements Slice {
     }
 
     /**
-     * Run one stale-while-revalidate refresh and log its outcome.
+     * Run one stale-while-revalidate refresh and log its outcome, without
+     * holding a thread while the upstream answers.
      *
      * @param line Request line
      * @param headers Request headers carrying the request context
      * @param name Package name
      * @param trace Trace id of the originating request, or null
+     * @return Future completed once the outcome is logged; never failed
      */
-    private void refresh(
+    private CompletableFuture<Void> refresh(
         final RequestLine line,
         final Headers headers,
         final String name,
         final String trace
     ) {
-        try {
-            final Response refreshed =
-                this.fetchThroughCache(line, headers, name, false).join();
-            refreshed.body().discard().join();
-            RequestContextHeaders.bindToMdc(headers);
-            if (refreshed.status().success()) {
-                EcsLogger.debug("com.auto1.pantera.composer")
-                    .message("Background refresh completed")
-                    .eventCategory("database")
-                    .eventAction("stale_while_revalidate")
-                    .eventOutcome("success")
-                    .field("repository.name", this.rname)
-                    .field("package.name", name)
-                    .field("trace.id", trace)
-                    .field("log.source", "application")
-                    .log();
-            } else {
-                EcsLogger.warn("com.auto1.pantera.composer")
-                    .message(
-                        "Background refresh of stale metadata failed (status "
-                            + refreshed.status().code()
-                            + "); the cached copy stays served"
-                    )
-                    .eventCategory("database")
-                    .eventAction("stale_while_revalidate")
-                    .eventOutcome("failure")
-                    .field("event.reason", "upstream_unavailable")
-                    .field("repository.name", this.rname)
-                    .field("package.name", name)
-                    .field("trace.id", trace)
-                    .field("log.source", "application")
-                    .log();
+        return this.fetchThroughCache(line, headers, name, false).thenCompose(
+            refreshed -> refreshed.body().discard().thenApply(ignored -> refreshed)
+        ).handle(
+            (refreshed, err) -> {
+                // The outcome is logged on the thread that completed the
+                // refresh: the request context is bound for the log lines
+                // and that thread's own context put back afterwards.
+                final Map<String, String> previous = MDC.getCopyOfContextMap();
+                try {
+                    RequestContextHeaders.bindToMdc(headers);
+                    if (err != null) {
+                        this.refreshFailed(headers, name, trace, err);
+                    } else {
+                        this.refreshed(refreshed, name, trace);
+                    }
+                } finally {
+                    if (previous == null) {
+                        MDC.clear();
+                    } else {
+                        MDC.setContextMap(previous);
+                    }
+                }
+                return null;
             }
-        } catch (final Exception err) {
-            RequestContextHeaders.bindToMdc(headers);
-            EcsLogger.warn("com.auto1.pantera.composer")
-                .message("Background refresh of stale metadata failed; the cached copy stays served")
+        );
+    }
+
+    /**
+     * Record and log the outcome of a stale-while-revalidate refresh.
+     *
+     * @param refreshed Response of the refresh
+     * @param name Package name
+     * @param trace Trace id of the originating request, or null
+     */
+    private void refreshed(final Response refreshed, final String name, final String trace) {
+        if (refreshed.status() == RsStatus.NOT_MODIFIED) {
+            // The stored list is current: fresh for another lifetime
+            this.lists.notModified(name);
+            EcsLogger.debug("com.auto1.pantera.composer")
+                .message("Background refresh: list not modified")
                 .eventCategory("database")
                 .eventAction("stale_while_revalidate")
-                .eventOutcome("failure")
+                .eventOutcome("success")
                 .field("repository.name", this.rname)
                 .field("package.name", name)
                 .field("trace.id", trace)
-                .error(err)
+                .field("log.source", "application")
+                .log();
+        } else if (refreshed.status().success()) {
+            EcsLogger.debug("com.auto1.pantera.composer")
+                .message("Background refresh completed")
+                .eventCategory("database")
+                .eventAction("stale_while_revalidate")
+                .eventOutcome("success")
+                .field("repository.name", this.rname)
+                .field("package.name", name)
+                .field("trace.id", trace)
+                .field("log.source", "application")
+                .log();
+        } else {
+            EcsLogger.warn("com.auto1.pantera.composer")
+                .message(
+                    "Background refresh of stale metadata failed (status "
+                        + refreshed.status().code()
+                        + "); the cached copy stays served"
+                )
+                .eventCategory("database")
+                .eventAction("stale_while_revalidate")
+                .eventOutcome("failure")
+                .field("event.reason", "upstream_unavailable")
+                .field("repository.name", this.rname)
+                .field("package.name", name)
+                .field("trace.id", trace)
                 .field("log.source", "application")
                 .log();
         }
+    }
+
+    /**
+     * Log a stale-while-revalidate refresh that failed with an error.
+     *
+     * @param headers Request headers carrying the request context
+     * @param name Package name
+     * @param trace Trace id of the originating request, or null
+     * @param err Error
+     */
+    private void refreshFailed(
+        final Headers headers, final String name, final String trace, final Throwable err
+    ) {
+        RequestContextHeaders.bindToMdc(headers);
+        EcsLogger.warn("com.auto1.pantera.composer")
+            .message("Background refresh of stale metadata failed; the cached copy stays served")
+            .eventCategory("database")
+            .eventAction("stale_while_revalidate")
+            .eventOutcome("failure")
+            .field("repository.name", this.rname)
+            .field("package.name", name)
+            .field("trace.id", trace)
+            .error(err)
+            .field("log.source", "application")
+            .log();
     }
 
     /**
@@ -513,7 +689,9 @@ final class CachedProxySlice implements Slice {
      * @param headers Request headers (carry the request's trace id)
      * @param name Package name
      * @param foreground Whether the client waits on this lookup (false for a
-     *  stale-while-revalidate refresh, whose caller reports the outcome)
+     *  stale-while-revalidate refresh, whose caller reports the outcome). A
+     *  refresh asks whether the stored list changed, and is answered
+     *  {@code 304} when it did not.
      * @return Response future
      */
     private CompletableFuture<Response> fetchThroughCache(
@@ -522,12 +700,43 @@ final class CachedProxySlice implements Slice {
         final String name,
         final boolean foreground
     ) {
+        return this.fetchThroughCache(
+            line, headers, name, foreground,
+            foreground ? Headers.EMPTY : this.lists.conditional(name),
+            new CacheTimeControl(this.repo.storage())
+        );
+    }
+
+    /**
+     * Fetch package through cache.
+     *
+     * @param line Request line
+     * @param headers Request headers (carry the request's trace id)
+     * @param name Package name
+     * @param foreground Whether the client waits on this lookup (false when
+     *  the caller reports the outcome)
+     * @param conditions Conditional headers sent to the upstream, empty for
+     *  an unconditional request
+     * @param control Whether the cache's copy is taken: the lifetime of a
+     *  list, or never when the upstream must be asked
+     * @return Response future
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    private CompletableFuture<Response> fetchThroughCache(
+        final RequestLine line,
+        final Headers headers,
+        final String name,
+        final boolean foreground,
+        final Headers conditions,
+        final CacheControl control
+    ) {
         // Package name for merge: strip ~dev suffix since Packagist JSON uses base name
         final String packageName = name.replaceAll("~dev$", "");
         // Records whether the upstream failed to answer (unreachable, 5xx,
         // malformed body) as opposed to answering "no such package": only
         // the latter may become a 404.
         final UpstreamFailure failure = new UpstreamFailure();
+        final Exchange exchange = new Exchange(conditions);
         return this.load(
             new Key.From(name),  // Cache key keeps ~dev to prevent collision
             CachedProxySlice.recording(
@@ -538,7 +747,7 @@ final class CachedProxySlice implements Slice {
                 // regenerates it, with an empty "packages", by a storage write).
                 () -> new JsonPackages().content()
                     .thenCombine(
-                        this.packageFromRemote(line, headers, failure),
+                        this.packageFromRemote(line, headers, failure, exchange),
                         (lcl, rmt) -> new MergePackage.WithRemote(packageName, lcl).merge(rmt)
                     ).thenCompose(Function.identity())
                     .thenCompose(contentOpt -> {
@@ -570,8 +779,13 @@ final class CachedProxySlice implements Slice {
                         );
                     })
             ),
-            new CacheTimeControl(this.repo.storage())
+            control
         ).thenCompose((java.util.Optional<? extends Content> pkgs) -> {
+            if (pkgs.isEmpty() && exchange.unchanged.get()) {
+                return CompletableFuture.completedFuture(
+                    ResponseBuilder.from(RsStatus.NOT_MODIFIED).build()
+                );
+            }
             if (pkgs.isEmpty()) {
                 return CompletableFuture.completedFuture(
                     this.missResponse(failure, name, headers, foreground)
@@ -599,6 +813,12 @@ final class CachedProxySlice implements Slice {
                 final Key metadataKey = new Key.From(name + ".json");
                 return this.repo.storage().save(metadataKey, new Content.From(bytes))
                     .thenApply(ignored -> {
+                        // The validators of the list now stored, when the
+                        // upstream sent it (not when the cache held it)
+                        final Headers answered = exchange.answered.get();
+                        if (answered != null) {
+                            this.lists.stored(name, answered);
+                        }
                         EcsLogger.debug("com.auto1.pantera.composer")
                             .message("Saved metadata to storage")
                             .eventCategory("web")
@@ -962,18 +1182,21 @@ final class CachedProxySlice implements Slice {
      * @param line The request line (usually like this `GET /p2/vendor/package.json HTTP_1_1`)
      * @param headers Request headers (carry the request's trace id)
      * @param failure Record of an upstream failure for this lookup
+     * @param exchange Conditions sent and what the upstream answered
      * @return Content from respond of remote. If there were some errors,
-     *  empty will be returned and the failure recorded.
+     *  empty will be returned and the failure recorded; empty as well when
+     *  the upstream answered that the stored list did not change.
      */
     private CompletionStage<Optional<? extends Content>> packageFromRemote(
-        final RequestLine line, final Headers headers, final UpstreamFailure failure
+        final RequestLine line, final Headers headers, final UpstreamFailure failure,
+        final Exchange exchange
     ) {
         final long startTime = System.currentTimeMillis();
         return CachedProxySlice.recording(
             failure,
             () -> {
                 try {
-                    return this.remote.response(line, Headers.EMPTY, Content.EMPTY)
+                    return this.remote.response(line, exchange.conditions, Content.EMPTY)
                         .thenCompose(response -> {
                             final long duration = System.currentTimeMillis() - startTime;
                             RequestContextHeaders.bindToMdc(headers);
@@ -987,14 +1210,16 @@ final class CachedProxySlice implements Slice {
                                 .log();
                             if (response.status().success()) {
                                 this.recordProxyMetric("success", duration);
-                                // Store Last-Modified for conditional requests
-                                response.headers().stream()
-                                    .filter(h -> "Last-Modified".equalsIgnoreCase(h.getKey()))
-                                    .findFirst()
-                                    .ifPresent(h -> this.lastModifiedStore.put(
-                                        line.uri().getPath(), h.getValue()
-                                    ));
+                                exchange.answered.set(response.headers());
                                 return CompletableFuture.completedFuture(Optional.of(response.body()));
+                            }
+                            if (response.status() == RsStatus.NOT_MODIFIED
+                                && !exchange.conditions.isEmpty()) {
+                                this.recordProxyMetric("not_modified", duration);
+                                exchange.unchanged.set(true);
+                                return response.body().asBytesFuture().thenApply(
+                                    ignored -> Optional.empty()
+                                );
                             }
                             // CRITICAL: Consume body to prevent Vert.x request leak
                             return response.body().asBytesFuture().thenApply(ignored -> {
@@ -1337,4 +1562,88 @@ final class CachedProxySlice implements Slice {
         return null;
     }
 
+
+    /**
+     * One lookup's exchange with the upstream: the conditions it sends, the
+     * headers of a successful answer, and whether the upstream answered
+     * that the stored list did not change.
+     */
+    private static final class Exchange {
+        /**
+         * Conditional request headers, empty for an unconditional request.
+         */
+        private final Headers conditions;
+
+        /**
+         * Headers of a successful answer, null until one came.
+         */
+        private final AtomicReference<Headers> answered;
+
+        /**
+         * Whether the upstream answered {@code 304}.
+         */
+        private final AtomicBoolean unchanged;
+
+        /**
+         * Ctor.
+         * @param conditions Conditional request headers
+         */
+        Exchange(final Headers conditions) {
+            this.conditions = conditions;
+            this.answered = new AtomicReference<>();
+            this.unchanged = new AtomicBoolean();
+        }
+    }
+
+    /**
+     * The answer of a list fetch for {@link #current}, its body read, so
+     * every download waiting on the fetch gets a response of its own.
+     */
+    private static final class Fetched {
+        /**
+         * Status.
+         */
+        private final RsStatus status;
+
+        /**
+         * Headers.
+         */
+        private final Headers headers;
+
+        /**
+         * Body.
+         */
+        private final byte[] body;
+
+        /**
+         * Answer without headers or body.
+         * @param status Status
+         */
+        private Fetched(final RsStatus status) {
+            this(status, Headers.EMPTY, new byte[0]);
+        }
+
+        /**
+         * Ctor.
+         * @param status Status
+         * @param headers Headers
+         * @param body Body, not changed afterwards
+         */
+        private Fetched(final RsStatus status, final Headers headers, final byte[] body) {
+            this.status = status;
+            this.headers = headers;
+            this.body = body;
+        }
+
+        /**
+         * A response of this answer.
+         * @return Response
+         */
+        Response response() {
+            return ResponseBuilder.from(this.status)
+                .headers(this.headers)
+                .body(new Content.From(this.body))
+                .build();
+        }
+    }
 }

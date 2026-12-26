@@ -45,13 +45,15 @@ public final class CondaITCase {
         () -> new TestDeployment.ClientContainer("pantera/conda-tests:1.0")
     );
 
+    // A conda repository on its own port is served at the root of the port.
     @ParameterizedTest
     @CsvSource({
-        "8080,conda/condarc,my-conda",
-        "8081,conda/condarc-port,my-conda-port"
+        "conda/condarc,my-conda,http://pantera:8080/my-conda",
+        "conda/condarc-port,my-conda-port,http://pantera:8081"
     })
-    void canInstallFromPantera(final String port, final String condarc, final String repo)
-        throws IOException {
+    void canInstallFromPantera(
+        final String condarc, final String repo, final String url
+    ) throws IOException {
         this.containers.putClasspathResourceToClient(condarc, "/w/.condarc");
         this.moveCondarc();
         this.containers.putBinaryToPantera(
@@ -67,9 +69,7 @@ public final class CondaITCase {
             new ContainerResultMatcher(
                 new IsEqual<>(0),
                 Matchers.allOf(
-                    new StringContains(
-                        String.format("http://pantera:%s/%s", port, repo)
-                    ),
+                    new StringContains(url),
                     new StringContains("linux-64::snappy-1.1.3-0")
                 )
             ),
@@ -79,18 +79,19 @@ public final class CondaITCase {
 
     @ParameterizedTest
     @CsvSource({
-        "8080,conda/condarc,my-conda",
-        "8081,conda/condarc-port,my-conda-port"
+        "conda/condarc,my-conda,http://pantera:8080/my-conda",
+        "conda/condarc-port,my-conda-port,http://pantera:8081"
     })
-    void canUploadToPantera(final String port, final String condarc, final String repo)
-        throws IOException {
+    void canUploadToPantera(
+        final String condarc, final String repo, final String url
+    ) throws IOException {
         this.containers.putClasspathResourceToClient(condarc, "/w/.condarc");
         this.moveCondarc();
         this.containers.assertExec(
             "Failed to set anaconda upload url",
             new ContainerResultMatcher(),
             "anaconda", "config", "--set", "url",
-            String.format("http://pantera:%s/%s/", port, repo), "-s"
+            String.format("%s/", url), "-s"
         );
         this.containers.assertExec(
             "Failed to set anaconda upload flag",
@@ -108,7 +109,7 @@ public final class CondaITCase {
                 new IsEqual<>(0),
                 Matchers.allOf(
                     new StringContains(
-                        String.format("Using Anaconda API: http://pantera:%s/%s/", port, repo)
+                        String.format("Using Anaconda API: %s/", url)
                     ),
                     new StringContains("Uploading file \"alice/example-package/0.0.1/linux-64/example-package-0.0.1-0.tar.bz2\""),
                     new StringContains("Upload complete")

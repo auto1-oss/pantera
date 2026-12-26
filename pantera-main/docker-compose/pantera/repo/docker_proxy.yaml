@@ -8,3 +8,5 @@ repo:
     - url: https://registry-1.docker.io
     - url: https://gcr.io
     - url: https://k8s.gcr.io
+  cooldown:
+    duration: P7D

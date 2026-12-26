@@ -167,7 +167,8 @@ final class DownloadAssetSliceTest {
      * artifact (via the combined check-then-fetch call) BEFORE cooldown was
      * ever evaluated — cooldown could reject the response but not prevent
      * the fetch or the cache write. Asserts all three: 403 returned, the
-     * upstream mock is never invoked at all, and storage stays empty.
+     * tarball is never requested upstream (only the packument that dates the
+     * version is), and storage stays empty.
      */
     @Test
     void blocksCooldownedFreshDownloadWithoutFetchingOrCaching() {
@@ -186,6 +187,12 @@ final class DownloadAssetSliceTest {
             @Override
             public CompletableFuture<CooldownResult> evaluate(
                 final CooldownRequest request, final CooldownInspector inspector
+            ) {
+                return CompletableFuture.completedFuture(CooldownResult.blocked(block));
+            }
+            @Override
+            public CompletableFuture<CooldownResult> evaluateWithKnownDate(
+                final CooldownRequest request, final Optional<Instant> known
             ) {
                 return CompletableFuture.completedFuture(CooldownResult.blocked(block));
             }
@@ -215,17 +222,9 @@ final class DownloadAssetSliceTest {
                 new DownloadAssetSlice(
                     new NpmProxy(
                         storage,
-                        (line, headers, body) -> {
-                            upstreamCalled.set(true);
-                            return CompletableFuture.completedFuture(
-                                ResponseBuilder.ok()
-                                    .header(ContentType.mime("tgz"))
-                                    .body(new TestResource(
-                                        String.format("storage/%s", DownloadAssetSliceTest.TGZ)
-                                    ).asBytes())
-                                    .build()
-                            );
-                        }
+                        DownloadAssetSliceTest.registry(
+                            "@hello/simple-npm-project", "1.0.1", upstreamCalled
+                        )
                     ),
                     path,
                     Optional.of(this.packages),
@@ -247,7 +246,7 @@ final class DownloadAssetSliceTest {
                 "Blocked fresh download must return 403", status, new IsEqual<>(403)
             );
             MatcherAssert.assertThat(
-                "Upstream must never be called — cooldown gate runs before any fetch",
+                "Tarball must never be requested upstream — cooldown gate runs before the fetch",
                 upstreamCalled.get(), new IsEqual<>(false)
             );
             MatcherAssert.assertThat(
@@ -285,6 +284,13 @@ final class DownloadAssetSliceTest {
                 return CompletableFuture.completedFuture(CooldownResult.allowed());
             }
             @Override
+            public CompletableFuture<CooldownResult> evaluateWithKnownDate(
+                final CooldownRequest request, final Optional<Instant> known
+            ) {
+                captured.set(request);
+                return CompletableFuture.completedFuture(CooldownResult.allowed());
+            }
+            @Override
             public CompletableFuture<Void> unblock(
                 final String rt, final String rn, final String art,
                 final String ver, final String actor
@@ -310,13 +316,8 @@ final class DownloadAssetSliceTest {
                 new DownloadAssetSlice(
                     new NpmProxy(
                         storage,
-                        (line, headers, body) -> CompletableFuture.completedFuture(
-                            ResponseBuilder.ok()
-                                .header(ContentType.mime("tgz"))
-                                .body(new TestResource(
-                                    String.format("storage/%s", DownloadAssetSliceTest.TGZ)
-                                ).asBytes())
-                                .build()
+                        DownloadAssetSliceTest.registry(
+                            "pkg", "1.2.3-beta.1", new AtomicBoolean()
                         )
                     ),
                     path,
@@ -368,6 +369,13 @@ final class DownloadAssetSliceTest {
                 return CompletableFuture.completedFuture(CooldownResult.allowed());
             }
             @Override
+            public CompletableFuture<CooldownResult> evaluateWithKnownDate(
+                final CooldownRequest request, final Optional<Instant> known
+            ) {
+                captured.set(request);
+                return CompletableFuture.completedFuture(CooldownResult.allowed());
+            }
+            @Override
             public CompletableFuture<Void> unblock(
                 final String rt, final String rn, final String art,
                 final String ver, final String actor
@@ -393,13 +401,8 @@ final class DownloadAssetSliceTest {
                 new DownloadAssetSlice(
                     new NpmProxy(
                         storage,
-                        (line, headers, body) -> CompletableFuture.completedFuture(
-                            ResponseBuilder.ok()
-                                .header(ContentType.mime("tgz"))
-                                .body(new TestResource(
-                                    String.format("storage/%s", DownloadAssetSliceTest.TGZ)
-                                ).asBytes())
-                                .build()
+                        DownloadAssetSliceTest.registry(
+                            "@scope/pkg", "2.0.0-rc.2", new AtomicBoolean()
                         )
                     ),
                     path,
@@ -429,6 +432,100 @@ final class DownloadAssetSliceTest {
                 new IsEqual<>("@scope/pkg")
             );
         }
+    }
+
+    @Test
+    void refusesAnUncachedTarballCooldownCannotCheck() {
+        final Storage storage = new InMemoryStorage();
+        final AtomicBoolean upstreamCalled = new AtomicBoolean(false);
+        final com.auto1.pantera.http.Response rsp = new DownloadAssetSlice(
+            new NpmProxy(
+                storage,
+                DownloadAssetSliceTest.registry(
+                    "@hello/simple-npm-project", "1.0.1", upstreamCalled
+                )
+            ),
+            new AssetPath(""), Optional.of(this.packages), DownloadAssetSliceTest.RNAME,
+            "npm-proxy", DownloadAssetSliceTest.unchecked(), noopInspector()
+        ).response(
+            new com.auto1.pantera.http.rq.RequestLine(
+                com.auto1.pantera.http.rq.RqMethod.GET, "/" + DownloadAssetSliceTest.TGZ
+            ),
+            com.auto1.pantera.http.Headers.EMPTY, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat("403", rsp.status().code(), new IsEqual<>(403));
+        MatcherAssert.assertThat(
+            "marker",
+            rsp.headers().values("X-Pantera-Cooldown"), new IsEqual<>(List.of("unavailable"))
+        );
+        MatcherAssert.assertThat(
+            "tarball not requested upstream", upstreamCalled.get(), new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "nothing stored",
+            storage.exists(new Key.From(DownloadAssetSliceTest.TGZ)).join(), new IsEqual<>(false)
+        );
+    }
+
+    @Test
+    void servesACachedTarballCooldownCannotCheck() {
+        final Storage storage = new InMemoryStorage();
+        this.saveFilesToStorage(storage);
+        final com.auto1.pantera.http.Response rsp = new DownloadAssetSlice(
+            new NpmProxy(storage, new SliceSimple(ResponseBuilder.notFound().build())),
+            new AssetPath(""), Optional.of(this.packages), DownloadAssetSliceTest.RNAME,
+            "npm-proxy", DownloadAssetSliceTest.unchecked(), noopInspector()
+        ).response(
+            new com.auto1.pantera.http.rq.RequestLine(
+                com.auto1.pantera.http.rq.RqMethod.GET, "/" + DownloadAssetSliceTest.TGZ
+            ),
+            com.auto1.pantera.http.Headers.EMPTY, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(rsp.status().code(), new IsEqual<>(200));
+    }
+
+    /**
+     * Cooldown that cannot check anything.
+     * @return Service
+     */
+    private static CooldownService unchecked() {
+        return new CooldownService() {
+            @Override
+            public CompletableFuture<CooldownResult> evaluate(
+                final CooldownRequest request, final CooldownInspector inspector
+            ) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
+
+            @Override
+            public CompletableFuture<CooldownResult> evaluateWithKnownDate(
+                final CooldownRequest request, final Optional<Instant> known
+            ) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
+
+            @Override
+            public CompletableFuture<Void> unblock(
+                final String rt, final String rn, final String art,
+                final String ver, final String actor
+            ) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> unblockAll(
+                final String rt, final String rn, final String actor
+            ) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<List<CooldownBlock>> activeBlocks(
+                final String rt, final String rn
+            ) {
+                return CompletableFuture.completedFuture(List.of());
+            }
+        };
     }
 
     private void performRequestAndChecks(
@@ -496,6 +593,54 @@ final class DownloadAssetSliceTest {
                     .getBytes()
             )
         ).join();
+    }
+
+    /**
+     * Upstream registry of one version: its packument for a packument
+     * request, dating the version a year ago, and the test tarball for any
+     * tarball request.
+     *
+     * @param name Package name
+     * @param version Version listed
+     * @param tarball Set when a tarball is requested
+     * @return Upstream slice
+     */
+    private static com.auto1.pantera.http.Slice registry(
+        final String name, final String version, final AtomicBoolean tarball
+    ) {
+        final String packument = Json.createObjectBuilder()
+            .add("name", name)
+            .add("dist-tags", Json.createObjectBuilder().add("latest", version))
+            .add(
+                "versions",
+                Json.createObjectBuilder().add(
+                    version,
+                    Json.createObjectBuilder().add("name", name).add("version", version)
+                )
+            )
+            .add(
+                "time",
+                Json.createObjectBuilder()
+                    .add("modified", Instant.now().toString())
+                    .add(version, Instant.now().minus(java.time.Duration.ofDays(365)).toString())
+            )
+            .build()
+            .toString();
+        return (line, headers, body) -> {
+            final com.auto1.pantera.http.Response rsp;
+            if (line.uri().getPath().endsWith(".tgz")) {
+                tarball.set(true);
+                rsp = ResponseBuilder.ok()
+                    .header(ContentType.mime("tgz"))
+                    .body(new TestResource(
+                        String.format("storage/%s", DownloadAssetSliceTest.TGZ)
+                    ).asBytes())
+                    .build();
+            } else {
+                rsp = ResponseBuilder.ok().jsonBody(packument).build();
+            }
+            return CompletableFuture.completedFuture(rsp);
+        };
     }
 
     private static CooldownInspector noopInspector() {

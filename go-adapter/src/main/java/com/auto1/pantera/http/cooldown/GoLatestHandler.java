@@ -16,9 +16,11 @@ import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.metadata.MetadataParseException;
 import com.auto1.pantera.cooldown.metadata.VersionComparators;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -39,6 +41,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Orchestrates cooldown-aware rewriting of Go {@code /@latest} responses.
@@ -242,7 +245,8 @@ public final class GoLatestHandler {
                     .build()
             );
         }
-        return this.isBlocked(module, info.version(), user).thenCompose(blocked -> {
+        final AtomicBoolean unchecked = new AtomicBoolean();
+        return this.isBlocked(module, info.version(), user, unchecked).thenCompose(blocked -> {
             if (!blocked) {
                 AuditLogger.resolution(ctx, this.repoType, this.repoName, module, user, null);
                 return CompletableFuture.completedFuture(
@@ -263,7 +267,7 @@ public final class GoLatestHandler {
                 .field("package.version", info.version())
                 .field("log.source", "application")
                 .log();
-            return this.resolveFallback(info, module, user, ctx);
+            return this.resolveFallback(info, module, user, ctx, unchecked);
         });
     }
 
@@ -276,7 +280,8 @@ public final class GoLatestHandler {
         final GoLatestInfo upstreamInfo,
         final String module,
         final String user,
-        final AuditContext ctx
+        final AuditContext ctx,
+        final AtomicBoolean unchecked
     ) {
         final String listPath = "/" + module + "/@v/list";
         final RequestLine listLine = new RequestLine(RqMethod.GET, listPath);
@@ -288,7 +293,9 @@ public final class GoLatestHandler {
                 }
                 return bodyBytes(listResp.body()).thenApply(this::parseVersionList);
             })
-            .thenCompose(candidates -> this.pickHighestNonBlocked(candidates, module, user))
+            .thenCompose(
+                candidates -> this.pickHighestNonBlocked(candidates, module, user, unchecked)
+            )
             .thenApply(pickedOpt -> {
                 if (pickedOpt.isEmpty()) {
                     // No non-blocked fallback exists (or the list fetch
@@ -299,7 +306,7 @@ public final class GoLatestHandler {
                         ctx, this.repoType, this.repoName, module, user,
                         List.of(upstreamInfo.version())
                     );
-                    return this.allBlockedResponse(module);
+                    return this.allBlockedResponse(module, unchecked.get());
                 }
                 final String picked = pickedOpt.get();
                 if (picked.equals(upstreamInfo.version())) {
@@ -338,7 +345,7 @@ public final class GoLatestHandler {
     /**
      * 403 response for "every version blocked" — Go-client-parseable text.
      */
-    private Response allBlockedResponse(final String module) {
+    private Response allBlockedResponse(final String module, final boolean unchecked) {
         EcsLogger.info("com.auto1.pantera.http.cooldown")
             .message("@latest has no non-blocked fallback — returning 403")
             .eventCategory("web")
@@ -350,7 +357,7 @@ public final class GoLatestHandler {
             .field("log.source", "application")
             .log();
         return ResponseBuilder.forbidden()
-            .header("X-Pantera-Cooldown", "all-blocked")
+            .header("X-Pantera-Cooldown", CooldownVerdicts.allHidden(unchecked))
             .textBody(
                 "All versions of '" + module
                     + "' are under cooldown; no fallback available."
@@ -385,7 +392,8 @@ public final class GoLatestHandler {
      * at {@link #MAX_VERSIONS_TO_EVALUATE} newest candidates.
      */
     private CompletableFuture<java.util.Optional<String>> pickHighestNonBlocked(
-        final List<String> candidates, final String module, final String user
+        final List<String> candidates, final String module, final String user,
+        final AtomicBoolean unchecked
     ) {
         if (candidates == null || candidates.isEmpty()) {
             return CompletableFuture.completedFuture(java.util.Optional.empty());
@@ -400,7 +408,7 @@ public final class GoLatestHandler {
         // Evaluate each candidate in parallel, then pick the newest non-blocked.
         final List<CompletableFuture<Boolean>> futures = new ArrayList<>(bounded.size());
         for (final String version : bounded) {
-            futures.add(this.isBlocked(module, version, user));
+            futures.add(this.isBlocked(module, version, user, unchecked));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
             .thenApply(ignored -> {
@@ -415,12 +423,13 @@ public final class GoLatestHandler {
 
     /**
      * Ask the cooldown service whether {@code version} is currently
-     * blocked for this repo. Swallows per-version evaluation errors by
-     * treating them as "not blocked" — a transient inspector failure
-     * must not cascade to denying every Go resolution.
+     * hidden for this repo. A version cooldown cannot check (no verdict,
+     * or a failed evaluation) is judged by its release date alone
+     * ({@link CooldownVerdicts#listHides}).
      */
     private CompletableFuture<Boolean> isBlocked(
-        final String module, final String version, final String user
+        final String module, final String version, final String user,
+        final AtomicBoolean unchecked
     ) {
         final CooldownRequest req = new CooldownRequest(
             this.repoType,
@@ -431,10 +440,9 @@ public final class GoLatestHandler {
             Instant.now()
         );
         return this.cooldown.evaluate(req, this.inspector)
-            .thenApply(result -> result.blocked())
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.http.cooldown")
-                    .message("Cooldown evaluation failed; treating version as allowed")
+                    .message("Cooldown evaluation failed; the version is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -444,8 +452,14 @@ public final class GoLatestHandler {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return false;
-            });
+                return CooldownResult.unchecked();
+            })
+            .thenCompose(
+                result -> CooldownVerdicts.listHides(
+                    this.cooldown, req, CooldownVerdicts.noted(result, unchecked),
+                    () -> this.inspector.releaseDate(module, version)
+                )
+            );
     }
 
     /**

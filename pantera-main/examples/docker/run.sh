@@ -7,7 +7,7 @@ set -x
 docker pull ubuntu
 
 # Login to pantera.
-docker login --username alice --password qwerty123 http://localhost:8080
+docker login --username admin --password 'Example-Pass-123!' http://localhost:8080
 
 img="localhost:8080/my-docker/myfirstimage"
 # Push the pulled image to pantera.

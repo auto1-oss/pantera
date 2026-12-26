@@ -4,6 +4,7 @@ import axios, {
   type AxiosRequestConfig,
 } from 'axios'
 import { rememberSignOutReason, type SignOutReason } from '@/utils/authError'
+import { rememberPasswordChangeRedirect } from '@/utils/passwordChange'
 
 /**
  * Axios config shape extended with a private retry marker.
@@ -71,10 +72,33 @@ function isSignInCall(url: string): boolean {
  * temporary, end no session and are left to the caller.
  */
 function isAccountLocked(error: { response?: { status?: number; data?: unknown } }): boolean {
+  return refusedWith(error, 'ACCOUNT_LOCKED')
+}
+
+/** The page where a user who must change the password does so. */
+const PASSWORD_CHANGE_PAGE = '/auth/change-password'
+
+/**
+ * True for the answer the API gives a user who must change the password
+ * first (the bootstrap administrator before the first change): 403 with the
+ * code `PASSWORD_CHANGE_REQUIRED`. The session stays valid; only
+ * `/auth/me`, `/auth/refresh` and the user's own password change pass.
+ */
+function isPasswordChangeRequired(
+  error: { response?: { status?: number; data?: unknown } },
+): boolean {
+  return refusedWith(error, 'PASSWORD_CHANGE_REQUIRED')
+}
+
+/** True for a 403 whose API error object carries the code. */
+function refusedWith(
+  error: { response?: { status?: number; data?: unknown } },
+  code: string,
+): boolean {
   const data = error.response?.data
   return error.response?.status === 403
     && typeof data === 'object' && data !== null
-    && (data as { error?: unknown }).error === 'ACCOUNT_LOCKED'
+    && (data as { error?: unknown }).error === code
 }
 
 export function initApiClient(baseUrl: string): AxiosInstance {
@@ -121,6 +145,21 @@ export function initApiClient(baseUrl: string): AxiosInstance {
       if (isAccountLocked(error)) {
         if (!isSignInCall(url)) {
           redirectToLogin('account_locked')
+        }
+        return Promise.reject(error)
+      }
+      // A user who must change the password: load the page where that is
+      // done, keeping the session it needs. The refused call is left
+      // unanswered, so no view shows an error for it before the page is
+      // replaced. On that page itself the view shows the refusal.
+      if (isPasswordChangeRequired(error)) {
+        if (window.location.pathname !== PASSWORD_CHANGE_PAGE) {
+          // The page learns why it was opened: when /auth/me already says
+          // the password was changed, it stays instead of sending the person
+          // back here in a loop.
+          rememberPasswordChangeRedirect()
+          window.location.href = PASSWORD_CHANGE_PAGE
+          return new Promise<never>(() => {})
         }
         return Promise.reject(error)
       }

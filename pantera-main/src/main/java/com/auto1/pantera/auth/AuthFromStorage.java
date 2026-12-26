@@ -71,6 +71,9 @@ public final class AuthFromStorage implements Authentication {
 
     @Override
     public Optional<AuthUser> user(final String name, final String pass) {
+        if (name == null || pass == null) {
+            return Optional.empty();
+        }
         final Optional<byte[]> res;
         final Key yaml = new Key.From(String.format("users/%s.yaml", name));
         final Key yml = new Key.From(String.format("users/%s.yml", name));

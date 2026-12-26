@@ -1,51 +1,34 @@
-# PHP Composer Project with Private Artifact Repo
+# Composer (PHP) client test
 
-This sample shows how to:
-1. Build a local Composer package.
-2. Publish it to a private artifact repo on disk.
-3. Require and use it in an app.
+`test.sh` drives the real `composer` client against the local docker-compose
+stack: it publishes the fixture package `helper-lib/` to the hosted `php`
+repository, installs it and Packagist packages through `php_group` and
+`php_proxy`, and checks cooldown on `php_proxy` with a Packagist version
+released inside the cooldown window, found upstream when the test runs.
 
-## Structure
+## Requirements
 
-```
-php-composer-private-repo-sample/
-├── app/
-│   └── index.php
-├── lib/
-│   ├── composer.json
-│   └── src/
-│       └── Helper.php
-├── private-repo/
-│   └── artifacts/
-├── scripts/
-│   └── publish.sh
-└── composer.json
-```
+- The local stack running (see `../lib/common.sh` for the URLs and credentials)
+- PHP 8.x, Composer 2.x, curl, jq, python3
 
 ## Usage
 
-### Requirements
-- PHP 8.0+
-- Composer 2.x
-
-### Steps
-
-1. Publish the internal package:
 ```bash
-./scripts/publish.sh
+./test.sh                # everything
+./test.sh --upload       # publish to php only
+./test.sh --cooldown     # cooldown checks only
 ```
 
-2. Install dependencies:
-```bash
-composer install
-```
+Every run publishes new versions (`1.x.<timestamp>`), so it can be run again
+at once. Composer runs with its own `COMPOSER_HOME` in a temp directory; the
+test writes its credentials there and removes them on exit.
 
-3. Run the app:
-```bash
-php app/index.php
-```
+## Fixture
 
-Expected output:
+`helper-lib/` is the package the test archives with `composer archive` and
+uploads. Its `composer.json` has no version: the test sets one per upload.
+Installed, it prints:
+
 ```
-Hello, Ayd!
+Hello, Pantera!
 ```

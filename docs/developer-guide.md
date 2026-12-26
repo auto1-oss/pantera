@@ -41,7 +41,7 @@ Pantera is a universal binary artifact registry supporting 15+ package formats. 
 | Language          | Java (Temurin JDK)      | 21+       |
 | Build Tool        | Apache Maven            | 3.4+      |
 | HTTP Server       | Eclipse Vert.x          | 4.5.36    |
-| HTTP Client       | Eclipse Jetty           | 12.1.15   |
+| HTTP Client       | Eclipse Jetty           | 12.1.16   |
 | JSON Processing   | Jackson                 | 2.23.0    |
 | Database          | PostgreSQL + HikariCP   | 16+ / 7.x |
 | Distributed Cache | Valkey (via Lettuce)     | 8.x       |
@@ -608,14 +608,13 @@ Blocked thread detection: `BlockedThreadDiagnostics` is initialized at startup. 
 
 | Phase | Action | Why |
 |-------|--------|-----|
-| 1 | Stop HTTP/3 servers (Jetty) | Stop accepting new connections. |
-| 2 | Stop HTTP/1.1+2 servers (Vert.x) | Drain in-flight HTTP requests. |
-| 3 | Stop QuartzService | Halt scheduled jobs; prevent new job execution. |
-| 4 | Close ConfigWatchService | Stop filesystem watchers. |
-| 5 | Shutdown BlockedThreadDiagnostics | Clean up diagnostic monitoring threads. |
-| 6 | Close Settings | Releases storage resources (S3AsyncClient connections, file handles). |
-| 7 | Shutdown StorageExecutors | Graceful shutdown of READ/WRITE/LIST pools with 5s timeout; `shutdownNow()` on timeout. |
-| 8 | Close Vert.x instance (**last**) | Closes event loops and worker threads. Must be last because other components may still use event bus. |
+| 1 | Stop HTTP/1.1+2 servers (Vert.x) | Drain in-flight HTTP requests. |
+| 2 | Stop QuartzService | Halt scheduled jobs; prevent new job execution. |
+| 3 | Close ConfigWatchService | Stop filesystem watchers. |
+| 4 | Shutdown BlockedThreadDiagnostics | Clean up diagnostic monitoring threads. |
+| 5 | Close Settings | Releases storage resources (S3AsyncClient connections, file handles). |
+| 6 | Shutdown StorageExecutors | Graceful shutdown of READ/WRITE/LIST pools with 5s timeout; `shutdownNow()` on timeout. |
+| 7 | Close Vert.x instance (**last**) | Closes event loops and worker threads. Must be last because other components may still use event bus. |
 
 A JVM shutdown hook (`pantera-shutdown-hook` thread) triggers `stop()` on `SIGTERM`/`SIGINT`.
 
@@ -711,13 +710,15 @@ mvn clean install -Pitcase
 **Via Docker Compose (recommended):**
 
 ```bash
-# Build the Docker image
-cd pantera-main
+# Build the Docker image. Its base images come from Docker Hardened Images:
+# log in once with a Docker account.
+docker login dhi.io
 mvn clean package -DskipTests
-docker build -t pantera:2.0.0 --build-arg JAR_FILE=pantera-main-2.0.0.jar .
+docker build -t pantera:<version> --build-arg JAR_FILE=pantera-main-<version>.jar \
+  -f pantera-main/Dockerfile pantera-main
 
 # Start all services (Pantera, PostgreSQL, Valkey, Keycloak)
-cd docker-compose
+cd pantera-main/docker-compose
 cp .env.example .env   # Edit .env with your settings
 docker compose up -d
 
@@ -751,6 +752,7 @@ java -cp target/pantera-main-2.0.0.jar:target/dependency/* \
 | Profile | Activation | Purpose |
 |---------|------------|---------|
 | `itcase` | `-Pitcase` | Runs integration tests (`*IT.java`, `*ITCase.java`). Uses Maven Failsafe plugin. |
+| `network` | `-Dit.network=true` (or `-Pnetwork`) | Also runs the integration tests tagged `network`, which reach public internet hosts. Without it Failsafe skips them. |
 | `sonatype` | `-Psonatype` | Configures Sonatype OSSRH deployment (Nexus staging). |
 | `gpg-sign` | Automatic when `gpg.keyname` property is set | Signs artifacts with GPG for Maven Central publishing. |
 
@@ -794,7 +796,7 @@ This script:
 4. Updates `.env` and `.env.example` `PANTERA_VERSION`.
 5. Updates Dockerfile `ENV PANTERA_VERSION`.
 
-**`build-and-deploy.sh`** -- Builds, packages, creates Docker image, and deploys to Docker Compose:
+**`build-and-deploy.sh`** -- Builds, packages, creates Docker image (after `docker login dhi.io`), and deploys to Docker Compose:
 
 ```bash
 # Fast build (skip tests)
@@ -1004,6 +1006,7 @@ Related invariants in the same class:
 |----------|---------|-----------|-------------|
 | Unit tests | `*Test.java` | `mvn test` | Fast, no external dependencies. Use `InMemoryStorage`, mocks. |
 | Integration tests | `*IT.java`, `*ITCase.java` | `mvn verify -Pitcase` | Require Docker (TestContainers). Test full adapter flows. |
+| Network integration tests | `@Tag("network")` on an `*IT.java` / `*ITCase.java` | `mvn verify -Pitcase -Dit.network=true` | Reach a public internet host at test time (Maven Central, PyPI, packagist.org, Docker registries). Failsafe excludes the tag by default, so `-Pitcase` alone stays offline. The tag marks tests whose behaviour goes through Pantera to a live public upstream; a test that only runs a local container, or whose Docker daemon pulls a pinned fixture image (as every Testcontainers test does), is not tagged. |
 | Database tests | Extend TestContainers PostgreSQL | `mvn verify -Pitcase` | Use `@Container` annotation with PostgreSQL TestContainer. |
 | Valkey tests | Gated by `VALKEY_HOST` env var | Manual | Require a running Valkey instance. Skipped when env var is absent. |
 
@@ -1065,9 +1068,26 @@ mvn test -pl pantera-core -Dtest=NegativeCacheTest
 mvn install -DskipTests
 ```
 
-### Manual Conformance Scripts
+### Client Test Suite
 
-Some format adapters also ship a `test.sh` fixture under `pantera-main/docker-compose/pantera/artifacts/<format>/` -- a script that drives the real client (not a mock) against a running local stack, covering client-level behavior the Maven test suite doesn't reach (CLI retry/backoff, `.npmrc`-style auth file formats, and similar). These run manually, on demand, and are not part of any CI job. `pantera-main/docker-compose/pantera/artifacts/npm/test.sh` exercises the npm, yarn, pnpm, and corepack client surface.
+Each format with a common client has a `test.sh` under `pantera-main/docker-compose/pantera/artifacts/<format>/`: npm (with yarn, pnpm and corepack), PyPI with pip and twine, PyPI with uv, Maven, Gradle, Go, Composer, Docker, Helm, RubyGems, generic files, and Terraform with OpenTofu. A script drives the real client, not a mock, against the running local stack, and checks what the Maven tests do not reach: uploads and installs end to end, the client's auth files, and cooldown as a client sees it. The scripts run by hand and are not part of any CI job.
+
+```bash
+cd pantera-main/docker-compose/pantera/artifacts
+./run-all.sh                  # every format, one result line each
+./run-all.sh maven php        # only these formats
+./maven/test.sh --cooldown    # one section of one format
+```
+
+- **Repositories.** A script creates the sample repositories it uses (`pantera-main/docker-compose/pantera/repo/<name>.yaml`) through the management API when the server does not have them. It never changes or deletes a repository that exists.
+- **Login.** The scripts sign in as the `pantera` user of `pantera-main/docker-compose/pantera/security/users/pantera.yaml`, the local stack's fixture. Set `PANTERA_CREDS=user:password` to use another user, and `PANTERA_URL`, `PANTERA_BACKEND` and `PANTERA_API` to test another server.
+- **Cooldown.** Every sample proxy has its own 7-day `cooldown` block. A script asks the upstream registry for a version published inside the window, from a short list of packages that publish nearly every day. It checks that Pantera leaves that version out of the version list and refuses its files with `403` and `X-Pantera-Cooldown: blocked`, that the client cannot install it, and that an older version installs. When no candidate has a version young enough, the check is reported as skipped, never as passed.
+- **A file asked for first.** The npm, PyPI (pip and uv) and Composer cooldown checks also ask for the file of a fresh version before its version list, as an install from a lock file does, on a temporary proxy repository that the script creates from the sample and deletes, with its data, at the end of the run.
+- **Results.** A script exits `1` when a check failed. Skipped checks, such as a client that is not installed, do not fail it.
+- **No prompts.** A script never reads the terminal: a client that asks for input (a sign-in, a confirmation) gets end of file and fails at once, and its check reports the failure.
+- **Your machine.** Client settings and caches go to a temporary directory; `~/.m2`, `~/.npmrc`, `~/.docker`, `~/.terraformrc` and the like are neither read nor changed.
+
+NuGet, Conan, Conda, Debian, RPM and Hex have no client script; their clients are covered by the integration tests (`mvn verify -Pitcase`, see `test_images/README.md`).
 
 ---
 
@@ -1160,30 +1180,28 @@ Or at runtime via environment variable:
 
 ### Diagnostic Tools
 
-**Thread dump (from inside container):**
+The image has no shell and no JDK tools: run `jattach` (installed in the image, for `jstack`, `jmap` and `jcmd`) with `docker exec`, against Java, which is process 1. For anything else, start a debug container that shares the network of the Pantera container (`docker run --rm -it --network container:pantera nicolaka/netshoot`) or, on Kubernetes, `kubectl debug -it <pod> --image=<image> --target=<container>`.
+
+**Thread dump:**
 
 ```bash
-# Using jattach (installed in Docker image)
-jattach 1 threaddump
-
-# Using jstack (if JDK present)
-jstack <pid> > /var/pantera/logs/threaddump.txt
+docker exec pantera jattach 1 threaddump > threaddump.txt
 ```
 
 **Heap dump:**
 
 ```bash
-jattach 1 dumpheap /var/pantera/logs/dumps/heap.hprof
+docker exec pantera jattach 1 dumpheap /var/pantera/logs/dumps/heap.hprof
 ```
 
 **Java Flight Recorder:**
 
 ```bash
 # Start recording
-jattach 1 jcmd "JFR.start name=pantera duration=60s filename=/var/pantera/logs/pantera.jfr"
+docker exec pantera jattach 1 jcmd "JFR.start name=pantera duration=60s filename=/var/pantera/logs/pantera.jfr"
 
 # Dump recording
-jattach 1 jcmd "JFR.dump name=pantera filename=/var/pantera/logs/pantera.jfr"
+docker exec pantera jattach 1 jcmd "JFR.dump name=pantera filename=/var/pantera/logs/pantera.jfr"
 ```
 
 **Key metrics to watch:**

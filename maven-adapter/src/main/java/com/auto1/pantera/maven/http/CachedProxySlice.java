@@ -19,6 +19,7 @@ import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.metadata.AllVersionsBlockedException;
 import com.auto1.pantera.cooldown.metadata.CooldownMetadataService;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -455,9 +456,12 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
      * produce stale decisions).</p>
      *
      * <p>If every version is blocked, returns 403 with a short explanation.
-     * On any filter error (parse failure, unexpected upstream format) the
-     * unfiltered bytes are served instead — availability over strictness,
-     * matching the npm adapter's fail-open behaviour.</p>
+     * On any other filter error (a database failure, a timeout, a parse
+     * failure) cooldown could not check the list, which is then decided by
+     * the release dates of its versions alone, as any list cooldown cannot
+     * check; a list that cannot be decided that way either is refused with
+     * 403 {@code X-Pantera-Cooldown: unavailable}. The unfiltered bytes are
+     * never served (up to 2.2.20 they were).</p>
      *
      * @param line Request line
      * @param key Cache key
@@ -685,9 +689,9 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
      * Run upstream {@code maven-metadata.xml} bytes through the cooldown
      * metadata filter. Extracts the package coordinate (groupId/artifactId)
      * from the URL path, drains the reactive body, invokes the filter
-     * service, and wraps the filtered bytes in a 200 response. Falls through
-     * to the unfiltered bytes on any non-{@link AllVersionsBlockedException}
-     * failure so upstream quirks do not turn metadata requests into 5xx.
+     * service, and wraps the filtered bytes in a 200 response. On any other
+     * failure than {@link AllVersionsBlockedException} the list is decided by
+     * release date ({@link #decideByReleaseDate}), never served unfiltered.
      */
     private CompletableFuture<Response> applyMetadataCooldown(
         final RequestLine line, final Headers inboundHeaders, final Content content
@@ -777,50 +781,157 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                 );
             }
             return filtering.handle((filtered, ex) -> {
+                final CompletableFuture<Response> res;
                 if (ex == null) {
-                    return buildMetadataResponse(inboundHeaders, filtered);
+                    res = CompletableFuture.completedFuture(
+                        buildMetadataResponse(inboundHeaders, filtered)
+                    );
+                } else if (CachedProxySlice.everyVersionHidden(ex).isPresent()) {
+                    res = CompletableFuture.completedFuture(
+                        this.allHidden(packageName, CachedProxySlice.everyVersionHidden(ex).get())
+                    );
+                } else {
+                    res = this.decideByReleaseDate(
+                        inboundHeaders, auditCtx, owner, packageName, bytes, parser, filter,
+                        rewriter, ex
+                    );
                 }
-                Throwable cause = ex;
-                while (cause != null) {
-                    if (cause instanceof AllVersionsBlockedException) {
-                        EcsLogger.info("com.auto1.pantera.maven")
-                            .message("All versions blocked by cooldown")
-                            .eventCategory("database")
-                            .eventAction("all_versions_blocked")
-                            .field("repository.name", this.repoName())
-                            .field("package.name", packageName)
-                            .field("log.source", "application")
-                            .log();
-                        // Carry the cooldown marker so a group walk relays
-                        // this verdict instead of trying the next member or
-                        // falling back to stale bytes.
-                        return ResponseBuilder.forbidden()
-                            .header(
-                                com.auto1.pantera.cooldown.response
-                                    .CooldownResponseFactory.HEADER,
-                                "all-blocked"
-                            )
-                            .textBody(
-                                "All versions of '" + packageName
-                                    + "' are under cooldown; no non-blocked "
-                                    + "version is currently available."
-                            )
-                            .build();
-                    }
-                    cause = cause.getCause();
-                }
-                EcsLogger.warn("com.auto1.pantera.maven")
-                    .message("Cooldown metadata filter failed — serving unfiltered")
-                    .eventCategory("database")
-                    .eventAction("filter_error")
-                    .field("repository.name", this.repoName())
-                    .field("package.name", packageName)
-                    .error(ex)
-                    .field("log.source", "application")
-                    .log();
-                return buildMetadataResponse(inboundHeaders, bytes);
-            });
+                return res;
+            }).thenCompose(java.util.function.Function.identity());
         });
+    }
+
+    /**
+     * The filter failed outside a verdict (a database failure, a timeout, a
+     * parse failure): cooldown could not check the list. It is decided by
+     * the release dates of its versions alone, as any list cooldown cannot
+     * check (a version released before the window stays, one inside it or
+     * whose date lookup failed is hidden, one without a date stays), and is
+     * never served unfiltered. A list that cannot be decided that way either
+     * is refused: 403 {@code X-Pantera-Cooldown: unavailable}.
+     *
+     * @checkstyle ParameterNumberCheck (15 lines)
+     */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
+    private CompletableFuture<Response> decideByReleaseDate(
+        final Headers inboundHeaders,
+        final com.auto1.pantera.audit.AuditContext auditCtx,
+        final String owner,
+        final String packageName,
+        final byte[] bytes,
+        final com.auto1.pantera.cooldown.metadata.MetadataParser<org.w3c.dom.Document> parser,
+        final com.auto1.pantera.cooldown.metadata.MetadataFilter<org.w3c.dom.Document> filter,
+        final com.auto1.pantera.cooldown.metadata.MetadataRewriter<org.w3c.dom.Document> rewriter,
+        final Throwable failure
+    ) {
+        EcsLogger.warn("com.auto1.pantera.maven")
+            .message("Cooldown metadata filter failed — the version list is decided by release date")
+            .eventCategory("database")
+            .eventAction("filter_error")
+            .field("repository.name", this.repoName())
+            .field("package.name", packageName)
+            .error(failure)
+            .field("log.source", "application")
+            .log();
+        return this.cooldownMetadata.filterByReleaseDates(
+            this.repoType(), this.repoName(), packageName, bytes, parser, filter, rewriter
+        ).handle(
+            (dated, err) -> {
+                final Response res;
+                if (err == null) {
+                    com.auto1.pantera.audit.AuditLogger.resolutionDetailUnknown(
+                        auditCtx, this.repoType(), this.repoName(), packageName, owner,
+                        "decided by release date (cooldown filter failed)"
+                    );
+                    res = buildMetadataResponse(inboundHeaders, dated);
+                } else if (CachedProxySlice.everyVersionHidden(err).isPresent()) {
+                    res = this.allHidden(
+                        packageName, CachedProxySlice.everyVersionHidden(err).get()
+                    );
+                } else {
+                    EcsLogger.warn("com.auto1.pantera.maven")
+                        .message(
+                            "Version list cannot be decided by release date either"
+                                + " — refused, never served unfiltered"
+                        )
+                        .eventCategory("database")
+                        .eventAction("filter_error")
+                        .eventOutcome("failure")
+                        .field("event.reason", CooldownVerdicts.REASON)
+                        .field("repository.name", this.repoName())
+                        .field("package.name", packageName)
+                        .error(err)
+                        .field("log.source", "application")
+                        .log();
+                    com.auto1.pantera.http.log.RequestReasons.instance()
+                        .note(inboundHeaders, CooldownVerdicts.REASON);
+                    res = ResponseBuilder.forbidden()
+                        .header("Retry-After", String.valueOf(CooldownVerdicts.RETRY_AFTER))
+                        .header(
+                            com.auto1.pantera.cooldown.response.CooldownResponseFactory.HEADER,
+                            CooldownVerdicts.UNAVAILABLE
+                        )
+                        .textBody(
+                            "The versions of '" + packageName + "' cannot be checked"
+                                + " against cooldown now. Retry later."
+                        )
+                        .build();
+                }
+                return res;
+            }
+        );
+    }
+
+    /**
+     * Answer for a version list whose every version is hidden.
+     *
+     * @param packageName Package
+     * @param hidden Why every version is hidden
+     * @return 403
+     */
+    private Response allHidden(final String packageName, final AllVersionsBlockedException hidden) {
+        EcsLogger.info("com.auto1.pantera.maven")
+            .message("All versions blocked by cooldown")
+            .eventCategory("database")
+            .eventAction("all_versions_blocked")
+            .field("repository.name", this.repoName())
+            .field("package.name", packageName)
+            .field("log.source", "application")
+            .log();
+        // Carry the cooldown marker so a group walk relays this verdict
+        // instead of trying the next member or falling back to stale bytes.
+        return ResponseBuilder.forbidden()
+            .header(
+                com.auto1.pantera.cooldown.response.CooldownResponseFactory.HEADER,
+                CooldownVerdicts.allHidden(hidden.unchecked())
+            )
+            .textBody(
+                "All versions of '" + packageName
+                    + "' are under cooldown; no non-blocked "
+                    + "version is currently available."
+            )
+            .build();
+    }
+
+    /**
+     * The failure that every version of a list is hidden, if it is one.
+     *
+     * @param error Failure
+     * @return The {@link AllVersionsBlockedException} in its causes
+     */
+    private static Optional<AllVersionsBlockedException> everyVersionHidden(
+        final Throwable error
+    ) {
+        Throwable cause = error;
+        Optional<AllVersionsBlockedException> res = Optional.empty();
+        while (cause != null) {
+            if (cause instanceof AllVersionsBlockedException hidden) {
+                res = Optional.of(hidden);
+                break;
+            }
+            cause = cause.getCause();
+        }
+        return res;
     }
 
     /**
@@ -1122,11 +1233,17 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                     // saved vs the legacy HEAD-then-GET path.
                     drainUpstreamBody(body.publisher());
                     singleFlightGate.complete(null);
-                    this.auditPrimaryAccess(
-                        auditCtx, path, inboundHeaders, 0L,
-                        com.auto1.pantera.audit.AuditLogger.OUTCOME_FAILURE,
-                        com.auto1.pantera.audit.AuditLogger.REASON_COOLDOWN_ACTIVE
-                    );
+                    // A refusal because cooldown could not check was audited
+                    // where it was made (CooldownVerdicts); a block is here.
+                    if (!blockResp.get().headers().values(
+                        com.auto1.pantera.cooldown.response.CooldownResponseFactory.HEADER
+                    ).contains(CooldownVerdicts.UNAVAILABLE)) {
+                        this.auditPrimaryAccess(
+                            auditCtx, path, inboundHeaders, 0L,
+                            com.auto1.pantera.audit.AuditLogger.OUTCOME_FAILURE,
+                            com.auto1.pantera.audit.AuditLogger.REASON_COOLDOWN_ACTIVE
+                        );
+                    }
                     return CompletableFuture.completedFuture(blockResp.get());
                 }
                 if (com.auto1.pantera.http.log.RequestTrace.instance().traced(inboundHeaders)) {
@@ -1239,7 +1356,10 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
      * up where release dates are kept (the publish-date registry, which
      * asks Maven Central once per version and remembers the answer); the
      * upstream's own header is the fallback for an artifact Maven Central
-     * does not have, and when the lookup fails.</p>
+     * does not have. A lookup that fails fails the future: cooldown cannot
+     * check the artifact, and the header is no stand-in for it. The failure
+     * is told to cooldown ({@code releaseDateFailed}), so a publish-date
+     * table that cannot be read counts against its circuit breaker.</p>
      *
      * @param request Cooldown request of the artifact
      * @param upstreamHeaders Headers of the upstream's response
@@ -1269,7 +1389,13 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
             res = lookup.handle(
                 (found, err) -> {
                     final Dated dated;
-                    if (err != null || found == null) {
+                    if (err != null) {
+                        // Counted as cooldown counts its own lookups: a
+                        // failed read of the publish-date table counts
+                        // against its circuit breaker.
+                        this.cooldownService.releaseDateFailed(request, err);
+                        throw new java.util.concurrent.CompletionException(err);
+                    } else if (found == null) {
                         // The fallback decides this request; it is not kept
                         // as the artifact's date, which would stay for good.
                         dated = new Dated(reported, false);
@@ -1348,10 +1474,11 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
      * separate HEAD probe via {@link com.auto1.pantera.publishdate.RegistryBackedInspector}.
      *
      * <p>Returns {@code Optional.of(403)} when the artifact must be
-     * blocked; {@code Optional.empty()} when the artifact is allowed
-     * (or cooldown is not configured, the request is not cooldown-
-     * eligible, or the header is missing/unparseable — fail-open for
-     * availability, matching {@code evaluateCooldownOrProceed}).
+     * blocked, and when cooldown cannot check it (no verdict, or the
+     * evaluation failed: the artifact is not cached, so it is refused with
+     * {@code X-Pantera-Cooldown: unavailable}); {@code Optional.empty()} when
+     * the artifact is allowed (or cooldown is not configured, the request is
+     * not cooldown-eligible, or the header is missing/unparseable).
      *
      * <p>Also the cooldown gate of a HEAD cache miss ({@link HeadProxySlice}),
      * fed with the upstream HEAD response headers, so HEAD answers the same
@@ -1414,15 +1541,18 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                         )
                     );
                 }
+                if (CooldownVerdicts.refusesDownload(result, false)) {
+                    return Optional.of(
+                        CooldownVerdicts.unavailable(request.get(), inboundHeaders)
+                    );
+                }
                 return Optional.<Response>empty();
             })
             .exceptionally(err -> {
-                // Fail-open on evaluator errors (same posture as
-                // BaseCachedProxySlice.evaluateCooldownOrProceed): availability
-                // wins over strictness — a broken cooldown service must not
-                // block legitimate artifact serving.
+                // A failed evaluation cannot check the artifact, which is
+                // not cached (this gate runs on a miss only): refused.
                 EcsLogger.warn("com.auto1.pantera.maven.http")
-                    .message("Header-time cooldown evaluate failed; proceeding without block")
+                    .message("Header-time cooldown evaluate failed; the artifact is refused")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate_failure")
                     .eventOutcome("failure")
@@ -1432,7 +1562,7 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return Optional.empty();
+                return Optional.of(CooldownVerdicts.unavailable(request.get(), inboundHeaders));
             });
     }
 

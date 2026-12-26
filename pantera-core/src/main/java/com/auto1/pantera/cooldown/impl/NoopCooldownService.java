@@ -15,6 +15,7 @@ import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -33,6 +34,11 @@ public final class NoopCooldownService implements CooldownService {
     public boolean applies(final CooldownRequest request) {
         // Nothing is ever blocked: a caller need not fetch a release date.
         return false;
+    }
+
+    @Override
+    public Duration window(final CooldownRequest request) {
+        return Duration.ZERO;
     }
 
     @Override

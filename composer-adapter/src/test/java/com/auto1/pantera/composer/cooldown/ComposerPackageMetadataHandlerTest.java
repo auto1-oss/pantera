@@ -167,6 +167,25 @@ final class ComposerPackageMetadataHandlerTest {
     }
 
     @Test
+    void allHiddenWhileCooldownCannotCheckSaysSo() throws Exception {
+        this.upstream.put(
+            "/p2/acme/foo.json",
+            String.format(
+                "{\"packages\":{\"acme/foo\":{\"2.0.0\":{\"version\":\"2.0.0\",\"time\":\"%s\"}}}}",
+                Instant.now().minus(java.time.Duration.ofDays(1))
+            )
+        );
+        this.cooldown.unchecked();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/p2/acme/foo.json"),
+            "alice", com.auto1.pantera.audit.AuditContext.NONE
+        ).get();
+        assertThat(
+            resp.headers().values("X-Pantera-Cooldown"), equalTo(List.of("unavailable"))
+        );
+    }
+
+    @Test
     void forwardsUpstream404Unchanged() throws Exception {
         // Nothing scripted at the path → ScriptedSlice returns 404.
         final Response resp = this.handler.handle(
@@ -317,6 +336,35 @@ final class ComposerPackageMetadataHandlerTest {
     }
 
     @Test
+    void decidesByReleaseDateWhenCooldownCannotCheck() throws Exception {
+        this.upstream.put("/p2/acme/foo.json", ComposerPackageMetadataHandlerTest.dated());
+        this.cooldown.unchecked();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/p2/acme/foo.json"),
+            "alice", com.auto1.pantera.audit.AuditContext.NONE
+        ).get();
+        assertThat(
+            "old and undated kept, young hidden",
+            versionsOf(MAPPER.readTree(bodyToBytes(resp)), "acme/foo"),
+            containsInAnyOrder("1.0.0", "3.0.0")
+        );
+    }
+
+    @Test
+    void decidesByReleaseDateWhenTheEvaluationFails() throws Exception {
+        this.upstream.put("/p2/acme/foo.json", ComposerPackageMetadataHandlerTest.dated());
+        this.cooldown.failing();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/p2/acme/foo.json"),
+            "alice", com.auto1.pantera.audit.AuditContext.NONE
+        ).get();
+        assertThat(
+            versionsOf(MAPPER.readTree(bodyToBytes(resp)), "acme/foo"),
+            containsInAnyOrder("1.0.0", "3.0.0")
+        );
+    }
+
+    @Test
     void nestedPathsAreRejected() {
         assertThat(
             this.handler.matches("/packages/vendor/package/extra.json"),
@@ -415,6 +463,21 @@ final class ComposerPackageMetadataHandlerTest {
 
     // ===== Helpers =====
 
+    /**
+     * Metadata of acme/foo: 1.0.0 released long ago, 2.0.0 yesterday, 3.0.0
+     * without a date.
+     * @return JSON
+     */
+    private static String dated() {
+        return String.format(
+            "{\"packages\":{\"acme/foo\":{"
+                + "\"1.0.0\":{\"version\":\"1.0.0\",\"time\":\"2024-01-01T00:00:00+00:00\"},"
+                + "\"2.0.0\":{\"version\":\"2.0.0\",\"time\":\"%s\"},"
+                + "\"3.0.0\":{\"version\":\"3.0.0\"}}}}",
+            Instant.now().minus(java.time.Duration.ofDays(1)).toString()
+        );
+    }
+
     private static String perPackageJson(final String name, final String... versions) {
         final StringBuilder sb = new StringBuilder();
         sb.append("{\"packages\":{\"").append(name).append("\":{");
@@ -496,6 +559,20 @@ final class ComposerPackageMetadataHandlerTest {
         private final Map<String, Optional<Instant>> knownDates = new HashMap<>();
         private int evaluateCalls;
         private int knownDateCalls;
+        private String mode = "verdict";
+
+        void unchecked() {
+            this.mode = "unchecked";
+        }
+
+        void failing() {
+            this.mode = "failing";
+        }
+
+        @Override
+        public java.time.Duration window(final CooldownRequest request) {
+            return java.time.Duration.ofDays(7);
+        }
 
         void block(final String... versions) {
             for (final String v : versions) {
@@ -538,6 +615,12 @@ final class ComposerPackageMetadataHandlerTest {
 
         private CompletableFuture<CooldownResult> decide(final CooldownRequest request) {
             this.artifacts.add(request.artifact());
+            if ("unchecked".equals(this.mode)) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
+            if ("failing".equals(this.mode)) {
+                return CompletableFuture.failedFuture(new IllegalStateException("cooldown down"));
+            }
             if (!this.blocked.contains(request.version())) {
                 return CompletableFuture.completedFuture(CooldownResult.allowed());
             }

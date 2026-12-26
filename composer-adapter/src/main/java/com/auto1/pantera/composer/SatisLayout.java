@@ -120,6 +120,11 @@ public final class SatisLayout {
                                     if (!packageJson.containsKey("uid")) {
                                         versionWithUid.add("uid", java.util.UUID.randomUUID().toString());
                                     }
+                                    // A version given by the upload query is not in the
+                                    // package JSON; Composer v2 reads "version" from it.
+                                    if (!packageJson.containsKey("version")) {
+                                        versionWithUid.add("version", v);
+                                    }
                                     versionsBuilder.add(v, versionWithUid.build());
                                 });
                                 packagesBuilder.add(

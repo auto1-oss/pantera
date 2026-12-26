@@ -64,7 +64,7 @@ meta:
 
   # Authorization (RBAC) policy storage. Required for the Okta provider.
   policy:
-    type: pantera
+    type: local
     eviction_millis: 180000
     storage:
       type: fs

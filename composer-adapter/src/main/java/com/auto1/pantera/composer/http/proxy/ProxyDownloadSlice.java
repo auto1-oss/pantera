@@ -15,10 +15,15 @@ import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
+import com.auto1.pantera.composer.AstoRepository;
+import com.auto1.pantera.composer.ComposerBaseUrl;
+import com.auto1.pantera.composer.MinifiedMetadata;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
+import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.cache.BaseCachedProxySlice;
 import com.auto1.pantera.http.client.ClientSlices;
 import com.auto1.pantera.http.client.UriClientSlice;
 import com.auto1.pantera.http.headers.Login;
@@ -26,9 +31,12 @@ import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.log.RequestContextHeaders;
 import com.auto1.pantera.http.log.RequestTrace;
 import com.auto1.pantera.http.rq.RequestLine;
+import com.auto1.pantera.http.slice.EcsLoggingSlice;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.response.CooldownResponseRegistry;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.scheduling.ProxyArtifactEvent;
 
@@ -44,6 +52,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.net.URI;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 
 /**
  * Slice for downloading actual package zip files through proxy.
@@ -119,7 +129,15 @@ public final class ProxyDownloadSlice implements Slice {
     private final CooldownInspector inspector;
 
     /**
-     * Ctor.
+     * The proxy's package lists: fetches and stores a list as a client's
+     * list request does, for a download whose version the stored list does
+     * not hold.
+     */
+    private final CachedProxySlice lists;
+
+    /**
+     * Ctor. The package lists are fetched from {@code remote} and stored in
+     * {@code storage}, as the proxy's list requests do.
      *
      * @param remote Remote slice (AuthClientSlice over remoteBase)
      * @param clients HTTP clients
@@ -130,6 +148,7 @@ public final class ProxyDownloadSlice implements Slice {
      * @param storage Storage for reading cached metadata
      * @param cooldown Cooldown service
      * @param inspector Cooldown inspector
+     * @checkstyle ParameterNumberCheck (15 lines)
      */
     public ProxyDownloadSlice(
         final Slice remote,
@@ -142,6 +161,47 @@ public final class ProxyDownloadSlice implements Slice {
         final CooldownService cooldown,
         final CooldownInspector inspector
     ) {
+        this(
+            remote, clients, remoteBase, events, rname, rtype, storage, cooldown, inspector,
+            new CachedProxySlice(
+                remote,
+                new AstoRepository(storage),
+                new ComposerStorageCache(new AstoRepository(storage)),
+                Optional.empty(),
+                rname,
+                new ComposerBaseUrl(Optional.empty(), rname),
+                remoteBase.toString()
+            )
+        );
+    }
+
+    /**
+     * Ctor.
+     *
+     * @param remote Remote slice (AuthClientSlice over remoteBase)
+     * @param clients HTTP clients
+     * @param remoteBase Remote base URI
+     * @param events Events queue
+     * @param rname Repository name
+     * @param rtype Repository type
+     * @param storage Storage for reading cached metadata
+     * @param cooldown Cooldown service
+     * @param inspector Cooldown inspector
+     * @param lists The proxy's package lists, over the same storage
+     * @checkstyle ParameterNumberCheck (15 lines)
+     */
+    ProxyDownloadSlice(
+        final Slice remote,
+        final ClientSlices clients,
+        final URI remoteBase,
+        final Optional<Queue<ProxyArtifactEvent>> events,
+        final String rname,
+        final String rtype,
+        final Storage storage,
+        final CooldownService cooldown,
+        final CooldownInspector inspector,
+        final CachedProxySlice lists
+    ) {
         this.remote = remote;
         this.clients = clients;
         this.remoteBase = remoteBase;
@@ -151,6 +211,7 @@ public final class ProxyDownloadSlice implements Slice {
         this.storage = storage;
         this.cooldown = cooldown;
         this.inspector = inspector;
+        this.lists = lists;
     }
 
     @Override
@@ -274,35 +335,269 @@ public final class ProxyDownloadSlice implements Slice {
                             .build();
                     });
                 }
-                // Cache miss — evaluate cooldown, then fetch from upstream
-                return this.cooldown.evaluate(cdreq, this.inspector).thenCompose(result -> {
-                    if (result.blocked()) {
-                        EcsLogger.info("com.auto1.pantera.composer")
-                            .message("Cooldown blocked download")
-                            .eventCategory("web")
-                            .eventAction("proxy_download")
-                            .eventOutcome("failure")
-                            .field("event.reason", "cooldown_active")
-                            .field("package.name", packageName)
-                            .field("package.version", version)
-                            .field("log.source", "application")
-                            .log();
-                        AuditLogger.access(
-                            ctx, this.rtype, this.rname, packageName, version, 0L,
-                            owner, AuditLogger.OUTCOME_FAILURE, AuditLogger.REASON_COOLDOWN_ACTIVE
-                        );
+                // Cache miss — evaluate cooldown, then fetch from upstream.
+                // The version is judged by the release date of the package
+                // list: the download can come before any list request
+                // judged it (the list was refreshed in the background, or
+                // the archive is asked for directly), and Composer has no
+                // other source of the date. When the stored list does not
+                // have the version (or none is stored: an install from a
+                // lock file asks for the archive first), the list is
+                // fetched as a client's list request fetches it.
+                return this.located(packageName, version, ref, headers).thenCompose(found -> {
+                    if (found.failure().isPresent()) {
                         return CompletableFuture.completedFuture(
-                            CooldownResponseRegistry.instance()
-                                .getOrThrow(this.rtype)
-                                .forbidden(result.block().orElseThrow())
+                            this.unobtainable(cdreq, headers, ctx, found.failure().get())
                         );
                     }
-                    return this.fetchAndCache(
-                        line, headers, ctx, packageName, version, distKey, ref
-                    );
+                    if (!found.entry()) {
+                        // Not a version of the package: not found, as before
+                        return this.fetchAndCache(
+                            line, headers, ctx, packageName, version, distKey, Optional.empty()
+                        );
+                    }
+                    final Optional<Listed> listed = found.listed();
+                    final CooldownRequest judged = listed.map(item -> item.judged(cdreq))
+                        .orElse(cdreq);
+                    return this.judge(judged, listed).thenCompose(result -> {
+                        if (result.blocked()) {
+                            EcsLogger.info("com.auto1.pantera.composer")
+                                .message("Cooldown blocked download")
+                                .eventCategory("web")
+                                .eventAction("proxy_download")
+                                .eventOutcome("failure")
+                                .field("event.reason", "cooldown_active")
+                                .field("package.name", packageName)
+                                .field("package.version", judged.version())
+                                .field("log.source", "application")
+                                .log();
+                            AuditLogger.access(
+                                ctx, this.rtype, this.rname, packageName, judged.version(), 0L,
+                                owner, AuditLogger.OUTCOME_FAILURE, AuditLogger.REASON_COOLDOWN_ACTIVE
+                            );
+                            return CompletableFuture.completedFuture(
+                                CooldownResponseRegistry.instance()
+                                    .getOrThrow(this.rtype)
+                                    .forbidden(result.block().orElseThrow())
+                            );
+                        }
+                        if (CooldownVerdicts.refusesDownload(result, false)) {
+                            return CompletableFuture.completedFuture(
+                                CooldownVerdicts.unavailable(judged, headers)
+                            );
+                        }
+                        return this.fetchAndCache(
+                            line, headers, ctx, packageName, version, distKey, listed
+                        );
+                    });
                 });
             });
         });
+    }
+
+    /**
+     * The version as the package list gives it. The stored list is read
+     * first; when it does not have the version, or no list is stored, the
+     * list is fetched from the upstream and stored as a client's list
+     * request does ({@link CachedProxySlice#current}), then read. A dev
+     * version is looked up in the dev list ({@code <pkg>~dev}). A request
+     * that may only read the cache ({@code X-Pantera-Cache-Only} from a
+     * group) never asks the upstream.
+     *
+     * @param packageName Package name ({@code vendor/pkg})
+     * @param version Version
+     * @param ref Requested dist reference (dev versions), if any
+     * @param headers Request headers
+     * @return The version as listed
+     */
+    private CompletableFuture<Lookup> located(
+        final String packageName,
+        final String version,
+        final Optional<String> ref,
+        final Headers headers
+    ) {
+        return this.findListed(packageName, version, ref).thenCompose(stored -> {
+            if (stored.entry() || ProxyDownloadSlice.cacheOnly(headers)) {
+                return CompletableFuture.completedFuture(stored);
+            }
+            final String list;
+            if (new DevDistReference().mutable(version)) {
+                list = packageName + "~dev";
+            } else {
+                list = packageName;
+            }
+            return this.lists.current(list, headers).thenCompose(
+                resp -> resp.body().asBytesFuture().thenCompose(
+                    bytes -> {
+                        // The shared fetch may complete on a thread that
+                        // carries another download's context
+                        RequestContextHeaders.bindToMdc(headers);
+                        return this.fetched(resp, bytes, packageName, version, ref, headers);
+                    }
+                )
+            ).exceptionally(
+                err -> {
+                    EcsLogger.warn("com.auto1.pantera.composer")
+                        .message("Package list fetch for a download failed")
+                        .eventCategory("network")
+                        .eventAction("metadata_fetch")
+                        .eventOutcome("failure")
+                        .field("event.reason", "upstream_unavailable")
+                        .field("repository.name", this.rname)
+                        .field("package.name", packageName)
+                        .field("package.version", version)
+                        .requestContext(headers)
+                        .error(err)
+                        .field("log.source", "application")
+                        .log();
+                    return Lookup.failed(
+                        ResponseBuilder.badGateway()
+                            .textBody("Upstream temporarily unavailable")
+                            .build()
+                    );
+                }
+            );
+        });
+    }
+
+    /**
+     * The version as the list fetched for the download gives it.
+     *
+     * @param resp Answer of the list fetch
+     * @param bytes Its body
+     * @param packageName Package name ({@code vendor/pkg})
+     * @param version Version
+     * @param ref Requested dist reference (dev versions), if any
+     * @param headers Request headers
+     * @return The version as listed; a failure when the list could not be
+     *  fetched
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    private CompletableFuture<Lookup> fetched(
+        final Response resp,
+        final byte[] bytes,
+        final String packageName,
+        final String version,
+        final Optional<String> ref,
+        final Headers headers
+    ) {
+        final CompletableFuture<Lookup> res;
+        if (resp.status() == RsStatus.OK) {
+            final Lookup found = this.lookup(bytes, packageName, version, ref);
+            EcsLogger.info("com.auto1.pantera.composer")
+                .message(
+                    "Package list fetched for a download the stored list could not judge"
+                        + " (version listed: " + found.entry() + ")"
+                )
+                .eventCategory("web")
+                .eventAction("metadata_fetch")
+                .eventOutcome("success")
+                .field("repository.name", this.rname)
+                .field("package.name", packageName)
+                .field("package.version", version)
+                .requestContext(headers)
+                .field("log.source", "application")
+                .log();
+            res = CompletableFuture.completedFuture(found);
+        } else if (resp.status() == RsStatus.NOT_MODIFIED) {
+            // The stored list is the upstream's current one
+            res = this.findListed(packageName, version, ref);
+        } else if (resp.status() == RsStatus.NOT_FOUND) {
+            res = CompletableFuture.completedFuture(Lookup.ABSENT);
+        } else {
+            EcsLogger.warn("com.auto1.pantera.composer")
+                .message(
+                    "Package list could not be fetched for a download (status "
+                        + resp.status().code() + ")"
+                )
+                .eventCategory("network")
+                .eventAction("metadata_fetch")
+                .eventOutcome("failure")
+                .field("event.reason", "upstream_unavailable")
+                .field("repository.name", this.rname)
+                .field("package.name", packageName)
+                .field("package.version", version)
+                .field("http.response.status_code", resp.status().code())
+                .requestContext(headers)
+                .field("log.source", "application")
+                .log();
+            res = CompletableFuture.completedFuture(
+                Lookup.failed(
+                    ResponseBuilder.from(resp.status())
+                        .headers(resp.headers())
+                        .body(bytes)
+                        .build()
+                )
+            );
+        }
+        return res;
+    }
+
+    /**
+     * Answer for a download whose package list could not be fetched: the
+     * version cannot be checked against cooldown, so where cooldown applies
+     * it is refused as cooldown refuses a version it cannot check (403
+     * {@code X-Pantera-Cooldown: unavailable}); elsewhere the failure of the
+     * list fetch is the answer, as for the list request.
+     *
+     * @param request Cooldown request
+     * @param headers Request headers
+     * @param ctx Audit context
+     * @param failure Answer of the list fetch
+     * @return Response
+     */
+    private Response unobtainable(
+        final CooldownRequest request,
+        final Headers headers,
+        final AuditContext ctx,
+        final Response failure
+    ) {
+        final Response res;
+        if (this.cooldown.applies(request)) {
+            res = CooldownVerdicts.unavailable(request, headers);
+        } else {
+            AuditLogger.access(
+                ctx, this.rtype, this.rname, request.artifact(), request.version(), 0L,
+                request.requestedBy(), AuditLogger.OUTCOME_FAILURE,
+                AuditLogger.REASON_UPSTREAM_UNAVAILABLE
+            );
+            res = failure;
+        }
+        return res;
+    }
+
+    /**
+     * Whether a request may only be answered from the cache: the cache-only
+     * marker of a group's read, with the internal-routing header that proves
+     * it came from the group.
+     *
+     * @param headers Request headers
+     * @return True when the upstream must not be asked
+     */
+    private static boolean cacheOnly(final Headers headers) {
+        return !headers.find(BaseCachedProxySlice.CACHE_ONLY_HEADER).isEmpty()
+            && !headers.find(EcsLoggingSlice.INTERNAL_ROUTING_HEADER).isEmpty();
+    }
+
+    /**
+     * Cooldown verdict on a download: by the release date of the stored
+     * package list when it gives one, otherwise by the inspector.
+     *
+     * @param request Cooldown request
+     * @param listed The version in the stored package list, if it is there
+     * @return Verdict
+     */
+    private CompletableFuture<CooldownResult> judge(
+        final CooldownRequest request, final Optional<Listed> listed
+    ) {
+        final Optional<Instant> released = listed.flatMap(Listed::released);
+        final CompletableFuture<CooldownResult> verdict;
+        if (released.isPresent()) {
+            verdict = this.cooldown.evaluateWithKnownDate(request, released);
+        } else {
+            verdict = this.cooldown.evaluate(request, this.inspector);
+        }
+        return verdict;
     }
 
     /**
@@ -315,10 +610,11 @@ public final class ProxyDownloadSlice implements Slice {
         final String packageName,
         final String version,
         final Key distKey,
-        final Optional<String> ref
+        final Optional<Listed> listed
     ) {
         final String owner = new Login(headers).getValue();
-        return this.findOriginalUrl(packageName, version, ref).thenCompose(originalUrl -> {
+        final Optional<String> found = listed.map(Listed::url);
+        return CompletableFuture.completedFuture(found).thenCompose(originalUrl -> {
             if (originalUrl.isEmpty()) {
                 EcsLogger.error("com.auto1.pantera.composer")
                     .message("Could not find original URL for package")
@@ -589,14 +885,15 @@ public final class ProxyDownloadSlice implements Slice {
     }
     
     /**
-     * Find original download URL from cached metadata.
+     * Find a version in the cached package list: its original download URL
+     * and its release date.
      *
      * @param packageName Package name (vendor/package)
      * @param version Version
      * @param ref Requested dist reference (dev versions), if any
-     * @return Original URL or empty
+     * @return The version as listed
      */
-    private CompletableFuture<Optional<String>> findOriginalUrl(
+    private CompletableFuture<Lookup> findListed(
         final String packageName,
         final String version,
         final Optional<String> ref
@@ -605,19 +902,28 @@ public final class ProxyDownloadSlice implements Slice {
         // and dev-branch versions live in separate files (Composer v2 serves
         // dev branches from /p2/<pkg>~dev.json, cached as <pkg>~dev.json), so
         // a version absent from the stable file is looked up in the dev file.
-        return this.originalUrlFrom(new Key.From(packageName + ".json"), packageName, version, ref)
-            .thenCompose(found -> {
-                if (found.isPresent()) {
-                    return CompletableFuture.completedFuture(found);
+        return this.listedFrom(new Key.From(packageName + ".json"), packageName, version, ref)
+            .thenCompose(stable -> {
+                if (stable.listed().isPresent()) {
+                    return CompletableFuture.completedFuture(stable);
                 }
-                return this.originalUrlFrom(
+                return this.listedFrom(
                     new Key.From(packageName + "~dev.json"), packageName, version, ref
-                );
+                ).thenApply(dev -> {
+                    final Lookup found;
+                    if (dev.listed().isEmpty() && stable.entry()) {
+                        found = stable;
+                    } else {
+                        found = dev;
+                    }
+                    return found;
+                });
             });
     }
 
     /**
-     * Resolve a version's original dist URL from one cached metadata file.
+     * Resolve a version's original dist URL and release date from one cached
+     * metadata file.
      *
      * @param metadataKey Cached metadata file
      * @param packageName Package name ({@code vendor/pkg})
@@ -625,9 +931,10 @@ public final class ProxyDownloadSlice implements Slice {
      * @param ref Requested dist reference: the version's current
      *     {@code dist.reference} must match it, otherwise the URL (which
      *     builds a different commit) is not returned
-     * @return Original URL, or empty when the file or the version is absent
+     * @return The version as listed; absent when the file or the version is
+     *     absent
      */
-    private CompletableFuture<Optional<String>> originalUrlFrom(
+    private CompletableFuture<Lookup> listedFrom(
         final Key metadataKey,
         final String packageName,
         final String version,
@@ -643,130 +950,172 @@ public final class ProxyDownloadSlice implements Slice {
                     .field("package.name", packageName)
                     .field("log.source", "application")
                     .log();
-                return CompletableFuture.completedFuture(Optional.empty());
+                return CompletableFuture.completedFuture(Lookup.ABSENT);
             }
-            
-            return this.storage.value(metadataKey).thenCompose(content ->
-                content.asBytesFuture().thenApply(bytes -> {
-                    try {
-                        final String json = new String(bytes, StandardCharsets.UTF_8);
-                        final JsonObject metadata = Json.createReader(new StringReader(json)).readObject();
-                        
-                        final JsonObject packages = metadata.getJsonObject("packages");
-                        if (packages == null) {
-                            return Optional.empty();
-                        }
-                        final javax.json.JsonValue pkgVal = packages.get(packageName);
-                        if (pkgVal == null) {
-                            return Optional.empty();
-                        }
-
-                        JsonObject versionData = null;
-                        if (pkgVal.getValueType() == javax.json.JsonValue.ValueType.ARRAY) {
-                            final javax.json.JsonArray arr = pkgVal.asJsonArray();
-                            for (javax.json.JsonValue v : arr) {
-                                final JsonObject vo = v.asJsonObject();
-                                final String vstr = vo.getString("version", "");
-                                if (versionEquals(vstr, version)) {
-                                    versionData = vo;
-                                    break;
-                                }
-                            }
-                        } else {
-                            final JsonObject versions = pkgVal.asJsonObject();
-                            versionData = versions.getJsonObject(version);
-                            if (versionData == null) {
-                                // try normalized key without leading 'v'
-                                versionData = versions.getJsonObject(stripV(version));
-                            }
-                        }
-
-                        if (versionData == null) {
-                            return Optional.empty();
-                        }
-
-                        final JsonObject dist = versionData.getJsonObject("dist");
-                        if (dist == null) {
-                            return Optional.empty();
-                        }
-                        if (ref.isPresent() && !ref.get().equals(referenceOf(dist))) {
-                            EcsLogger.warn("com.auto1.pantera.composer")
-                                .message("Requested dev dist reference is not the current one in metadata")
-                                .eventCategory("web")
-                                .eventAction("proxy_download")
-                                .eventOutcome("failure")
-                                .field("package.name", packageName)
-                                .field("package.version", version)
-                                .field("log.source", "application")
-                                .log();
-                            return Optional.empty();
-                        }
-
-                        // Get original URL from cached metadata
-                        // Cached file now has rewritten format with "original_url" field
-                        // containing the actual remote URL (GitHub/packagist)
-                        String originalUrl = null;
-                        if (dist.containsKey("original_url")) {
-                            originalUrl = dist.getString("original_url");
-                            EcsLogger.info("com.auto1.pantera.composer")
-                                .message("Using original_url from metadata")
-                                .eventCategory("web")
-                                .eventAction("proxy_download")
-                                .field("package.name", packageName)
-                                .field("package.version", version)
-                                .field("url.original", originalUrl)
-                                .field("log.source", "application")
-                                .log();
-                        } else if (dist.containsKey("url")) {
-                            // Fallback to "url" for backward compatibility
-                            originalUrl = dist.getString("url");
-                            EcsLogger.warn("com.auto1.pantera.composer")
-                                .message("No original_url found in dist, using url field")
-                                .eventCategory("web")
-                                .eventAction("proxy_download")
-                                .field("package.name", packageName)
-                                .field("package.version", version)
-                                .field("url.original", originalUrl)
-                                .field("log.source", "application")
-                                .log();
-                        }
-                        if (originalUrl == null || originalUrl.isEmpty()) {
-                            EcsLogger.warn("com.auto1.pantera.composer")
-                                .message("No dist URL found for package")
-                                .eventCategory("web")
-                                .eventAction("proxy_download")
-                                .eventOutcome("failure")
-                                .field("package.name", packageName)
-                                .field("package.version", version)
-                                .field("log.source", "application")
-                                .log();
-                            return Optional.empty();
-                        }
-                        EcsLogger.info("com.auto1.pantera.composer")
-                            .message("Found original URL for package")
-                            .eventCategory("web")
-                            .eventAction("proxy_download")
-                            .field("package.name", packageName)
-                            .field("package.version", version)
-                            .field("url.original", originalUrl)
-                            .field("log.source", "application")
-                            .log();
-                        return Optional.ofNullable(originalUrl);
-                    } catch (Exception ex) {
-                        EcsLogger.error("com.auto1.pantera.composer")
-                            .message("Failed to parse metadata")
-                            .eventCategory("web")
-                            .eventAction("proxy_download")
-                            .eventOutcome("failure")
-                            .field("package.name", packageName)
-                            .error(ex)
-                            .field("log.source", "application")
-                            .log();
-                        return Optional.empty();
-                    }
-                })
+            return this.storage.value(metadataKey).thenCompose(
+                content -> content.asBytesFuture().thenApply(
+                    bytes -> this.lookup(bytes, packageName, version, ref)
+                )
             );
         });
+    }
+
+    /**
+     * Resolve a version's original dist URL and release date from a package
+     * list.
+     *
+     * @param bytes The package list
+     * @param packageName Package name ({@code vendor/pkg})
+     * @param version Version
+     * @param ref Requested dist reference: the version's current
+     *     {@code dist.reference} must match it, otherwise the URL (which
+     *     builds a different commit) is not returned
+     * @return The version as listed; absent when the list does not have the
+     *     version or cannot be read
+     */
+    private Lookup lookup(
+        final byte[] bytes,
+        final String packageName,
+        final String version,
+        final Optional<String> ref
+    ) {
+        try {
+            // A composer/2.0 minified list leaves out of an entry what
+            // equals the entry before it, the release time included.
+            final String json = new String(
+                new MinifiedMetadata().expandBytes(bytes), StandardCharsets.UTF_8
+            );
+            final JsonObject metadata = Json.createReader(new StringReader(json)).readObject();
+
+            final JsonObject packages = metadata.getJsonObject("packages");
+            if (packages == null) {
+                return Lookup.ABSENT;
+            }
+            final javax.json.JsonValue pkgVal = packages.get(packageName);
+            if (pkgVal == null) {
+                return Lookup.ABSENT;
+            }
+
+            JsonObject versionData = null;
+            // The version as the list names it: the list's cooldown filter
+            // judges it under that name, so the download must too.
+            String named = version;
+            if (pkgVal.getValueType() == javax.json.JsonValue.ValueType.ARRAY) {
+                final javax.json.JsonArray arr = pkgVal.asJsonArray();
+                for (javax.json.JsonValue v : arr) {
+                    final JsonObject vo = v.asJsonObject();
+                    final String vstr = vo.getString("version", "");
+                    if (versionEquals(vstr, version)) {
+                        versionData = vo;
+                        named = vstr;
+                        break;
+                    }
+                }
+            } else {
+                final JsonObject versions = pkgVal.asJsonObject();
+                versionData = versions.getJsonObject(version);
+                if (versionData == null) {
+                    // try normalized key without leading 'v'
+                    named = stripV(version);
+                    versionData = versions.getJsonObject(named);
+                }
+                if (versionData == null) {
+                    // a key with a leading 'v' the request leaves out
+                    for (final String key : versions.keySet()) {
+                        if (versionEquals(key, version)) {
+                            versionData = versions.getJsonObject(key);
+                            named = key;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (versionData == null) {
+                return Lookup.ABSENT;
+            }
+
+            final JsonObject dist = versionData.getJsonObject("dist");
+            if (dist == null) {
+                return Lookup.UNUSABLE;
+            }
+            if (ref.isPresent() && !ref.get().equals(referenceOf(dist))) {
+                EcsLogger.warn("com.auto1.pantera.composer")
+                    .message("Requested dev dist reference is not the current one in metadata")
+                    .eventCategory("web")
+                    .eventAction("proxy_download")
+                    .eventOutcome("failure")
+                    .field("package.name", packageName)
+                    .field("package.version", version)
+                    .field("log.source", "application")
+                    .log();
+                return Lookup.UNUSABLE;
+            }
+
+            // Get original URL from cached metadata
+            // Cached file now has rewritten format with "original_url" field
+            // containing the actual remote URL (GitHub/packagist)
+            String originalUrl = null;
+            if (dist.containsKey("original_url")) {
+                originalUrl = dist.getString("original_url");
+                EcsLogger.info("com.auto1.pantera.composer")
+                    .message("Using original_url from metadata")
+                    .eventCategory("web")
+                    .eventAction("proxy_download")
+                    .field("package.name", packageName)
+                    .field("package.version", version)
+                    .field("url.original", originalUrl)
+                    .field("log.source", "application")
+                    .log();
+            } else if (dist.containsKey("url")) {
+                // Fallback to "url" for backward compatibility
+                originalUrl = dist.getString("url");
+                EcsLogger.warn("com.auto1.pantera.composer")
+                    .message("No original_url found in dist, using url field")
+                    .eventCategory("web")
+                    .eventAction("proxy_download")
+                    .field("package.name", packageName)
+                    .field("package.version", version)
+                    .field("url.original", originalUrl)
+                    .field("log.source", "application")
+                    .log();
+            }
+            if (originalUrl == null || originalUrl.isEmpty()) {
+                EcsLogger.warn("com.auto1.pantera.composer")
+                    .message("No dist URL found for package")
+                    .eventCategory("web")
+                    .eventAction("proxy_download")
+                    .eventOutcome("failure")
+                    .field("package.name", packageName)
+                    .field("package.version", version)
+                    .field("log.source", "application")
+                    .log();
+                return Lookup.UNUSABLE;
+            }
+            EcsLogger.info("com.auto1.pantera.composer")
+                .message("Found original URL for package")
+                .eventCategory("web")
+                .eventAction("proxy_download")
+                .field("package.name", packageName)
+                .field("package.version", version)
+                .field("url.original", originalUrl)
+                .field("log.source", "application")
+                .log();
+            return Lookup.found(
+                new Listed(named, originalUrl, ProxyDownloadSlice.released(versionData))
+            );
+        } catch (Exception ex) {
+            EcsLogger.error("com.auto1.pantera.composer")
+                .message("Failed to parse metadata")
+                .eventCategory("web")
+                .eventAction("proxy_download")
+                .eventOutcome("failure")
+                .field("package.name", packageName)
+                .error(ex)
+                .field("log.source", "application")
+                .log();
+            return Lookup.ABSENT;
+        }
     }
 
     /**
@@ -793,6 +1142,25 @@ public final class ProxyDownloadSlice implements Slice {
     private static String referenceOf(final JsonObject dist) {
         final javax.json.JsonValue value = dist.get("reference");
         return value instanceof javax.json.JsonString str ? str.getString() : null;
+    }
+
+    /**
+     * Release date of a version entry: its {@code time}, when it reads.
+     *
+     * @param entry Version entry of the package list
+     * @return Release date, empty when absent or unreadable
+     */
+    private static Optional<Instant> released(final JsonObject entry) {
+        final javax.json.JsonValue time = entry.get("time");
+        Optional<Instant> res = Optional.empty();
+        if (time instanceof javax.json.JsonString str) {
+            try {
+                res = Optional.of(OffsetDateTime.parse(str.getString()).toInstant());
+            } catch (final DateTimeParseException ex) {
+                res = Optional.empty();
+            }
+        }
+        return res;
     }
 
     private static boolean versionEquals(final String a, final String b) {
@@ -865,5 +1233,79 @@ public final class ProxyDownloadSlice implements Slice {
     private AuditContext captureAuditContext(final Headers headers) {
         RequestContextHeaders.bindToMdc(headers);
         return new AuditContext(headers);
+    }
+
+    /**
+     * A version as the cached package list gives it.
+     *
+     * @param version The version as the list names it ({@code v1.1.0} for a
+     *  download of {@code 1.1.0} the list names so)
+     * @param url Original download URL
+     * @param released Release date, empty when the list gives none
+     */
+    private record Listed(String version, String url, Optional<Instant> released) {
+
+        /**
+         * The cooldown request of the download, under the version as the
+         * list names it: the list's filter keys its block row by that name,
+         * so the download and the list share one row and one unblock.
+         *
+         * @param request Cooldown request of the download
+         * @return Request under the listed version
+         */
+        CooldownRequest judged(final CooldownRequest request) {
+            final CooldownRequest res;
+            if (this.version.equals(request.version())) {
+                res = request;
+            } else {
+                res = new CooldownRequest(
+                    request.repoType(), request.repoName(), request.artifact(),
+                    this.version, request.requestedBy(), request.requestedAt()
+                );
+            }
+            return res;
+        }
+    }
+
+    /**
+     * A version looked up in a package list.
+     *
+     * @param entry Whether the list has the version
+     * @param listed The version with its download URL, when its entry gives
+     *  one for the request
+     * @param failure Answer of the list fetch, when the list could not be
+     *  fetched
+     */
+    private record Lookup(boolean entry, Optional<Listed> listed, Optional<Response> failure) {
+
+        /**
+         * The list does not have the version (or there is no list).
+         */
+        static final Lookup ABSENT = new Lookup(false, Optional.empty(), Optional.empty());
+
+        /**
+         * The list has the version, without a download URL for the request.
+         */
+        static final Lookup UNUSABLE = new Lookup(true, Optional.empty(), Optional.empty());
+
+        /**
+         * The version with its download URL.
+         *
+         * @param listed The version as listed
+         * @return Lookup
+         */
+        static Lookup found(final Listed listed) {
+            return new Lookup(true, Optional.of(listed), Optional.empty());
+        }
+
+        /**
+         * The list could not be fetched.
+         *
+         * @param failure Answer of the list fetch
+         * @return Lookup
+         */
+        static Lookup failed(final Response failure) {
+            return new Lookup(false, Optional.empty(), Optional.of(failure));
+        }
     }
 }

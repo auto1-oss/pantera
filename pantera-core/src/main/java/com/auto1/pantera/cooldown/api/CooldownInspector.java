@@ -10,6 +10,7 @@
  */
 package com.auto1.pantera.cooldown.api;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
@@ -31,6 +32,24 @@ public interface CooldownInspector {
      * @return Future with optional release timestamp
      */
     CompletableFuture<Optional<Instant>> releaseDate(String artifact, String version);
+
+    /**
+     * How long cooldown may remember the version as allowed when
+     * {@link #releaseDate} has no date for it and no other source has one,
+     * if that "no date" is not final: the inspector learns the date later
+     * (a Docker proxy reads the date of a tag when the tag is fetched
+     * through it, not when it is listed). After that time the version is
+     * evaluated again. Empty when "no date" is final, the version has no
+     * release date: it is remembered like any allowed version.
+     *
+     * @param artifact Artifact identifier
+     * @param version Artifact version
+     * @return Longest time to remember the allowed verdict; empty for the
+     *  usual time
+     */
+    default Optional<Duration> undatedFor(final String artifact, final String version) {
+        return Optional.empty();
+    }
 
     /**
      * Resolve dependencies for the artifact version.

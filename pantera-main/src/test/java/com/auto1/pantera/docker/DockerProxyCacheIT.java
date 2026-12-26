@@ -4,6 +4,7 @@
  */
 package com.auto1.pantera.docker;
 
+import com.auto1.pantera.http.client.RemoteConfig;
 import com.auto1.pantera.test.TestDockerClient;
 import com.auto1.pantera.test.vertxmain.TestVertxMain;
 import com.auto1.pantera.test.vertxmain.TestVertxMainBuilder;
@@ -58,10 +59,13 @@ public class DockerProxyCacheIT {
         Path proxyWorkDir = Files.createDirectory(temp.resolve("proxy_instance"));
         proxy = new TestVertxMainBuilder(proxyWorkDir)
                 .withUser("bob", "security/users/bob.yaml")
+                // The proxy signs in to the remote: it serves no anonymous reads.
                 .withDockerProxyRepo(
                         "proxy_repo",
                         proxyWorkDir.resolve("docker_proxy_data"),
-                        URI.create("http://localhost:" + remote.port())
+                        new RemoteConfig(
+                            URI.create("http://localhost:" + remote.port()), 0, "alice", "123"
+                        )
                 )
                 .build(TestDockerClient.INSECURE_PORTS[1]);
 
@@ -71,10 +75,23 @@ public class DockerProxyCacheIT {
 
     @AfterEach
     void tearDown() {
-        bob.stop();
-        alice.stop();
-        remote.close();
-        proxy.close();
+        // The servers hold fixed ports: close them even when a client did
+        // not start, or every later test fails to bind.
+        try {
+            if (bob != null) {
+                bob.stop();
+            }
+            if (alice != null) {
+                alice.stop();
+            }
+        } finally {
+            if (remote != null) {
+                remote.close();
+            }
+            if (proxy != null) {
+                proxy.close();
+            }
+        }
     }
 
     @Test

@@ -88,6 +88,47 @@ final class PypiSimpleHandlerTest {
     }
 
     @Test
+    void decidesByUploadTimeWhenCooldownCannotCheck() throws Exception {
+        final String yesterday = Instant.now().minus(java.time.Duration.ofDays(1)).toString();
+        this.upstream.put(
+            "/simple/foo/",
+            "<!DOCTYPE html><html><body>\n"
+                + "<a href=\"../../packages/foo-1.0.0.tar.gz#sha256=abc\""
+                + " data-upload-time=\"2024-01-01T00:00:00Z\">foo-1.0.0.tar.gz</a>\n"
+                + "<a href=\"../../packages/foo-2.0.0.tar.gz#sha256=abc\""
+                + " data-upload-time=\"" + yesterday + "\">foo-2.0.0.tar.gz</a>\n"
+                + "<a href=\"../../packages/foo-3.0.0.tar.gz#sha256=abc\">foo-3.0.0.tar.gz</a>\n"
+                + "</body></html>"
+        );
+        this.cooldown.unchecked();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/simple/foo/"), false, "alice", Headers.EMPTY
+        ).get();
+        final String body = new String(bodyBytes(resp), StandardCharsets.UTF_8);
+        assertThat("released long ago: kept", body, containsString("foo-1.0.0.tar.gz"));
+        assertThat("released yesterday: hidden", body, not(containsString("foo-2.0.0.tar.gz")));
+        assertThat("no upload time: kept", body, containsString("foo-3.0.0.tar.gz"));
+    }
+
+    @Test
+    void allHiddenWhileCooldownCannotCheckSaysSo() throws Exception {
+        this.upstream.put(
+            "/simple/foo/",
+            "<!DOCTYPE html><html><body>\n"
+                + "<a href=\"../../packages/foo-2.0.0.tar.gz#sha256=abc\" data-upload-time=\""
+                + Instant.now().minus(java.time.Duration.ofDays(1)) + "\">foo-2.0.0.tar.gz</a>\n"
+                + "</body></html>"
+        );
+        this.cooldown.unchecked();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/simple/foo/"), false, "alice", Headers.EMPTY
+        ).get();
+        assertThat(
+            resp.headers().values("X-Pantera-Cooldown"), equalTo(List.of("unavailable"))
+        );
+    }
+
+    @Test
     void allBlockedReturns404() throws Exception {
         this.upstream.put(
             "/simple/foo/",
@@ -190,6 +231,16 @@ final class PypiSimpleHandlerTest {
     private static final class ScriptedCooldown implements CooldownService {
         private final Set<String> blocked = new HashSet<>();
         private volatile String lastArtifact;
+        private volatile boolean unchecked;
+
+        void unchecked() {
+            this.unchecked = true;
+        }
+
+        @Override
+        public java.time.Duration window(final CooldownRequest request) {
+            return java.time.Duration.ofDays(7);
+        }
 
         void block(final String... versions) {
             for (final String v : versions) {
@@ -217,6 +268,9 @@ final class PypiSimpleHandlerTest {
 
         private CompletableFuture<CooldownResult> decide(final CooldownRequest request) {
             this.lastArtifact = request.artifact();
+            if (this.unchecked) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
             if (!this.blocked.contains(request.version())) {
                 return CompletableFuture.completedFuture(CooldownResult.allowed());
             }

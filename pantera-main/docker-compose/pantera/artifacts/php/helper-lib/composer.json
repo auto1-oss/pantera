@@ -1,0 +1,17 @@
+{
+    "name": "pantera-ct/helper-lib",
+    "description": "Fixture package of the Pantera Composer client test",
+    "license": "MIT",
+    "type": "library",
+    "autoload": {
+        "psr-4": {
+            "PanteraCt\\Helper\\": "src/"
+        }
+    },
+    "require": {
+        "php": ">=8.0"
+    },
+    "archive": {
+        "exclude": ["/dist", "/vendor"]
+    }
+}

@@ -4,4 +4,6 @@ repo:
     type: fs
     path: /var/pantera/data
   remotes:
-    - url: http://elinks.or.cz/download/
+    - url: https://nodejs.org/download/nightly/
+  cooldown:
+    duration: P7D

@@ -5,6 +5,7 @@ repo:
   storage:
     type: fs
     path: /var/pantera/data/
-  settings:
-    remote:
-      url: http://pantera:8080/my-npm
+  remotes:
+    - url: http://pantera:8080/my-npm
+      username: alice
+      password: "123"

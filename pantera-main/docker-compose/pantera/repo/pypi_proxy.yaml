@@ -5,3 +5,5 @@ repo:
     path: /var/pantera/data
   remotes:
     - url: https://pypi.org/simple/
+  cooldown:
+    duration: P7D

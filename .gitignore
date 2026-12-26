@@ -47,6 +47,8 @@ pantera-main/docker-compose/pantera/artifacts/npm/package-lock.json
 pantera-main/docker-compose/pantera/artifacts/php/composer.lock
 /pantera-main/docker-compose/pantera/security
 pantera-main/docker-compose/pantera/keys/
+# Local keystores left from the removed HTTP/3 compose overlay: never commit them.
+pantera-main/docker-compose/pantera/http3/
 logs/.analysis/
 # Working / transient analysis + audit directories — never committed.
 # These hold model deliverables, scratch findings, internal RCA notes,
@@ -58,9 +60,18 @@ analysis/
 benchmark/
 docs/analysis/
 docs/superpowers/
+# Design specs and implementation plans are never committed (not in a
+# branch, not in history); scripts/check-no-design-docs.sh fails CI on one.
+docs/specs/
 
 # build.sh runtime staging (created when building the itcase client images)
 test_images/_context/
+# MinIO binaries for the S3 itcase tests, built by test_images/build.sh
+pantera-main/src/test/resources/minio-bin-20231120.tgz
+pantera-main/src/test/resources/minio-bin-20231120.tgz.part
+# The xz-packed fixture of earlier 2.2.21 builds
+pantera-main/src/test/resources/minio-bin-20231120.txz
+test_images/_minio/
 
 # Revert scripts written by scripts/audit-repo-base-urls.sh
 pantera-url-audit-backups/

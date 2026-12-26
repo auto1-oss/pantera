@@ -19,6 +19,7 @@ import org.apache.http.client.utils.URIBuilder;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
@@ -75,6 +76,12 @@ public final class ApiRoutingSlice implements Slice {
     }
 
     /**
+     * Repository types whose own API lives under {@code /api} (RubyGems:
+     * {@code /api/v1/gems}, {@code /api/v1/dependencies}).
+     */
+    private static final Set<String> OWN_API = Set.of("gem", "gem-group");
+
+    /**
      * Origin slice.
      */
     private final Slice origin;
@@ -85,13 +92,24 @@ public final class ApiRoutingSlice implements Slice {
     private final Predicate<String> repoExists;
 
     /**
+     * Predicate to check if a repository serves its own API under
+     * {@code /api}.
+     */
+    private final Predicate<String> ownApi;
+
+    /**
      * Constructor with repository registry for disambiguation.
      * @param origin Origin slice
      * @param repos Repository registry
      */
     public ApiRoutingSlice(final Slice origin, final Repositories repos) {
-        this.origin = origin;
-        this.repoExists = name -> repos.config(name).isPresent();
+        this(
+            origin,
+            name -> repos.config(name).isPresent(),
+            name -> repos.config(name)
+                .map(cfg -> ApiRoutingSlice.OWN_API.contains(cfg.type()))
+                .orElse(false)
+        );
     }
 
     /**
@@ -101,18 +119,33 @@ public final class ApiRoutingSlice implements Slice {
      * @param origin Origin slice
      */
     public ApiRoutingSlice(final Slice origin) {
-        this.origin = origin;
-        this.repoExists = name -> true;
+        this(origin, name -> true, name -> false);
     }
 
     /**
-     * Constructor with custom predicate (for testing).
+     * Constructor with custom predicate (for testing); no repository serves
+     * its own API under {@code /api}.
      * @param origin Origin slice
      * @param repoExists Predicate to check if a repo name exists
      */
     ApiRoutingSlice(final Slice origin, final Predicate<String> repoExists) {
+        this(origin, repoExists, name -> false);
+    }
+
+    /**
+     * Constructor with custom predicates (for testing).
+     * @param origin Origin slice
+     * @param repoExists Predicate to check if a repo name exists
+     * @param ownApi Predicate to check if a repository serves its own API
+     *  under {@code /api}
+     */
+    ApiRoutingSlice(
+        final Slice origin, final Predicate<String> repoExists,
+        final Predicate<String> ownApi
+    ) {
         this.origin = origin;
         this.repoExists = repoExists;
+        this.ownApi = ownApi;
     }
 
     @Override
@@ -143,6 +176,16 @@ public final class ApiRoutingSlice implements Slice {
             // use repo_type interpretation. If not, treat first segment as
             // the repo_name.
             final String firstSegment = segments[0];
+            // /<repo>/api/... where <repo> is a gem repository and what
+            // follows /api/ names no repository: the repository's own API
+            // (/api/v1/gems, /api/v1/dependencies), not a global prefix.
+            // Other types lose the /api segment below, as in 2.2.20 (a
+            // ChartMuseum-style Helm DELETE /<repo>/api/charts/<n>/<v>, a
+            // Hex HEX_API_URL ending in /api).
+            if (prefix != null && this.ownApi.test(prefix.substring(1))
+                && !this.repoExists.test(firstSegment)) {
+                return this.origin.response(line, scrubbed, body);
+            }
             if (REPO_TYPE_MAPPING.containsKey(firstSegment)
                 && segments.length >= 2
                 && this.repoExists.test(segments[1])) {

@@ -145,7 +145,7 @@ The [JAR File](#jar-file) section below covers CLI options, the recommended dire
 
 ## Docker Standalone
 
-The Docker image is based on `eclipse-temurin:21.0.13.1_2-jre-alpine` (a pinned JDK release, raised with every JDK security release) and runs as user `2021:2020` (pantera:pantera).
+The Docker image is based on `dhi.io/eclipse-temurin:21.0.13.1-debian13`, the Eclipse Temurin JRE 21 on Debian 13 from Docker Hardened Images (a pinned JDK release, by tag and digest, raised with every JDK security release; Alpine before 2.2.21). It runs as user `2021:2020` (pantera:pantera) and has no shell: see [No Shell in the Container](#no-shell-in-the-container).
 
 ### Basic Run Command
 
@@ -161,10 +161,12 @@ docker run -d \
   -v /path/to/jwt-public.pem:/etc/pantera/jwt-public.pem:ro \
   -e JWT_PRIVATE_KEY_PATH=/etc/pantera/jwt-private.pem \
   -e JWT_PUBLIC_KEY_PATH=/etc/pantera/jwt-public.pem \
-  -e PANTERA_USER_NAME=admin \
+  -e PANTERA_USER_NAME=env-admin \
   -e PANTERA_USER_PASS=<choose-a-strong-password> \
   pantera:2.2.9
 ```
+
+This runs without a database (the configuration below). Keep the `env` user's name apart from `admin`, the bootstrap administrator of a database-backed start: see [Environment Variables Provider](authentication.md#environment-variables-provider-type-env).
 
 ### Minimal Configuration
 
@@ -177,7 +179,21 @@ meta:
     path: /var/pantera/repo
   credentials:
     - type: env
+  policy:
+    type: local
+    storage:
+      type: fs
+      path: /var/pantera/security
 ```
+
+Without a database, the policy files decide what the `env` user (`PANTERA_USER_NAME` / `PANTERA_USER_PASS`) may do: it has no permissions of its own. To give it every permission, create `/path/to/data/security/roles/default/env.yaml` on the host:
+
+```yaml
+permissions:
+  all_permission: {}
+```
+
+Without a `policy` section every request is denied. See [Environment Variables Provider](authentication.md#environment-variables-provider-type-env).
 
 ### Verify the Instance
 
@@ -194,7 +210,7 @@ On a database-backed first start Pantera creates the `admin` user automatically:
 |---|---|
 | `admin` | From `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` if set, else a random password written to `<pantera.home>/bootstrap-admin-password` (default `/var/pantera/bootstrap-admin-password`, mode 0600). |
 
-The startup log records only that file's path, never the password — retrieve it (e.g. `docker exec pantera cat /var/pantera/bootstrap-admin-password`), sign in, then delete the file. The `must_change_password` flag is set, so the very first login goes to a forced password-change screen. The new password must meet these rules (server-side `PasswordPolicy.java`):
+The startup log records only that file's path, never the password — retrieve it (e.g. `docker cp pantera:/var/pantera/bootstrap-admin-password - | tar -xO`), sign in, then delete the file (e.g. `docker run --rm --volumes-from pantera --user 2021:2020 busybox rm /var/pantera/bootstrap-admin-password`). The `must_change_password` flag is set, so the very first login goes to a forced password-change screen, and until the password is changed the API refuses every other call made with a token of `admin`, API tokens included (`403 PASSWORD_CHANGE_REQUIRED`, see [Authentication](authentication.md#what-the-api-answers-until-the-password-is-changed)). The new password must meet these rules (server-side `PasswordPolicy.java`):
 
 - Minimum 12 characters
 - Uppercase + lowercase + digit + special character
@@ -203,7 +219,7 @@ The startup log records only that file's path, never the password — retrieve i
 
 **Set `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` (or retrieve the generated one) and change it on first sign-in.** Any non-compliant password is rejected with HTTP 400 `WEAK_PASSWORD`.
 
-The bootstrap only runs when no `admin` user and no holder of the `admin` role exists, so an existing install is never overwritten. (A DB-less deployment has no bootstrap admin; sign in with the `env` provider credentials `PANTERA_USER_NAME` / `PANTERA_USER_PASS` you set.)
+The bootstrap only runs when no `admin` user and no holder of the `admin` role exists, so an existing install is never overwritten. (A DB-less deployment has no bootstrap admin; sign in with the `env` provider credentials `PANTERA_USER_NAME` / `PANTERA_USER_PASS` you set, which have the permissions the policy files give them: see [Minimal Configuration](#minimal-configuration). With a database the `env` provider is ignored and only database users sign in: see [The env user with a database](authentication.md#the-env-user-with-a-database).)
 
 ### Ports
 
@@ -213,6 +229,8 @@ The bootstrap only runs when no `admin` user and no holder of the `admin` role e
 | `8086` | REST management API |
 | `8087` | Prometheus metrics |
 | `8090` | Management UI (separate container) |
+
+Pantera does not start when another process holds the main port, the dedicated port of a repository (`port` in its configuration), the API port or, with metrics on, the metrics port, or when the API or the metrics endpoint is not listening within one minute (each): it logs an `ERROR` that names the listener, the port and the cause (`event.action: server_start` with `url.port`; for a repository `event.action: repo_start` with `repository.name` and `destination.port`) and exits with status 1. A failure after the main port listens that is not a port, such as a crontab that does not load, is logged as an `ERROR` and Pantera keeps serving.
 
 > **Keep `8087` off the public network.** The metrics endpoint is
 > unauthenticated by design (Prometheus scrapes it) and exposes repository
@@ -242,6 +260,62 @@ The container runs as `2021:2020` (pantera:pantera). All mounted volumes must be
 
 ```bash
 sudo chown -R 2021:2020 /path/to/data
+```
+
+### No Shell in the Container
+
+The image holds Java, Pantera and two tools, `jattach` and `pantera-health`, and no shell, `curl`, `cat` or package manager: `docker exec pantera sh` fails, and so does a command or health check that needs one.
+
+| Task | How |
+|---|---|
+| Thread dump, heap dump, `jcmd` | `docker exec pantera jattach 1 threaddump` (see [Troubleshooting](troubleshooting.md#thread-dumps)) |
+| Health check | `pantera-health` checks `http://127.0.0.1:8080/.health` and exits `0` on a `2xx`, `1` otherwise; another URL can be given as its argument (`http://`, a numeric address or `localhost`). In compose: `test: ["CMD", "pantera-health"]` (exec form: a `CMD-SHELL` or string form needs a shell). On Kubernetes, use an `httpGet` probe on `/.health`. |
+| Read a file | `docker cp pantera:/var/pantera/<file> - \| tar -xO` |
+| Change a file of a volume | `docker run --rm -it --volumes-from pantera --user 2021:2020 busybox sh` |
+| Network checks (`curl`, `nslookup`, `nc`) | A container that shares the network of the Pantera container: `docker run --rm -it --network container:pantera nicolaka/netshoot`. On Kubernetes: `kubectl debug -it <pod> --image=nicolaka/netshoot --target=<container>`. |
+
+To override the command, keep the argument `"$JVM_ARGS"` in it (see [Dockerfile Default Command](../configuration-reference.md#dockerfile-default-command)); a `command: ["sh", "-c", ...]` no longer works.
+
+### Trusting Your Own Certificate Authorities
+
+Pantera checks the TLS certificate of an upstream against the trust store of its JVM, which holds the certificate authorities of the image's JDK. An upstream whose certificate comes from your own certificate authority (an internal registry, a proxy that inspects TLS) needs that authority added. A trust store you give the JVM replaces the JDK's set instead of adding to it, so it must hold both: the image's certificate authorities and yours. A store with only your authority makes every public upstream (Maven Central, npmjs, PyPI) fail with `PKIX path building failed`, which Pantera answers with `502`.
+
+Build the store with the image's own `keytool`, starting from the image's own set, in a directory that holds your certificate (`corp-root.crt`, PEM or DER):
+
+```bash
+# 1. The certificate authorities of the image
+docker create --name pantera-ca ghcr.io/auto1-oss/pantera:<version>
+docker cp pantera-ca:/usr/lib/jvm/temurin-21/lib/security/cacerts ./truststore.p12
+docker rm -v pantera-ca
+
+# 2. Your certificate authority; repeat with another alias for each one
+docker run --rm -v "$PWD:/tls" --user "$(id -u):$(id -g)" --entrypoint keytool \
+  ghcr.io/auto1-oss/pantera:<version> -importcert -noprompt \
+  -keystore /tls/truststore.p12 -storepass changeit \
+  -alias corp-root -file /tls/corp-root.crt
+```
+
+Mount the store read-only and name it in `JAVA_TOOL_OPTIONS`, as the Temurin start script of the images before 2.2.21 did. The JVM reads that variable in addition to its command line, so `JVM_ARGS` keeps its defaults:
+
+```bash
+docker run -d --name pantera \
+  -v "$PWD/truststore.p12:/etc/pantera/truststore.p12:ro" \
+  -e JAVA_TOOL_OPTIONS="-Djavax.net.ssl.trustStore=/etc/pantera/truststore.p12 -Djavax.net.ssl.trustStorePassword=changeit" \
+  ... ghcr.io/auto1-oss/pantera:<version>
+```
+
+The JVM logs `Picked up JAVA_TOOL_OPTIONS: ...` when it starts. On Kubernetes, put the store in a Secret, mount it and set the same variable. A file mounted with `subPath` does not receive updates when its Secret changes (see the Kubernetes documentation on `subPath`). The JVM reads the trust store only when it starts, so after a new store the pods need a restart either way. The two flags can go into `JVM_ARGS` instead only together with its defaults (the `JVM_ARGS` that `docker image inspect` shows): a `JVM_ARGS` of your own replaces them, G1, the heap dump path and the GC log included. Build the store again from each new image, since a JDK release can add or remove certificate authorities.
+
+### Building the Image
+
+The base images come from Docker Hardened Images, which needs a login with a Docker account:
+
+```bash
+docker login dhi.io
+cd pantera
+mvn clean package -DskipTests
+docker build -t pantera:<version> --build-arg JAR_FILE=pantera-main-<version>.jar \
+  -f pantera-main/Dockerfile pantera-main
 ```
 
 ---
@@ -338,7 +412,7 @@ The `.env` file configures all stack services. Key variables to set before first
 |----------|---------|-------------|
 | `PANTERA_VERSION` | `2.2.9` | Docker image tag |
 | `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` | (set one, or read the generated file) | Initial password for the auto-created `admin` user on the first DB-backed start. If unset, a random one is written to `/var/pantera/bootstrap-admin-password` (mode 0600); the log records only that path. |
-| `PANTERA_USER_NAME` | `admin` | Username for the optional `env` auth provider (not the database bootstrap admin) |
+| `PANTERA_USER_NAME` | `env-admin` | Username for the optional `env` auth provider (not the database bootstrap admin). Used only without a database; with one the provider is ignored: see [The env user with a database](authentication.md#the-env-user-with-a-database) |
 | `PANTERA_USER_PASS` | (set one) | Password for the `env` auth provider |
 | `JWT_PRIVATE_KEY_PATH` | `/etc/pantera/jwt-private.pem` | Path to the RSA private key used to sign tokens (RS256). Generate with `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out jwt-private.pem`. |
 | `JWT_PUBLIC_KEY_PATH` | `/etc/pantera/jwt-public.pem` | Path to the matching RSA public key for verification. Generate with `openssl rsa -in jwt-private.pem -pubout -out jwt-public.pem`. |
@@ -360,10 +434,10 @@ Run Pantera directly from the JAR without Docker. This requires JDK 21+ installe
 ```bash
 git clone https://github.com/auto1-oss/pantera.git
 cd pantera
-mvn clean install -DskipTests
+mvn clean install -DskipTests -Dexec.skip=true
 ```
 
-The resulting JAR and dependencies are placed under `pantera-main/target/`.
+The resulting JAR and dependencies are placed under `pantera-main/target/`. Without `-Dexec.skip=true`, `install` also builds the Docker image when Docker runs on the machine, which needs `docker login dhi.io` (see [Building the Image](#building-the-image)).
 
 ### Run Command
 
@@ -562,10 +636,16 @@ curl http://localhost:8086/api/v1/health
 # Version check
 curl http://localhost:8080/.version
 
-# Obtain a token (if env auth is configured)
+# Obtain a token without a database: the env user of the run command above
 curl -X POST http://localhost:8086/api/v1/auth/token \
   -H "Content-Type: application/json" \
-  -d '{"name":"admin","pass":"changeme"}'
+  -d '{"name":"env-admin","pass":"<PANTERA_USER_PASS>"}'
+
+# With a database: the bootstrap administrator, once its first password
+# change is done (see First Login above; until then the API refuses its token)
+curl -X POST http://localhost:8086/api/v1/auth/token \
+  -H "Content-Type: application/json" \
+  -d '{"name":"admin","pass":"<the new admin password>"}'
 ```
 
 ---

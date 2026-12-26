@@ -15,6 +15,7 @@ import com.auto1.pantera.test.TestDeployment;
 import org.hamcrest.core.IsAnything;
 import org.hamcrest.core.IsEqual;
 import org.hamcrest.core.StringContains;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -27,6 +28,7 @@ import org.junit.jupiter.params.provider.CsvSource;
  * @since 0.11
  */
 @DisabledOnOs(OS.WINDOWS)
+@Tag("network")
 final class MavenProxyIT {
 
     /**
@@ -37,6 +39,7 @@ final class MavenProxyIT {
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("maven/maven-proxy.yml", "my-maven")
             .withRepoConfig("maven/maven-proxy-port.yml", "my-maven-port")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(8081),
         () -> new TestDeployment.ClientContainer("pantera/maven-tests:1.0")
             .withWorkingDirectory("/w")

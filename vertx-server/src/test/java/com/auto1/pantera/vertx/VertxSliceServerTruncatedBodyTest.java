@@ -56,7 +56,7 @@ final class VertxSliceServerTruncatedBodyTest {
     /**
      * Host of the server under test.
      */
-    private static final String HOST = "localhost";
+    private static final String HOST = "127.0.0.1";
 
     /**
      * Bytes of the body that arrive before it fails.

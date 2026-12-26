@@ -53,6 +53,14 @@ jobs:
       - name: JVM CVE-2026-114938 mitigation guard
         run: bash scripts/check-jvm-cve-2026-114938.sh
 
+      - name: JVM CVE-2026-114938 guard tests
+        run: bash scripts/check-jvm-cve-2026-114938-test.sh
+
+      - name: No design specs or plans in the tree or the PR's commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/check-no-design-docs.sh
+
       # Plain git-diff change detection — deliberately no third-party
       # action here: the org Actions policy allows GitHub-owned only, and
       # for a supply-chain product the smaller trust surface is a feature.

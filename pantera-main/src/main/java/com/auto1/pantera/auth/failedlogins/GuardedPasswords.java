@@ -29,12 +29,14 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * Password providers behind the login delay and the account lock.
  *
- * <p>Before a provider is asked, the name is admitted: a login for a
- * locked name is refused with 403, one during a delay with 429 and
- * {@code Retry-After}. Neither reaches a provider, so neither becomes a
- * failed login at an identity provider, and neither is counted. A login
- * the providers reject is counted, and the one that reaches the lock limit
- * is answered as locked. A success forgets the failures.</p>
+ * <p>Before a provider is asked, the name is admitted at the client address
+ * of the login ({@link LoginSource#current()}): a login for a name locked at
+ * that address or at every address is refused with 403, one during a delay
+ * of that address with 403 and {@code Retry-After}. Neither reaches a
+ * provider, so neither becomes a failed login at an identity provider, and
+ * neither is counted. A login the providers reject is counted at its
+ * address, and the one that reaches a lock limit is answered as locked. A
+ * success forgets the failures of its address.</p>
  *
  * <p>A sign-in whose password a provider accepted but whose second factor
  * was not confirmed ({@link AuthRefusal#SECOND_FACTOR_FAILED}) is no wrong
@@ -49,7 +51,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * allows; without this, all of them would pass before the first failure is
  * counted. Logins that wait behind one with the same password take its
  * answer when it was accepted, so a build that opens many connections with
- * one right password asks the provider once. A sign-in on the sign-in form
+ * one right password asks the provider once; such an answer is handed only
+ * to logins from the address it was given to. A sign-in on the sign-in form
  * or endpoint is never answered that way, nor remembered: a person signs
  * in there, and a remembered answer would skip the second factor.</p>
  *
@@ -159,18 +162,22 @@ public final class GuardedPasswords implements Authentication {
         final String counted, final String username, final String password
     ) {
         final byte[] digest = GuardedPasswords.digest(counted, password);
-        final boolean form = LoginSource.current().form();
+        final LoginSource source = LoginSource.current();
+        final String address = FailedLoginStore.addressOf(source.clientIp());
         Accepted before = null;
-        if (!form) {
+        if (!source.form()) {
             before = this.accepted.getIfPresent(counted);
         }
         Optional<AuthUser> res = Optional.empty();
-        if (before != null && MessageDigest.isEqual(before.digest(), digest)) {
+        // An answer is handed only to the address it was given to: another
+        // address may be locked, and the answer must not check its guesses.
+        if (before != null && before.address().equals(address)
+            && MessageDigest.isEqual(before.digest(), digest)) {
             res = Optional.of(before.user());
         } else {
-            final Admission admission = this.logins.admission(username);
+            final Admission admission = this.logins.admission(username, address);
             if (admission.kind() == Admission.Kind.OPEN) {
-                res = this.asked(counted, username, password, digest);
+                res = this.asked(counted, username, password, digest, address);
             } else {
                 this.logins.refuse(admission, username);
             }
@@ -178,15 +185,27 @@ public final class GuardedPasswords implements Authentication {
         return res;
     }
 
+    /**
+     * Ask the providers and count what they answer.
+     *
+     * @param counted Counted name
+     * @param username User name as it was sent
+     * @param password Password
+     * @param digest Digest of the name and the password
+     * @param address Counted client address of the login
+     * @return The user, if a provider accepted the login
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
     private Optional<AuthUser> asked(
-        final String counted, final String username, final String password, final byte[] digest
+        final String counted, final String username, final String password,
+        final byte[] digest, final String address
     ) {
         final Optional<AuthUser> res = this.origin.user(username, password);
         final Optional<AuthRefusal> refusal = AuthRefusal.noted();
         if (res.isPresent()) {
-            this.logins.succeeded(username);
+            this.logins.succeeded(username, address);
             if (!LoginSource.current().form()) {
-                this.accepted.put(counted, new Accepted(digest, res.get()));
+                this.accepted.put(counted, new Accepted(digest, res.get(), address));
             }
         } else if (refusal.isPresent() && refusal.get().unconfirmedSecondFactor()) {
             // The password was right: no failed login, a count toward the
@@ -239,8 +258,9 @@ public final class GuardedPasswords implements Authentication {
      *
      * @param digest Digest of the name and the password
      * @param user The user it signed in
+     * @param address Counted client address it came from
      * @since 2.2.15
      */
-    private record Accepted(byte[] digest, AuthUser user) {
+    private record Accepted(byte[] digest, AuthUser user, String address) {
     }
 }

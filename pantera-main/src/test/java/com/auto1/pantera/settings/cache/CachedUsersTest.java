@@ -10,15 +10,22 @@
  */
 package com.auto1.pantera.settings.cache;
 
+import com.auto1.pantera.auth.failedlogins.FailedLogins;
+import com.auto1.pantera.auth.failedlogins.InMemoryFailedLoginStore;
+import com.auto1.pantera.auth.failedlogins.LoginOrigin;
 import com.auto1.pantera.http.auth.AuthUser;
 import com.auto1.pantera.http.auth.Authentication;
 import com.auto1.pantera.http.auth.LoginSource;
 import com.auto1.pantera.http.auth.PasswordCheck;
+import com.auto1.pantera.settings.policy.FailedLoginsConfig;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.BeforeEach;
@@ -231,6 +238,32 @@ final class CachedUsersTest {
             "the provider is asked each time, and nothing is remembered",
             List.of(this.auth.cnt.get(), (int) this.cache.estimatedSize()),
             new IsEqual<>(List.of(2, 0))
+        );
+    }
+
+    @Test
+    void staleFailureStopsBypassingTheCacheOnceOutsideTheWindow() {
+        final AtomicReference<Instant> clock =
+            new AtomicReference<>(Instant.parse("2026-01-01T00:00:00Z"));
+        final FailedLogins logins = new FailedLogins(
+            new InMemoryFailedLoginStore(clock::get), FailedLoginsConfig::defaults
+        );
+        this.users.bypassFor(logins::pending);
+        logins.failed("jane", new LoginOrigin("198.51.100.9", "curl/8", "repository", "password"));
+        logins.refresh();
+        this.users.user("jane", "any");
+        this.users.user("jane", "any");
+        MatcherAssert.assertThat(
+            "while the failure counts, every login of the name is checked",
+            this.auth.cnt.get(), new IsEqual<>(2)
+        );
+        clock.set(clock.get().plus(Duration.ofHours(25L)));
+        logins.refresh();
+        this.users.user("jane", "any");
+        this.users.user("jane", "any");
+        MatcherAssert.assertThat(
+            "a day later the cache answers again: one more check, then remembered",
+            this.auth.cnt.get(), new IsEqual<>(3)
         );
     }
 

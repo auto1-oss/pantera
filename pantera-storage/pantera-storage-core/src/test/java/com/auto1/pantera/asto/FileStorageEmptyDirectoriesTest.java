@@ -12,10 +12,19 @@ package com.auto1.pantera.asto;
 
 import com.auto1.pantera.asto.fs.FileStorage;
 import com.auto1.pantera.asto.memory.InMemoryStorage;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.hamcrest.MatcherAssert;
+import org.hamcrest.Matchers;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -136,6 +145,59 @@ final class FileStorageEmptyDirectoriesTest {
         MatcherAssert.assertThat(
             "the target's files must stay reachable through the storage",
             storage.exists(new Key.From("repo/big/kept.txt")).join(), new IsEqual<>(true)
+        );
+    }
+
+    /**
+     * A delete prunes the storage's {@code .tmp} directory when it is empty.
+     * An upload that has created {@code .tmp} but not yet its temp file must
+     * not lose the directory to a delete running at the same time (uploads
+     * release their lock with a delete, so this happens on every upload
+     * that overlaps another one).
+     * @throws Exception On a failure
+     */
+    @Test
+    void saveSurvivesADeleteThatPrunesTheTempDirectory() throws Exception {
+        final Storage storage = new FileStorage(this.temp);
+        final Path locks = this.temp.resolve("locks");
+        final AtomicBoolean done = new AtomicBoolean();
+        final ExecutorService thread = Executors.newSingleThreadExecutor();
+        final CompletableFuture<Void> pruner = CompletableFuture.runAsync(
+            () -> {
+                while (!done.get()) {
+                    try {
+                        Files.createDirectories(locks);
+                        Files.write(locks.resolve("lock"), new byte[] {1});
+                    } catch (final IOException err) {
+                        throw new UncheckedIOException(err);
+                    }
+                    storage.delete(new Key.From("locks/lock")).join();
+                }
+            },
+            thread
+        );
+        final List<String> failed = new ArrayList<>(0);
+        try {
+            for (int idx = 0; idx < 500; idx += 1) {
+                storage.save(
+                    new Key.From(String.format("files/%d.bin", idx)),
+                    FileStorageEmptyDirectoriesTest.body()
+                ).handle(
+                    (nothing, err) -> {
+                        if (err != null) {
+                            failed.add(err.toString());
+                        }
+                        return nothing;
+                    }
+                ).join();
+            }
+        } finally {
+            done.set(true);
+            thread.shutdown();
+        }
+        pruner.join();
+        MatcherAssert.assertThat(
+            "every save must succeed while deletes prune .tmp", failed, Matchers.empty()
         );
     }
 

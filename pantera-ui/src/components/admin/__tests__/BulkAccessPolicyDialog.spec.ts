@@ -8,15 +8,18 @@ import BulkAccessPolicyDialog from '../BulkAccessPolicyDialog.vue'
 // Module mock: bulkUpdateAccessPolicy is the only thing the dialog calls.
 // We capture invocations so submit() assertions can verify the request body.
 const bulkUpdateAccessPolicy = vi.fn()
+const getMembers = vi.fn()
 
 vi.mock('@/api/repos', () => ({
   bulkUpdateAccessPolicy: (...args: unknown[]) => bulkUpdateAccessPolicy(...args),
+  getMembers: (...args: unknown[]) => getMembers(...args),
 }))
 
 function mountDialog(props: Partial<{
   visible: boolean
   selectorType: 'hosted' | 'proxy' | 'group' | 'all'
   selectedNames: string[]
+  selectedItems: Array<{ name: string; type: string; mode?: 'hosted' | 'proxy' | 'group' }>
   scopeCount: number
 }> = {}) {
   return mount(BulkAccessPolicyDialog, {
@@ -105,6 +108,57 @@ describe('BulkAccessPolicyDialog', () => {
 
     const visible = wrapper.emitted('update:visible') as Array<[boolean]>
     expect(visible.some(e => e[0] === false)).toBe(true)
+    wrapper.unmount()
+  })
+
+  async function applyWith(items: Array<{ name: string; type: string; mode?: 'hosted' | 'proxy' | 'group' }>) {
+    const wrapper = mountDialog({
+      selectorType: 'all',
+      scopeCount: items.length,
+      selectedNames: items.map(i => i.name),
+      selectedItems: items,
+    })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { setRead: boolean; anonymousRead: boolean }
+    vm.setRead = true
+    vm.anonymousRead = true
+    await flushPromises()
+    const apply = document.body.querySelector('[data-testid="bulk-apply"]') as HTMLElement
+    apply.click()
+    await flushPromises()
+    return wrapper
+  }
+
+  it('bulkWithGroupAsksConfirmationListingMembers', async () => {
+    getMembers.mockResolvedValueOnce([
+      { name: 'npm-local', type: 'npm', enabled: true },
+      { name: 'npm-proxy', type: 'npm-proxy', enabled: true },
+    ])
+    bulkUpdateAccessPolicy.mockResolvedValueOnce({ updated: [], skipped: [] })
+    const wrapper = await applyWith([
+      { name: 'npm-all', type: 'npm-group', mode: 'group' },
+      { name: 'maven-local', type: 'maven', mode: 'hosted' },
+    ])
+    expect(bulkUpdateAccessPolicy).not.toHaveBeenCalled()
+    const dialog = document.body.querySelector('[data-testid="bulk-group-confirm-dialog"]')
+    expect(dialog, 'group confirmation is open').not.toBeNull()
+    expect(getMembers).toHaveBeenCalledWith('npm-all')
+    expect(dialog?.textContent).toContain('npm-all')
+    expect(dialog?.textContent).toContain('npm-local')
+    expect(dialog?.textContent).toContain('npm-proxy')
+    ;(document.body.querySelector('[data-testid="bulk-group-confirm"]') as HTMLElement).click()
+    await flushPromises()
+    expect(bulkUpdateAccessPolicy).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('bulkWithoutGroupSubmitsDirectly', async () => {
+    bulkUpdateAccessPolicy.mockResolvedValueOnce({ updated: [], skipped: [] })
+    const wrapper = await applyWith([
+      { name: 'maven-local', type: 'maven', mode: 'hosted' },
+    ])
+    expect(document.body.querySelector('[data-testid="bulk-group-confirm-dialog"]')).toBeNull()
+    expect(bulkUpdateAccessPolicy).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 })

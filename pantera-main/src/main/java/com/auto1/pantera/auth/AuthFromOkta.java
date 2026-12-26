@@ -34,6 +34,9 @@ public final class AuthFromOkta implements Authentication {
     @Override
     public Optional<AuthUser> user(final String username, final String password) {
         Optional<AuthUser> res = Optional.empty();
+        if (username == null || password == null) {
+            return res;
+        }
         try {
             final OktaOidcClient.OktaAuthResult okta = this.client.authenticate(
                 username, password, OktaAuthContext.mfaCode(), OktaAuthContext.interactive()

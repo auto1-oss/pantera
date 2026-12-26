@@ -28,9 +28,13 @@ import java.util.Set;
 public final class ReasonWeight {
 
     /**
-     * Requests Pantera did not forward: the upstream was not asked.
+     * Requests Pantera did not forward: the upstream was not asked (its
+     * breaker is open, the bulkhead is full, or cooldown could not check a
+     * version that is not cached).
      */
-    private static final Set<String> REFUSALS = Set.of("circuit_open", "bulkhead_full");
+    private static final Set<String> REFUSALS = Set.of(
+        "circuit_open", "bulkhead_full", "cooldown_unavailable"
+    );
 
     /**
      * Prefix of the reason "the upstream answered this status".

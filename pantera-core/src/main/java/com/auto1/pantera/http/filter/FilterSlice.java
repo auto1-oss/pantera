@@ -63,8 +63,10 @@ public class FilterSlice implements Slice {
         if (this.filters.allowed(line, headers)) {
             return this.origin.response(line, headers, body);
         }
-        // Consume request body to prevent Vert.x request leak
-        return body.asBytesFuture().thenApply(ignored ->
+        // Drain the request body to prevent a Vert.x request leak. Drained, not
+        // buffered: the repository's credential check has not run yet, and
+        // buffering would size its buffer from the declared Content-Length.
+        return body.discard().thenApply(ignored ->
             ResponseBuilder.forbidden().build()
         );
     }

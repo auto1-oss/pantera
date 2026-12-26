@@ -32,11 +32,13 @@ import org.hamcrest.Matchers;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
  * Test for {@link MavenProxySlice} to verify it can work with central.
  */
+@Tag("network")
 final class MavenProxySliceITCase {
 
     /**

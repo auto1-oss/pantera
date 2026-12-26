@@ -62,6 +62,9 @@ public class HttpServer {
      * @return Listened port.
      */
     public int start(final HttpServerOptions options) {
+        // Loopback only: the client of a test connects to 127.0.0.1, never to a
+        // "localhost" that resolves to another program's listener on the same port.
+        options.setHost("127.0.0.1");
         this.vertx = Vertx.vertx();
         this.server = new VertxSliceServer(
             this.vertx,

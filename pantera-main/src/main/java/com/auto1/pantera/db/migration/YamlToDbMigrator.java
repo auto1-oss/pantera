@@ -16,12 +16,14 @@ import com.amihaiemil.eoyaml.YamlMapping;
 import com.amihaiemil.eoyaml.YamlNode;
 import com.amihaiemil.eoyaml.YamlSequence;
 import com.auto1.pantera.api.RepositoryName;
+import com.auto1.pantera.auth.AuthFromDb;
 import com.auto1.pantera.db.dao.AuthProviderDao;
 import com.auto1.pantera.db.dao.RoleDao;
 import com.auto1.pantera.db.dao.RepositoryDao;
 import com.auto1.pantera.db.dao.SettingsDao;
 import com.auto1.pantera.db.dao.StorageAliasDao;
 import com.auto1.pantera.db.dao.UserDao;
+import com.auto1.pantera.http.log.EcsLogger;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
@@ -31,6 +33,10 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
 import javax.json.Json;
 import javax.json.JsonArrayBuilder;
 import javax.json.JsonObject;
@@ -44,7 +50,9 @@ import org.slf4j.LoggerFactory;
  * One-time migration from YAML config files to PostgreSQL.
  * Checks for {@code migration_completed} flag in settings table.
  * If absent, reads YAML files and populates DB tables.
- * If present, skips entirely.
+ * If present, skips the import; when 2.2.0 to 2.2.20 made it, the passwords
+ * it stored for the users of {@code security/users} are checked
+ * ({@link ImportedPasswords}).
  *
  * <p>Multiple distinct error sites in this class — distinct failure
  * modes (settings init, per-repo migration, per-user migration,
@@ -83,6 +91,15 @@ public final class YamlToDbMigrator {
      * {@code must_change_password = true}.
      */
     private static final int MIGRATION_VERSION = 6;
+
+    /**
+     * Key of the {@code migration_completed} value that an import of 2.2.21
+     * or later sets (it hashes a plain password once), and a start whose
+     * {@link ImportedPasswords} check finds every user of the files
+     * matching. An import without it was made by 2.2.0 to 2.2.20, and the
+     * check runs at every start until then.
+     */
+    private static final String HASHED_ONCE = "passwords_hashed_once";
 
     /**
      * DataSource for DB access.
@@ -148,12 +165,24 @@ public final class YamlToDbMigrator {
         bootstrapDefaultProviders();
         bootstrapDefaultAdmin();
         final SettingsDao settings = new SettingsDao(this.source);
-        final int storedVersion = settings.get(YamlToDbMigrator.MIGRATION_KEY)
-            .map(obj -> obj.getInt("version", 0))
-            .orElse(0);
+        final Optional<JsonObject> done = settings.get(YamlToDbMigrator.MIGRATION_KEY);
+        final int storedVersion = done.map(obj -> obj.getInt("version", 0)).orElse(0);
         if (storedVersion >= YamlToDbMigrator.MIGRATION_VERSION) {
             LOG.info("YAML-to-DB migration v{} already completed, skipping",
                 storedVersion);
+            if (!done.get().getBoolean(YamlToDbMigrator.HASHED_ONCE, false)
+                && this.checkImportedPasswords()) {
+                // The import was made by 2.2.0 to 2.2.20, every one of
+                // which hashed a plain password twice, but every user of
+                // the files matches now: later starts skip the check.
+                settings.put(
+                    YamlToDbMigrator.MIGRATION_KEY,
+                    Json.createObjectBuilder(done.get())
+                        .add(YamlToDbMigrator.HASHED_ONCE, true)
+                        .build(),
+                    "system"
+                );
+            }
             return false;
         }
         LOG.info("Running YAML-to-DB migration (v{} -> v{})...",
@@ -165,7 +194,9 @@ public final class YamlToDbMigrator {
         }
         final Path usersDir = this.securityDir.resolve("users");
         if (Files.isDirectory(usersDir)) {
-            this.migrateUsers(usersDir);
+            // An import of 2.0 or 2.1 (version 4 or 5) ran already: their
+            // users sign in, and may have had a password set since.
+            this.migrateUsers(usersDir, storedVersion > 0);
         }
         this.migratePanteraYml();
         settings.put(
@@ -174,11 +205,37 @@ public final class YamlToDbMigrator {
                 .add("completed", true)
                 .add("version", YamlToDbMigrator.MIGRATION_VERSION)
                 .add("timestamp", System.currentTimeMillis())
+                .add(YamlToDbMigrator.HASHED_ONCE, true)
                 .build(),
             "system"
         );
         LOG.info("YAML-to-DB migration v{} completed", YamlToDbMigrator.MIGRATION_VERSION);
         return true;
+    }
+
+    /**
+     * Check the passwords an earlier import stored for the users of
+     * {@code security/users}. A failure is logged and never stops the
+     * start.
+     * @return Whether every user of the files matches, without an error
+     */
+    private boolean checkImportedPasswords() {
+        boolean matching = false;
+        try {
+            matching = new ImportedPasswords(
+                this.source, this.securityDir.resolve("users")
+            ).check();
+        } catch (final Exception ex) {
+            EcsLogger.error("com.auto1.pantera.db.migration")
+                .message("Cannot check the passwords imported from security/users")
+                .eventCategory("authentication")
+                .eventAction("imported_password_check")
+                .eventOutcome("failure")
+                .error(ex)
+                .field("log.source", "application")
+                .log();
+        }
+        return matching;
     }
 
     /**
@@ -239,9 +296,14 @@ public final class YamlToDbMigrator {
     /**
      * Migrate user YAML files.
      * @param usersDir Path to security/users directory
+     * @param again Whether an earlier version imported them already: a
+     *  stored user then keeps its password and its state, and each local
+     *  user kept without a password is named in a {@code WARN} of its own
      */
-    private void migrateUsers(final Path usersDir) {
+    private void migrateUsers(final Path usersDir, final boolean again) {
         final UserDao dao = new UserDao(this.source);
+        final List<String> odd = new ArrayList<>();
+        final List<String> passwordless = new ArrayList<>();
         try (DirectoryStream<Path> stream =
             Files.newDirectoryStream(usersDir, "*.{yaml,yml}")) {
             for (final Path file : stream) {
@@ -253,33 +315,46 @@ public final class YamlToDbMigrator {
                     ).readYamlMapping();
                     final JsonObjectBuilder builder = Json.createObjectBuilder();
                     builder.add("name", name);
-                    // Hash password with bcrypt if type is "plain"
                     final String pass = yaml.string("pass");
                     final String credType = yaml.string("type");
-                    if (pass != null) {
-                        if ("plain".equals(credType)) {
-                            builder.add("pass", BCrypt.hashpw(pass, BCrypt.gensalt()));
-                        } else {
-                            builder.add("pass", pass);
+                    // The stored form of the password, which UserDao writes
+                    // as it is: a bcrypt hash of what the file holds, the
+                    // password, or its digest for type sha256, as 2.2.0 to
+                    // 2.2.20 stored a digest and 2.2.20 still reads it (they
+                    // hashed a plain password twice). With a digest, the
+                    // password signs in too (AuthFromDb); a sha256 file
+                    // without one is stored as before and named.
+                    final String stored;
+                    final boolean digest;
+                    if (pass == null) {
+                        stored = null;
+                        digest = false;
+                    } else {
+                        stored = BCrypt.hashpw(pass, BCrypt.gensalt());
+                        digest = "sha256".equals(credType) && AuthFromDb.isDigest(pass);
+                        if ("sha256".equals(credType) && !digest) {
+                            odd.add(name);
                         }
                     }
                     // Preserve the original auth type from YAML.
                     // "plain" and "sha256" are password formats → map to "local".
                     // Actual provider names (okta, keycloak) are preserved.
+                    final String provider;
                     if (credType != null
                         && !"plain".equals(credType) && !"sha256".equals(credType)) {
-                        builder.add("type", credType);
+                        provider = credType;
                     } else {
-                        builder.add("type", "local");
+                        provider = "local";
                     }
+                    builder.add("type", provider);
+                    // A user found again keeps its password: one stored
+                    // without a password stays so, whatever the file holds.
+                    final boolean kept = again && "local".equals(provider)
+                        && this.storedWithoutPassword(name);
                     if (yaml.string("email") != null) {
                         builder.add("email", yaml.string("email"));
                     }
                     final String enabled = yaml.string("enabled");
-                    builder.add(
-                        "enabled",
-                        enabled == null || Boolean.parseBoolean(enabled)
-                    );
                     // Migrate role assignments
                     final YamlSequence rolesSeq = yaml.yamlSequence("roles");
                     if (rolesSeq != null) {
@@ -289,7 +364,18 @@ public final class YamlToDbMigrator {
                         }
                         builder.add("roles", rolesArr);
                     }
-                    dao.addOrUpdate(builder.build(), name);
+                    // As in the file provider, only "false" disables a user.
+                    dao.addOrUpdateImported(
+                        builder.build(), name,
+                        new UserDao.Imported(
+                            stored, digest,
+                            enabled == null || !"false".equalsIgnoreCase(enabled.strip())
+                        ),
+                        again
+                    );
+                    if (kept) {
+                        passwordless.add(name);
+                    }
                     LOG.debug("Migrated user: {}", name);
                 } catch (final Exception ex) {
                     LOG.error("Failed to migrate user file: {}", file, ex);
@@ -297,6 +383,54 @@ public final class YamlToDbMigrator {
             }
         } catch (final IOException ex) {
             LOG.error("Failed to read users directory: {}", usersDir, ex);
+        }
+        if (!odd.isEmpty()) {
+            odd.sort(null);
+            EcsLogger.warn("com.auto1.pantera.db.migration")
+                .message(
+                    String.format(
+                        "%d users of security/users have type sha256 but no SHA-256 digest "
+                            + "(64 lower-case hex characters) in pass: %s. What the file "
+                            + "holds is stored as Pantera 2.2.0 to 2.2.20 stored it, and "
+                            + "signs in instead of a password: these users may keep signing "
+                            + "in with it. The import does not read the file again, so to "
+                            + "give them a password, set the password in the UI or the API",
+                        odd.size(), String.join(", ", odd)
+                    )
+                )
+                .eventCategory("authentication")
+                .eventAction("imported_password_check")
+                .eventOutcome("failure")
+                .field("log.source", "application")
+                .log();
+        }
+        passwordless.sort(null);
+        for (final String name : passwordless) {
+            ImportedPasswords.withoutPassword(name);
+        }
+    }
+
+    /**
+     * Whether a user is stored without a password: its row has no password
+     * hash, or an empty one.
+     * @param name User name
+     * @return True for such a row; false for another row or none
+     * @throws SQLException On a database error
+     */
+    private boolean storedWithoutPassword(final String name) throws SQLException {
+        try (Connection conn = this.source.getConnection();
+            PreparedStatement stmt = conn.prepareStatement(
+                "SELECT password_hash FROM users WHERE username = ?"
+            )) {
+            stmt.setString(1, name);
+            try (ResultSet rows = stmt.executeQuery()) {
+                boolean none = false;
+                if (rows.next()) {
+                    final String hash = rows.getString(1);
+                    none = hash == null || hash.isEmpty();
+                }
+                return none;
+            }
         }
     }
 

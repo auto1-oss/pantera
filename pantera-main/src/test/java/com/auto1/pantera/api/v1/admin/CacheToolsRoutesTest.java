@@ -298,7 +298,7 @@ final class CacheToolsRoutesTest {
             MatcherAssert.assertThat(
                 WebClient.create(vertx)
                     .request(
-                        HttpMethod.GET, denied.actualPort(), "localhost",
+                        HttpMethod.GET, denied.actualPort(), "127.0.0.1",
                         "/api/v1/cooldown/inspect/suggest?repoType=npm&q=lo"
                     )
                     .send().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS)
@@ -317,7 +317,7 @@ final class CacheToolsRoutesTest {
         try {
             MatcherAssert.assertThat(
                 WebClient.create(vertx)
-                    .request(HttpMethod.GET, denied.actualPort(), "localhost", "/api/v1/admin/troubleshoot?url=/x")
+                    .request(HttpMethod.GET, denied.actualPort(), "127.0.0.1", "/api/v1/admin/troubleshoot?url=/x")
                     .send().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS)
                     .statusCode(),
                 new IsEqual<>(403)
@@ -339,7 +339,7 @@ final class CacheToolsRoutesTest {
     private HttpResponse<Buffer> call(
         final HttpMethod method, final String path, final JsonObject body
     ) throws Exception {
-        final var req = this.client.request(method, this.server.actualPort(), "localhost", path);
+        final var req = this.client.request(method, this.server.actualPort(), "127.0.0.1", path);
         final var fut = body == null ? req.send() : req.sendJsonObject(body);
         return fut.toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
     }
@@ -380,7 +380,7 @@ final class CacheToolsRoutesTest {
         ).register(router);
         new TroubleshootResource(policy, new Troubleshooter(diag, negative, inspector))
             .register(router);
-        return vertx.createHttpServer().requestHandler(router).listen(0)
+        return vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
             .toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
     }
 

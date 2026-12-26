@@ -97,7 +97,7 @@ final class SearchHandlerFailureLogTest {
             }
         );
         new SearchHandler(failing, Policy.FREE).register(router);
-        this.server = vertx.createHttpServer().requestHandler(router).listen(0)
+        this.server = vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
             .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
         this.client = WebClient.create(vertx);
         this.capture = Capture.of("com.auto1.pantera.api");
@@ -116,7 +116,7 @@ final class SearchHandlerFailureLogTest {
     )
     void indexFailureLogsCauseAndHidesIt(final String uri) throws Exception {
         final HttpResponse<Buffer> rsp = this.client
-            .get(this.server.actualPort(), "localhost", uri)
+            .get(this.server.actualPort(), "127.0.0.1", uri)
             .send()
             .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
         MatcherAssert.assertThat("500", rsp.statusCode(), new IsEqual<>(500));

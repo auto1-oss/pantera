@@ -159,7 +159,7 @@ final class SearchReindexEndpointTest {
         );
         handler.register(router);
         final HttpServer server = vertx.createHttpServer().requestHandler(router)
-            .listen(0).toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            .listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
         return server.actualPort();
     }
 
@@ -175,7 +175,7 @@ final class SearchReindexEndpointTest {
         final Vertx vertx, final int port, final HttpMethod method
     ) throws Exception {
         return WebClient.create(vertx)
-            .request(method, port, "localhost", "/api/v1/search/reindex")
+            .request(method, port, "127.0.0.1", "/api/v1/search/reindex")
             .send().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
     }
 

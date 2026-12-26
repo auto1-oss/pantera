@@ -10,23 +10,19 @@
  */
 package com.auto1.pantera.composer.http.proxy;
 
-import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.fs.FileStorage;
 import com.auto1.pantera.composer.AstoRepository;
 import com.auto1.pantera.composer.test.ComposerSimple;
-import com.auto1.pantera.composer.test.PackageSimple;
-import com.auto1.pantera.composer.test.SourceServer;
 import com.auto1.pantera.http.client.auth.Authenticator;
 import com.auto1.pantera.http.client.jetty.JettyClientSlices;
-import com.auto1.pantera.http.misc.RandomFreePort;
 import com.auto1.pantera.http.slice.LoggingSlice;
+import com.auto1.pantera.http.slice.TrimPathSlice;
 import com.auto1.pantera.vertx.VertxSliceServer;
 import com.jcabi.log.Logger;
 import io.vertx.reactivex.core.Vertx;
 import org.cactoos.list.ListOf;
-import org.hamcrest.Matcher;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.AllOf;
 import org.hamcrest.core.IsEqual;
@@ -34,6 +30,7 @@ import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -42,19 +39,16 @@ import org.testcontainers.containers.Container;
 import org.testcontainers.containers.GenericContainer;
 import org.apache.commons.io.FileUtils;
 
-import javax.json.Json;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Instant;
-import java.time.ZoneOffset;
-import java.time.ZonedDateTime;
 
 /**
  * Integration test for {@link ComposerProxySlice}.
  */
 @DisabledOnOs(OS.WINDOWS)
+@Tag("network")
 final class CacheComposerIT {
     /**
      * Vertx instance.
@@ -91,16 +85,6 @@ final class CacheComposerIT {
      */
     private String url;
 
-    /**
-     * HTTP source server.
-     */
-    private SourceServer sourceserver;
-
-    /**
-     * Free port for starting source server.
-     */
-    private int sourceport;
-
     @BeforeEach
     void setUp() throws Exception {
         this.tmp = Files.createTempDirectory("");
@@ -109,32 +93,32 @@ final class CacheComposerIT {
         this.server = new VertxSliceServer(
             CacheComposerIT.VERTX,
             new LoggingSlice(
-                new ComposerProxySlice(
-                    this.client,
-                    URI.create("https://packagist.org"),
-                    new AstoRepository(this.storage),
-                    Authenticator.ANONYMOUS,
-                    new ComposerStorageCache(new AstoRepository(this.storage))
+                // Mounted under the repository name, as Pantera serves it.
+                new TrimPathSlice(
+                    new ComposerProxySlice(
+                        this.client,
+                        URI.create("https://packagist.org"),
+                        new AstoRepository(this.storage),
+                        Authenticator.ANONYMOUS,
+                        new ComposerStorageCache(new AstoRepository(this.storage))
+                    ),
+                    "composer"
                 )
             )
         );
         final int port = this.server.start();
-        this.sourceport = RandomFreePort.get();
-        Testcontainers.exposeHostPorts(port, this.sourceport);
+        Testcontainers.exposeHostPorts(port);
         this.cntn = new GenericContainer<>("composer:2.0.9")
             .withCommand("tail", "-f", "/dev/null")
             .withWorkingDirectory("/home/")
             .withFileSystemBind(this.tmp.toString(), "/home");
         this.cntn.start();
-        this.url = String.format("http://host.testcontainers.internal:%s", port);
+        this.url = String.format("http://host.testcontainers.internal:%s/composer", port);
     }
 
     @AfterEach
     void tearDown() throws Exception {
         this.server.close();
-        if (this.sourceserver != null) {
-            this.sourceserver.close();
-        }
         this.client.stop();
         this.cntn.stop();
         try {
@@ -170,56 +154,9 @@ final class CacheComposerIT {
             )
         );
         MatcherAssert.assertThat(
-            "Index was not cached",
-            this.storage.exists(
-                new Key.From(ComposerStorageCache.CACHE_FOLDER, String.format("%s.json", name))
-            ).join(),
+            "Package metadata was not cached as <vendor>/<package>.json",
+            this.storage.exists(new Key.From(String.format("%s.json", name))).join(),
             new IsEqual<>(true)
-        );
-        MatcherAssert.assertThat(
-            "Info about cached package was not added to the cache file",
-            this.storage.value(CacheTimeControl.CACHE_FILE)
-                .join().asJsonObject().containsKey(name)
-        );
-    }
-
-    @Test
-    void installsPackageFromCache() throws Exception {
-        final String name = "pantera/d8687716-47c1-4de6-a378-0557428fcce7";
-        final String vers = "1.1.2";
-        this.sourceserver = new SourceServer(CacheComposerIT.VERTX, this.sourceport);
-        this.storage.save(
-            CacheTimeControl.CACHE_FILE,
-            new Content.From(
-                Json.createObjectBuilder().add(
-                    name,
-                    ZonedDateTime.ofInstant(Instant.now(), ZoneOffset.UTC).toString()
-                ).build().toString()
-                .getBytes()
-            )
-        ).join();
-        new ComposerSimple(this.url, name, vers).writeTo(this.tmp.resolve("composer.json"));
-        final byte[] pkg = new PackageSimple(this.sourceserver.upload(), name).withSetVersion();
-        this.storage.save(
-            new Key.From(ComposerStorageCache.CACHE_FOLDER, String.format("%s.json", name)),
-            new Content.From(
-                String.format(
-                    "{\"packages\":{\"%s\":{\"%s\":%s}}}", name, vers, new String(pkg)
-                ).getBytes()
-            )
-        ).join();
-        MatcherAssert.assertThat(
-            this.exec("composer", "install", "--verbose", "--no-cache"),
-            new AllOf<>(
-                new ListOf<Matcher<? super String>>(
-                    new StringContains(false, String.format("Installs: %s:%s", name, vers)),
-                    new StringContains(false, String.format("- Downloading %s (%s)", name, vers)),
-                    new StringContains(
-                        false,
-                        String.format("- Installing %s (%s): Extracting archive", name, vers)
-                    )
-                )
-            )
         );
     }
 

@@ -15,6 +15,7 @@ import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
+import java.io.CharArrayWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -35,15 +36,24 @@ import java.util.concurrent.Callable;
  * Streaming counterpart of {@link AbbreviatedMetadata#generate()} for
  * packuments too large to hold as a DOM.
  *
- * <p>Reads the full packument several times from a re-openable source with a
- * Jackson token parser (one validating scan, then one pass per copied
- * section) and writes the abbreviated document with a token generator:
+ * <p>Reads the full packument twice from a re-openable source with a Jackson
+ * token parser and writes the abbreviated document with a token generator:
  * {@code name}, {@code modified}, {@code time}, {@code dist-tags},
  * {@code versions} trimmed to {@link AbbreviatedMetadata#ESSENTIAL_FIELDS}
  * in that field order — the same logical content and order as the DOM
- * implementation. Memory is one parser buffer plus the essential fields of
- * one version; strings outside the kept fields (readmes) are skipped
- * without being materialised.</p>
+ * implementation. The first pass validates the whole document and keeps
+ * {@code time} and {@code dist-tags} as text; the second copies
+ * {@code versions}. A section longer than the characters held in memory is
+ * not kept but read again in a pass of its own. Memory is one parser buffer,
+ * the two kept sections and the essential fields of one version; strings
+ * outside the kept fields (readmes) are skipped without being
+ * materialised.</p>
+ *
+ * <p>A packument of plain UTF-8 (see {@link StrictUtf8Input}), which is what
+ * registries serve, is parsed from its bytes. Anything else is decoded
+ * through a Reader as before: invalid UTF-8 becomes U+FFFD, a leading byte
+ * order mark is skipped, UTF-16 or UTF-32 text fails as text it is not.
+ * Both paths write the same bytes for a plain packument.</p>
  *
  * <p>Fails (throws) exactly where the DOM implementation throws for a
  * well-formed document: a root that is not an object, a non-string
@@ -91,18 +101,43 @@ public final class AbbreviatedMetadataStream {
     private static final String VERSIONS = "versions";
 
     /**
+     * Characters of {@code time} or {@code dist-tags} held in memory by
+     * default: about 23,000 versions' publish times.
+     */
+    private static final int HELD = 1 << 20;
+
+    /**
      * Full packument, opened once per pass.
      */
     private final Callable<InputStream> source;
 
     /**
+     * Characters of a kept section held in memory; a longer one is read
+     * again.
+     */
+    private final int held;
+
+    /**
      * Ctor.
      *
      * @param source Opens a fresh stream over the full packument; called
-     *  several times
+     *  at least twice
      */
     public AbbreviatedMetadataStream(final Callable<InputStream> source) {
+        this(source, AbbreviatedMetadataStream.HELD);
+    }
+
+    /**
+     * Ctor.
+     *
+     * @param source Opens a fresh stream over the full packument; called
+     *  at least twice
+     * @param held Characters of {@code time} or {@code dist-tags} held in
+     *  memory; a longer section is read again
+     */
+    AbbreviatedMetadataStream(final Callable<InputStream> source, final int held) {
         this.source = source;
+        this.held = held;
     }
 
     /**
@@ -114,7 +149,12 @@ public final class AbbreviatedMetadataStream {
      *  DOM implementation rejects
      */
     public void writeTo(final OutputStream out) throws Exception {
-        final Summary summary = this.scan();
+        Summary summary = this.plainScan();
+        final boolean plain = summary != null;
+        if (!plain) {
+            summary = this.scan(this.parser(false));
+        }
+        AbbreviatedMetadataStream.require(summary.shape == null, summary.shape);
         // Encoded by a Writer, not Jackson's UTF-8 generator: a lone surrogate
         // (an upstream "\ud800" escape) becomes '?' instead of failing the document.
         final Writer writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);
@@ -128,26 +168,49 @@ public final class AbbreviatedMetadataStream {
                 "modified",
                 summary.modified == null ? Instant.now().toString() : summary.modified
             );
-            this.section(gen, AbbreviatedMetadataStream.TIME, summary.time);
-            this.section(gen, AbbreviatedMetadataStream.TAGS, summary.tags);
-            this.section(gen, AbbreviatedMetadataStream.VERSIONS, summary.versions);
+            this.section(gen, AbbreviatedMetadataStream.TIME, summary.time, summary.times, plain);
+            this.section(gen, AbbreviatedMetadataStream.TAGS, summary.tags, summary.tagged, plain);
+            this.section(gen, AbbreviatedMetadataStream.VERSIONS, summary.versions, null, plain);
             gen.writeEndObject();
         }
         writer.flush();
     }
 
     /**
+     * Validating pass over the bytes, for a packument of plain UTF-8.
+     *
+     * @return Summary, or null when the packument is not plain UTF-8 or the
+     *  pass failed: the text path then scans it again and fails, if it
+     *  fails, exactly as it always did
+     */
+    private Summary plainScan() {
+        Summary summary;
+        try (StrictUtf8Input input = new StrictUtf8Input(this.source.call())) {
+            summary = this.scan(FACTORY.createParser(input));
+            if (!input.plain()) {
+                summary = null;
+            }
+        // @checkstyle IllegalCatchCheck (1 line)
+        } catch (final Exception failed) {
+            summary = null;
+        }
+        return summary;
+    }
+
+    /**
      * Validating pass: the top-level values the output is derived from. The
      * whole root object is read even after a shape problem, so a syntax
-     * error anywhere in it is reported as such.
+     * error anywhere in it is reported as such. A shape problem is recorded,
+     * not thrown.
      *
+     * @param opened Parser over the packument, closed here
      * @return Summary
      * @throws JsonParseException When the packument is not one JSON object
-     * @throws Exception On unreadable input or a rejected shape
+     * @throws Exception On unreadable input
      */
-    private Summary scan() throws Exception {
+    private Summary scan(final JsonParser opened) throws Exception {
         final Summary summary = new Summary();
-        try (Reader input = this.open(); JsonParser parser = FACTORY.createParser(input)) {
+        try (JsonParser parser = opened) {
             if (parser.nextToken() != JsonToken.START_OBJECT) {
                 throw new JsonParseException(parser, "packument is not a JSON object");
             }
@@ -162,14 +225,26 @@ public final class AbbreviatedMetadataStream {
                 } else if (AbbreviatedMetadataStream.TIME.equals(key)) {
                     if (summary.check(token == JsonToken.START_OBJECT, key)) {
                         summary.time += 1;
-                        summary.modified = AbbreviatedMetadataStream.modified(parser, summary);
+                        final Held text = new Held(this.held);
+                        try (JsonGenerator sub = FACTORY.createGenerator(text)) {
+                            summary.modified = AbbreviatedMetadataStream.time(parser, sub, summary);
+                        }
+                        summary.times = text.value();
                     } else {
                         parser.skipChildren();
                     }
                 } else if (AbbreviatedMetadataStream.TAGS.equals(key)) {
-                    summary.check(token == JsonToken.START_OBJECT, key);
                     summary.tags += 1;
-                    parser.skipChildren();
+                    summary.tagged = null;
+                    if (summary.check(token == JsonToken.START_OBJECT, key)) {
+                        final Held text = new Held(this.held);
+                        try (JsonGenerator sub = FACTORY.createGenerator(text)) {
+                            AbbreviatedMetadataStream.copy(parser, sub);
+                        }
+                        summary.tagged = text.value();
+                    } else {
+                        parser.skipChildren();
+                    }
                 } else if (AbbreviatedMetadataStream.VERSIONS.equals(key)) {
                     if (summary.check(token == JsonToken.START_OBJECT, key)) {
                         summary.versions += 1;
@@ -182,25 +257,35 @@ public final class AbbreviatedMetadataStream {
                 }
             }
         }
-        AbbreviatedMetadataStream.require(summary.shape == null, summary.shape);
         return summary;
     }
 
     /**
-     * Copy one top-level section into the output, if the packument has it.
-     * With duplicate keys the last occurrence wins, as in a DOM.
+     * Copy one top-level section into the output, if the packument has it:
+     * the text the scan kept, else read again. With duplicate keys the last
+     * occurrence wins, as in a DOM.
      *
      * @param gen Output
      * @param key Top-level key
      * @param occurrences How many times the scan saw the key
+     * @param kept Text of the last occurrence the scan kept, null when it
+     *  did not keep it
+     * @param plain Whether to parse the bytes (plain UTF-8) or decoded text
      * @throws Exception On unreadable input
      */
-    private void section(final JsonGenerator gen, final String key, final int occurrences)
-        throws Exception {
+    private void section(
+        final JsonGenerator gen, final String key, final int occurrences,
+        final String kept, final boolean plain
+    ) throws Exception {
         if (occurrences == 0) {
             return;
         }
-        try (Reader input = this.open(); JsonParser parser = FACTORY.createParser(input)) {
+        if (kept != null) {
+            gen.writeFieldName(key);
+            gen.writeRawValue(kept);
+            return;
+        }
+        try (JsonParser parser = this.parser(plain)) {
             parser.nextToken();
             int seen = 0;
             while (parser.nextToken() == JsonToken.FIELD_NAME) {
@@ -224,6 +309,23 @@ public final class AbbreviatedMetadataStream {
     }
 
     /**
+     * Open a parser over the packument.
+     *
+     * @param plain Parse the bytes (plain UTF-8 only) instead of decoded text
+     * @return Parser
+     * @throws Exception On read error
+     */
+    private JsonParser parser(final boolean plain) throws Exception {
+        final JsonParser parser;
+        if (plain) {
+            parser = FACTORY.createParser(this.source.call());
+        } else {
+            parser = FACTORY.createParser(this.open());
+        }
+        return parser;
+    }
+
+    /**
      * Open the packument as text. Decoding through a Reader replaces invalid
      * UTF-8 with U+FFFD instead of failing the document, as 2.2.10 did; a
      * leading byte order mark is skipped.
@@ -243,24 +345,31 @@ public final class AbbreviatedMetadataStream {
     }
 
     /**
-     * Read {@code time.modified}; the parser is on the {@code time} object.
+     * Copy the {@code time} object and read its {@code modified}; the parser
+     * is on the object.
      *
      * @param parser Parser
+     * @param gen Where the object is copied
      * @param summary Where a shape problem is recorded
      * @return Modified timestamp or null when absent
      * @throws IOException On unreadable input
      */
-    private static String modified(final JsonParser parser, final Summary summary)
-        throws IOException {
+    private static String time(
+        final JsonParser parser, final JsonGenerator gen, final Summary summary
+    ) throws IOException {
         String result = null;
+        gen.writeStartObject();
         while (parser.nextToken() == JsonToken.FIELD_NAME) {
-            final boolean wanted = "modified".equals(parser.currentName());
+            final String field = parser.currentName();
+            gen.writeFieldName(field);
             final JsonToken token = parser.nextToken();
-            if (wanted && summary.check(token == JsonToken.VALUE_STRING, "time.modified")) {
+            if ("modified".equals(field)
+                && summary.check(token == JsonToken.VALUE_STRING, "time.modified")) {
                 result = parser.getText();
             }
-            parser.skipChildren();
+            AbbreviatedMetadataStream.copy(parser, gen);
         }
+        gen.writeEndObject();
         return result;
     }
 
@@ -373,6 +482,81 @@ public final class AbbreviatedMetadataStream {
     }
 
     /**
+     * Characters written to it, until there are more than it holds.
+     */
+    private static final class Held extends CharArrayWriter {
+
+        /**
+         * Most characters held.
+         */
+        private final int limit;
+
+        /**
+         * Whether more than {@link #limit} characters were written.
+         */
+        private boolean over;
+
+        /**
+         * Ctor.
+         *
+         * @param limit Most characters held
+         */
+        Held(final int limit) {
+            super();
+            this.limit = limit;
+        }
+
+        /**
+         * The characters written.
+         *
+         * @return Text, null when there were more than it holds
+         */
+        String value() {
+            String result = null;
+            if (!this.over) {
+                result = this.toString();
+            }
+            return result;
+        }
+
+        @Override
+        public void write(final int value) {
+            if (this.room(1)) {
+                super.write(value);
+            }
+        }
+
+        @Override
+        public void write(final char[] chars, final int off, final int len) {
+            if (this.room(len)) {
+                super.write(chars, off, len);
+            }
+        }
+
+        @Override
+        public void write(final String str, final int off, final int len) {
+            if (this.room(len)) {
+                super.write(str, off, len);
+            }
+        }
+
+        /**
+         * Whether {@code len} more characters fit; once they do not, nothing
+         * more is held.
+         *
+         * @param len Characters to write
+         * @return True when they are to be held
+         */
+        private boolean room(final int len) {
+            if (!this.over && this.size() + len > this.limit) {
+                this.over = true;
+                this.reset();
+            }
+            return !this.over;
+        }
+    }
+
+    /**
      * Result of the validating scan.
      */
     private static final class Summary {
@@ -391,6 +575,18 @@ public final class AbbreviatedMetadataStream {
          * Occurrences of {@code time}.
          */
         private int time;
+
+        /**
+         * Text of the last {@code time} object, null when it was too long
+         * to hold.
+         */
+        private String times;
+
+        /**
+         * Text of the last {@code dist-tags} object, null when it was too
+         * long to hold or not an object.
+         */
+        private String tagged;
 
         /**
          * Occurrences of {@code dist-tags}.

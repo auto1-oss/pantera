@@ -34,7 +34,7 @@ The project uses the following dependencies from `gradle_group`:
 2. **Gradle repositories configured:**
    - `gradle_group` - for downloading dependencies
    - `gradle` - for publishing artifacts
-3. **Credentials:** username=`ayd`, password=`ayd`
+3. **Credentials:** a Pantera login, passed as the environment variables `PANTERA_USER` and `PANTERA_PASS` (or `-PpanteraUser` / `-PpanteraPass`)
 
 ## Build Commands
 
@@ -110,10 +110,10 @@ After publishing, you can verify the artifact in Pantera:
 
 ```bash
 # List artifacts in gradle repository
-curl -u ayd:ayd http://localhost:8081/gradle/com/example/gradle-sample/
+curl -u "$PANTERA_USER:$PANTERA_PASS" http://localhost:8081/gradle/com/example/gradle-sample/
 
 # Download the published JAR
-curl -u ayd:ayd -O http://localhost:8081/gradle/com/example/gradle-sample/1.0.0/gradle-sample-1.0.0.jar
+curl -u "$PANTERA_USER:$PANTERA_PASS" -O http://localhost:8081/gradle/com/example/gradle-sample/1.0.0/gradle-sample-1.0.0.jar
 ```
 
 ## Configuration Details
@@ -125,8 +125,8 @@ repositories {
         url = 'http://localhost:8081/gradle_group'
         allowInsecureProtocol = true
         credentials {
-            username = 'ayd'
-            password = 'ayd'
+            username = System.getenv('PANTERA_USER')
+            password = System.getenv('PANTERA_PASS')
         }
     }
 }
@@ -141,8 +141,8 @@ publishing {
             url = 'http://localhost:8081/gradle'
             allowInsecureProtocol = true
             credentials {
-                username = 'ayd'
-                password = 'ayd'
+                username = System.getenv('PANTERA_USER')
+                password = System.getenv('PANTERA_PASS')
             }
         }
     }
@@ -158,22 +158,22 @@ publishing {
 
 ### Issue: Publish fails
 - Ensure `gradle` repository exists and is writable
-- Check user `ayd` has publish permissions
+- Check the user has publish permissions
 - Verify network connectivity to Pantera
 
 ### Issue: Authentication errors
 - Update credentials in `build.gradle`
 - Or set environment variables:
   ```bash
-  export Pantera_USERNAME=ayd
-  export Pantera_PASSWORD=ayd
+  export PANTERA_USER=your-user
+  export PANTERA_PASS=your-password
   ```
   
   Then update `build.gradle`:
   ```gradle
   credentials {
-      username = System.getenv('Pantera_USERNAME')
-      password = System.getenv('Pantera_PASSWORD')
+      username = System.getenv('PANTERA_USER')
+      password = System.getenv('PANTERA_PASS')
   }
   ```
 

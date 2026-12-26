@@ -1,0 +1,10 @@
+repo:
+  type: terraform-proxy
+  storage:
+    type: fs
+    path: /var/pantera/data
+  anonymous_read: true
+  remotes:
+    - url: https://registry.opentofu.org
+  cooldown:
+    duration: P7D
