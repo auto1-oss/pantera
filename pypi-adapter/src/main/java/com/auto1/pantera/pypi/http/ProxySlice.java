@@ -2364,11 +2364,19 @@ final class ProxySlice implements Slice {
             .field("log.source", "application")
             .log();
         String result = body;
-        if (this.isHtml(header) || this.looksLikeHtml(body)) {
-            result = this.rewriteHtmlLinks(result, base, replay);
-        }
-        if (this.isJson(header) || this.looksLikeJson(body)) {
+        if (this.looksLikeJson(body)) {
+            // A PEP 691 page: only its "url" values are links. An anchor in
+            // one of its strings has escaped quotes the HTML pattern never
+            // matches, so the page is not scanned (or lowercased) as HTML:
+            // a page of a project with many files is several megabytes.
             result = this.rewriteJsonLinks(result, base, replay);
+        } else {
+            if (this.isHtml(header) || this.looksLikeHtml(body)) {
+                result = this.rewriteHtmlLinks(result, base, replay);
+            }
+            if (this.isJson(header)) {
+                result = this.rewriteJsonLinks(result, base, replay);
+            }
         }
         return result;
     }
@@ -2414,9 +2422,25 @@ final class ProxySlice implements Slice {
     }
 
     private boolean looksLikeJson(final String body) {
-        final String trimmed = body.trim();
-        return (trimmed.startsWith("{") && trimmed.endsWith("}"))
-            || (trimmed.startsWith("[") && trimmed.endsWith("]"));
+        // First and last characters past the white space trim() drops,
+        // without the copy trim() makes of a page that has some.
+        int first = 0;
+        int last = body.length() - 1;
+        while (first <= last && body.charAt(first) <= ' ') {
+            first += 1;
+        }
+        while (last >= first && body.charAt(last) <= ' ') {
+            last -= 1;
+        }
+        final boolean res;
+        if (first < last) {
+            final char open = body.charAt(first);
+            final char close = body.charAt(last);
+            res = open == '{' && close == '}' || open == '[' && close == ']';
+        } else {
+            res = false;
+        }
+        return res;
     }
 
     /**
@@ -2431,10 +2455,15 @@ final class ProxySlice implements Slice {
      */
     private String rewriteHtmlLinks(final String body, final String base, final boolean replay) {
         final Matcher matcher = HREF_PACKAGES.matcher(body);
-        // Use StringBuilder instead of StringBuffer (30-40% faster, no synchronization overhead)
+        if (!matcher.find()) {
+            // Nothing to rewrite (a stored page already points here): the
+            // page itself, not a copy of it.
+            return body;
+        }
         final StringBuilder buffer = new StringBuilder(body.length());
         int lastAppend = 0;
-        while (matcher.find()) {
+        int links = 0;
+        do {
             final String prefix = matcher.group(1);          // "<a " + attributes before href
             final String upstreamHost = matcher.group(2);    // upstream host
             final String upstreamPath = matcher.group(3);    // /packages/...
@@ -2442,15 +2471,17 @@ final class ProxySlice implements Slice {
             final String suffix = matcher.group(5);          // attributes after href (including data-yanked)
             final URI upstream = URI.create(upstreamHost + upstreamPath);
             if (!replay) {
-                this.registerMirror(String.format("%s%s", base, upstreamPath), upstream);
+                this.registerMirror(base + upstreamPath, upstream);
             }
             // CRITICAL: Preserve all attributes (especially data-yanked for PEP 592)
             buffer.append(body, lastAppend, matcher.start());
             buffer.append("<a ").append(prefix).append(base).append(upstreamPath)
                   .append(fragment).append("\"").append(suffix).append(">");
             lastAppend = matcher.end();
-        }
+            links += 1;
+        } while (matcher.find());
         buffer.append(body, lastAppend, body.length());
+        this.logMirrors(links, replay);
         return buffer.toString();
     }
 
@@ -2466,24 +2497,55 @@ final class ProxySlice implements Slice {
      */
     private String rewriteJsonLinks(final String body, final String base, final boolean replay) {
         final Matcher matcher = JSON_PACKAGES.matcher(body);
-        // Use StringBuilder instead of StringBuffer (30-40% faster, no synchronization overhead)
+        if (!matcher.find()) {
+            // Nothing to rewrite (a stored page already points here): the
+            // page itself, not a copy of it.
+            return body;
+        }
         final StringBuilder buffer = new StringBuilder(body.length());
         int lastAppend = 0;
-        while (matcher.find()) {
+        int links = 0;
+        do {
             final String upstreamHost = matcher.group(1);
             final String upstreamPath = matcher.group(2);
             final String fragment = Optional.ofNullable(matcher.group(3)).orElse("");
             final URI upstream = URI.create(upstreamHost + upstreamPath);
             if (!replay) {
-                this.registerMirror(String.format("%s%s", base, upstreamPath), upstream);
+                this.registerMirror(base + upstreamPath, upstream);
             }
             buffer.append(body, lastAppend, matcher.start());
             buffer.append("\"url\":\"").append(base).append(upstreamPath)
                   .append(fragment).append("\"");
             lastAppend = matcher.end();
-        }
+            links += 1;
+        } while (matcher.find());
         buffer.append(body, lastAppend, body.length());
+        this.logMirrors(links, replay);
         return buffer.toString();
+    }
+
+    /**
+     * One DEBUG record per rewritten page for the file locations it taught
+     * the proxy; a record per file cost more than the rewrite on a page of
+     * thousands of files.
+     *
+     * @param links Links rewritten
+     * @param replay Whether the page was rewritten for a Troubleshoot replay,
+     *  which teaches the proxy nothing
+     */
+    private void logMirrors(final int links, final boolean replay) {
+        if (!replay) {
+            EcsLogger.debug("com.auto1.pantera.pypi")
+                .message(
+                    "Registered the upstream locations of " + links + " files (mirror cache size: "
+                        + this.mirrors.estimatedSize() + ")"
+                )
+                .eventCategory("web")
+                .eventAction("mirror_registration")
+                .field("repository.name", this.rname)
+                .field("log.source", "application")
+                .log();
+        }
     }
 
     /**
@@ -2520,9 +2582,25 @@ final class ProxySlice implements Slice {
         return isPackage;
     }
 
+    /**
+     * Remember where a file of a page is: under its path with the repository
+     * name and without it (routing may strip it), each with its PEP 658
+     * metadata next to it.
+     *
+     * @param repoPath Path of the file with the repository name
+     * @param upstream Location of the file upstream
+     */
     private void registerMirror(final String repoPath, final URI upstream) {
-        this.storeMirror(repoPath, upstream);
-        this.trimmedPath(repoPath).ifPresent(path -> this.storeMirror(path, upstream));
+        final URI metadata;
+        if (repoPath.endsWith(".metadata")) {
+            metadata = null;
+        } else {
+            metadata = ProxySlice.metadataUri(upstream);
+        }
+        this.storeMirror(repoPath, upstream, metadata);
+        this.trimmedPath(repoPath).ifPresent(
+            path -> this.storeMirror(path, upstream, metadata)
+        );
     }
 
     private CompletableFuture<Response> fetchFromMirror(
@@ -2586,32 +2664,23 @@ final class ProxySlice implements Slice {
         return new com.auto1.pantera.http.client.auth.AuthClientSlice(base, mirrorAuth);
     }
 
-    private void storeMirror(final String path, final URI upstream) {
+    /**
+     * Store the location of a file and, when given, of its metadata.
+     *
+     * @param path Path of the file
+     * @param upstream Location of the file upstream
+     * @param metadata Location of its PEP 658 metadata upstream; null for a
+     *  path that is itself the metadata
+     */
+    private void storeMirror(final String path, final URI upstream, final URI metadata) {
         this.mirrors.put(path, upstream);
-        EcsLogger.debug("com.auto1.pantera.pypi")
-            .message("Registered mirror mapping")
-            .eventCategory("web")
-            .eventAction("mirror_registration")
-            .field("url.path", path)
-            .field("destination.address", upstream.toString())
-            .field("log.source", "application")
-            .log();
-        if (!path.endsWith(".metadata")) {
-            final URI metadata = ProxySlice.metadataUri(upstream);
+        if (metadata != null) {
             this.mirrors.put(path + ".metadata", metadata);
-            EcsLogger.debug("com.auto1.pantera.pypi")
-                .message("Registered metadata mirror mapping (cache size: " + this.mirrors.estimatedSize() + ")")
-                .eventCategory("web")
-                .eventAction("mirror_registration")
-                .field("url.path", path + ".metadata")
-                .field("url.original", metadata.toString())
-                .field("log.source", "application")
-                .log();
         }
     }
 
     private Optional<String> trimmedPath(final String repoPath) {
-        final String prefix = String.format("/%s", this.rname);
+        final String prefix = "/" + this.rname;
         if (repoPath.equals(prefix)) {
             return Optional.of("/");
         }
