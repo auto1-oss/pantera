@@ -10,7 +10,7 @@
  */
 package com.auto1.pantera.composer.http.proxy;
 
-import javax.json.Json;
+import com.auto1.pantera.asto.misc.Jsonp;
 import javax.json.JsonArray;
 import javax.json.JsonArrayBuilder;
 import javax.json.JsonObject;
@@ -51,8 +51,8 @@ public final class MetadataUrlRewriter {
      * @return Rewritten metadata with proxy URLs
      */
     public byte[] rewrite(final String metadata) {
-        final JsonObject original = Json.createReader(new StringReader(metadata)).readObject();
-        final JsonObjectBuilder builder = Json.createObjectBuilder();
+        final JsonObject original = Jsonp.PROVIDER.createReader(new StringReader(metadata)).readObject();
+        final JsonObjectBuilder builder = Jsonp.PROVIDER.createObjectBuilder();
 
         // Copy all top-level fields
         for (final Map.Entry<String, JsonValue> entry : original.entrySet()) {
@@ -93,8 +93,8 @@ public final class MetadataUrlRewriter {
      * @return Rewritten root JSON, UTF-8 encoded
      */
     public byte[] rewriteRoot(final String metadata, final String repoBaseUrl) {
-        final JsonObject original = Json.createReader(new StringReader(metadata)).readObject();
-        final JsonObjectBuilder builder = Json.createObjectBuilder();
+        final JsonObject original = Jsonp.PROVIDER.createReader(new StringReader(metadata)).readObject();
+        final JsonObjectBuilder builder = Jsonp.PROVIDER.createObjectBuilder();
         for (final Map.Entry<String, JsonValue> entry : original.entrySet()) {
             final String key = entry.getKey();
             final JsonValue value = entry.getValue();
@@ -150,7 +150,7 @@ public final class MetadataUrlRewriter {
         if (!advisories.containsKey("api-url")) {
             return value;
         }
-        final JsonObjectBuilder out = Json.createObjectBuilder();
+        final JsonObjectBuilder out = Jsonp.PROVIDER.createObjectBuilder();
         for (final Map.Entry<String, JsonValue> entry : advisories.entrySet()) {
             if ("api-url".equals(entry.getKey())) {
                 out.add("api-url", repoBaseUrl + "/api/security-advisories/");
@@ -181,7 +181,7 @@ public final class MetadataUrlRewriter {
      * @return Rewritten packages object
      */
     private JsonObject rewritePackages(final JsonObject packages) {
-        final JsonObjectBuilder packagesBuilder = Json.createObjectBuilder();
+        final JsonObjectBuilder packagesBuilder = Jsonp.PROVIDER.createObjectBuilder();
 
         for (final Map.Entry<String, JsonValue> pkgEntry : packages.entrySet()) {
             final String packageName = pkgEntry.getKey();
@@ -208,7 +208,7 @@ public final class MetadataUrlRewriter {
      * @return Rewritten versions array
      */
     private JsonArray rewriteVersionsArray(final String packageName, final JsonArray versions) {
-        final JsonArrayBuilder arrayBuilder = Json.createArrayBuilder();
+        final JsonArrayBuilder arrayBuilder = Jsonp.PROVIDER.createArrayBuilder();
 
         for (final JsonValue versionValue : versions) {
             final JsonObject versionData = versionValue.asJsonObject();
@@ -227,7 +227,7 @@ public final class MetadataUrlRewriter {
      * @return Rewritten versions object
      */
     private JsonObject rewriteVersions(final String packageName, final JsonObject versions) {
-        final JsonObjectBuilder versionsBuilder = Json.createObjectBuilder();
+        final JsonObjectBuilder versionsBuilder = Jsonp.PROVIDER.createObjectBuilder();
 
         for (final Map.Entry<String, JsonValue> versionEntry : versions.entrySet()) {
             final String version = versionEntry.getKey();
@@ -252,7 +252,7 @@ public final class MetadataUrlRewriter {
         final String version,
         final JsonObject versionData
     ) {
-        final JsonObjectBuilder dataBuilder = Json.createObjectBuilder();
+        final JsonObjectBuilder dataBuilder = Jsonp.PROVIDER.createObjectBuilder();
 
         for (final Map.Entry<String, JsonValue> entry : versionData.entrySet()) {
             final String key = entry.getKey();
@@ -290,7 +290,7 @@ public final class MetadataUrlRewriter {
         final String version,
         final JsonObject dist
     ) {
-        final JsonObjectBuilder distBuilder = Json.createObjectBuilder();
+        final JsonObjectBuilder distBuilder = Jsonp.PROVIDER.createObjectBuilder();
 
         // A dist rewritten earlier (the cache stores rewritten metadata)
         // keeps its upstream URL under original_url; its proxy URL is

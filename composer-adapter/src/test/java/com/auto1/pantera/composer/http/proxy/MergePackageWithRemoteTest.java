@@ -16,6 +16,7 @@ import org.cactoos.set.SetOf;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
 import org.hamcrest.core.IsEqual;
+import org.hamcrest.number.OrderingComparison;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -146,6 +147,24 @@ final class MergePackageWithRemoteTest {
         MatcherAssert.assertThat(
             "the newest entry keeps its require",
             versions.getJsonObject("2.0.0").containsKey("require"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void mergesManyRemoteVersionsWithoutAProviderLookUpEach() {
+        final StringBuilder remote = new StringBuilder("{\"packages\":{\"psr/log\":[");
+        for (int idx = 0; idx < 300; idx += 1) {
+            if (idx > 0) {
+                remote.append(',');
+            }
+            remote.append("{\"name\":\"psr/log\",\"version\":\"1.").append(idx).append("\"}");
+        }
+        remote.append("]}}");
+        final byte[] bytes = remote.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        MatcherAssert.assertThat(
+            "merging 300 remote versions costs no JSON-P provider look-up per version",
+            JsonProviderLookups.during(() -> this.mergedContent("psr/log", "{}".getBytes(), bytes)),
+            OrderingComparison.lessThanOrEqualTo(1)
         );
     }
 

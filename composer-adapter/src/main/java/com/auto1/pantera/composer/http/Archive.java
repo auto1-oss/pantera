@@ -12,10 +12,10 @@ package com.auto1.pantera.composer.http;
 
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
+import com.auto1.pantera.asto.misc.Jsonp;
 import org.apache.commons.compress.archivers.ArchiveEntry;
 import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream;
 
-import javax.json.Json;
 import javax.json.JsonObject;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -88,7 +88,7 @@ public interface Archive {
                             while ((entry = zip.getNextZipEntry()) != null) {
                                 final String[] parts = entry.getName().split("/");
                                 if (Zip.COMPOS.equals(parts[parts.length - 1])) {
-                                    return Json.createReader(zip).readObject();
+                                    return Jsonp.PROVIDER.createReader(zip).readObject();
                                 }
                             }
                             throw new IllegalStateException(

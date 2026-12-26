@@ -13,8 +13,8 @@ package com.auto1.pantera.composer;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
+import com.auto1.pantera.asto.misc.Jsonp;
 
-import javax.json.Json;
 import javax.json.JsonObject;
 import javax.json.JsonObjectBuilder;
 import java.nio.charset.StandardCharsets;
@@ -45,8 +45,8 @@ public final class JsonPackages implements Packages {
     public JsonPackages() {
         this(
             toContent(
-                Json.createObjectBuilder()
-                    .add(JsonPackages.ATTRIBUTE, Json.createObjectBuilder())
+                Jsonp.PROVIDER.createObjectBuilder()
+                    .add(JsonPackages.ATTRIBUTE, Jsonp.PROVIDER.createObjectBuilder())
                     .build()
             )
         );
@@ -76,9 +76,9 @@ public final class JsonPackages implements Packages {
                             pname -> {
                                 final JsonObjectBuilder builder;
                                 if (pkgs.isEmpty() || !pkgs.containsKey(pname) || pkgs.isNull(pname)) {
-                                    builder = Json.createObjectBuilder();
+                                    builder = Jsonp.PROVIDER.createObjectBuilder();
                                 } else {
-                                    builder = Json.createObjectBuilder(pkgs.getJsonObject(pname));
+                                    builder = Jsonp.PROVIDER.createObjectBuilder(pkgs.getJsonObject(pname));
                                 }
                                 return pack.version(vers).thenCombine(
                                     pack.json(),
@@ -90,7 +90,7 @@ public final class JsonPackages implements Packages {
                                         if (pkg.containsKey(JsonPackage.VRSN)) {
                                             foradd = pkg;
                                         } else {
-                                            foradd = Json.createObjectBuilder(pkg)
+                                            foradd = Jsonp.PROVIDER.createObjectBuilder(pkg)
                                                 .add(JsonPackage.VRSN, vrsn.get())
                                                 .build();
                                         }
@@ -99,10 +99,10 @@ public final class JsonPackages implements Packages {
                                 ).thenApply(
                                     bldr -> new JsonPackages(
                                         toContent(
-                                            Json.createObjectBuilder(json)
+                                            Jsonp.PROVIDER.createObjectBuilder(json)
                                                 .add(
                                                     JsonPackages.ATTRIBUTE,
-                                                    Json.createObjectBuilder(pkgs).add(pname, bldr)
+                                                    Jsonp.PROVIDER.createObjectBuilder(pkgs).add(pname, bldr)
                                                 ).build()
                                         )
                                     )

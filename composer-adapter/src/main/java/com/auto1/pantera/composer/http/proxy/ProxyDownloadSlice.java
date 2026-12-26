@@ -13,6 +13,7 @@ package com.auto1.pantera.composer.http.proxy;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
+import com.auto1.pantera.asto.misc.Jsonp;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.composer.AstoRepository;
@@ -50,7 +51,6 @@ import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.scheduling.ProxyArtifactEvent;
 
-import javax.json.Json;
 import javax.json.JsonObject;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
@@ -1422,7 +1422,7 @@ public final class ProxyDownloadSlice implements Slice {
             final String json = new String(
                 new MinifiedMetadata().expandBytes(bytes), StandardCharsets.UTF_8
             );
-            final JsonObject metadata = Json.createReader(new StringReader(json)).readObject();
+            final JsonObject metadata = Jsonp.PROVIDER.createReader(new StringReader(json)).readObject();
             final Optional<VersionEntry> entry =
                 ProxyDownloadSlice.versionEntry(metadata, packageName, version);
             if (entry.isEmpty()) {

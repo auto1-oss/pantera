@@ -14,10 +14,10 @@ import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.ValueNotFoundException;
+import com.auto1.pantera.asto.misc.Jsonp;
 import com.auto1.pantera.http.log.EcsLogger;
 import java.util.Locale;
 
-import javax.json.Json;
 import javax.json.JsonObject;
 import javax.json.JsonObjectBuilder;
 import javax.json.JsonReader;
@@ -440,8 +440,8 @@ public final class ComposerImportMerge {
                             .thenCompose(Content::asJsonObjectFuture);
                     } else {
                         loadStage = CompletableFuture.completedFuture(
-                            Json.createObjectBuilder()
-                                .add("packages", Json.createObjectBuilder())
+                            Jsonp.PROVIDER.createObjectBuilder()
+                                .add("packages", Jsonp.PROVIDER.createObjectBuilder())
                                 .build()
                         );
                     }
@@ -449,14 +449,14 @@ public final class ComposerImportMerge {
                 })
                 .thenCompose(existing -> {
                     // Merge versions into existing metadata
-                    final JsonObjectBuilder packagesBuilder = Json.createObjectBuilder();
+                    final JsonObjectBuilder packagesBuilder = Jsonp.PROVIDER.createObjectBuilder();
                     if (existing.containsKey("packages")) {
                         final JsonObject packages = existing.getJsonObject("packages");
                         packages.forEach(packagesBuilder::add);
                     }
                     
                     // Add or update versions for this package
-                    final JsonObjectBuilder versionsBuilder = Json.createObjectBuilder();
+                    final JsonObjectBuilder versionsBuilder = Jsonp.PROVIDER.createObjectBuilder();
                     if (existing.containsKey("packages") 
                         && existing.getJsonObject("packages").containsKey(packageName)) {
                         final JsonObject existingVersions = existing.getJsonObject("packages")
@@ -469,7 +469,7 @@ public final class ComposerImportMerge {
                     
                     packagesBuilder.add(packageName, versionsBuilder.build());
                     
-                    final JsonObject updated = Json.createObjectBuilder()
+                    final JsonObject updated = Jsonp.PROVIDER.createObjectBuilder()
                         .add("packages", packagesBuilder.build())
                         .build();
                     
@@ -491,7 +491,7 @@ public final class ComposerImportMerge {
             .thenApply(bytes -> {
                 try {
                     final String json = new String(bytes, StandardCharsets.UTF_8);
-                    try (JsonReader reader = Json.createReader(new StringReader(json))) {
+                    try (JsonReader reader = Jsonp.PROVIDER.createReader(new StringReader(json))) {
                         return Optional.of(reader.readObject());
                     }
                 } catch (final Exception error) {

@@ -13,11 +13,11 @@ package com.auto1.pantera.composer;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
+import com.auto1.pantera.asto.misc.Jsonp;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import javax.json.Json;
 import javax.json.JsonObject;
 import javax.json.JsonObjectBuilder;
 
@@ -89,15 +89,15 @@ public final class ImportStagingLayout {
             
             return pack.json().thenCompose(packageJson -> {
                 // Add UID if not present (required by Composer v2)
-                final JsonObjectBuilder versionWithUid = Json.createObjectBuilder(packageJson);
+                final JsonObjectBuilder versionWithUid = Jsonp.PROVIDER.createObjectBuilder(packageJson);
                 if (!packageJson.containsKey("uid")) {
                     versionWithUid.add("uid", java.util.UUID.randomUUID().toString());
                 }
                 
                 // Build per-version metadata: {packages: {vendor/package: {version: {...}}}}
-                final JsonObject perVersionMetadata = Json.createObjectBuilder()
-                    .add("packages", Json.createObjectBuilder()
-                        .add(packageName.string(), Json.createObjectBuilder()
+                final JsonObject perVersionMetadata = Jsonp.PROVIDER.createObjectBuilder()
+                    .add("packages", Jsonp.PROVIDER.createObjectBuilder()
+                        .add(packageName.string(), Jsonp.PROVIDER.createObjectBuilder()
                             .add(versionStr, versionWithUid.build())
                         )
                     )

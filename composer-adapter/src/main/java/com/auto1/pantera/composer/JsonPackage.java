@@ -10,12 +10,12 @@
  */
 package com.auto1.pantera.composer;
 
+import com.auto1.pantera.asto.misc.Jsonp;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import javax.json.Json;
 import javax.json.JsonObject;
 import javax.json.JsonReader;
 
@@ -78,7 +78,7 @@ public final class JsonPackage implements Package {
      * @return JsonObject instance.
      */
     private static JsonObject loadJson(final byte[] data) {
-        try (JsonReader reader = Json.createReader(
+        try (JsonReader reader = Jsonp.PROVIDER.createReader(
             new StringReader(new String(data, StandardCharsets.UTF_8))
         )) {
             return reader.readObject();

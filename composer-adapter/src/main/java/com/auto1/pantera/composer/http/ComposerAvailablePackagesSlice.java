@@ -11,6 +11,7 @@
 package com.auto1.pantera.composer.http;
 
 import com.auto1.pantera.asto.Content;
+import com.auto1.pantera.asto.misc.Jsonp;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -19,7 +20,6 @@ import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.index.ArtifactDocument;
 import com.auto1.pantera.index.ArtifactIndex;
 
-import javax.json.Json;
 import javax.json.JsonArrayBuilder;
 import java.util.LinkedHashSet;
 import java.util.Objects;
@@ -71,10 +71,10 @@ public final class ComposerAvailablePackagesSlice implements Slice {
                         names.add(doc.artifactName());
                     }
                 }
-                final JsonArrayBuilder available = Json.createArrayBuilder();
+                final JsonArrayBuilder available = Jsonp.PROVIDER.createArrayBuilder();
                 names.forEach(available::add);
                 return ResponseBuilder.ok()
-                    .jsonBody(Json.createObjectBuilder()
+                    .jsonBody(Jsonp.PROVIDER.createObjectBuilder()
                         .add("available-packages", available)
                         .build())
                     .build();
