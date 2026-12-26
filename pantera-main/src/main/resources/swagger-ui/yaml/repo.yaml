@@ -693,7 +693,7 @@ components:
         type:
           type: string
           description: Repository type
-          enum: ["maven", "maven-proxy", "maven-group", "npm", "npm-proxy", "npm-group", "pypi", "pypi-proxy", "pypi-group", "docker", "docker-proxy", "docker-group", "rpm", "gem", "gem-group", "go", "go-proxy", "go-group", "gradle", "gradle-proxy", "gradle-group", "nuget", "php", "php-proxy", "php-group", "conan", "conda", "deb", "helm", "hexpm", "file", "file-proxy", "file-group"]
+          enum: ["maven", "maven-proxy", "maven-group", "npm", "npm-proxy", "npm-group", "pypi", "pypi-proxy", "pypi-group", "docker", "docker-proxy", "docker-group", "rpm", "gem", "gem-group", "go", "go-proxy", "go-group", "gradle", "gradle-proxy", "gradle-group", "nuget", "php", "php-proxy", "php-group", "conan", "conda", "deb", "helm", "hexpm", "file", "file-proxy", "file-group", "terraform-proxy"]
           example: "maven"
         storage:
           oneOf:

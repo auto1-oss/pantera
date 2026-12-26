@@ -31,6 +31,7 @@ import org.hamcrest.Matchers;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -43,6 +44,7 @@ import java.util.concurrent.CompletableFuture;
 /**
  * Tests for {@link JettyClientSlices} and vertx.
  */
+@Tag("network")
 final class JettyClientSlicesAndVertxITCase {
 
     private static final Vertx VERTX = Vertx.vertx();
@@ -75,8 +77,10 @@ final class JettyClientSlicesAndVertxITCase {
     void getsSomeContent(final boolean anonymous) throws IOException {
         final int port = this.startServer(anonymous);
         final HttpURLConnection con = (HttpURLConnection)
-            URI.create(String.format("http://localhost:%s", port)).toURL().openConnection();
+            URI.create(String.format("http://127.0.0.1:%s", port)).toURL().openConnection();
         con.setRequestMethod("GET");
+        con.setConnectTimeout(10_000);
+        con.setReadTimeout(60_000);
         MatcherAssert.assertThat(
             "Response status is 200",
             con.getResponseCode(),

@@ -322,6 +322,39 @@ class ProxySliceTest {
         );
     }
 
+    @ParameterizedTest
+    @CsvSource({
+        "example_project-1.2.3-py3-none-any.whl,false",
+        "example_project-1.2.3.tar.gz,false",
+        "example_project-1.2.3.egg,true"
+    })
+    void leavesTheCopyOfADistributionToTheCallerThatStoresIt(
+        final String filename, final boolean stored
+    ) throws Exception {
+        final byte[] data = "file body".getBytes(StandardCharsets.UTF_8);
+        final Headers headers = Headers.from(new Authorization.Basic(USER, PASSWORD))
+            .add(ProxySlice.STORED_BY_CALLER, "true");
+        final Response response = this.newProxySlice(
+            new SliceSimple(ResponseBuilder.ok().body(data).build()),
+            new TestClientSlices(line -> ResponseBuilder.internalError().build()),
+            Optional.of(this.events)
+        ).response(
+            new RequestLine(RqMethod.GET, String.format("/%s", filename)), headers, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(
+            "the file is served", response.body().asBytes(), new IsEqual<>(data)
+        );
+        // A copy is saved once the body ends; give it the time it takes.
+        Thread.sleep(300L);
+        MatcherAssert.assertThat(
+            "the caller's writer stores and checks a wheel or sdist; this slice keeps no"
+                + " second copy (other files are not the caller's)",
+            this.storage.exists(new Key.From(filename)).join(),
+            new IsEqual<>(stored)
+        );
+        MatcherAssert.assertThat("the download is still announced", this.events.size(), Matchers.is(1));
+    }
+
     @Test
     void enqueuesEventWithReleaseInfoForArtifacts() {
         final byte[] data = "wheel body".getBytes(StandardCharsets.UTF_8);
@@ -589,6 +622,88 @@ class ProxySliceTest {
     }
 
     @Test
+    void rewritesTheFileLinksOfAJsonPageAndKeepsTheRest() {
+        final String page = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"pkg\",\"files\":["
+            + "{\"filename\":\"pkg-1.0.0-py3-none-any.whl\",\"url\":"
+            + "\"https://files.pythonhosted.org/packages/aa/bb/pkg-1.0.0-py3-none-any.whl#sha256=abc\","
+            + "\"hashes\":{\"sha256\":\"abc\"},\"yanked\":\"see <a href=\\\"https://example.org/\\\">notes</a>\"},"
+            + "{\"filename\":\"pkg-1.0.0.tar.gz\",\"url\": \"https://files.pythonhosted.org/packages/cc/dd/pkg-1.0.0.tar.gz\","
+            + "\"hashes\":{\"sha256\":\"def\"}}],\"versions\":[\"1.0.0\"]}";
+        final String expected = page
+            .replace(
+                "\"url\":\"https://files.pythonhosted.org/packages/aa/bb/pkg-1.0.0-py3-none-any.whl#sha256=abc\"",
+                "\"url\":\"/my-pypi-proxy/packages/aa/bb/pkg-1.0.0-py3-none-any.whl#sha256=abc\""
+            )
+            .replace(
+                "\"url\": \"https://files.pythonhosted.org/packages/cc/dd/pkg-1.0.0.tar.gz\"",
+                "\"url\":\"/my-pypi-proxy/packages/cc/dd/pkg-1.0.0.tar.gz\""
+            );
+        final Response response = this.newProxySlice(
+            new SliceSimple(ProxySliceTest.jsonPage(page)),
+            new TestClientSlices(line -> ResponseBuilder.ok().build()),
+            Optional.of(this.events)
+        ).response(
+            new RequestLine(RqMethod.GET, "/my-pypi-proxy/pkg/"), this.authorization, Content.EMPTY
+        ).toCompletableFuture().join();
+        MatcherAssert.assertThat(
+            "only the file links change",
+            new String(response.body().asBytes(), StandardCharsets.UTF_8),
+            new IsEqual<>(expected)
+        );
+    }
+
+    @Test
+    void servesAJsonPageWhoseLinksPointHereAsSent() {
+        final String page = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"pkg\",\"files\":["
+            + "{\"filename\":\"pkg-1.0.0.tar.gz\",\"url\":\"/my-pypi-proxy/packages/cc/dd/pkg-1.0.0.tar.gz\","
+            + "\"hashes\":{\"sha256\":\"def\"}}],\"versions\":[\"1.0.0\"]}\n";
+        final Response response = this.newProxySlice(
+            new SliceSimple(ProxySliceTest.jsonPage(page)),
+            new TestClientSlices(line -> ResponseBuilder.ok().build()),
+            Optional.of(this.events)
+        ).response(
+            new RequestLine(RqMethod.GET, "/my-pypi-proxy/pkg/"), this.authorization, Content.EMPTY
+        ).toCompletableFuture().join();
+        MatcherAssert.assertThat(
+            new String(response.body().asBytes(), StandardCharsets.UTF_8), new IsEqual<>(page)
+        );
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "/my-pypi-proxy/packages/aa/bb/pkg-3.0.0-py3-none-any.whl,/packages/aa/bb/pkg-3.0.0-py3-none-any.whl",
+        "/packages/aa/bb/pkg-3.0.0-py3-none-any.whl,/packages/aa/bb/pkg-3.0.0-py3-none-any.whl",
+        "/my-pypi-proxy/packages/aa/bb/pkg-3.0.0-py3-none-any.whl.metadata,/packages/aa/bb/pkg-3.0.0-py3-none-any.whl.metadata",
+        "/packages/aa/bb/pkg-3.0.0-py3-none-any.whl.metadata,/packages/aa/bb/pkg-3.0.0-py3-none-any.whl.metadata"
+    })
+    void fetchesAFileFromTheHostItsJsonPageNames(final String path, final String upstream) {
+        // Not files.pythonhosted.org: a file without a mapping is fetched
+        // from there, so only another host shows that the mapping is used.
+        final String page = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"pkg\",\"files\":["
+            + "{\"filename\":\"pkg-3.0.0-py3-none-any.whl\",\"url\":"
+            + "\"https://mirror.example:8443/packages/aa/bb/pkg-3.0.0-py3-none-any.whl#sha256=abc\","
+            + "\"hashes\":{\"sha256\":\"abc\"}}],\"versions\":[\"3.0.0\"]}";
+        final TestClientSlices clients = new TestClientSlices(
+            line -> ResponseBuilder.ok().body(Content.EMPTY).build()
+        );
+        final ProxySlice slice = this.newProxySlice(
+            new SliceSimple(ProxySliceTest.jsonPage(page)), clients, Optional.of(this.events)
+        );
+        slice.response(
+            new RequestLine(RqMethod.GET, "/my-pypi-proxy/pkg/"), this.authorization, Content.EMPTY
+        ).toCompletableFuture().join().body().asBytes();
+        clients.reset();
+        slice.response(
+            new RequestLine(RqMethod.GET, path), this.authorization, Content.EMPTY
+        ).toCompletableFuture().join().body().asBytes();
+        MatcherAssert.assertThat("host", clients.host(), new IsEqual<>("mirror.example"));
+        MatcherAssert.assertThat("port", clients.port(), new IsEqual<>(8443));
+        MatcherAssert.assertThat(
+            "path", clients.lastLine().uri().getPath(), new IsEqual<>(upstream)
+        );
+    }
+
+    @Test
     void nonArtifactRaceRefetchesFromUpstreamInsteadOf404() {
         // The cached index entry is evicted between exists() and the direct
         // read (TOCTOU with DiskCache eviction / rollback), so the read throws
@@ -801,6 +916,19 @@ class ProxySliceTest {
         );
     }
 
+    /**
+     * Upstream answer with a PEP 691 project page.
+     *
+     * @param page Page
+     * @return Response
+     */
+    private static Response jsonPage(final String page) {
+        return ResponseBuilder.ok()
+            .header("Content-Type", "application/vnd.pypi.simple.v1+json")
+            .body(page.getBytes(StandardCharsets.UTF_8))
+            .build();
+    }
+
     private static Cache cacheFailing() {
         return (key, remote, control) ->
             new FailedCompletionStage<>(
@@ -827,6 +955,10 @@ class ProxySliceTest {
 
         String host() {
             return this.host;
+        }
+
+        Integer port() {
+            return this.port;
         }
 
         RequestLine lastLine() {

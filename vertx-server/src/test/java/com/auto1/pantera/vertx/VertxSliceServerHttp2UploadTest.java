@@ -90,7 +90,7 @@ final class VertxSliceServerHttp2UploadTest {
             (line, headers, body) -> storage.save(
                 new Key.From("up", Integer.toString(seq.incrementAndGet())), body
             ).thenApply(nothing -> ResponseBuilder.created().build()),
-            new HttpServerOptions().setPort(0).setHost("localhost")
+            new HttpServerOptions().setPort(0).setHost("127.0.0.1")
                 .setHttp2ClearTextEnabled(true),
             Duration.ZERO,
             Duration.ofSeconds(1),
@@ -154,7 +154,7 @@ final class VertxSliceServerHttp2UploadTest {
     private CompletableFuture<Integer> upload() {
         final CompletableFuture<Integer> status = new CompletableFuture<>();
         this.client.request(
-            new RequestOptions().setMethod(HttpMethod.PUT).setHost("localhost")
+            new RequestOptions().setMethod(HttpMethod.PUT).setHost("127.0.0.1")
                 .setPort(this.port).setURI("/repo/file.bin")
         ).onFailure(status::completeExceptionally).onSuccess(
             req -> {

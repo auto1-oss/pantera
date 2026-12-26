@@ -126,8 +126,10 @@ public final class RepoScopedAuthSlice implements Slice {
             ).response(line, headers, body);
         } else {
             // No resolvable repository — fail closed, and drain the body so
-            // the reactive publisher is not leaked.
-            result = body.asBytesFuture().thenApply(
+            // the reactive publisher is not leaked. Drained, not buffered: no
+            // one is authenticated yet, and buffering would size its buffer
+            // from the Content-Length the client declares.
+            result = body.discard().thenApply(
                 ignored -> ResponseBuilder.notFound()
                     .textBody("Cannot determine target repository from path")
                     .build()

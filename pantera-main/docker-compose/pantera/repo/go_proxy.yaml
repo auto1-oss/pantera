@@ -5,3 +5,5 @@ repo:
     path: /var/pantera/data
   remotes:
     - url: https://proxy.golang.org
+  cooldown:
+    duration: P7D

@@ -20,7 +20,6 @@ import com.auto1.pantera.http.client.ClientSlices;
 import com.auto1.pantera.http.client.UriClientSlice;
 import com.auto1.pantera.http.client.auth.AuthClientSlice;
 import com.auto1.pantera.http.client.auth.Authenticator;
-import com.auto1.pantera.http.client.jetty.JettyClientSlices;
 import com.auto1.pantera.http.rt.MethodRule;
 import com.auto1.pantera.http.rt.RtRule;
 import com.auto1.pantera.http.rt.RtRulePath;
@@ -40,34 +39,6 @@ import java.util.Queue;
  * @since 0.5
  */
 public final class MavenProxySlice extends Slice.Wrap {
-
-    /**
-     * New maven proxy without cache.
-     * @param clients HTTP clients
-     * @param remote Remote URI
-     * @param auth Authenticator
-     * @param cache Cache implementation
-     */
-    public MavenProxySlice(final ClientSlices clients, final URI remote,
-        final Authenticator auth, final Cache cache) {
-        this(clients, remote, auth, cache, Optional.empty(), "*",
-            "maven-proxy", com.auto1.pantera.cooldown.impl.NoopCooldownService.INSTANCE, Optional.empty());
-    }
-
-    /**
-     * Ctor for tests.
-     * @param client Http client
-     * @param uri Origin URI
-     * @param authenticator Auth
-     */
-    MavenProxySlice(
-        final JettyClientSlices client, final URI uri,
-        final Authenticator authenticator
-    ) {
-        this(client, uri, authenticator, Cache.NOP, Optional.empty(), "*",
-            "maven-proxy", com.auto1.pantera.cooldown.impl.NoopCooldownService.INSTANCE, Optional.empty(),
-            Duration.ofHours(24), Duration.ofHours(24), true, null);
-    }
 
     /**
      * New Maven proxy slice with cache (no metadata cooldown filter).

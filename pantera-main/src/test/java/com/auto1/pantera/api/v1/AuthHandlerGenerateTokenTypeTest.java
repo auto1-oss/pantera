@@ -86,7 +86,7 @@ final class AuthHandlerGenerateTokenTypeTest {
             }
         );
         handler.registerProtected(router);
-        this.server = vertx.createHttpServer().requestHandler(router).listen(0)
+        this.server = vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
             .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
         this.client = WebClient.create(vertx);
     }
@@ -126,7 +126,7 @@ final class AuthHandlerGenerateTokenTypeTest {
     }
 
     private int generate(final String path, final String type) throws Exception {
-        return this.client.post(this.server.actualPort(), "localhost", path)
+        return this.client.post(this.server.actualPort(), "127.0.0.1", path)
             .putHeader(AuthHandlerGenerateTokenTypeTest.TYPE, type)
             .sendJsonObject(new JsonObject().put("label", "t").put("expiry_days", 1))
             .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS)

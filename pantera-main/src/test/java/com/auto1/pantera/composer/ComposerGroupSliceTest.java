@@ -259,6 +259,50 @@ public final class ComposerGroupSliceTest {
     }
 
     @Test
+    void p2MemberThatCannotCheckCooldownDoesNotEndTheWalk() throws Exception {
+        final Map<String, Slice> members = new HashMap<>();
+        members.put("proxy-a", ComposerGroupSliceTest.unchecked());
+        members.put(
+            "proxy-b", jsonOk("{\"packages\":{\"acme/foo\":[{\"version\":\"1.0.0\"}]}}")
+        );
+        final Response resp = new ComposerGroupSlice(
+            new FakeDelegate(), new MapResolver(members), "php-group",
+            List.of("proxy-a", "proxy-b"), 8080, "", java.util.Set.of("proxy-a", "proxy-b")
+        ).response(
+            new RequestLine("GET", "/p2/acme/foo.json"), Headers.EMPTY, Content.EMPTY
+        ).get(10, TimeUnit.SECONDS);
+        MatcherAssert.assertThat(
+            "the metadata the later member holds is served",
+            resp.status(), new IsEqual<>(RsStatus.OK)
+        );
+    }
+
+    @Test
+    void p2CannotCheckIsTheAnswerWhenNoMemberServes() throws Exception {
+        final Map<String, Slice> members = new HashMap<>();
+        members.put("proxy-a", ComposerGroupSliceTest.unchecked());
+        members.put("proxy-b", status(RsStatus.NOT_FOUND));
+        final Response resp = new ComposerGroupSlice(
+            new FakeDelegate(), new MapResolver(members), "php-group",
+            List.of("proxy-a", "proxy-b"), 8080, "", java.util.Set.of("proxy-a", "proxy-b")
+        ).response(
+            new RequestLine("GET", "/p2/acme/foo.json"), Headers.EMPTY, Content.EMPTY
+        ).get(10, TimeUnit.SECONDS);
+        MatcherAssert.assertThat(
+            "status of the refusal", resp.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "marker of the refusal",
+            resp.headers().values("X-Pantera-Cooldown"), new IsEqual<>(List.of("unavailable"))
+        );
+        MatcherAssert.assertThat(
+            "body of the refusal",
+            new String(resp.body().asBytes(), StandardCharsets.UTF_8),
+            new IsEqual<>("cooldown cannot check")
+        );
+    }
+
+    @Test
     void p2GenuineMissFallsThroughToTheNextMember() throws Exception {
         final Map<String, Slice> members = new HashMap<>();
         members.put("repo1", status(RsStatus.NOT_FOUND));
@@ -533,6 +577,19 @@ public final class ComposerGroupSliceTest {
                 .body(json.getBytes(StandardCharsets.UTF_8))
                 .build();
         });
+    }
+
+    /**
+     * Member whose cooldown cannot check a version it does not hold.
+     */
+    private static Slice unchecked() {
+        return (line, headers, body) -> body.asBytesFuture().thenApply(
+            ignored -> ResponseBuilder.forbidden()
+                .header("X-Pantera-Cooldown", "unavailable")
+                .header("Retry-After", "30")
+                .textBody("cooldown cannot check")
+                .build()
+        );
     }
 
     private static Slice jsonOk(final String json) {

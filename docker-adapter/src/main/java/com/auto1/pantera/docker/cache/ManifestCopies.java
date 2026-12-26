@@ -157,7 +157,8 @@ public final class ManifestCopies {
 
     /**
      * Whether a copy that has read what it needs stores the manifest. A
-     * verdict that fails allows, as cooldown fails open.
+     * verdict that fails stores nothing: cooldown could not check the
+     * manifest, so it is not admitted to the cache.
      *
      * @param image Image name
      * @param ref Reference the manifest was read by
@@ -176,7 +177,7 @@ public final class ManifestCopies {
         return res.exceptionally(
             err -> {
                 EcsLogger.warn("com.auto1.pantera.docker")
-                    .message("Failed to decide on caching a manifest; caching it")
+                    .message("Failed to decide on caching a manifest; not caching it")
                     .eventCategory("web")
                     .eventAction("manifest_cache")
                     .eventOutcome("failure")
@@ -185,7 +186,7 @@ public final class ManifestCopies {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return true;
+                return false;
             }
         );
     }

@@ -408,34 +408,26 @@ final class VersionManifestResolverTest {
     }
 
     @Test
-    void resolveFallsBackToRawEmitOnCooldownBackendFailure() throws Exception {
-        // A cooldown backend failure (here: a database error) falls back to
-        // the RAW bytes -- 200 with version 11.5.1 is only reachable if the
-        // fallback really emitted from raw (the filtered fixture would have
-        // 404'd, same as the success-path test above).
+    void resolveDecidesByReleaseDateOnCooldownBackendFailure() throws Exception {
+        // A cooldown backend failure (here: a database error) is a check that
+        // cannot be made: the packument is decided by release date alone
+        // (the stub's date-only answer drops 11.5.1), never served raw.
         final CompletableFuture<byte[]> failed = new CompletableFuture<>();
         failed.completeExceptionally(
             new IllegalStateException("cooldown backend unavailable", new java.sql.SQLException("down"))
         );
         final VersionManifestResolver resolver = new VersionManifestResolver(
             new FakeNpmProxy(RAW_PACKUMENT),
-            new StubCooldownMetadataService(failed),
+            new StubCooldownMetadataService(
+                failed, CompletableFuture.completedFuture(FILTERED_PACKUMENT)
+            ),
             "npm", "npm-proxy"
         );
         final Response response = resolver.resolve(
             "pnpm", "11.5.1", "https://h/api/npm/npm_proxy", "Host", Optional.empty(),
             AuditContext.NONE, "owner"
         ).get();
-        MatcherAssert.assertThat(
-            "backend failure falls back to serving the raw packument",
-            response.status(),
-            new IsEqual<>(RsStatus.OK)
-        );
-        MatcherAssert.assertThat(
-            "fallback serves the raw (still-blocked) version, not a filtered 404",
-            tarballOf(response),
-            new IsEqual<>("https://h/api/npm/npm_proxy/pnpm/-/pnpm-11.5.1.tgz")
-        );
+        MatcherAssert.assertThat(response.status(), new IsEqual<>(RsStatus.NOT_FOUND));
     }
 
     /**
@@ -490,8 +482,29 @@ final class VersionManifestResolverTest {
          */
         private final CompletableFuture<byte[]> result;
 
+        /**
+         * Future to return from {@code filterByReleaseDates}.
+         */
+        private final CompletableFuture<byte[]> dated;
+
         StubCooldownMetadataService(final CompletableFuture<byte[]> result) {
+            this(result, CompletableFuture.failedFuture(new UnsupportedOperationException()));
+        }
+
+        StubCooldownMetadataService(
+            final CompletableFuture<byte[]> result, final CompletableFuture<byte[]> dated
+        ) {
             this.result = result;
+            this.dated = dated;
+        }
+
+        @Override
+        public <T> CompletableFuture<byte[]> filterByReleaseDates(
+            final String repoType, final String repoName, final String packageName,
+            final byte[] rawMetadata, final MetadataParser<T> parser,
+            final MetadataFilter<T> filter, final MetadataRewriter<T> rewriter
+        ) {
+            return this.dated;
         }
 
         @Override

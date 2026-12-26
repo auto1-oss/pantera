@@ -106,6 +106,15 @@ public final class UserHandler {
     private final com.auto1.pantera.auth.CachedLocalEnabledFilter enabledFilter;
 
     /**
+     * Cached first-login password-change flag of the {@code /api/v1/*}
+     * filter, whose per-user entry is dropped with the other cached views of
+     * a user: the own password change clears the flag and the next request
+     * passes at once. May be {@code null} when the server has no database.
+     * @since 2.2.21
+     */
+    private final com.auto1.pantera.auth.CachedMustChangePassword mustChange;
+
+    /**
      * Privilege ceiling for user writes (B14/B15).
      */
     private final UserWriteGuard guard;
@@ -137,7 +146,7 @@ public final class UserHandler {
     }
 
     /**
-     * Full ctor.
+     * Ctor without the password-change flag.
      * @param users Crud users object
      * @param caches Pantera caches
      * @param security Pantera security
@@ -154,11 +163,36 @@ public final class UserHandler {
         final PanteraSecurity security, final RevocationBlocklist blocklist,
         final UserTokenDao tokenDao,
         final com.auto1.pantera.auth.CachedLocalEnabledFilter enabledFilter) {
+        this(users, caches, security, blocklist, tokenDao, enabledFilter, null);
+    }
+
+    /**
+     * Full ctor.
+     * @param users Crud users object
+     * @param caches Pantera caches
+     * @param security Pantera security
+     * @param blocklist Revocation blocklist for access-token revocation
+     *     on user disable; may be {@code null}
+     * @param tokenDao Token DAO for refresh / API token revocation on
+     *     user disable; may be {@code null}
+     * @param enabledFilter Cached local-enabled filter whose per-user
+     *     entry is invalidated on enable / disable / update / delete;
+     *     may be {@code null} when not wired
+     * @param mustChange Cached password-change flag whose per-user entry
+     *     is invalidated with the others; may be {@code null} when not wired
+     * @checkstyle ParameterNumberCheck (6 lines)
+     */
+    public UserHandler(final CrudUsers users, final PanteraCaches caches,
+        final PanteraSecurity security, final RevocationBlocklist blocklist,
+        final UserTokenDao tokenDao,
+        final com.auto1.pantera.auth.CachedLocalEnabledFilter enabledFilter,
+        final com.auto1.pantera.auth.CachedMustChangePassword mustChange) {
         this.users = users;
         this.ucache = caches.usersCache();
         this.pcache = caches.policyCache();
         this.policy = security.policy();
         this.enabledFilter = enabledFilter;
+        this.mustChange = mustChange;
         this.revoker = new com.auto1.pantera.auth.SessionRevoker(blocklist, tokenDao);
         this.guard = new UserWriteGuard(users, security.policy());
     }
@@ -221,8 +255,9 @@ public final class UserHandler {
      * @param ctx Routing context
      */
     private void listUsers(final RoutingContext ctx) {
-        final int page = ApiResponse.intParam(
-            ctx.queryParam("page").stream().findFirst().orElse(null), 0
+        final int page = Math.max(
+            0,
+            ApiResponse.intParam(ctx.queryParam("page").stream().findFirst().orElse(null), 0)
         );
         final int size = ApiResponse.clampSize(
             ApiResponse.intParam(
@@ -235,29 +270,128 @@ public final class UserHandler {
         final String sortField = userSortFields.contains(rawSort) ? rawSort : "username";
         final String sortDir = ctx.queryParam("sort_dir").stream().findFirst().orElse("asc");
         final boolean ascending = !"desc".equalsIgnoreCase(sortDir);
+        // size is at most 100, and a page number past the end of the
+        // users is an empty page, not an overflow.
+        final int offset = (int) Math.min((long) page * size, Integer.MAX_VALUE);
         if (!(this.users instanceof UserDao)) {
-            ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", "Paged listing not supported");
+            // Without a database the users are the files of the policy
+            // storage, which cannot page: list them and page in memory.
+            CompletableFuture.supplyAsync(
+                (java.util.function.Supplier<PagedResult<JsonObject>>)
+                    () -> UserHandler.pageOf(
+                        this.users.list(), query, sortField, ascending, size, offset
+                    ),
+                HandlerExecutor.get()
+            ).whenComplete((result, err) -> UserHandler.sendPage(ctx, result, err, page, size));
             return;
         }
         final UserDao dao = (UserDao) this.users;
         CompletableFuture.supplyAsync(
             (java.util.function.Supplier<PagedResult<JsonObject>>)
-                () -> dao.listPaged(query, sortField, ascending, size, page * size),
+                () -> dao.listPaged(query, sortField, ascending, size, offset),
             HandlerExecutor.get()
-        ).whenComplete((result, err) -> {
-            if (err != null) {
-                ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
-            } else {
-                final JsonArray items = new JsonArray();
-                for (final JsonObject obj : result.items()) {
-                    items.add(new io.vertx.core.json.JsonObject(obj.toString()));
-                }
-                ctx.response()
-                    .setStatusCode(200)
-                    .putHeader("Content-Type", "application/json")
-                    .end(ApiResponse.paginated(items, page, size, result.total()).encode());
+        ).whenComplete((result, err) -> UserHandler.sendPage(ctx, result, err, page, size));
+    }
+
+    /**
+     * Answer a page of users.
+     * @param ctx Routing context
+     * @param result Page
+     * @param err Failure of reading it, or null
+     * @param page Page number
+     * @param size Page size
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    private static void sendPage(final RoutingContext ctx, final PagedResult<JsonObject> result,
+        final Throwable err, final int page, final int size) {
+        if (err != null) {
+            ApiResponse.sendError(ctx, 500, "INTERNAL_ERROR", err);
+        } else {
+            final JsonArray items = new JsonArray();
+            for (final JsonObject obj : result.items()) {
+                items.add(new io.vertx.core.json.JsonObject(obj.toString()));
             }
-        });
+            ctx.response()
+                .setStatusCode(200)
+                .putHeader("Content-Type", "application/json")
+                .end(ApiResponse.paginated(items, page, size, result.total()).encode());
+        }
+    }
+
+    /**
+     * A page of users read from the policy storage, as the database lists
+     * them: filtered by a case-insensitive part of the name or the email,
+     * sorted by one of the listed fields and cut at the offset.
+     * @param all Every user
+     * @param query Part of the name or the email, or null
+     * @param field Sort field: {@code username}, {@code email}, {@code enabled}
+     *  or {@code auth_provider}
+     * @param ascending Sort direction
+     * @param size Page size
+     * @param offset Users to skip
+     * @return The page and the number of users that match
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    private static PagedResult<JsonObject> pageOf(final javax.json.JsonArray all,
+        final String query, final String field, final boolean ascending,
+        final int size, final int offset) {
+        final String part = query == null ? null : query.toLowerCase(java.util.Locale.ROOT);
+        final String key = "username".equals(field) ? "name" : field;
+        final java.util.List<JsonObject> found = new java.util.ArrayList<>(all.size());
+        for (final JsonObject user : all.getValuesAs(JsonObject.class)) {
+            final String name = user.getString("name", "").toLowerCase(java.util.Locale.ROOT);
+            final String email = user.getString("email", "").toLowerCase(java.util.Locale.ROOT);
+            if (part == null || name.contains(part) || email.contains(part)) {
+                found.add(UserHandler.withDefaults(user));
+            }
+        }
+        // Equal sort keys (every user has the same enabled flag, say) fall
+        // back on the name, so a page is the same on every request.
+        final java.util.Comparator<JsonObject> order = java.util.Comparator
+            .comparing((JsonObject user) -> UserHandler.sortKey(user, key))
+            .thenComparing(user -> UserHandler.sortKey(user, "name"));
+        found.sort(ascending ? order : order.reversed());
+        final int from = Math.min(offset, found.size());
+        return new PagedResult<>(
+            found.subList(from, (int) Math.min((long) from + size, found.size())), found.size()
+        );
+    }
+
+    /**
+     * Value a user is sorted by.
+     * @param user User
+     * @param key Field
+     * @return Lower-case text of the field, empty when the user has none
+     */
+    private static String sortKey(final JsonObject user, final String key) {
+        final javax.json.JsonValue value = user.get(key);
+        final String text;
+        if (value == null || value == javax.json.JsonValue.NULL) {
+            text = "";
+        } else if (value instanceof javax.json.JsonString) {
+            text = ((javax.json.JsonString) value).getString();
+        } else {
+            text = value.toString();
+        }
+        return text.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * A user of the policy storage with the fields every listed user has.
+     * A user file without {@code enabled} is enabled; the file provider
+     * signs the user in.
+     * @param user User as stored
+     * @return User with {@code enabled} and {@code auth_provider}
+     */
+    private static JsonObject withDefaults(final JsonObject user) {
+        final javax.json.JsonObjectBuilder bld = javax.json.Json.createObjectBuilder(user);
+        if (!user.containsKey("enabled")) {
+            bld.add("enabled", true);
+        }
+        if (!user.containsKey("auth_provider")) {
+            bld.add("auth_provider", "local");
+        }
+        return bld.build();
     }
 
     /**
@@ -447,6 +581,9 @@ public final class UserHandler {
         this.ucache.invalidate(uname);
         this.pcache.invalidate(uname);
         this.invalidateEnabled(uname);
+        if (this.mustChange != null) {
+            this.mustChange.invalidate(uname);
+        }
     }
 
     /**
@@ -499,9 +636,7 @@ public final class UserHandler {
             HandlerExecutor.get()
         ).whenComplete((ignored, err) -> {
             if (err == null) {
-                this.ucache.invalidate(uname);
-                this.pcache.invalidate(uname);
-                this.invalidateEnabled(uname);
+                this.invalidate(uname);
                 ctx.response().setStatusCode(200).end();
             } else {
                 final Throwable cause = err.getCause() != null ? err.getCause() : err;
@@ -579,7 +714,9 @@ public final class UserHandler {
                 // ucache is a PublishingCleanable wrapping CachedUsers:
                 // invalidate() does a full L1+L2 flush (the cache is keyed by
                 // SHA-256(username:password)) and broadcasts it cluster-wide.
-                // The policy and enabled-flag caches are refreshed too.
+                // The policy, enabled-flag and password-change caches are
+                // refreshed too: the user who had to change the password
+                // passes the API filter with the next request.
                 this.invalidate(uname);
                 ctx.response().setStatusCode(200).end();
             }
@@ -631,9 +768,7 @@ public final class UserHandler {
             HandlerExecutor.get()
         ).whenComplete((ignored, err) -> {
             if (err == null) {
-                this.ucache.invalidate(uname);
-                this.pcache.invalidate(uname);
-                this.invalidateEnabled(uname);
+                this.invalidate(uname);
                 ctx.response().setStatusCode(200).end();
             } else {
                 final Throwable cause = err.getCause() != null ? err.getCause() : err;
@@ -675,9 +810,7 @@ public final class UserHandler {
                 .log();
         }, HandlerExecutor.get()).whenComplete((ignored, err) -> {
             if (err == null) {
-                this.ucache.invalidate(uname);
-                this.pcache.invalidate(uname);
-                this.invalidateEnabled(uname);
+                this.invalidate(uname);
                 ctx.response().setStatusCode(200).end();
             } else {
                 final Throwable cause = err.getCause() != null ? err.getCause() : err;

@@ -41,6 +41,9 @@ public final class AuthFromKeycloak implements Authentication {
 
     @Override
     public Optional<AuthUser> user(final String username, final String password) {
+        if (username == null || password == null) {
+            return Optional.empty();
+        }
         Optional<AuthUser> res;
         try {
             // Creating the client reads Keycloak's configuration over the

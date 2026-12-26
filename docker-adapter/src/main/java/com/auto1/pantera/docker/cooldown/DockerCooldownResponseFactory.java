@@ -11,7 +11,10 @@
 package com.auto1.pantera.docker.cooldown;
 
 import com.auto1.pantera.cooldown.api.CooldownBlock;
+import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.response.CooldownResponseFactory;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
+import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
 
@@ -49,6 +52,29 @@ public final class DockerCooldownResponseFactory implements CooldownResponseFact
             .header("Retry-After", String.valueOf(retryAfter))
             .header("X-Pantera-Cooldown", "blocked")
             .jsonBody(body)
+            .build();
+    }
+
+    /**
+     * The refusal of a manifest cooldown could not check and the proxy does
+     * not hold, as a Registry v2 error the client prints: 403 {@code DENIED},
+     * {@code X-Pantera-Cooldown: unavailable} and a short {@code Retry-After}.
+     * Noted, logged and audited as {@link CooldownVerdicts#refused} does.
+     *
+     * @param request Cooldown request of the manifest
+     * @param headers Headers of the client's request
+     * @return Response
+     */
+    public static Response unavailable(final CooldownRequest request, final Headers headers) {
+        CooldownVerdicts.refused(request, headers);
+        return ResponseBuilder.forbidden()
+            .header("Retry-After", String.valueOf(CooldownVerdicts.RETRY_AFTER))
+            .header(CooldownResponseFactory.HEADER, CooldownVerdicts.UNAVAILABLE)
+            .jsonBody(
+                "{\"errors\":[{\"code\":\"DENIED\","
+                    + "\"message\":\"Cooldown cannot check this manifest now and it is not"
+                    + " cached; retry later\"}]}"
+            )
             .build();
     }
 

@@ -63,7 +63,7 @@ class JettyClientSliceTest {
         this.slice = new JettyClientSlice(
             this.client,
             this.client.getSslContextFactory().isTrustAll(),
-            "localhost",
+            "127.0.0.1",
             port,
             0L
         );

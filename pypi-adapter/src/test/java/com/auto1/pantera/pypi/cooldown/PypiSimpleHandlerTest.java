@@ -37,6 +37,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
@@ -88,6 +89,47 @@ final class PypiSimpleHandlerTest {
     }
 
     @Test
+    void decidesByUploadTimeWhenCooldownCannotCheck() throws Exception {
+        final String yesterday = Instant.now().minus(java.time.Duration.ofDays(1)).toString();
+        this.upstream.put(
+            "/simple/foo/",
+            "<!DOCTYPE html><html><body>\n"
+                + "<a href=\"../../packages/foo-1.0.0.tar.gz#sha256=abc\""
+                + " data-upload-time=\"2024-01-01T00:00:00Z\">foo-1.0.0.tar.gz</a>\n"
+                + "<a href=\"../../packages/foo-2.0.0.tar.gz#sha256=abc\""
+                + " data-upload-time=\"" + yesterday + "\">foo-2.0.0.tar.gz</a>\n"
+                + "<a href=\"../../packages/foo-3.0.0.tar.gz#sha256=abc\">foo-3.0.0.tar.gz</a>\n"
+                + "</body></html>"
+        );
+        this.cooldown.unchecked();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/simple/foo/"), false, "alice", Headers.EMPTY
+        ).get();
+        final String body = new String(bodyBytes(resp), StandardCharsets.UTF_8);
+        assertThat("released long ago: kept", body, containsString("foo-1.0.0.tar.gz"));
+        assertThat("released yesterday: hidden", body, not(containsString("foo-2.0.0.tar.gz")));
+        assertThat("no upload time: kept", body, containsString("foo-3.0.0.tar.gz"));
+    }
+
+    @Test
+    void allHiddenWhileCooldownCannotCheckSaysSo() throws Exception {
+        this.upstream.put(
+            "/simple/foo/",
+            "<!DOCTYPE html><html><body>\n"
+                + "<a href=\"../../packages/foo-2.0.0.tar.gz#sha256=abc\" data-upload-time=\""
+                + Instant.now().minus(java.time.Duration.ofDays(1)) + "\">foo-2.0.0.tar.gz</a>\n"
+                + "</body></html>"
+        );
+        this.cooldown.unchecked();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/simple/foo/"), false, "alice", Headers.EMPTY
+        ).get();
+        assertThat(
+            resp.headers().values("X-Pantera-Cooldown"), equalTo(List.of("unavailable"))
+        );
+    }
+
+    @Test
     void allBlockedReturns404() throws Exception {
         this.upstream.put(
             "/simple/foo/",
@@ -129,6 +171,34 @@ final class PypiSimpleHandlerTest {
             new RequestLine(RqMethod.GET, "/simple/Foo_Bar/"), false, "alice", Headers.EMPTY
         ).get();
         assertThat(this.cooldown.lastArtifact(), equalTo("foo-bar"));
+    }
+
+    @Test
+    void versionReleasedBeforeTheWindowIsShownWithoutAskingCooldown() throws Exception {
+        final String yesterday = Instant.now().minus(java.time.Duration.ofDays(1)).toString();
+        this.upstream.put(
+            "/simple/foo/",
+            "<!DOCTYPE html><html><body>\n"
+                + "<a href=\"../../packages/foo-1.0.0.tar.gz#sha256=abc\""
+                + " data-upload-time=\"2024-01-01T00:00:00Z\">foo-1.0.0.tar.gz</a>\n"
+                + "<a href=\"../../packages/foo-2.0.0.tar.gz#sha256=abc\""
+                + " data-upload-time=\"" + yesterday + "\">foo-2.0.0.tar.gz</a>\n"
+                + "<a href=\"../../packages/foo-3.0.0.tar.gz#sha256=abc\">foo-3.0.0.tar.gz</a>\n"
+                + "</body></html>"
+        );
+        // Cooldown would hide every version it is asked about.
+        this.cooldown.block("1.0.0", "2.0.0", "3.0.0");
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/simple/foo/"), false, "alice", Headers.EMPTY
+        ).get();
+        final String body = new String(bodyBytes(resp), StandardCharsets.UTF_8);
+        assertThat("released long ago: shown", body, containsString("foo-1.0.0.tar.gz"));
+        assertThat("released yesterday: asked, hidden", body, not(containsString("foo-2.0.0.tar.gz")));
+        assertThat("no upload time: asked, hidden", body, not(containsString("foo-3.0.0.tar.gz")));
+        assertThat(
+            "only versions inside the window or without a date are asked",
+            this.cooldown.asked(), containsInAnyOrder("2.0.0", "3.0.0")
+        );
     }
 
     @Test
@@ -190,6 +260,17 @@ final class PypiSimpleHandlerTest {
     private static final class ScriptedCooldown implements CooldownService {
         private final Set<String> blocked = new HashSet<>();
         private volatile String lastArtifact;
+        private volatile boolean unchecked;
+        private final List<String> asked = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        void unchecked() {
+            this.unchecked = true;
+        }
+
+        @Override
+        public java.time.Duration window(final CooldownRequest request) {
+            return java.time.Duration.ofDays(7);
+        }
 
         void block(final String... versions) {
             for (final String v : versions) {
@@ -199,6 +280,10 @@ final class PypiSimpleHandlerTest {
 
         String lastArtifact() {
             return this.lastArtifact;
+        }
+
+        List<String> asked() {
+            return this.asked;
         }
 
         @Override
@@ -217,6 +302,10 @@ final class PypiSimpleHandlerTest {
 
         private CompletableFuture<CooldownResult> decide(final CooldownRequest request) {
             this.lastArtifact = request.artifact();
+            this.asked.add(request.version());
+            if (this.unchecked) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
             if (!this.blocked.contains(request.version())) {
                 return CompletableFuture.completedFuture(CooldownResult.allowed());
             }

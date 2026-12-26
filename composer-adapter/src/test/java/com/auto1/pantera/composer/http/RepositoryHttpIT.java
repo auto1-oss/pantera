@@ -16,8 +16,10 @@ import com.auto1.pantera.composer.test.ComposerSimple;
 import com.auto1.pantera.composer.test.HttpUrlUpload;
 import com.auto1.pantera.composer.test.PackageSimple;
 import com.auto1.pantera.composer.test.SourceServer;
+import com.auto1.pantera.composer.test.TestAuthentication;
 import com.auto1.pantera.http.misc.RandomFreePort;
 import com.auto1.pantera.http.slice.LoggingSlice;
+import com.auto1.pantera.http.slice.TrimPathSlice;
 import com.auto1.pantera.security.policy.Policy;
 import com.auto1.pantera.vertx.VertxSliceServer;
 import com.jcabi.log.Logger;
@@ -95,11 +97,16 @@ class RepositoryHttpIT {
         this.server = new VertxSliceServer(
             RepositoryHttpIT.VERTX,
             new LoggingSlice(
-                new PhpComposer(
-                    new AstoRepository(new InMemoryStorage()),
-                    Policy.FREE,
-                    (username, password) -> Optional.empty(),
-                    "*", Optional.empty()
+                // Mounted under the repository name, as Pantera serves it:
+                // the links PhpComposer emits are rooted at /test.
+                new TrimPathSlice(
+                    new PhpComposer(
+                        new AstoRepository(new InMemoryStorage()),
+                        Policy.FREE,
+                        new TestAuthentication(),
+                        "test", Optional.empty()
+                    ),
+                    "test"
                 )
             )
         );
@@ -112,7 +119,11 @@ class RepositoryHttpIT {
             .withWorkingDirectory("/home/")
             .withFileSystemBind(this.project.toString(), "/home");
         this.cntn.start();
-        this.url = String.format("http://host.testcontainers.internal:%s", this.port);
+        // Reads need credentials too: anonymous access is off by default.
+        this.url = String.format(
+            "http://%s:%s@host.testcontainers.internal:%s/test",
+            TestAuthentication.ALICE.name(), TestAuthentication.ALICE.password(), this.port
+        );
     }
 
     @AfterEach
@@ -157,9 +168,9 @@ class RepositoryHttpIT {
     @Test
     void shouldInstallAddedPackageWithoutVersion() throws Exception {
         new HttpUrlUpload(
-            String.format("http://localhost:%s/?version=2.3.4", this.port),
+            String.format("http://localhost:%s/test?version=2.3.4", this.port),
             new PackageSimple(this.sourceserver.upload()).withoutVersion()
-        ).upload(Optional.empty());
+        ).upload(Optional.of(TestAuthentication.ALICE));
         new ComposerSimple(this.url, "vendor/package", "2.3.4")
             .writeTo(this.project.resolve("composer.json"));
         MatcherAssert.assertThat(
@@ -179,9 +190,9 @@ class RepositoryHttpIT {
 
     private void addPackage() throws Exception {
         new HttpUrlUpload(
-            String.format("http://localhost:%s", this.port),
+            String.format("http://localhost:%s/test", this.port),
             new PackageSimple(this.sourceserver.upload()).withSetVersion()
-        ).upload(Optional.empty());
+        ).upload(Optional.of(TestAuthentication.ALICE));
     }
 
     private String exec(final String... command) throws Exception {

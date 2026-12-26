@@ -414,6 +414,31 @@ class SliceIndexTest {
     // ----------------------------------------------------------------
 
     @Test
+    void jsonLinksAFileOfThePackageFolderRelativeToIt() {
+        // A file stored directly in the package folder (the layout before
+        // version folders): the JSON URL is relative to /<pkg>/, so it is
+        // the file name, not <pkg>/<file>.
+        this.storage.save(
+            new Key.From("def", "def-0.1.tar.gz"), new Content.From("def".getBytes())
+        ).join();
+        final javax.json.JsonObject parsed = javax.json.Json.createReader(
+            new java.io.StringReader(
+                readBody(
+                    new SliceIndex(this.storage).response(
+                        new RequestLine("GET", "/def/"),
+                        Headers.from("Accept", "application/vnd.pypi.simple.v1+json"),
+                        Content.EMPTY
+                    ).join()
+                )
+            )
+        ).readObject();
+        org.hamcrest.MatcherAssert.assertThat(
+            parsed.getJsonArray("files").getJsonObject(0).getString("url"),
+            new org.hamcrest.core.StringStartsWith("def-0.1.tar.gz#sha256=")
+        );
+    }
+
+    @Test
     void jsonRequestRegeneratesInsteadOfServingCachedHtml() {
         // Arrange: package has both a persisted HTML index AND files
         // underneath it. The bug: JSON requests returned the HTML.

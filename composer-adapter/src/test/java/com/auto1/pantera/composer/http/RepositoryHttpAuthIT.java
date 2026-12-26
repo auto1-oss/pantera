@@ -20,6 +20,7 @@ import com.auto1.pantera.composer.test.TestAuthentication;
 import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.misc.RandomFreePort;
 import com.auto1.pantera.http.slice.LoggingSlice;
+import com.auto1.pantera.http.slice.TrimPathSlice;
 import com.auto1.pantera.security.policy.PolicyByUsername;
 import com.auto1.pantera.vertx.VertxSliceServer;
 import com.jcabi.log.Logger;
@@ -99,7 +100,9 @@ final class RepositoryHttpAuthIT {
         );
         this.server = new VertxSliceServer(
             RepositoryHttpAuthIT.VERTX,
-            new LoggingSlice(slice),
+            // Mounted under the repository name, as Pantera serves it:
+            // the links PhpComposer emits are rooted at /test.
+            new LoggingSlice(new TrimPathSlice(slice, "test")),
             this.port
         );
         this.server.start();
@@ -165,7 +168,7 @@ final class RepositoryHttpAuthIT {
 
     private void addPackage() throws Exception {
         new HttpUrlUpload(
-            String.format("http://localhost:%s", this.port),
+            String.format("http://localhost:%s/test", this.port),
             new PackageSimple(this.sourceserver.upload()).withSetVersion()
         ).upload(Optional.of(TestAuthentication.ALICE));
     }
@@ -182,7 +185,7 @@ final class RepositoryHttpAuthIT {
 
     private String url(final TestAuthentication.User user) {
         return String.format(
-            "http://%s:%s@host.testcontainers.internal:%d",
+            "http://%s:%s@host.testcontainers.internal:%d/test",
             user.name(),
             user.password(),
             this.port

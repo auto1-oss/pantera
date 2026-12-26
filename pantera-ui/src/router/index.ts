@@ -163,6 +163,12 @@ export const routes: RouteRecordRaw[] = [
     meta: { requiresAdmin: true },
   },
   {
+    path: '/admin/pgp-keyring',
+    name: 'admin-pgp-keyring',
+    component: () => import('@/views/admin/PgpKeyringView.vue'),
+    meta: { requiresAdmin: true },
+  },
+  {
     path: '/admin/neg-cache',
     name: 'admin-neg-cache',
     component: () => import('@/views/admin/NegativeCacheView.vue'),

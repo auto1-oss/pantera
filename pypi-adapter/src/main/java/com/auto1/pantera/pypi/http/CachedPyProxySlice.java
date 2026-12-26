@@ -33,27 +33,20 @@ import com.auto1.pantera.http.cache.NegativeCacheRegistry;
 import com.auto1.pantera.http.cache.ProxyCacheWriter;
 import com.auto1.pantera.http.context.RequestContext;
 import com.auto1.pantera.http.fault.Fault;
-import com.auto1.pantera.http.fault.Fault.ChecksumAlgo;
 import com.auto1.pantera.http.fault.Result;
 import com.auto1.pantera.http.resilience.SingleFlight;
 import com.auto1.pantera.http.rq.RequestLine;
-import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.http.slice.KeyFromPath;
 import io.micrometer.core.instrument.MeterRegistry;
 
-import java.io.ByteArrayInputStream;
-import java.io.InputStream;
 import java.time.Duration;
 import java.util.Collections;
-import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ForkJoinPool;
-import java.util.function.Supplier;
 
 /**
  * PyPI proxy slice with negative, metadata and integrity-verified caching.
@@ -64,21 +57,20 @@ import java.util.function.Supplier;
  * {@link ProxyCacheWriter#streamThroughAndCommit} (T-P06): bytes are tee'd
  * to both the client and the local temp file in a single pass, so the
  * client receives TTFB at upstream TTFB + a few ms rather than after the
- * full body buffers + sidecar verification. The PyPI-declared sidecars
- * (MD5 / SHA-256 / SHA-512) are still verified against the downloaded
- * bytes; on mismatch the cache stays empty (the next request re-fetches
- * cleanly) while the in-flight bytes have already been served — a
- * conscious trade-off matching the Maven primary path. Concurrent
- * requests for the same uncached primary collapse via {@link SingleFlight}
- * to a single upstream call.
+ * full body buffers. No checksum files are fetched: PyPI publishes a
+ * file's hashes in the index, which the client checks, and the cache checks
+ * the file against the hashes the stored project page lists for it
+ * ({@link ListedDigests}) before it is stored. Concurrent requests for the
+ * same uncached primary collapse via {@link SingleFlight} to a single
+ * upstream call.
  *
  * @since 1.0
  */
 public final class CachedPyProxySlice implements Slice {
 
     /**
-     * Primary artifact extensions that participate in the coupled
-     * primary+sidecar write path via {@link ProxyCacheWriter}.
+     * Primary artifact extensions that take the stream-through write path
+     * via {@link ProxyCacheWriter}.
      */
     private static final List<String> PRIMARY_EXTENSIONS = List.of(
         ".whl", ".tar.gz", ".zip"
@@ -116,19 +108,25 @@ public final class CachedPyProxySlice implements Slice {
 
     /**
      * Optional raw storage used by {@link ProxyCacheWriter} to land the
-     * primary + sidecars atomically. Empty when the slice runs without a
+     * primary atomically. Empty when the slice runs without a
      * file-backed cache; in that case the legacy flow is used unchanged.
      */
     private final Optional<Storage> rawStorage;
 
     /**
      * Single-source-of-truth cache writer introduced by WI-07 (§9.5 of the
-     * v2.2 target architecture). Fetches the primary + every PyPI sidecar
-     * (MD5 / SHA-256 / SHA-512) in one coupled batch, verifies each
-     * declared claim against the bytes we just downloaded, and atomically
-     * commits the pair. Null when {@link #rawStorage} is empty.
+     * v2.2 target architecture). Streams the primary to the client and to
+     * storage and commits it atomically once complete; no checksum file is
+     * fetched (PyPI publishes hashes in the index). Null when
+     * {@link #rawStorage} is empty.
      */
     private final ProxyCacheWriter cacheWriter;
+
+    /**
+     * Digests the stored project pages list for the files; null when
+     * {@link #rawStorage} is empty.
+     */
+    private final ListedDigests listed;
 
     /**
      * Per-key single-flight gate for the primary-artifact path (T-P06).
@@ -225,6 +223,7 @@ public final class CachedPyProxySlice implements Slice {
         this.cacheWriter = storage
             .map(raw -> new ProxyCacheWriter(raw, repoName, meterRegistry()))
             .orElse(null);
+        this.listed = storage.map(ListedDigests::new).orElse(null);
         this.primarySingleFlight = new SingleFlight<>(
             Duration.ofMinutes(5),
             10_000,
@@ -260,8 +259,8 @@ public final class CachedPyProxySlice implements Slice {
             );
         }
 
-        // WI-07 §9.5 — integrity-verified atomic primary+sidecar write on
-        // cache-miss. Runs only when we have a file-backed storage and the
+        // WI-07 §9.5 — atomic stream-through primary write on cache-miss.
+        // Runs only when we have a file-backed storage and the
         // requested path is a primary artifact. All other paths fall
         // through to the existing metadata / origin flow unchanged.
         if (this.cacheWriter != null && isPrimaryArtifact(path)) {
@@ -298,7 +297,7 @@ public final class CachedPyProxySlice implements Slice {
      * @param path Request path.
      * @return {@code true} if the path ends with a primary-artifact extension.
      */
-    private static boolean isPrimaryArtifact(final String path) {
+    static boolean isPrimaryArtifact(final String path) {
         if (path.endsWith("/")) {
             return false;
         }
@@ -503,19 +502,18 @@ public final class CachedPyProxySlice implements Slice {
 
     /**
      * Primary-artifact flow: if the cache already has the primary, serve
-     * from the cache; otherwise fetch the primary + every declared sidecar
-     * upstream and tee bytes to both the client and storage in one pass
+     * from the cache; otherwise fetch the primary upstream and tee bytes
+     * to both the client and storage in one pass
      * via {@link ProxyCacheWriter#streamThroughAndCommit}. Concurrent
      * callers for the same uncached primary collapse via
      * {@link #primarySingleFlight} — only the leader fires upstream;
      * followers wait then re-enter this method against the now-warm
      * cache.
      *
-     * <p>Trade-off vs. the legacy buffered path: integrity failures no
-     * longer fail-closed for the in-flight client (bytes are already in
-     * the response stream when the sidecar comparison runs) — the cache
-     * stays empty so the next request re-fetches cleanly. Matches the
-     * Maven primary-path decision.
+     * <p>Trade-off vs. the legacy buffered path: a body that breaks off
+     * reaches the in-flight client as a broken response (bytes are already
+     * in the stream) — the cache stays empty so the next request re-fetches
+     * cleanly.
      */
     private CompletableFuture<Response> verifyAndServePrimary(
         final RequestLine line, final Headers headers, final Key key, final String path,
@@ -582,15 +580,14 @@ public final class CachedPyProxySlice implements Slice {
             this.repoName,
             path
         );
-        final Map<ChecksumAlgo, Supplier<CompletionStage<Optional<InputStream>>>> sidecars =
-            new EnumMap<>(ChecksumAlgo.class);
-        sidecars.put(ChecksumAlgo.SHA256, () -> this.fetchSidecar(line, ".sha256"));
-        sidecars.put(ChecksumAlgo.MD5, () -> this.fetchSidecar(line, ".md5"));
-        sidecars.put(ChecksumAlgo.SHA512, () -> this.fetchSidecar(line, ".sha512"));
         // The request headers carry the authenticated caller and the
         // X-Pantera-Ctx-* request context; the origin derives the audit
         // user.name / client.ip / trace.id of this fetch from them.
-        return this.origin.response(line, headers, Content.EMPTY)
+        // The origin is told this slice stores the file: its own copy would
+        // be stored unchecked, and written a second time.
+        return this.origin.response(
+            line, headers.copy().add(ProxySlice.STORED_BY_CALLER, "true"), Content.EMPTY
+        )
             .thenCompose(resp -> {
                 if (CachedPyProxySlice.isCooldownVerdict(resp)) {
                     // Pantera's own cooldown 403 for a blocked file, not an
@@ -632,9 +629,9 @@ public final class CachedPyProxySlice implements Slice {
                     // A Troubleshoot replay asks what a client would get and
                     // leaves the proxy as it was. The origin handed the
                     // upstream's file on without storing it; so does this
-                    // slice. The cache writer would store the file and the
-                    // checksum sidecars it fetches for it. Followers are
-                    // released at once: there is no write to wait for.
+                    // slice: the cache writer would store the file.
+                    // Followers are released at once: there is no write
+                    // to wait for.
                     if (!leaderGate.isDone()) {
                         leaderGate.complete(null);
                     }
@@ -647,12 +644,17 @@ public final class CachedPyProxySlice implements Slice {
                     upstream,
                     resp.body().size(),
                     resp.body(),
-                    sidecars,
-                    // PyPI sidecars (.sha256/.md5/.sha512) live in
-                    // NON_BLOCKING_DEFAULT; pass an empty non-blocking set so
-                    // a mismatch keeps the cache empty (deferred path would
-                    // commit primary then log on mismatch).
+                    // No checksum files: PyPI publishes a file's hashes in
+                    // the index (#sha256= on each link, which pip checks),
+                    // never as <file>.sha256 next to it. Asking for them
+                    // cost three upstream 404s per file and held the
+                    // commit until they came back.
+                    Map.of(),
                     Collections.emptySet(),
+                    // The hashes the stored project page lists for the
+                    // file, read while it streams: a file that does not
+                    // match them is not cached.
+                    this.listed.of(path),
                     ctx
                 ).toCompletableFuture().thenApply(result -> {
                     if (result instanceof Result.Err<ProxyCacheWriter.StreamedArtifact> err) {
@@ -712,31 +714,6 @@ public final class CachedPyProxySlice implements Slice {
      */
     private static boolean isCooldownVerdict(final Response response) {
         return !response.headers().values(CooldownResponseFactory.HEADER).isEmpty();
-    }
-
-    /**
-     * Fetch a sidecar for the primary at {@code line}. Returns
-     * {@link Optional#empty()} for 4xx/5xx so the writer treats the
-     * sidecar as absent; I/O errors collapse to empty so a transient
-     * sidecar failure never blocks the primary write.
-     */
-    private CompletionStage<Optional<InputStream>> fetchSidecar(
-        final RequestLine primary, final String extension
-    ) {
-        final String sidecarPath = primary.uri().getPath() + extension;
-        final RequestLine sidecarLine = new RequestLine(RqMethod.GET, sidecarPath);
-        return this.origin.response(sidecarLine, Headers.EMPTY, Content.EMPTY)
-            .thenCompose(resp -> {
-                if (!resp.status().success()) {
-                    return resp.body().asBytesFuture()
-                        .thenApply(ignored -> Optional.<InputStream>empty());
-                }
-                return resp.body().asBytesFuture()
-                    .thenApply(bytes -> Optional.<InputStream>of(
-                        new ByteArrayInputStream(bytes)
-                    ));
-            })
-            .exceptionally(ignored -> Optional.<InputStream>empty());
     }
 
     /**

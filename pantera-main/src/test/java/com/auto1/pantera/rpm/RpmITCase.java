@@ -37,6 +37,7 @@ public final class RpmITCase {
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("rpm/my-rpm.yml", "my-rpm")
             .withRepoConfig("rpm/my-rpm-port.yml", "my-rpm-port")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(8081),
         () -> new TestDeployment.ClientContainer("pantera/rpm-tests-fedora:1.0")
             .withClasspathResourceMapping(
@@ -57,14 +58,17 @@ public final class RpmITCase {
                 "name=Example Repository",
                 String.format("baseurl=http://pantera:%s/%s", port, repo),
                 "enabled=1",
-                "gpgcheck=0"
+                "gpgcheck=0",
+                // dnf signs in with the repository's username and password.
+                "username=alice",
+                "password=123"
             ).getBytes(),
             "/etc/yum.repos.d/example.repo"
         );
         this.containers.assertExec(
             "Failed to upload rpm package",
             new ContainerResultMatcher(),
-            "curl",
+            "curl", "--fail", "--user", "alice:123",
             String.format("http://pantera:%s/%s/time-1.7-45.el7.x86_64.rpm", port, repo),
             "--upload-file", "/w/time-1.7-45.el7.x86_64.rpm"
         );

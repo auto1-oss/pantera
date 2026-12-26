@@ -294,6 +294,31 @@ public final class RepoConfigTest {
     }
 
     @Test
+    void anonymousWriteOnlyOnHosted() {
+        Assertions.assertAll(
+            () -> Assertions.assertTrue(
+                fromJson("{\"repo\":{\"type\":\"maven\",\"anonymous_write\":true}}")
+                    .anonymousWrite(),
+                "hosted keeps it"
+            ),
+            () -> Assertions.assertFalse(
+                fromJson("{\"repo\":{\"type\":\"maven-group\",\"anonymous_write\":true}}")
+                    .anonymousWrite(),
+                "group ignores it"
+            ),
+            () -> Assertions.assertFalse(
+                fromJson("{\"repo\":{\"type\":\"maven-proxy\",\"anonymous_write\":true}}")
+                    .anonymousWrite(),
+                "proxy ignores it"
+            ),
+            () -> Assertions.assertFalse(
+                fromJson("{\"repo\":{\"type\":\"maven\"}}").anonymousWrite(),
+                "unset is off"
+            )
+        );
+    }
+
+    @Test
     void tagRefreshKeepsItsAnswer() {
         final RepoConfig cfg = withTagRefresh("soon");
         Assertions.assertAll(

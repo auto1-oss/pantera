@@ -1,0 +1,5 @@
+{"data":{"type":"providers"},"included":[
+ {"type":"provider-versions","attributes":{"version":"2.0.0","published-at":"2026-03-01T10:00:00Z"}},
+ {"type":"provider-versions","attributes":{"version":"2.1.0","published-at":"2026-04-01T10:00:00Z"}},
+ {"type":"provider-docs","attributes":{"version":"2.2.0","published-at":"2030-01-01T00:00:00Z"}}
+]}

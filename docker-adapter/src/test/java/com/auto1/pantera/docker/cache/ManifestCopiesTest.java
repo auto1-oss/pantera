@@ -106,16 +106,17 @@ final class ManifestCopiesTest {
     }
 
     @Test
-    void verdictThatFailsAllowsAsCooldownFailsOpen() {
+    void verdictThatFailsStoresNothing() {
         final ManifestCopies copies = new ManifestCopies(
             (image, ref, manifest) -> CompletableFuture.failedFuture(
                 new IllegalStateException("db down")
             )
         );
+        // Cooldown could not check the manifest: it is not admitted to the cache.
         MatcherAssert.assertThat(
             copies.stores("image", ManifestReference.from("1"), null)
                 .toCompletableFuture().join(),
-            new IsEqual<>(true)
+            new IsEqual<>(false)
         );
     }
 

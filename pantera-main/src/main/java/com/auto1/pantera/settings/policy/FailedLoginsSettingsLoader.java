@@ -82,6 +82,18 @@ public final class FailedLoginsSettingsLoader implements Supplier<FailedLoginsCo
         "failed_logins_second_factor_pause_minutes";
 
     /**
+     * Key: whether failures from several client addresses lock the user for
+     * every address.
+     */
+    public static final String KEY_FULL_LOCK = "failed_logins_full_lock_enabled";
+
+    /**
+     * Key: client addresses with failures after which the user is locked for
+     * every address.
+     */
+    public static final String KEY_FULL_LOCK_ADDRESSES = "failed_logins_full_lock_addresses";
+
+    /**
      * Process-wide loader.
      */
     private static volatile FailedLoginsSettingsLoader installed;
@@ -243,11 +255,24 @@ public final class FailedLoginsSettingsLoader implements Supplier<FailedLoginsCo
             FailedLoginsSettingsLoader.KEY_SECOND_FACTOR_PAUSE, def.secondFactorPauseMinutes(),
             val -> def.withSecondFactor(def.secondFactorLimit(), val)
         );
+        final int addresses = this.value(
+            FailedLoginsSettingsLoader.KEY_FULL_LOCK_ADDRESSES, def.fullLockAddresses(),
+            val -> new FailedLoginsConfig(
+                def.delayFromFailure(), def.firstDelaySeconds(), def.maxDelaySeconds(),
+                def.lockAfterFailures(), def.unlockAfterMinutes(), def.forgetAfterMinutes(),
+                def.countRejectedKeys(), def.lockAllCredentials(), def.secondFactorLimit(),
+                def.secondFactorPauseMinutes(), def.fullLockEnabled(), val
+            )
+        );
         return new FailedLoginsConfig(
             from, first, max, lock, unlock, forget,
             this.source.resolveBoolean(FailedLoginsSettingsLoader.KEY_COUNT_KEYS, false),
             this.source.resolveBoolean(FailedLoginsSettingsLoader.KEY_LOCK_ALL, true),
-            limit, pause
+            limit, pause,
+            this.source.resolveBoolean(
+                FailedLoginsSettingsLoader.KEY_FULL_LOCK, FailedLoginsConfig.DEFAULT_FULL_LOCK
+            ),
+            addresses
         );
     }
 

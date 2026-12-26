@@ -21,9 +21,7 @@ import com.auto1.pantera.cooldown.impl.NoopCooldownService;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.scheduling.ProxyArtifactEvent;
-import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -46,7 +44,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -72,47 +70,36 @@ final class CachedProxySliceIntegrityTest {
         new Key.From("example.com/test/@v/v1.0.0.zip");
 
     @Test
-    @DisplayName("upstream .ziphash mismatch → bytes streamed; cache stays empty; integrity metric increments (T-P08)")
-    void ziphashMismatch_streamsButDoesNotCache() throws Exception {
+    @DisplayName("no .ziphash is asked of the upstream: the GOPROXY protocol has none")
+    void doesNotAskTheUpstreamForAZiphash() throws Exception {
         final Storage storage = new InMemoryStorage();
-        final MeterRegistry registry = new SimpleMeterRegistry();
+        // A wrong hash would keep the zip out of the cache if asked.
         final FakeGoUpstream origin = new FakeGoUpstream(
             MODULE_ZIP,
             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
         );
-        final CachedProxySlice slice = buildSlice(origin, storage, registry);
-
+        final CachedProxySlice slice = buildSlice(origin, storage, new SimpleMeterRegistry());
         final Response response = slice.response(
             new RequestLine(RqMethod.GET, MODULE_PATH),
             Headers.EMPTY,
             Content.EMPTY
         ).join();
-
-        // Stream-through (T-P08): bytes already in flight when verify runs,
-        // so the client sees 200; cache stays empty so the next request
-        // re-fetches cleanly. Integrity metric still fires for observability.
-        assertEquals(RsStatus.OK, response.status(), "200 (bytes streamed to client)");
+        assertEquals(RsStatus.OK, response.status(), "200");
         assertArrayEquals(
             MODULE_ZIP,
             response.body().asBytesFuture().join(),
             "module bytes streamed to client"
         );
-        Thread.sleep(200);
-        assertFalse(storage.exists(MODULE_KEY).join(), "primary NOT in storage");
-        assertFalse(
-            storage.exists(new Key.From(MODULE_KEY.string() + ".sha256")).join(),
-            "sidecar NOT in storage"
-        );
-        final Counter counter = registry.find("pantera.proxy.cache.integrity_failure")
-            .tags(Tags.of("repo", "go-proxy-test", "algo", "sha256"))
-            .counter();
-        assertNotNull(counter, "integrity-failure counter registered");
-        assertEquals(1.0, counter.count(), "counter incremented once");
+        for (int attempt = 0; attempt < 100 && !storage.exists(MODULE_KEY).join(); ++attempt) {
+            Thread.sleep(50);
+        }
+        assertTrue(storage.exists(MODULE_KEY).join(), "zip in storage");
+        assertEquals(0, origin.ziphashCalls(), "no .ziphash asked of the upstream");
     }
 
     @Test
-    @DisplayName("matching .ziphash → primary + sidecar persisted; second GET served from cache")
-    void matchingZiphash_persistsAndServesFromCache() throws Exception {
+    @DisplayName("the zip is cached; second GET served from cache")
+    void cachesTheZipAndServesTheSecondRequestFromCache() throws Exception {
         final Storage storage = new InMemoryStorage();
         final MeterRegistry registry = new SimpleMeterRegistry();
         final FakeGoUpstream origin = new FakeGoUpstream(MODULE_ZIP, sha256Hex(MODULE_ZIP));
@@ -131,10 +118,6 @@ final class CachedProxySliceIntegrityTest {
             "first request serves module bytes"
         );
         assertTrue(storage.exists(MODULE_KEY).join(), "primary in storage");
-        assertTrue(
-            storage.exists(new Key.From(MODULE_KEY.string() + ".sha256")).join(),
-            "sha256 sidecar in storage (written from .ziphash upstream)"
-        );
         final int upstreamCallsBefore = origin.primaryCalls();
         final Response second = slice.response(
             new RequestLine(RqMethod.GET, MODULE_PATH),
@@ -220,30 +203,24 @@ final class CachedProxySliceIntegrityTest {
     }
 
     @Test
-    @DisplayName("no proxy event for a zip that failed verification and was never cached")
+    @DisplayName("no proxy event for a zip the upstream cut off, which was never cached")
     void queuesNoProxyEventWhenTheZipIsNotCached() throws Exception {
         final Storage storage = new InMemoryStorage();
-        final MeterRegistry registry = new SimpleMeterRegistry();
         final Queue<ProxyArtifactEvent> events = new ConcurrentLinkedQueue<>();
+        final FakeGoUpstream origin = new FakeGoUpstream(MODULE_ZIP, sha256Hex(MODULE_ZIP));
+        origin.cutBody();
         final CachedProxySlice slice = buildSlice(
-            new FakeGoUpstream(
-                MODULE_ZIP,
-                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-            ),
-            storage, registry, Optional.of(events)
+            origin, storage, new SimpleMeterRegistry(), Optional.of(events)
         );
-        slice.response(
+        final Response response = slice.response(
             new RequestLine(RqMethod.GET, MODULE_PATH), Headers.EMPTY, Content.EMPTY
-        ).join().body().asBytesFuture().join();
-        // The integrity counter moves when the verify decision has landed.
-        Counter counter = null;
-        for (int attempt = 0; attempt < 600 && counter == null; attempt += 1) {
-            counter = registry.find("pantera.proxy.cache.integrity_failure").counter();
-            if (counter == null) {
-                Thread.sleep(50);
-            }
-        }
-        assertNotNull(counter, "verification rejected the zip");
+        ).join();
+        assertThrows(
+            java.util.concurrent.CompletionException.class,
+            () -> response.body().asBytesFuture().join(),
+            "the client sees the cut"
+        );
+        Thread.sleep(300);
         assertFalse(storage.exists(MODULE_KEY).join(), "the zip is not cached");
         assertEquals(
             0, events.size(),
@@ -324,8 +301,10 @@ final class CachedProxySliceIntegrityTest {
         private final byte[] primary;
         private final String sha256Hex;
         private final AtomicInteger primaryCalls = new AtomicInteger();
+        private final AtomicInteger ziphashCalls = new AtomicInteger();
         private final java.util.concurrent.atomic.AtomicBoolean hold =
             new java.util.concurrent.atomic.AtomicBoolean();
+        private volatile boolean cut;
 
         FakeGoUpstream(final byte[] primary, final String sha256Hex) {
             this.primary = primary;
@@ -334,6 +313,15 @@ final class CachedProxySliceIntegrityTest {
 
         int primaryCalls() {
             return this.primaryCalls.get();
+        }
+
+        int ziphashCalls() {
+            return this.ziphashCalls.get();
+        }
+
+        /** Answer 200, then break the body after its first bytes. */
+        void cutBody() {
+            this.cut = true;
         }
 
         void holdPrimary(final boolean hold) {
@@ -346,6 +334,7 @@ final class CachedProxySliceIntegrityTest {
         ) {
             final String path = line.uri().getPath();
             if (path.endsWith(".ziphash")) {
+                this.ziphashCalls.incrementAndGet();
                 return CompletableFuture.completedFuture(
                     ResponseBuilder.ok()
                         .body(this.sha256Hex.getBytes(StandardCharsets.UTF_8))
@@ -353,6 +342,22 @@ final class CachedProxySliceIntegrityTest {
                 );
             }
             this.primaryCalls.incrementAndGet();
+            if (this.cut) {
+                return CompletableFuture.completedFuture(
+                    ResponseBuilder.ok().body(
+                        new Content.From(
+                            io.reactivex.Flowable.concat(
+                                io.reactivex.Flowable.just(
+                                    java.nio.ByteBuffer.wrap(this.primary, 0, 4)
+                                ),
+                                io.reactivex.Flowable.error(
+                                    new java.io.IOException("upstream cut the body")
+                                )
+                            )
+                        )
+                    ).build()
+                );
+            }
             if (this.hold.get()) {
                 final CompletableFuture<Response> future = new CompletableFuture<>();
                 final byte[] primaryBytes = this.primary;

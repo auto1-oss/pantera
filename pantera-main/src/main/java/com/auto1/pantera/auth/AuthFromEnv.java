@@ -55,8 +55,9 @@ public final class AuthFromEnv implements Authentication {
     @Override
     public Optional<AuthUser> user(final String username, final String password) {
         final Optional<AuthUser> result;
-        if (Objects.equals(Objects.requireNonNull(username), this.env.get(AuthFromEnv.ENV_NAME))
-            && Objects.equals(Objects.requireNonNull(password), this.env.get(AuthFromEnv.ENV_PASS))) {
+        if (username != null && password != null
+            && Objects.equals(username, this.env.get(AuthFromEnv.ENV_NAME))
+            && Objects.equals(password, this.env.get(AuthFromEnv.ENV_PASS))) {
             result = Optional.of(new AuthUser(username, "env"));
         } else {
             result = Optional.empty();

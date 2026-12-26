@@ -85,7 +85,7 @@ final class DownloadDirectForgeryTest {
             null, new RepoData(configs, new TestStoragesCache()), Policy.FREE
         ).register(router);
         final HttpServer server = vertx.createHttpServer().requestHandler(router)
-            .listen(0).toCompletionStage().toCompletableFuture()
+            .listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture()
             .get(30, TimeUnit.SECONDS);
         try {
             final String payload = REPO + "\n" + FILE + "\n" + System.currentTimeMillis();
@@ -96,7 +96,7 @@ final class DownloadDirectForgeryTest {
                 + "." + hmac(legacyKey, payload);
             final HttpResponse<Buffer> response = WebClient.create(vertx)
                 .get(
-                    server.actualPort(), "localhost",
+                    server.actualPort(), "127.0.0.1",
                     "/api/v1/repositories/" + REPO + "/artifact/download-direct"
                 )
                 .addQueryParam("token", forged)
@@ -199,14 +199,14 @@ final class DownloadDirectForgeryTest {
             com.auto1.pantera.index.ArtifactIndex.NOP, null, tokens
         ).register(router);
         return vertx.createHttpServer().requestHandler(router)
-            .listen(0).toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
+            .listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
     }
 
     private static HttpResponse<Buffer> fetch(
         final Vertx vertx, final int port, final String token
     ) throws Exception {
         return WebClient.create(vertx)
-            .get(port, "localhost", "/api/v1/repositories/" + REPO + "/artifact/download-direct")
+            .get(port, "127.0.0.1", "/api/v1/repositories/" + REPO + "/artifact/download-direct")
             .addQueryParam("token", token)
             .send().toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
     }

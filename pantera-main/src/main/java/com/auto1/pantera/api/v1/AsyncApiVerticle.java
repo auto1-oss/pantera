@@ -28,7 +28,6 @@ import com.auto1.pantera.db.dao.RepositoryDao;
 import com.auto1.pantera.db.dao.StorageAliasDao;
 import com.auto1.pantera.db.dao.UserDao;
 import com.auto1.pantera.db.dao.UserTokenDao;
-import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.index.ArtifactIndex;
 import com.auto1.pantera.index.reindex.CrudReindexRepos;
 import com.auto1.pantera.index.reindex.IndexReindex;
@@ -43,6 +42,7 @@ import com.auto1.pantera.settings.repo.CrudRepoSettings;
 import com.auto1.pantera.settings.users.CrudRoles;
 import com.auto1.pantera.settings.users.CrudUsers;
 import io.vertx.core.AbstractVerticle;
+import io.vertx.core.Promise;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.json.JsonObject;
@@ -79,6 +79,11 @@ public final class AsyncApiVerticle extends AbstractVerticle {
      * Actual port the server is listening on (set after listen succeeds).
      */
     private volatile int actualPort = -1;
+
+    /**
+     * Scheme the server answers on (set after listen succeeds).
+     */
+    private volatile String scheme;
 
     /**
      * Pantera security.
@@ -276,15 +281,33 @@ public final class AsyncApiVerticle extends AbstractVerticle {
 
     /**
      * Returns the actual port the server is listening on.
-     * Returns -1 if the server has not started yet.
+     * Returns -1 if the server has not started yet. A deployment of the verticle
+     * completes only once the server listens, so it is set by then.
      * @return Actual port or -1
      */
     public int actualPort() {
         return this.actualPort;
     }
 
+    /**
+     * Returns the scheme the server answers on: {@code https} with an enabled
+     * key store, else {@code http}. Null until the server listens.
+     * @return Scheme or null
+     */
+    public String scheme() {
+        return this.scheme;
+    }
+
+    /**
+     * Starts the API server. Its bind decides the start: the promise completes
+     * once the server listens and fails with the cause when the port cannot be
+     * bound, so the deployment of the verticle fails with it. Vert.x runs several
+     * instances of this verticle on one port, so the deployer logs the outcome
+     * once ({@code VertxMain}), not each instance.
+     * @param started Completed once the server listens
+     */
     @Override
-    public void start() {
+    public void start(final Promise<Void> started) {
         // T-S04: install the shared AuditService at boot. Admin handlers
         // pick it up via AuditServiceRegistry.instance().sharedService()
         // without taking a direct dependency on the concrete impl.
@@ -448,6 +471,13 @@ public final class AsyncApiVerticle extends AbstractVerticle {
             this.jwtTokens != null
                 ? (com.auto1.pantera.auth.UnifiedJwtAuthHandler) this.jwtTokens.auth()
                 : null;
+        // First-login password change (2.2.21): while the signed-in user must
+        // change the password, the filter refuses the API but for the change.
+        final java.util.Optional<com.auto1.pantera.auth.CachedMustChangePassword> cached =
+            this.settings.mustChangePassword();
+        final PasswordChangeGate passwordChange = new PasswordChangeGate(
+            cached.isPresent() ? cached.get() : com.auto1.pantera.auth.MustChangePassword.NONE
+        );
         router.route("/api/v1/*").handler(ctx -> {
             final String path = ctx.request().path();
             // Skip JWT auth ONLY for the exact public routes (registered before
@@ -474,8 +504,34 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                 return;
             }
             final String rawToken = authHeader.substring(7);
-            unifiedAuth.validatedAsync(rawToken).toCompletableFuture()
-                .thenAccept(validOpt -> {
+            // A lock after failed logins holds at the client address the
+            // sign-ins are counted at, or everywhere: the token is checked,
+            // told apart and counted there.
+            final String address = AuthHandler.clientIp(ctx);
+            final io.vertx.core.http.HttpMethod method = ctx.request().method();
+            final String route = ctx.normalizedPath();
+            unifiedAuth.validatedAsync(rawToken, address).toCompletableFuture()
+                .thenCompose(
+                    validOpt -> validOpt
+                        .filter(
+                            valid -> com.auto1.pantera.auth.ApiTokenTypeGate.allows(
+                                path, valid.type()
+                            )
+                        )
+                        .map(
+                            valid -> passwordChange.lookupAsync(method, route, valid.user().name())
+                        )
+                        .orElseGet(
+                            () -> java.util.concurrent.CompletableFuture.completedFuture(
+                                PasswordChangeGate.Lookup.NONE
+                            )
+                        )
+                        .thenApply(found -> java.util.Map.entry(validOpt, found))
+                )
+                .thenAccept(checked -> {
+                    final java.util.Optional<
+                        com.auto1.pantera.auth.UnifiedJwtAuthHandler.ValidatedToken> validOpt =
+                        checked.getKey();
                     if (validOpt.isPresent()) {
                         final com.auto1.pantera.auth.UnifiedJwtAuthHandler.ValidatedToken valid =
                             validOpt.get();
@@ -489,6 +545,20 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                             return;
                         }
                         final com.auto1.pantera.http.auth.AuthUser authUser = valid.user();
+                        // Every token of a user who must change the password
+                        // reaches /auth/me, /auth/refresh and the own
+                        // password change only. The flag was read in the stage
+                        // of the token check, off the event loop.
+                        if (passwordChange.refuses(
+                            method, route, authUser.name(),
+                            new ApiAuditContext(ctx).value(), checked.getValue()
+                        )) {
+                            ApiResponse.sendError(
+                                ctx, 403, "PASSWORD_CHANGE_REQUIRED",
+                                "Change your password before using the API"
+                            );
+                            return;
+                        }
                         // Bridge into Vert.x User so ctx.user().principal() works
                         // for all downstream handlers (me, generate, list, settings, etc.)
                         // The verified type and JTI ride along so /auth/refresh can
@@ -501,7 +571,7 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                         ctx.setUser(io.vertx.ext.auth.User.fromToken(rawToken));
                         ctx.user().principal().mergeIn(principal);
                         ctx.next();
-                    } else if (unifiedAuth.ownerLocked(rawToken)) {
+                    } else if (unifiedAuth.ownerLocked(rawToken, address)) {
                         // The session or key is fine; its user is locked
                         // after failed logins. The UI shows this message.
                         ApiResponse.sendError(
@@ -517,9 +587,7 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                         final boolean locked = unifiedAuth.rejected(
                             rawToken,
                             new com.auto1.pantera.http.auth.LoginSource(
-                                ctx.request().remoteAddress() == null
-                                    ? "" : ctx.request().remoteAddress().host(),
-                                ctx.request().getHeader("User-Agent"), "api"
+                                address, ctx.request().getHeader("User-Agent"), "api"
                             )
                         ).filter(
                             refusal -> refusal.status() == com.auto1.pantera.http.RsStatus.FORBIDDEN
@@ -593,7 +661,8 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                     ? new com.auto1.pantera.db.dao.UserTokenDao(this.dataSource) : null;
             new UserHandler(
                 users, this.caches, this.security, blocklist, utDao,
-                this.settings.cachedLocalEnabledFilter().orElse(null)
+                this.settings.cachedLocalEnabledFilter().orElse(null),
+                this.settings.mustChangePassword().orElse(null)
             ).register(router);
         }
         // Account lock: who is locked, and the unlock of one user or all.
@@ -664,7 +733,9 @@ public final class AsyncApiVerticle extends AbstractVerticle {
                 new AuthSettingsDao(this.dataSource),
                 new UserTokenDao(this.dataSource),
                 this.jwtTokens != null ? this.jwtTokens.blocklist() : null,
-                this.security.policy()
+                this.security.policy(),
+                com.auto1.pantera.security.pgp.ScopedKeyrings.active(),
+                this.settings.cacheInvalidationPubSub()
             ).register(router);
             new SecurityPolicySettingsHandler(
                 new AuthSettingsDao(this.dataSource), this.security.policy(),
@@ -709,28 +780,12 @@ public final class AsyncApiVerticle extends AbstractVerticle {
             .onComplete(res -> {
                 if (res.succeeded()) {
                     this.actualPort = res.result().actualPort();
+                    this.scheme = schema;
+                    started.complete();
+                } else {
+                    started.fail(res.cause());
                 }
-                EcsLogger.info("com.auto1.pantera.api.v1")
-                    .message("AsyncApiVerticle started")
-                    .eventCategory("api")
-                    .eventAction("server_start")
-                    .eventOutcome("success")
-                    .field("url.port", this.actualPort)
-                    .field("url.scheme", schema)
-                    .field("log.source", "application")
-                    .log();
-            })
-            .onFailure(
-                err -> EcsLogger.error("com.auto1.pantera.api.v1")
-                    .message("Failed to start AsyncApiVerticle")
-                    .eventCategory("api")
-                    .eventAction("server_start")
-                    .eventOutcome("failure")
-                    .field("url.port", this.port)
-                    .error(err)
-                    .field("log.source", "application")
-                    .log()
-            );
+            });
     }
 
     /**

@@ -41,12 +41,14 @@ curl http://localhost:8080/.version
 
 ### Thread Dumps
 
+The image has no shell and no JDK tools; `jattach` stands in for `jstack`, `jmap` and `jcmd`, and Java is process 1.
+
 ```bash
 # Using jattach (installed in the Docker image)
-docker exec pantera jattach 1 threaddump
+docker exec pantera jattach 1 threaddump > threaddump.txt
 
-# Using jstack (if JDK is available)
-docker exec pantera jstack 1 > /tmp/threaddump.txt
+# On Kubernetes
+kubectl exec <pod> -- jattach 1 threaddump > threaddump.txt
 ```
 
 ### Heap Dumps
@@ -129,7 +131,7 @@ curl -s http://localhost:8087/metrics/vertx | grep jvm_memory
 |-------|----------|
 | Container is not running | `docker start pantera` or check why it exited: `docker logs pantera` |
 | pantera.yml is missing or invalid | Verify the file is mounted correctly at `/etc/pantera/pantera.yml` |
-| Port conflict | Another process is using port 8080. Check with `lsof -i :8080` |
+| Port conflict | Another process holds the main, API or metrics port, or the dedicated port of a repository: Pantera logs an `ERROR` naming the port and exits with status 1. Check with `lsof -i :<port>` |
 | Volume permission error | All volumes must be owned by UID 2021, GID 2020: `chown -R 2021:2020 /path/to/data` |
 | Startup failure (migration error) | Check logs for Flyway or database errors |
 
@@ -179,11 +181,15 @@ curl -X POST http://localhost:8086/api/v1/auth/token \
 # Causes of recent 5xx answers, most frequent first
 docker logs pantera 2>&1 | jq -r 'select(.["event.outcome"] == "failure" and (.["http.response.status_code"] // 0) >= 500 and .["log.logger"] != "http.access") | .["event.reason"]' | sort | uniq -c | sort -rn
 
-# Test upstream connectivity from inside the container
-docker exec pantera curl -I https://repo1.maven.org/maven2
+# Test upstream connectivity from the container's network (the image has no
+# curl: run one in a container that shares the network of the Pantera container)
+docker run --rm --network container:pantera curlimages/curl -I https://repo1.maven.org/maven2
 
 # Check DNS resolution
-docker exec pantera nslookup repo1.maven.org
+docker run --rm --network container:pantera busybox nslookup repo1.maven.org
+
+# On Kubernetes: a debug container in the pod
+kubectl debug -it <pod> --image=nicolaka/netshoot --target=<container> -- curl -I https://repo1.maven.org/maven2
 
 # Check proxy timeout settings
 docker logs pantera 2>&1 | jq 'select(.message | contains("timeout"))'
@@ -198,7 +204,7 @@ docker logs pantera 2>&1 | jq 'select(.message | contains("timeout"))'
 | Proxy timeout too short | Increase `proxy_timeout` in `meta.http_client` (default: 120s) |
 | Connection pool exhausted | Increase `max_connections_per_destination` or `connection_acquire_timeout` |
 | Corporate firewall blocking | Configure HTTP proxy or whitelist upstream domains |
-| SSL/TLS certificate issues | Ensure upstream certificates are trusted by the JVM |
+| SSL/TLS certificate issues (`PKIX path building failed` in the log) | The upstream's certificate authority is not in the JVM's trust store. For your own authority, give the JVM a store that holds the image's authorities and yours: see [Trusting Your Own Certificate Authorities](installation.md#trusting-your-own-certificate-authorities) |
 
 ---
 
@@ -345,8 +351,8 @@ To prevent future issues, consider reducing `minimum_allowed_age` or disabling c
 **Diagnosis:**
 
 ```bash
-# Verify Valkey is reachable
-docker exec pantera nc -z valkey 6379
+# Verify Valkey is reachable from the network of the Pantera container
+docker run --rm --network container:pantera nicolaka/netshoot nc -z valkey 6379
 
 # Check Valkey status
 docker exec valkey valkey-cli ping
@@ -481,7 +487,7 @@ Registries that serve archives without a content-coding (Maven Central, npmjs, P
 
 Restarting a node is not a fix: with Valkey the entry lives on in L2 and is
 promoted back into the restarted node's L1 on the next request. See the
-[REST API Reference](../rest-api-reference.md#19-admin-cache-tools).
+[REST API Reference](../rest-api-reference.md#20-admin-cache-tools).
 
 ### Emitted Links Point at the Wrong Hostname
 
@@ -521,8 +527,11 @@ at the old host indefinitely.
 3. Decide what the base should be derived from instead:
 
    - **One hostname:** set `client_base_url` (Settings -> Client-Facing Base
-     URL). It is enforced for every repository without its own `url:`, and
-     `Host`/`X-Forwarded-*` are then not consulted at all.
+     URL). It is enforced for every repository on the main port without its
+     own `url:`, and `Host`/`X-Forwarded-*` are then not consulted at all for
+     them. A repository on its own `port` still links to the origin it is
+     served on, under the allowlist, trust and scheme settings: keep
+     `client_base_host_allowlist` listing each such port's `host:port`.
    - **Several hostnames:** leave `client_base_url` empty, set
      `trust_forwarded_headers` to `true`, and list every hostname you serve in
      `client_base_host_allowlist`. Host-only derivation forces scheme `http`,

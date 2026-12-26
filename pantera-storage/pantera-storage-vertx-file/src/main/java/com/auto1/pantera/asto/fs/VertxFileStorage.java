@@ -45,7 +45,6 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
@@ -260,7 +259,7 @@ public final class VertxFileStorage implements Storage {
                 }
                 // Create temp file in .tmp directory at storage root to avoid filename length issues
                 // Using parent directory could still exceed 255-byte limit if parent path is long
-                return VertxFileStorage.reserveTmp(this.dir.resolve(".tmp"));
+                return new TmpFile(this.dir.resolve(".tmp")).create();
             })
             .subscribeOn(RxHelper.blockingScheduler(this.vertx.getDelegate()))
             .flatMapCompletable(
@@ -330,32 +329,6 @@ public final class VertxFileStorage implements Storage {
         return this.vertx.fileSystem().rxMove(
             tmp.toString(), target.toString(), new CopyOptions().setReplaceExisting(true)
         );
-    }
-
-    /**
-     * Create a fresh, empty temp file under {@code tmpDir}. Once the file
-     * exists the directory is not empty, so a concurrent empty-directory
-     * cleanup cannot remove it under the upload; the brief window between
-     * creating the directory and the file is retried.
-     * @param tmpDir Temp directory
-     * @return The temp file
-     * @throws IOException On a file-system error
-     */
-    private static Path reserveTmp(final Path tmpDir) throws IOException {
-        final Path tmp = tmpDir.resolve(UUID.randomUUID().toString());
-        int attempt = 0;
-        while (true) {
-            Files.createDirectories(tmpDir);
-            try {
-                Files.createFile(tmp);
-                return tmp;
-            } catch (final NoSuchFileException raced) {
-                attempt += 1;
-                if (attempt >= 3) {
-                    throw raced;
-                }
-            }
-        }
     }
 
     /**

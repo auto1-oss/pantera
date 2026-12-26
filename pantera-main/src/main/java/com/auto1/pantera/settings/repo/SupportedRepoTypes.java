@@ -35,6 +35,7 @@ public final class SupportedRepoTypes {
         "docker", "docker-proxy", "docker-group",
         "go", "go-proxy", "go-group",
         "php", "php-proxy", "php-group",
+        "terraform-proxy",
         "gem", "gem-group",
         "helm", "rpm", "nuget", "deb", "conda", "conan", "hexpm"
     );

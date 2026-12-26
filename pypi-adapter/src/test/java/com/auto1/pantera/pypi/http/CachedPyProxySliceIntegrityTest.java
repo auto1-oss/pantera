@@ -65,61 +65,37 @@ final class CachedPyProxySliceIntegrityTest {
         "/alarmtime/alarmtime-0.1.5-py3-none-any.whl";
 
     @Test
-    @DisplayName("upstream SHA-256 mismatch → bytes streamed to client; cache stays empty; integrity metric increments (T-P06)")
-    void sha256Mismatch_streamsButDoesNotCache() throws Exception {
+    @DisplayName("checksum files are not asked of the upstream: pypi.org publishes none")
+    void doesNotAskTheUpstreamForChecksumFiles() throws Exception {
         final Storage storage = new InMemoryStorage();
-        final MeterRegistry registry = new SimpleMeterRegistry();
-        final FakePyUpstream origin = new FakePyUpstream(
-            WHEEL_BYTES,
-            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-            null,
-            null
-        );
-        final CachedPyProxySlice slice = buildSlice(origin, storage, registry);
-
+        // Wrong checksums would keep the wheel out of the cache if asked.
+        final String wrong = "ffffffffffffffffffffffffffffffff";
+        final FakePyUpstream origin = new FakePyUpstream(WHEEL_BYTES, wrong, wrong, wrong);
+        final CachedPyProxySlice slice = buildSlice(origin, storage, new SimpleMeterRegistry());
         final Response response = slice.response(
             new RequestLine(RqMethod.GET, WHEEL_PATH),
             Headers.EMPTY,
             Content.EMPTY
         ).join();
-
-        // Stream-through (T-P06): the bytes were already in flight when the
-        // verify step ran, so the client receives 200 with the wheel bytes.
-        // The cache stays empty so the next request re-fetches cleanly; the
-        // integrity-failure metric still fires for observability.
-        assertEquals(RsStatus.OK, response.status(), "200 (bytes streamed to client)");
-        // Drain the body so the verify-and-commit step runs and the integrity
-        // counter increments.
+        assertEquals(RsStatus.OK, response.status(), "200");
         assertArrayEquals(
             WHEEL_BYTES,
             response.body().asBytesFuture().join(),
             "wheel bytes streamed to client"
         );
-        // Wait briefly for the async commit step to drop the temp file.
-        Thread.sleep(200);
-        assertFalse(storage.exists(WHEEL_KEY).join(), "primary NOT in storage");
-        assertFalse(
-            storage.exists(new Key.From(WHEEL_KEY.string() + ".sha256")).join(),
-            "sha256 sidecar NOT in storage"
-        );
-        final Counter counter = registry.find("pantera.proxy.cache.integrity_failure")
-            .tags(Tags.of("repo", "pypi-proxy-test", "algo", "sha256"))
-            .counter();
-        assertNotNull(counter, "integrity-failure counter registered");
-        assertEquals(1.0, counter.count(), "counter incremented once");
+        for (int attempt = 0; attempt < 100 && !storage.exists(WHEEL_KEY).join(); ++attempt) {
+            Thread.sleep(50);
+        }
+        assertTrue(storage.exists(WHEEL_KEY).join(), "wheel in storage");
+        assertEquals(0, origin.sidecarCalls(), "no checksum file asked of the upstream");
     }
 
     @Test
-    @DisplayName("matching sidecars → primary + sha256 sidecar readable; second GET served from cache")
-    void matchingSidecars_persistsAndServesFromCache() throws Exception {
+    @DisplayName("the wheel is cached; second GET served from cache")
+    void cachesTheWheelAndServesTheSecondRequestFromCache() throws Exception {
         final Storage storage = new InMemoryStorage();
         final MeterRegistry registry = new SimpleMeterRegistry();
-        final FakePyUpstream origin = new FakePyUpstream(
-            WHEEL_BYTES,
-            sha256Hex(WHEEL_BYTES),
-            md5Hex(WHEEL_BYTES),
-            null
-        );
+        final FakePyUpstream origin = new FakePyUpstream(WHEEL_BYTES, null, null, null);
         final CachedPyProxySlice slice = buildSlice(origin, storage, registry);
 
         final Response first = slice.response(
@@ -138,14 +114,6 @@ final class CachedPyProxySliceIntegrityTest {
             WHEEL_BYTES,
             storage.value(WHEEL_KEY).join().asBytes(),
             "primary bytes match"
-        );
-        assertTrue(
-            storage.exists(new Key.From(WHEEL_KEY.string() + ".sha256")).join(),
-            "sha256 sidecar in storage"
-        );
-        assertTrue(
-            storage.exists(new Key.From(WHEEL_KEY.string() + ".md5")).join(),
-            "md5 sidecar in storage"
         );
 
         final int upstreamCallsBefore = origin.primaryCalls();
@@ -240,6 +208,85 @@ final class CachedPyProxySliceIntegrityTest {
         );
     }
 
+    @Test
+    @DisplayName("the origin is told the wheel is stored here, so it keeps no copy of its own")
+    void tellsTheOriginThatItStoresTheWheel() throws Exception {
+        final FakePyUpstream origin = new FakePyUpstream(WHEEL_BYTES, null, null, null);
+        buildSlice(origin, new InMemoryStorage(), new SimpleMeterRegistry()).response(
+            new RequestLine(RqMethod.GET, WHEEL_PATH), Headers.EMPTY, Content.EMPTY
+        ).join().body().asBytesFuture().join();
+        assertEquals(
+            java.util.List.of("true"),
+            origin.primaryHeaders().values(ProxySlice.STORED_BY_CALLER),
+            "the origin's own copy would be stored unchecked"
+        );
+    }
+
+    @Test
+    @DisplayName("a wheel that differs from the digest its stored page lists is not cached")
+    void doesNotCacheAWheelThatDiffersFromTheDigestItsPageLists() throws Exception {
+        final Storage storage = new InMemoryStorage();
+        final MeterRegistry registry = new SimpleMeterRegistry();
+        storePage(storage, "f".repeat(64));
+        final CachedPyProxySlice slice = buildSlice(
+            new FakePyUpstream(WHEEL_BYTES, null, null, null), storage, registry
+        );
+        final Response response = slice.response(
+            new RequestLine(RqMethod.GET, WHEEL_PATH), Headers.EMPTY, Content.EMPTY
+        ).join();
+        assertArrayEquals(
+            WHEEL_BYTES,
+            response.body().asBytesFuture().join(),
+            "the client gets the bytes, and checks them against the page itself"
+        );
+        Counter failures = null;
+        for (int attempt = 0; attempt < 100 && failures == null; ++attempt) {
+            Thread.sleep(50);
+            failures = registry.find("pantera.proxy.cache.integrity_failure")
+                .tags(Tags.of("algo", "sha256")).counter();
+        }
+        assertNotNull(failures, "the mismatch is counted");
+        assertEquals(1.0, failures.count(), "one mismatch");
+        assertFalse(storage.exists(WHEEL_KEY).join(), "the wheel is not cached");
+    }
+
+    @Test
+    @DisplayName("a wheel that matches the digest its stored page lists is cached without it")
+    void cachesAWheelThatMatchesTheDigestItsPageLists() throws Exception {
+        final Storage storage = new InMemoryStorage();
+        storePage(storage, sha256Hex(WHEEL_BYTES));
+        final CachedPyProxySlice slice = buildSlice(
+            new FakePyUpstream(WHEEL_BYTES, null, null, null), storage, new SimpleMeterRegistry()
+        );
+        slice.response(
+            new RequestLine(RqMethod.GET, WHEEL_PATH), Headers.EMPTY, Content.EMPTY
+        ).join().body().asBytesFuture().join();
+        for (int attempt = 0; attempt < 100 && !storage.exists(WHEEL_KEY).join(); ++attempt) {
+            Thread.sleep(50);
+        }
+        assertTrue(storage.exists(WHEEL_KEY).join(), "the wheel is cached");
+        assertFalse(
+            storage.exists(new Key.From(WHEEL_KEY.string() + ".sha256")).join(),
+            "the digest stays in the page, not next to the wheel"
+        );
+    }
+
+    /**
+     * Store the project page of the wheel, listing it with a sha256.
+     * @param storage Storage
+     * @param sha256 Digest the page lists
+     */
+    private static void storePage(final Storage storage, final String sha256) {
+        storage.save(
+            new Key.From("alarmtime.json"),
+            new Content.From(
+                ("{\"files\":[{\"filename\":\"alarmtime-0.1.5-py3-none-any.whl\","
+                    + "\"hashes\":{\"sha256\":\"" + sha256 + "\"}}]}")
+                    .getBytes(StandardCharsets.UTF_8)
+            )
+        ).join();
+    }
+
     private static CachedPyProxySlice buildSlice(
         final Slice origin, final Storage storage, final MeterRegistry registry
     ) throws Exception {
@@ -299,6 +346,7 @@ final class CachedPyProxySliceIntegrityTest {
         private final String md5;
         private final String sha512;
         private final AtomicInteger primaryCalls = new AtomicInteger();
+        private final AtomicInteger sidecarCalls = new AtomicInteger();
         private final java.util.concurrent.atomic.AtomicReference<Headers> lastPrimaryHeaders =
             new java.util.concurrent.atomic.AtomicReference<>(Headers.EMPTY);
         private final java.util.concurrent.atomic.AtomicBoolean hold =
@@ -320,6 +368,10 @@ final class CachedPyProxySliceIntegrityTest {
             return this.primaryCalls.get();
         }
 
+        int sidecarCalls() {
+            return this.sidecarCalls.get();
+        }
+
         Headers primaryHeaders() {
             return this.lastPrimaryHeaders.get();
         }
@@ -333,6 +385,9 @@ final class CachedPyProxySliceIntegrityTest {
             final RequestLine line, final Headers headers, final Content body
         ) {
             final String path = line.uri().getPath();
+            if (path.endsWith(".sha256") || path.endsWith(".md5") || path.endsWith(".sha512")) {
+                this.sidecarCalls.incrementAndGet();
+            }
             if (path.endsWith(".sha256")) {
                 return serveOrNotFound(this.sha256);
             }

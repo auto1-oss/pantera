@@ -469,7 +469,7 @@ final class GuardedPasswordsTest {
             "no push is sent during the pause, no lock",
             List.of(
                 String.valueOf(this.provider.calls.get()),
-                String.valueOf(this.logins.passwordLocked("alice"))
+                String.valueOf(this.logins.passwordLocked("alice", ""))
             ),
             new IsEqual<>(List.of("2", "false"))
         );
@@ -520,6 +520,113 @@ final class GuardedPasswordsTest {
         MatcherAssert.assertThat(
             "the provider is asked for every sign-in on the form and the sign-in endpoint",
             this.provider.calls.get(), new IsEqual<>(3)
+        );
+    }
+
+    @Test
+    void lockAtOneAddressLeavesAnotherOpen() {
+        this.policy.set(new FailedLoginsConfig(0, 1, 60, 3, 0, 0, false));
+        final LoginSource guesser =
+            new LoginSource("192.0.2.66", "curl/8", LoginSource.REPOSITORY);
+        final LoginSource build =
+            new LoginSource("198.51.100.9", "Apache-Maven/3.9", LoginSource.REPOSITORY);
+        for (int idx = 0; idx < 3; idx += 1) {
+            new PasswordCheck(this.guard, guesser).now("alice", "wrong");
+        }
+        MatcherAssert.assertThat(
+            "the address that guessed is refused even with the right password",
+            new PasswordCheck(this.guard, guesser).now("alice", GuardedPasswordsTest.RIGHT)
+                .refusal().map(AuthRefusal::reason),
+            new IsEqual<>(Optional.of("account_locked"))
+        );
+        MatcherAssert.assertThat(
+            "the user's build signs in from its own address",
+            new PasswordCheck(this.guard, build).now("alice", GuardedPasswordsTest.RIGHT)
+                .user().isPresent(),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "and its success leaves the lock of the other address",
+            this.logins.passwordLocked("alice", "192.0.2.66"), new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void buildSigningInBetweenGuessesLeavesTheirCountAlone() {
+        this.policy.set(new FailedLoginsConfig(0, 1, 60, 3, 0, 0, false));
+        final LoginSource guesser =
+            new LoginSource("192.0.2.66", "curl/8", LoginSource.REPOSITORY);
+        final LoginSource build =
+            new LoginSource("198.51.100.9", "Apache-Maven/3.9", LoginSource.REPOSITORY);
+        final List<Boolean> signed = new ArrayList<>(3);
+        PasswordCheck.Outcome guess = null;
+        for (int idx = 0; idx < 3; idx += 1) {
+            this.clock.set(this.clock.get().plusSeconds(5L));
+            guess = new PasswordCheck(this.guard, guesser).now("alice", "wrong");
+            this.clock.set(this.clock.get().plusSeconds(5L));
+            signed.add(
+                new PasswordCheck(this.guard, build).now("alice", GuardedPasswordsTest.RIGHT)
+                    .user().isPresent()
+            );
+        }
+        MatcherAssert.assertThat(
+            "the build signs in between the guesses", signed,
+            new IsEqual<>(List.of(true, true, true))
+        );
+        MatcherAssert.assertThat(
+            "its successes do not reset the guesses: the third locks the guesser's address",
+            guess.refusal().map(AuthRefusal::reason),
+            new IsEqual<>(Optional.of("account_locked"))
+        );
+        MatcherAssert.assertThat(
+            "the guesser stays locked, the build does not",
+            List.of(
+                this.logins.passwordLocked("alice", "192.0.2.66"),
+                this.logins.passwordLocked("alice", "198.51.100.9")
+            ),
+            new IsEqual<>(List.of(true, false))
+        );
+    }
+
+    @Test
+    void rememberedLoginIsNotHandedToALockedAddress() {
+        this.policy.set(new FailedLoginsConfig(0, 1, 60, 3, 0, 0, false));
+        final LoginSource guesser =
+            new LoginSource("192.0.2.66", "curl/8", LoginSource.REPOSITORY);
+        for (int idx = 0; idx < 3; idx += 1) {
+            new PasswordCheck(this.guard, guesser).now("alice", "wrong");
+        }
+        new PasswordCheck(
+            this.guard,
+            new LoginSource("198.51.100.9", "Apache-Maven/3.9", LoginSource.REPOSITORY)
+        ).now("alice", GuardedPasswordsTest.RIGHT);
+        MatcherAssert.assertThat(
+            "the answer remembered for one address does not open a locked one",
+            new PasswordCheck(this.guard, guesser).now("alice", GuardedPasswordsTest.RIGHT)
+                .refusal().map(AuthRefusal::reason),
+            new IsEqual<>(Optional.of("account_locked"))
+        );
+    }
+
+    @Test
+    void fullLockRefusesEveryAddress() {
+        this.policy.set(new FailedLoginsConfig(0, 1, 60, 3, 0, 0, false));
+        for (final String address : List.of("203.0.113.1", "203.0.113.2", "203.0.113.3")) {
+            new PasswordCheck(
+                this.guard, new LoginSource(address, "curl/8", LoginSource.REPOSITORY)
+            ).now("alice", "wrong");
+        }
+        final int before = this.provider.calls.get();
+        MatcherAssert.assertThat(
+            "an address that never guessed is refused as locked",
+            new PasswordCheck(
+                this.guard,
+                new LoginSource("198.51.100.9", "Apache-Maven/3.9", LoginSource.REPOSITORY)
+            ).now("alice", GuardedPasswordsTest.RIGHT).refusal().map(AuthRefusal::reason),
+            new IsEqual<>(Optional.of("account_locked"))
+        );
+        MatcherAssert.assertThat(
+            "and no provider is asked", this.provider.calls.get(), new IsEqual<>(before)
         );
     }
 

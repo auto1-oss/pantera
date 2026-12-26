@@ -1,0 +1,7 @@
+---
+repo:
+  type: npm
+  port: 8082
+  storage:
+    type: fs
+    path: /var/pantera/data/

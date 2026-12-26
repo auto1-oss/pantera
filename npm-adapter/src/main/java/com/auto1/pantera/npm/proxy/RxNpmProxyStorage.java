@@ -18,6 +18,7 @@ import com.auto1.pantera.http.PanteraHttpException;
 import com.auto1.pantera.http.RsStatus;
 import com.auto1.pantera.http.context.ContextualExecutor;
 import com.auto1.pantera.http.log.EcsLogger;
+import com.auto1.pantera.http.log.FailureCause;
 import com.auto1.pantera.http.misc.StorageExecutors;
 import com.auto1.pantera.npm.misc.AbbreviatedMetadataStream;
 import com.auto1.pantera.npm.proxy.model.NpmAsset;
@@ -45,6 +46,11 @@ import java.util.function.BiConsumer;
  * It uses underlying RxStorage and works in Rx-way.
  */
 public final class RxNpmProxyStorage implements NpmProxyStorage {
+    /**
+     * Reason and {@code event.action} of a read that ran out of file descriptors.
+     */
+    private static final String FILE_DESCRIPTORS = "file_descriptors_exhausted";
+
     /**
      * Underlying storage.
      */
@@ -458,17 +464,45 @@ public final class RxNpmProxyStorage implements NpmProxyStorage {
             // group's circuit breaker. Found by the CI perf gate — a
             // 60s/30rps ramp reliably produced 5xx bursts through this
             // window and tripped the per-member breaker.
-            EcsLogger.warn("com.auto1.pantera.npm.proxy")
-                .message("Cache entry present but unreadable — treating as miss (concurrent save in flight?)")
-                .eventCategory("web")
-                .eventAction("cache_read_race")
-                .eventOutcome("failure")
-                .field("url.path", path)
-                .error(err)
-                .field("log.source", "application")
-                .log();
+            if (FILE_DESCRIPTORS.equals(RxNpmProxyStorage.readFailureAction(err))) {
+                EcsLogger.error("com.auto1.pantera.npm.proxy")
+                    .message("Out of file descriptors reading a cached entry; served as a miss")
+                    .eventCategory("file")
+                    .eventAction(FILE_DESCRIPTORS)
+                    .eventOutcome("failure")
+                    .field("url.path", path)
+                    .error(err)
+                    .field("log.source", "application")
+                    .log();
+            } else {
+                EcsLogger.warn("com.auto1.pantera.npm.proxy")
+                    .message("Cache entry present but unreadable — treating as miss (concurrent save in flight?)")
+                    .eventCategory("web")
+                    .eventAction("cache_read_race")
+                    .eventOutcome("failure")
+                    .field("url.path", path)
+                    .error(err)
+                    .field("log.source", "application")
+                    .log();
+            }
             return Maybe.empty();
         });
+    }
+
+    /**
+     * The {@code event.action} for a cached entry that could not be read.
+     * @param err Read failure
+     * @return {@code file_descriptors_exhausted} when the process ran out of
+     *  file descriptors, else {@code cache_read_race}
+     */
+    static String readFailureAction(final Throwable err) {
+        final String action;
+        if (RxNpmProxyStorage.FILE_DESCRIPTORS.equals(new FailureCause(err).reason())) {
+            action = RxNpmProxyStorage.FILE_DESCRIPTORS;
+        } else {
+            action = "cache_read_race";
+        }
+        return action;
     }
 
     @Override

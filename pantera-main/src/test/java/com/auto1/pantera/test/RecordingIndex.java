@@ -27,6 +27,14 @@ import java.util.concurrent.CopyOnWriteArrayList;
  */
 public final class RecordingIndex implements ArtifactIndex {
 
+    @Override
+    public CompletableFuture<Integer> removeVersion(
+        final String repoName, final String name, final String version
+    ) {
+        return CompletableFuture.completedFuture(0);
+    }
+
+
     /**
      * Rows as {@code repo|path}.
      */

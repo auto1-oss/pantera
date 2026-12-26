@@ -189,13 +189,18 @@ public final class UnifiedJwtAuthHandler implements TokenAuthentication {
 
     @Override
     public CompletionStage<PasswordCheck.Outcome> check(final String token) {
-        return this.checked(token, new LoginSource("", "", LoginSource.REPOSITORY));
+        return this.checked(
+            token,
+            new LoginSource(UserEnabledCheck.requestAddress(), "", LoginSource.REPOSITORY)
+        );
     }
 
     @Override
     public CompletionStage<PasswordCheck.Outcome> check(
         final String token, final Headers request
     ) {
+        // The request names its client address, or has none: a lock is
+        // checked for that address, and the lock of every address.
         return this.checked(token, new LoginSource(request));
     }
 
@@ -247,7 +252,7 @@ public final class UnifiedJwtAuthHandler implements TokenAuthentication {
             TraceContextExecutor.wrapSupplier(
                 () -> {
                     AuthRefusal.take();
-                    final Optional<AuthUser> user = this.validate(token)
+                    final Optional<AuthUser> user = this.validate(token, source.clientIp())
                         .filter(valid -> valid.type() != TokenType.REFRESH)
                         .map(ValidatedToken::user);
                     final Optional<AuthRefusal> refusal = AuthRefusal.take();
@@ -271,19 +276,22 @@ public final class UnifiedJwtAuthHandler implements TokenAuthentication {
     }
 
     /**
-     * Whether a token is one of a locked user: it carries a valid
-     * signature of this installation, is not expired, and its subject is
-     * locked. For a caller that has to tell "locked" from "invalid" after
-     * a failed validation.
+     * Whether a token is one of a user locked at a client address: it
+     * carries a valid signature of this installation, is not expired, and
+     * its subject is locked there or at every address. For a caller that has
+     * to tell "locked" from "invalid" after a failed validation; it passes
+     * the address it validated with.
      *
      * @param token JWT string
-     * @return True for a token whose owner is locked
+     * @param address Client address of the request, null or empty when
+     *  unknown
+     * @return True for a token whose owner is locked there
      */
-    public boolean ownerLocked(final String token) {
+    public boolean ownerLocked(final String token, final String address) {
         boolean locked;
         try {
             final String sub = this.verifier.verify(token).getSubject();
-            locked = sub != null && this.enabledCheck.isLocked(sub);
+            locked = sub != null && this.enabledCheck.isLocked(sub, address);
         } catch (final JWTVerificationException ex) {
             // Not a token of ours, or expired: it says nothing about a lock.
             locked = false;
@@ -294,13 +302,27 @@ public final class UnifiedJwtAuthHandler implements TokenAuthentication {
     /**
      * Full validation returning the verified type and JTI alongside the
      * principal. Same signature / expiry / JTI-ownership / blocklist /
-     * enabled checks as {@link #user(String)}.
+     * enabled checks as {@link #user(String)}. A lock is checked for the
+     * client address of this thread ({@link UserEnabledCheck#requestAddress()}).
      *
      * @param token JWT string
      * @return Validated token, or empty when the token is not acceptable
      */
     public Optional<ValidatedToken> validated(final String token) {
-        final Optional<ValidatedToken> res = this.validate(token);
+        return this.validated(token, UserEnabledCheck.requestAddress());
+    }
+
+    /**
+     * Full validation for a request from a client address: a lock of the
+     * owner is checked for that address and for every address.
+     *
+     * @param token JWT string
+     * @param address Client address of the request, null or empty when
+     *  unknown
+     * @return Validated token, or empty when the token is not acceptable
+     */
+    public Optional<ValidatedToken> validated(final String token, final String address) {
+        final Optional<ValidatedToken> res = this.validate(token, address);
         // This caller reads no refusal: none may stay on its thread.
         AuthRefusal.take();
         return res;
@@ -308,17 +330,32 @@ public final class UnifiedJwtAuthHandler implements TokenAuthentication {
 
     /**
      * Asynchronous form of {@link #validated(String)}; the validation may
-     * touch the DB (JTI lookup) so it never runs on the event loop.
+     * touch the DB (JTI lookup) so it never runs on the event loop. The
+     * client address is taken on the calling thread.
      *
      * @param token JWT string
      * @return Future with the validated token, or empty
      */
     public CompletionStage<Optional<ValidatedToken>> validatedAsync(final String token) {
+        return this.validatedAsync(token, UserEnabledCheck.requestAddress());
+    }
+
+    /**
+     * Asynchronous form of {@link #validated(String, String)}.
+     *
+     * @param token JWT string
+     * @param address Client address of the request, null or empty when
+     *  unknown
+     * @return Future with the validated token, or empty
+     */
+    public CompletionStage<Optional<ValidatedToken>> validatedAsync(
+        final String token, final String address
+    ) {
         // The shared pool's threads keep whatever context earlier work left
         // on them: the check runs under the caller's, so its records carry
         // the trace and the client address of this request.
         return CompletableFuture.supplyAsync(
-            TraceContextExecutor.wrapSupplier(() -> this.validated(token)),
+            TraceContextExecutor.wrapSupplier(() -> this.validated(token, address)),
             ForkJoinPool.commonPool()
         );
     }
@@ -360,9 +397,10 @@ public final class UnifiedJwtAuthHandler implements TokenAuthentication {
      * Perform full token validation: signature, expiry, required claims, and
      * type-specific revocation/DB checks.
      * @param token JWT string
+     * @param address Client address of the request, null or empty when unknown
      * @return Validated token if acceptable, empty otherwise
      */
-    private Optional<ValidatedToken> validate(final String token) {
+    private Optional<ValidatedToken> validate(final String token, final String address) {
         // The owner of a token is known only once it is verified. A user
         // name the thread's context still holds belongs to another request,
         // and the logger prefers the context to the name a record states:
@@ -370,7 +408,7 @@ public final class UnifiedJwtAuthHandler implements TokenAuthentication {
         final String prior = MDC.get(EcsMdc.USER_NAME);
         MDC.remove(EcsMdc.USER_NAME);
         try {
-            return this.verified(token);
+            return this.verified(token, address);
         } finally {
             if (prior != null) {
                 MDC.put(EcsMdc.USER_NAME, prior);
@@ -382,9 +420,10 @@ public final class UnifiedJwtAuthHandler implements TokenAuthentication {
      * Verify a token: signature, expiry, required claims, and the
      * type-specific revocation and database checks.
      * @param token JWT string
+     * @param address Client address of the request, null or empty when unknown
      * @return Validated token if acceptable, empty otherwise
      */
-    private Optional<ValidatedToken> verified(final String token) {
+    private Optional<ValidatedToken> verified(final String token, final String address) {
         final DecodedJWT decoded;
         try {
             decoded = this.verifier.verify(token);
@@ -444,9 +483,10 @@ public final class UnifiedJwtAuthHandler implements TokenAuthentication {
             default:
                 return Optional.empty();
         }
-        // A locked user can use no credential. The refusal says so: the
-        // client is answered 403 "Account locked", not 401.
-        if (this.enabledCheck.isLocked(sub)) {
+        // A locked user can use no credential where the lock holds: at the
+        // address of the request, or at every address. The refusal says so:
+        // the client is answered 403 "Account locked", not 401.
+        if (this.enabledCheck.isLocked(sub, address)) {
             new AuthRefusal(
                 "account_locked", RsStatus.FORBIDDEN, 0L, "Account locked"
             ).note();

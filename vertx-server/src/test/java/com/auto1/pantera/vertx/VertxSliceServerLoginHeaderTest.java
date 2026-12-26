@@ -15,8 +15,6 @@ import com.auto1.pantera.http.auth.AuthzSlice;
 import io.vertx.core.http.HttpServerOptions;
 import io.vertx.reactivex.core.Vertx;
 import io.vertx.reactivex.ext.web.client.WebClient;
-import java.io.IOException;
-import java.net.ServerSocket;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.hamcrest.MatcherAssert;
@@ -43,10 +41,7 @@ final class VertxSliceServerLoginHeaderTest {
     private VertxSliceServer server;
 
     @BeforeEach
-    void setUp() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            this.port = socket.getLocalPort();
-        }
+    void setUp() {
         this.vertx = Vertx.vertx();
         this.server = new VertxSliceServer(
             this.vertx,
@@ -55,9 +50,9 @@ final class VertxSliceServerLoginHeaderTest {
                     .textBody(String.valueOf(headers.values(AuthzSlice.LOGIN_HDR).size()))
                     .build()
             ),
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(0).setHost("127.0.0.1")
         );
-        this.server.start();
+        this.port = this.server.start();
     }
 
     @AfterEach
@@ -76,7 +71,7 @@ final class VertxSliceServerLoginHeaderTest {
         final WebClient client = WebClient.create(this.vertx);
         try {
             MatcherAssert.assertThat(
-                client.get(this.port, "localhost", "/repo/file")
+                client.get(this.port, "127.0.0.1", "/repo/file")
                     .putHeader("pantera_login", "admin")
                     .putHeader("Pantera_Login", "root")
                     .rxSend()

@@ -61,10 +61,13 @@ final class PypiITCase {
                 Matchers.equalTo(0),
                 new StringContainsInOrder(
                     new ListOf<>(
-                        String.format("Looking in indexes: http://pantera:%s/%s", port, repo),
+                        // pip masks the password of the index URL it prints.
+                        String.format(
+                            "Looking in indexes: http://alice:****@pantera:%s/%s", port, repo
+                        ),
                         "Collecting panteratestpkg",
                         String.format(
-                            "  Downloading http://pantera:%s/%s/panteratestpkg/%s",
+                            "pantera:%s/%s/panteratestpkg/%s",
                             port, repo, "panteratestpkg-0.0.3.tar.gz"
                         ),
                         "Building wheels for collected packages: panteratestpkg",
@@ -80,7 +83,8 @@ final class PypiITCase {
                 )
             ),
             "python", "-m", "pip", "install", "--trusted-host", "pantera", "--index-url",
-            String.format("http://pantera:%s/%s", port, repo),
+            // pip signs in with the credentials of the index URL.
+            String.format("http://alice:123@pantera:%s/%s", port, repo),
             "panteratestpkg"
         );
     }
@@ -106,7 +110,10 @@ final class PypiITCase {
         );
         this.containers.assertPanteraContent(
             "Bad content after upload",
-            String.format("/var/pantera/data/%s/panteratestpkg/panteratestpkg-0.0.3.tar.gz", repo),
+            // An upload is stored in the folder of its version.
+            String.format(
+                "/var/pantera/data/%s/panteratestpkg/0.0.3/panteratestpkg-0.0.3.tar.gz", repo
+            ),
             Matchers.not("123".getBytes())
         );
     }

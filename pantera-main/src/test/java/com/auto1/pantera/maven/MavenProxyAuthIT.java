@@ -47,6 +47,7 @@ final class MavenProxyAuthIT {
                 "pantera-proxy",
                 () -> TestDeployment.PanteraContainer.defaultDefinition()
                     .withRepoConfig("maven/maven-proxy-pantera.yml", "my-maven-proxy")
+                    .withUser("security/users/alice.yaml", "alice")
             )
         ),
         () -> new TestDeployment.ClientContainer("pantera/maven-tests:1.0")
@@ -61,7 +62,7 @@ final class MavenProxyAuthIT {
         this.containers.putResourceToPantera(
             "pantera",
             "com/auto1/pantera/helloworld/maven-metadata.xml",
-            "/var/pantera/data/my-maven/com/pantera/helloworld/maven-metadata.xml"
+            "/var/pantera/data/my-maven/com/auto1/pantera/helloworld/maven-metadata.xml"
         );
         MavenITCase.getResourceFiles("com/auto1/pantera/helloworld/0.1")
             .stream().map(item -> String.join("/", "com/auto1/pantera/helloworld/0.1", item))
@@ -82,7 +83,7 @@ final class MavenProxyAuthIT {
         this.containers.assertPanteraContent(
             "pantera-proxy",
             "Artifact was not cached in proxy",
-            "/var/pantera/data/my-maven-proxy/com/pantera/helloworld/0.1/helloworld-0.1.jar",
+            "/var/pantera/data/my-maven-proxy/com/auto1/pantera/helloworld/0.1/helloworld-0.1.jar",
             new IsEqual<>(
                 new TestResource("com/auto1/pantera/helloworld/0.1/helloworld-0.1.jar").asBytes()
             )

@@ -15,6 +15,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Random;
 import java.util.stream.Stream;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
@@ -80,6 +81,28 @@ final class TarballRefRewriterTest {
                 ),
                 new IsEqual<>(expected)
             );
+        }
+    }
+
+    @Test
+    void matchesTheStringImplementationOnRandomDocuments() throws IOException {
+        final Random random = new Random(20_261_226L);
+        for (int run = 0; run < 4_000; run += 1) {
+            final String pkg = TarballRefRewriterTest.PACKAGES[
+                random.nextInt(TarballRefRewriterTest.PACKAGES.length)
+            ];
+            final String doc = TarballRefRewriterTest.object(random, pkg, 0);
+            final byte[] bytes = doc.getBytes(StandardCharsets.UTF_8);
+            final String expected = new CachedContent(doc, pkg).valueString();
+            for (final int chunk : new int[] {1, 1 + random.nextInt(bytes.length), bytes.length}) {
+                MatcherAssert.assertThat(
+                    String.format("%s, chunk size %d: %s", pkg, chunk, doc),
+                    new String(
+                        TarballRefRewriterTest.rewrite(pkg, bytes, chunk), StandardCharsets.UTF_8
+                    ),
+                    new IsEqual<>(expected)
+                );
+            }
         }
     }
 
@@ -186,6 +209,122 @@ final class TarballRefRewriterTest {
                 "empty document", "lodash", ""
             )
         );
+    }
+
+    /**
+     * Packages the random documents are rewritten for.
+     */
+    private static final String[] PACKAGES = {"lodash", "@scope/pkg", "a.b+c"};
+
+    /**
+     * Raw contents of the keys of random documents: the tarball key, keys
+     * that end like it, and keys that only look like it.
+     */
+    private static final String[] KEYS = {
+        "tarball", "tarball", "tarball", "dist", "name", "mytarball", "odd\\\"tarball",
+        "\\\\tarball", "a\\\\\\\"tarball", "tar\\\"ball", "tarball\\\\", "x\\u0074arball",
+        "Tarball", "tarbal", "readme", "",
+    };
+
+    /**
+     * Whitespace between tokens.
+     */
+    private static final String[] SPACES = {"", "", "", " ", "\n", "\t", "\r\n  "};
+
+    /**
+     * Random JSON object, as raw text.
+     *
+     * @param random Source of randomness
+     * @param pkg Package the tarball references belong to
+     * @param depth Nesting depth
+     * @return Object text
+     */
+    private static String object(final Random random, final String pkg, final int depth) {
+        final StringBuilder out = new StringBuilder("{");
+        final int entries = random.nextInt(5);
+        for (int idx = 0; idx < entries; idx += 1) {
+            if (idx > 0) {
+                out.append(TarballRefRewriterTest.space(random)).append(',');
+            }
+            out.append(TarballRefRewriterTest.space(random)).append('"')
+                .append(TarballRefRewriterTest.KEYS[random.nextInt(TarballRefRewriterTest.KEYS.length)])
+                .append('"').append(TarballRefRewriterTest.space(random)).append(':')
+                .append(TarballRefRewriterTest.space(random))
+                .append(TarballRefRewriterTest.value(random, pkg, depth + 1));
+        }
+        return out.append(TarballRefRewriterTest.space(random)).append('}').toString();
+    }
+
+    /**
+     * Random JSON value, as raw text.
+     *
+     * @param random Source of randomness
+     * @param pkg Package the tarball references belong to
+     * @param depth Nesting depth
+     * @return Value text
+     */
+    private static String value(final Random random, final String pkg, final int depth) {
+        final int kind = random.nextInt(depth > 3 ? 4 : 6);
+        final String result;
+        if (kind == 0) {
+            result = TarballRefRewriterTest.string(random, pkg);
+        } else if (kind == 1) {
+            result = TarballRefRewriterTest.string(random, pkg);
+        } else if (kind == 2) {
+            result = String.valueOf(random.nextInt(2000) - 1000);
+        } else if (kind == 3) {
+            result = new String[] {"true", "false", "null", "1.5e3"}[random.nextInt(4)];
+        } else if (kind == 4) {
+            result = TarballRefRewriterTest.object(random, pkg, depth);
+        } else {
+            final StringBuilder out = new StringBuilder("[");
+            final int items = random.nextInt(4);
+            for (int idx = 0; idx < items; idx += 1) {
+                if (idx > 0) {
+                    out.append(',').append(TarballRefRewriterTest.space(random));
+                }
+                out.append(TarballRefRewriterTest.value(random, pkg, depth + 1));
+            }
+            result = out.append(']').toString();
+        }
+        return result;
+    }
+
+    /**
+     * Random JSON string, as raw text with its quotes: tarball references of
+     * the package and of others, escapes, quotes and the key text inside it,
+     * non-ASCII text.
+     *
+     * @param random Source of randomness
+     * @param pkg Package the tarball references belong to
+     * @return String text
+     */
+    private static String string(final Random random, final String pkg) {
+        final String base = pkg.substring(pkg.lastIndexOf('/') + 1);
+        final String[] pieces = {
+            String.format("https://registry.npmjs.org/%s/-/%s-1.0.0.tgz", pkg, base),
+            String.format("https://r.example/x/%s/-/%s-2.0.0.tgz", pkg, base),
+            String.format("/%s/-/%s-3.0.0.tgz", pkg, base),
+            "https://registry.npmjs.org/other/-/other-1.0.0.tgz",
+            "tarball", "\\\"", "\\\\", "\\/", "\\u00e9", "\u00e9", "\u65e5\u672c", "\ud83d\ude80",
+            " ", ":", "\\\"tarball\\\": \\\"", "abc",
+        };
+        final StringBuilder out = new StringBuilder("\"");
+        final int count = random.nextInt(4);
+        for (int idx = 0; idx < count; idx += 1) {
+            out.append(pieces[random.nextInt(pieces.length)]);
+        }
+        return out.append('"').toString();
+    }
+
+    /**
+     * Random whitespace.
+     *
+     * @param random Source of randomness
+     * @return Whitespace, often none
+     */
+    private static String space(final Random random) {
+        return TarballRefRewriterTest.SPACES[random.nextInt(TarballRefRewriterTest.SPACES.length)];
     }
 
     /**

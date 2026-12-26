@@ -19,6 +19,7 @@ import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
@@ -26,6 +27,7 @@ import java.util.Optional;
 /**
  * Integration test for {@link AuthClientSlice}.
  */
+@Tag("network")
 class AuthClientSliceIT {
 
     /**

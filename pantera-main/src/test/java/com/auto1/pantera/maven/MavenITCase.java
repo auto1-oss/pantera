@@ -43,6 +43,7 @@ public final class MavenITCase {
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("maven/maven.yml", "my-maven")
             .withRepoConfig("maven/maven-port.yml", "my-maven-port")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(8081),
         () -> new TestDeployment.ClientContainer("pantera/maven-tests:1.0")
             .withWorkingDirectory("/w")

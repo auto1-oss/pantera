@@ -2,7 +2,8 @@
 repo:
   type: conda
   port: 8081
-  url: http://pantera:8081/my-conda-port
+  # On its own port, a conda repository is served at the root.
+  url: http://pantera:8081
   storage:
     type: fs
     path: /var/pantera/data/

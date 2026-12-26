@@ -12,6 +12,7 @@ package com.auto1.pantera.composer.http;
 
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.lock.storage.IndexUpdateLock;
+import com.auto1.pantera.asto.misc.Jsonp;
 import com.auto1.pantera.composer.JsonPackage;
 import com.auto1.pantera.composer.Repository;
 import com.auto1.pantera.http.Headers;
@@ -23,7 +24,6 @@ import com.auto1.pantera.http.rq.RequestLine;
 
 import java.io.ByteArrayInputStream;
 import java.util.Optional;
-import javax.json.Json;
 import javax.json.JsonException;
 import javax.json.JsonObject;
 import javax.json.JsonReader;
@@ -85,7 +85,7 @@ final class AddSlice implements Slice {
             final Optional<String> query = Optional.ofNullable(matcher.group("version"));
             return body.asBytesFuture().thenCompose(bytes -> {
                 final JsonObject json;
-                try (JsonReader reader = Json.createReader(new ByteArrayInputStream(bytes))) {
+                try (JsonReader reader = Jsonp.PROVIDER.createReader(new ByteArrayInputStream(bytes))) {
                     json = reader.readObject();
                 } catch (final JsonException | IllegalStateException ex) {
                     return ResponseBuilder.badRequest()

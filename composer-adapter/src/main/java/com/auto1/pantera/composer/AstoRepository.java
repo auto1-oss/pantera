@@ -15,9 +15,9 @@ import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.ext.ContentDigest;
 import com.auto1.pantera.asto.ext.Digests;
+import com.auto1.pantera.asto.misc.Jsonp;
 import com.auto1.pantera.composer.http.Archive;
 
-import javax.json.Json;
 import javax.json.JsonObject;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
@@ -198,7 +198,7 @@ public final class AstoRepository implements Repository {
      * @return Composer json with added version.
      */
     private static JsonObject addVersion(final JsonObject compos, final Archive.Name name) {
-        return Json.createObjectBuilder(compos)
+        return Jsonp.PROVIDER.createObjectBuilder(compos)
             .add(JsonPackage.VRSN, name.version())
             .build();
     }
@@ -222,8 +222,8 @@ public final class AstoRepository implements Repository {
         final String fullUrl = this.prefix
             .map(url -> url.replaceAll("/+$", "") + "/" + relative)
             .orElse(relative);
-        return Json.createObjectBuilder(compos).add(
-            "dist", Json.createObjectBuilder()
+        return Jsonp.PROVIDER.createObjectBuilder(compos).add(
+            "dist", Jsonp.PROVIDER.createObjectBuilder()
                 .add("url", fullUrl)
                 .add("type", distType)
                 .add("shasum", sha)

@@ -1,14 +1,16 @@
 FROM alpine:3.19
 # See ../pantera-main/src/test/resources/docker/Dockerfile
 
-RUN apk add --update --no-cache openrc docker xz curl
+RUN apk add --update --no-cache openrc docker curl
 RUN rc-status
 RUN touch /run/openrc/softlevel
+# The docker service needs networking, which needs an interfaces file.
+RUN mkdir -p /etc/network && printf 'auto lo\niface lo inet loopback\n' > /etc/network/interfaces
 # Insecure registry ports 52001, 52002, 52003
 RUN sed -i \
     s/DOCKER_OPTS=/"DOCKER_OPTS=\"--insecure-registry=host.testcontainers.internal:52001 --insecure-registry=host.testcontainers.internal:52002 --insecure-registry=host.testcontainers.internal:52003 \""/g  \
     /etc/conf.d/docker
-COPY prepMinio.sh minio-bin-20231120.txz /w/
+COPY prepMinio.sh minio-bin-20231120.tgz /w/
 RUN /w/prepMinio.sh
 
-RUN rm -rf /w/minio-bin-20231120.txz
+RUN rm -rf /w/minio-bin-20231120.tgz

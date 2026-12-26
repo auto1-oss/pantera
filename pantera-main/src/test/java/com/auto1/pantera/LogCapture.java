@@ -98,6 +98,8 @@ public final class LogCapture extends AbstractAppender implements AutoCloseable 
             // The ECS layout writes MDC-owned fields (trace.id, ...) from the
             // context data, which wins over a payload field of the same name.
             data.putAll(event.getContextData().toMap());
+            // The ECS layout writes the level as log.level.
+            data.put("log.level", event.getLevel().name());
             this.events.add(data);
         }
     }

@@ -45,6 +45,7 @@ public final class RpmS3ITCase {
     final TestDeployment containers = new TestDeployment(
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("rpm/my-rpm-s3.yml", "my-rpm")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(8080),
         () -> new TestDeployment.ClientContainer("pantera/rpm-tests-fedora:1.0")
         .withWorkingDirectory("/w")
@@ -91,14 +92,17 @@ public final class RpmS3ITCase {
                 "name=Example Repository",
                 String.format("baseurl=http://pantera:%s/%s", port, repo),
                 "enabled=1",
-                "gpgcheck=0"
+                "gpgcheck=0",
+                // dnf signs in with the repository's username and password.
+                "username=alice",
+                "password=123"
             ).getBytes(),
             "/etc/yum.repos.d/example.repo"
         );
         this.containers.assertExec(
             "Failed to upload rpm package",
             new ContainerResultMatcher(),
-            "timeout 30s curl http://pantera:%s/%s/time-1.7-45.el7.x86_64.rpm --upload-file /w/time-1.7-45.el7.x86_64.rpm"
+            "timeout 30s curl --fail --user alice:123 http://pantera:%s/%s/time-1.7-45.el7.x86_64.rpm --upload-file /w/time-1.7-45.el7.x86_64.rpm"
                 .formatted(port, repo).split(" ")
         );
         Thread.sleep(2000);

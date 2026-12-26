@@ -100,6 +100,15 @@ describe('locked users', () => {
     expect(post).toHaveBeenCalledWith('/users/corp%2Falice%20smith%3Fx%23y/unlock')
   })
 
+  it('sends the address of one row as a query parameter, and none to unlock every row', async () => {
+    post.mockResolvedValue({ data: { unlocked: true, address: '203.0.113.9' } })
+    await unlockUser('alice', '203.0.113.9')
+    expect(post).toHaveBeenCalledWith('/users/alice/unlock', null, { params: { address: '203.0.113.9' } })
+    post.mockClear()
+    await unlockUser('alice')
+    expect(post, 'no address, no query').toHaveBeenCalledWith('/users/alice/unlock')
+  })
+
   it('reports whether the unlocked name was locked', async () => {
     post.mockResolvedValueOnce({ data: { name: 'bob', unlocked: true } })
     await expect(unlockUser('bob')).resolves.toBe(true)

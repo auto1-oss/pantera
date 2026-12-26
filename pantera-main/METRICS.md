@@ -195,6 +195,8 @@ These metrics are automatically provided by Micrometer's JVM instrumentation:
 | `system_cpu_usage` | Gauge | - | System CPU usage (0-1 scale) | ratio |
 | `system_cpu_count` | Gauge | - | Number of CPU cores | cores |
 | `system_load_average_1m` | Gauge | - | System load average (1 minute) | load |
+| `process_files_open_files` | Gauge | - | File descriptors the process has open | files |
+| `process_files_max_files` | Gauge | - | File descriptor limit of the process | files |
 
 **Memory Areas:** `heap`, `nonheap`  
 **Memory IDs:** `PS Eden Space`, `PS Old Gen`, `PS Survivor Space`, `Metaspace`, `Code Cache`, `Compressed Class Space`  

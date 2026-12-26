@@ -16,6 +16,7 @@ import com.auto1.pantera.docker.ManifestReference;
 import com.auto1.pantera.docker.Manifests;
 import com.auto1.pantera.docker.Repo;
 import com.auto1.pantera.docker.Tags;
+import com.auto1.pantera.docker.manifest.ImageReleaseDate;
 import com.auto1.pantera.docker.manifest.Manifest;
 import com.auto1.pantera.docker.manifest.ManifestLayer;
 import com.auto1.pantera.docker.misc.ImageTag;
@@ -25,13 +26,7 @@ import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.scheduling.ArtifactEvent;
 import org.slf4j.MDC;
 
-import javax.json.Json;
-import javax.json.JsonException;
-import javax.json.JsonObject;
-import javax.json.JsonReader;
-import java.io.ByteArrayInputStream;
 import java.time.Instant;
-import java.time.format.DateTimeParseException;
 import java.util.Collection;
 import java.util.Optional;
 import java.util.Queue;
@@ -536,7 +531,8 @@ public final class CacheManifests implements Manifests {
     ) {
         final boolean needRelease = this.events.isPresent() || this.inspector.isPresent();
         final CompletionStage<Optional<Long>> release = needRelease
-            ? this.releaseTimestamp(manifest)
+            ? new ImageReleaseDate(this.origin).of(manifest)
+                .thenApply(date -> date.map(Instant::toEpochMilli))
                 .exceptionally(ex -> {
                     EcsLogger.warn("com.auto1.pantera.docker")
                         .message("Failed to extract release timestamp")
@@ -549,6 +545,18 @@ public final class CacheManifests implements Manifests {
                         .error(ex)
                         .field("log.source", "application")
                         .log();
+                    // The date cannot be read: cooldown cannot check the
+                    // manifest, and the verdict on this copy reads so, not
+                    // "no date". A tag the cache holds on another manifest
+                    // keeps that one's state.
+                    this.inspector.ifPresent(
+                        ins -> {
+                            if (!renewal) {
+                                ins.recordFailure(this.name, ref.digest());
+                            }
+                            ins.recordFailure(this.name, manifest.digest().string());
+                        }
+                    );
                     return Optional.empty();
                 })
             : CompletableFuture.completedFuture(Optional.empty());
@@ -587,7 +595,8 @@ public final class CacheManifests implements Manifests {
         // Get inspector release date asynchronously (FIX: removed blocking .join())
         final CompletionStage<Optional<Long>> inspectorReleaseFuture = this.inspector
             .map(ins -> ins.releaseDate(this.name, ref.digest())
-                .thenApply(opt -> opt.map(Instant::toEpochMilli)))
+                .thenApply(opt -> opt.map(Instant::toEpochMilli))
+                .exceptionally(err -> Optional.empty()))
             .orElse(CompletableFuture.completedFuture(Optional.empty()));
 
         return inspectorReleaseFuture.thenCompose(inspectorRelease -> {
@@ -738,99 +747,6 @@ public final class CacheManifests implements Manifests {
                 ).string()
             ).withContext(traceId, clientIp)
         );
-    }
-
-    private CompletionStage<Optional<Long>> releaseTimestamp(final Manifest manifest) {
-        if (manifest.isManifestList()) {
-            // Multi-arch tags (e.g. ubuntu:latest, python:3.12) resolve to
-            // an OCI image index / Docker manifest list with no `config`
-            // blob. Historically we returned empty here, which caused
-            // cooldown to fail-open for every multi-arch image on first
-            // pull. Resolve through: fetch the first child (typically
-            // linux/amd64) and read its config's `created` timestamp.
-            // All children of a single tag share a build run, so any
-            // one of them gives a representative release date.
-            return this.firstChildReleaseTimestamp(manifest);
-        }
-        return this.origin.layers().get(manifest.config()).thenCompose(
-            blob -> {
-                if (blob.isEmpty()) {
-                    return CompletableFuture.completedFuture(Optional.empty());
-                }
-                return blob.get().content()
-                    .thenCompose(Content::asBytesFuture)
-                    .thenApply(this::extractCreatedTimestamp);
-            }
-        );
-    }
-
-    /**
-     * Resolve a manifest list's release timestamp by fetching the first
-     * child manifest and reading its image-config {@code created} field.
-     * Returns empty on any upstream failure — never throws — so the
-     * caller falls through to the existing "no release date → allow"
-     * branch rather than blocking on a transient upstream blip.
-     *
-     * <p>Cost is bounded: the result is cached in
-     * {@link DockerProxyCooldownInspector}'s Caffeine cache
-     * ({@code maximumSize=10_000}, {@code expireAfterWrite=24h}), so at
-     * most one extra upstream pair per {@code image:tag} per day. The
-     * child manifest and its config blob are also warmed in the
-     * registry cache for the downstream pull.</p>
-     */
-    private CompletionStage<Optional<Long>> firstChildReleaseTimestamp(
-        final Manifest manifestList
-    ) {
-        final Collection<Digest> children = manifestList.manifestListChildren();
-        if (children.isEmpty()) {
-            return CompletableFuture.completedFuture(Optional.empty());
-        }
-        final Digest firstChild = children.iterator().next();
-        return this.origin.manifests()
-            .get(ManifestReference.from(firstChild))
-            .thenCompose(opt -> {
-                // Defensive: nested manifest lists are not defined by
-                // OCI but some registries emit them. Bail out rather
-                // than recurse.
-                if (opt.isEmpty() || opt.get().isManifestList()) {
-                    return CompletableFuture.<Optional<Long>>completedFuture(Optional.empty());
-                }
-                return this.releaseTimestamp(opt.get());
-            })
-            .exceptionally(ex -> {
-                EcsLogger.debug("com.auto1.pantera.docker")
-                    .message("Could not resolve child manifest for release date")
-                    .eventCategory("web")
-                    .eventAction("manifest_cache")
-                    .field("repository.name", this.rname)
-                    .field("container.image.name", this.name)
-                    .field("container.image.hash.all", firstChild.string())
-                    .field("error.message", ex.getMessage())
-                    .field("log.source", "application")
-                    .log();
-                return Optional.empty();
-            });
-    }
-
-    private Optional<Long> extractCreatedTimestamp(final byte[] config) {
-        try (JsonReader reader = Json.createReader(new ByteArrayInputStream(config))) {
-            final JsonObject json = reader.readObject();
-            final String created = json.getString("created", null);
-            if (created != null && !created.isEmpty()) {
-                return Optional.of(Instant.parse(created).toEpochMilli());
-            }
-        } catch (final DateTimeParseException | JsonException ex) {
-            EcsLogger.debug("com.auto1.pantera.docker")
-                .message("Unable to parse manifest config `created` field")
-                .eventCategory("web")
-                .eventAction("manifest_cache")
-                .field("repository.name", this.rname)
-                .field("container.image.name", this.name)
-                .field("error.message", ex.getMessage())
-                .field("log.source", "application")
-                .log();
-        }
-        return Optional.empty();
     }
 
     /**

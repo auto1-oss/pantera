@@ -58,6 +58,7 @@ public final class DebianS3ITCase {
     final TestDeployment containers = new TestDeployment(
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("debian/debian-s3.yml", "my-debian")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(DebianS3ITCase.SRV_PORT),
         () -> new TestDeployment.ClientContainer("pantera/deb-tests:1.0")
         .withWorkingDirectory("/w")
@@ -105,7 +106,7 @@ public final class DebianS3ITCase {
         this.containers.assertExec(
             "Failed to upload deb package",
             new ContainerResultMatcher(),
-            "timeout", "30s", "curl", "-i", "-X", "PUT", "--data-binary", "@/w/aglfn_1.7-3_amd64.deb",
+            "timeout", "30s", "curl", "--user", "alice:123", "-i", "-X", "PUT", "--data-binary", "@/w/aglfn_1.7-3_amd64.deb",
             String.format("http://pantera:%s/%s/main/aglfn_1.7-3_amd64.deb",
                 DebianS3ITCase.SRV_PORT, DebianS3ITCase.REPO
             )
@@ -125,7 +126,7 @@ public final class DebianS3ITCase {
         this.containers.assertExec(
             "deb from repo must be downloadable",
             new ContainerResultMatcher(new IsEqual<>(0)),
-            "timeout 30s curl -f -k http://pantera:%s/%s/main/aglfn_1.7-3_amd64.deb -o /home/aglfn_repo.deb"
+            "timeout 30s curl -f -k --user alice:123 http://pantera:%s/%s/main/aglfn_1.7-3_amd64.deb -o /home/aglfn_repo.deb"
                 .formatted(DebianS3ITCase.SRV_PORT, DebianS3ITCase.REPO).split(" ")
         );
         this.containers.assertExec(
@@ -157,10 +158,22 @@ public final class DebianS3ITCase {
             ).getBytes(),
             "/etc/apt/sources.list"
         );
+        // apt reads credentials from auth.conf.d; an entry for plain http
+        // names the scheme.
+        this.containers.putBinaryToClient(
+            String.join(
+                "\n",
+                "machine http://pantera:8080 login alice password 123",
+                "machine http://pantera:8081 login alice password 123",
+                ""
+            ).getBytes(),
+            "/etc/apt/auth.conf.d/pantera.conf"
+        );
         this.containers.assertExec(
             "Failed to upload deb package",
             new ContainerResultMatcher(),
-            "timeout", "30s", "curl", String.format("http://pantera:%s/%s/main/aglfn_1.7-3_amd64.deb",
+            "timeout", "30s", "curl", "--fail", "--user", "alice:123",
+            String.format("http://pantera:%s/%s/main/aglfn_1.7-3_amd64.deb",
                 DebianS3ITCase.SRV_PORT, DebianS3ITCase.REPO),
             "--upload-file", "/w/aglfn_1.7-3_amd64.deb"
         );

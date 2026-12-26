@@ -1,15 +1,20 @@
+// Plugins resolve through Pantera. The address and login come from the
+// environment: PANTERA_URL (default http://localhost:8081), PANTERA_USER and
+// PANTERA_PASS. (pluginManagement runs before the rest of this script, so it
+// reads System.getenv directly.)
 pluginManagement {
     repositories {
         // Resolve Gradle plugins through the Pantera proxy so they get cached
         maven {
-            url = 'http://localhost:8081/test_prefix/api/gradle_group'
+            url = "${System.getenv('PANTERA_URL') ?: 'http://localhost:8081'}/test_prefix/api/gradle_group"
             allowInsecureProtocol = true
             credentials {
-                username = 'ayd'
-                password = 'ayd'
+                username = System.getenv('PANTERA_USER') ?: ''
+                password = System.getenv('PANTERA_PASS') ?: ''
             }
         }
-        gradlePluginPortal() // fallback for plugins not yet cached
+        // No gradlePluginPortal() fallback: it would hide a group that fails
+        // and bypass cooldown for plugins.
     }
 }
 

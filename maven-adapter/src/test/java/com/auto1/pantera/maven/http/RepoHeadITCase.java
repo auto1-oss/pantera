@@ -26,6 +26,7 @@ import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -39,6 +40,7 @@ import java.util.function.Function;
 /**
  * Test for {@link RepoHead}.
  */
+@Tag("network")
 class RepoHeadITCase {
 
     private static final Vertx VERTX = Vertx.vertx();

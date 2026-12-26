@@ -272,7 +272,11 @@ public final class ConanS3ITCase {
      * @return ImageFromDockerfile of testcontainers.
      */
     private static TestDeployment.ClientContainer prepareClientContainer() {
+        // Conan 1 signs in to a remote with the credentials of these
+        // variables: alice, the user of the deployment.
         return new TestDeployment.ClientContainer("pantera/conan-tests:1.0")
+            .withEnv("CONAN_LOGIN_USERNAME", "alice")
+            .withEnv("CONAN_PASSWORD", "123")
             .withCommand("tail", "-f", "/dev/null")
             .withAccessToHost(true)
             .withWorkingDirectory("/w")

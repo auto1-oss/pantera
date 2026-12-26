@@ -1001,4 +1001,34 @@ final class ArtifactNameParserTest {
             new IsEqual<>(Optional.of("my-package"))
         );
     }
+
+    @ParameterizedTest
+    @CsvSource({
+        "providers/hashicorp/aws/6.75.0/terraform-provider-aws_6.75.0_linux_amd64.zip,hashicorp/aws",
+        "/v1/providers/HashiCorp/AWS/versions,hashicorp/aws",
+        "modules/terraform-aws-modules/vpc/aws/5.1.0.tar.gz,terraform-aws-modules/vpc/aws",
+        "v1/modules/Terraform-AWS-Modules/VPC/aws/5.1.0/download,terraform-aws-modules/vpc/aws",
+        "releases/terraform/1.6.6/terraform_1.6.6_linux_amd64.zip,terraform",
+        "/releases/terraform/index.json,terraform"
+    })
+    void terraformPaths(final String url, final String expected) {
+        MatcherAssert.assertThat(
+            ArtifactNameParser.parse("terraform-proxy", url),
+            new IsEqual<>(Optional.of(expected))
+        );
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "/.well-known/terraform.json",
+        "providers/hashicorp",
+        "modules/ns/name/",
+        "releases"
+    })
+    void terraformUnnamedPathsAreEmpty(final String url) {
+        MatcherAssert.assertThat(
+            ArtifactNameParser.parse("terraform-proxy", url),
+            new IsEqual<>(Optional.empty())
+        );
+    }
 }

@@ -15,8 +15,10 @@ import com.auto1.pantera.asto.Remaining;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.metadata.MetadataParseException;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -413,11 +415,14 @@ public final class ComposerRootPackagesHandler {
             user == null ? "composer-root" : user,
             Instant.now()
         );
+        if (CooldownVerdicts.releasedBeforeWindow(this.cooldown, req, releaseDate)) {
+            // Released before the window: shown without a lookup.
+            return CompletableFuture.completedFuture(false);
+        }
         return this.cooldown.evaluateWithKnownDate(req, releaseDate)
-            .thenApply(result -> result.blocked())
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.composer")
-                    .message("Cooldown evaluation failed; treating version as allowed")
+                    .message("Cooldown evaluation failed; the version is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -427,8 +432,14 @@ public final class ComposerRootPackagesHandler {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return false;
-            });
+                return CooldownResult.unchecked();
+            })
+            .thenCompose(
+                result -> CooldownVerdicts.listHides(
+                    this.cooldown, req, result,
+                    () -> CompletableFuture.completedFuture(releaseDate)
+                )
+            );
     }
 
     /**

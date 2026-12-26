@@ -476,6 +476,45 @@ public final class ProxyCacheWriter {
         final Set<ChecksumAlgo> nonBlockingAlgos,
         final RequestContext ctx
     ) {
+        return this.streamThroughAndCommit(
+            primaryKey, upstreamUri, upstreamSize, upstreamBody, fetchSidecars,
+            nonBlockingAlgos, CompletableFuture.completedFuture(Map.of()), ctx
+        );
+    }
+
+    /**
+     * Stream-through cache write that also checks the file against the
+     * digests an index lists for it (a PyPI page's {@code #sha256=} link
+     * fragment or {@code hashes} object), as
+     * {@link #streamThroughAndCommit(Key, String, Optional, Publisher, Map, Set, RequestContext)}
+     * checks it against checksum files. A file that does not match one of
+     * them is not cached; the digests are not stored next to it (they are in
+     * the index). The look-up runs while the file streams and is awaited
+     * only before the commit, so it adds nothing to the time to first byte;
+     * a look-up that fails checks nothing, as when the index lists no
+     * digest.
+     *
+     * @param primaryKey Cache key of the primary artifact
+     * @param upstreamUri Informational URI recorded on integrity failures
+     * @param upstreamSize Optional Content-Length from the upstream response
+     * @param upstreamBody Upstream response body publisher
+     * @param fetchSidecars Per-algorithm checksum file fetchers, may be empty
+     * @param nonBlockingAlgos Algorithms whose checksum file must not block
+     *  the commit (default when null: {@link #NON_BLOCKING_DEFAULT})
+     * @param listed Hex digests the index lists for the file, by algorithm
+     * @param ctx Request context (trace id), may be null
+     * @return Stage as of the overload without listed digests
+     */
+    public CompletionStage<Result<StreamedArtifact>> streamThroughAndCommit(
+        final Key primaryKey,
+        final String upstreamUri,
+        final Optional<Long> upstreamSize,
+        final Publisher<ByteBuffer> upstreamBody,
+        final Map<ChecksumAlgo, Supplier<CompletionStage<Optional<InputStream>>>> fetchSidecars,
+        final Set<ChecksumAlgo> nonBlockingAlgos,
+        final CompletionStage<Map<ChecksumAlgo, String>> listed,
+        final RequestContext ctx
+    ) {
         Objects.requireNonNull(primaryKey, "primaryKey");
         Objects.requireNonNull(upstreamBody, "upstreamBody");
         final Map<ChecksumAlgo, Supplier<CompletionStage<Optional<InputStream>>>> fetchers =
@@ -523,6 +562,12 @@ public final class ProxyCacheWriter {
                     ))
             );
         }
+        final CompletableFuture<Map<ChecksumAlgo, String>> listedDigests;
+        if (listed == null) {
+            listedDigests = CompletableFuture.completedFuture(Map.of());
+        } else {
+            listedDigests = listed.toCompletableFuture().exceptionally(err -> Map.of());
+        }
         final Map<ChecksumAlgo, MessageDigest> digests = createDigests();
         final AtomicLong size = new AtomicLong();
         // Idempotent terminal guard: doOnComplete / doOnError / doOnCancel
@@ -558,7 +603,7 @@ public final class ProxyCacheWriter {
                 final Map<ChecksumAlgo, String> computedHex = finalizeDigests(digests);
                 this.streamCompleteVerifyAndCommit(
                     primaryKey, upstreamUri, tempFile, computedHex,
-                    fetchers, nonBlocking, blockingFutures, ctx,
+                    fetchers, nonBlocking, blockingFutures, listedDigests, ctx,
                     size.get(), verifyDone
                 );
             })
@@ -625,6 +670,7 @@ public final class ProxyCacheWriter {
         final Map<ChecksumAlgo, Supplier<CompletionStage<Optional<InputStream>>>> fetchers,
         final Set<ChecksumAlgo> nonBlocking,
         final Map<ChecksumAlgo, CompletableFuture<SidecarFetch>> blockingFutures,
+        final CompletableFuture<Map<ChecksumAlgo, String>> listed,
         final RequestContext ctx,
         final long size,
         final CompletableFuture<Result<Void>> outcome
@@ -639,7 +685,9 @@ public final class ProxyCacheWriter {
         @SuppressWarnings("unchecked")
         final CompletableFuture<SidecarFetch>[] futures =
             blockingFutures.values().toArray(new CompletableFuture[0]);
-        CompletableFuture.allOf(futures).whenComplete((ignored, awaitErr) -> {
+        final CompletableFuture<Map<ChecksumAlgo, String>> awaited =
+            CompletableFuture.allOf(futures).thenCombine(listed, (ignored, claims) -> claims);
+        awaited.whenComplete((claims, awaitErr) -> {
             if (awaitErr != null) {
                 deleteQuietly(tempFile);
                 outcome.complete(Result.err(new Fault.StorageUnavailable(
@@ -657,19 +705,61 @@ public final class ProxyCacheWriter {
                 final String claim = normaliseSidecar(entry.getValue());
                 final String have = computed.get(algo);
                 if (!claim.equals(have)) {
-                    deleteQuietly(tempFile);
-                    this.logStreamIntegrityFailure(
-                        primaryKey, upstreamUri, algo, claim, have, ctx
+                    this.rejectStreamed(
+                        primaryKey, upstreamUri, tempFile, algo, "sidecar", claim, have, ctx,
+                        outcome
                     );
-                    outcome.complete(Result.err(new Fault.UpstreamIntegrity(
-                        upstreamUri == null ? primaryKey.string() : upstreamUri,
-                        algo, claim, have
-                    )));
+                    return;
+                }
+            }
+            for (final Map.Entry<ChecksumAlgo, String> entry : claims.entrySet()) {
+                final ChecksumAlgo algo = entry.getKey();
+                final String claim = entry.getValue().trim().toLowerCase(Locale.ROOT);
+                final String have = computed.get(algo);
+                if (!claim.equals(have)) {
+                    this.rejectStreamed(
+                        primaryKey, upstreamUri, tempFile, algo, "index", claim, have, ctx,
+                        outcome
+                    );
                     return;
                 }
             }
             this.commitStreamed(primaryKey, tempFile, size, sidecars, ctx, outcome);
         });
+    }
+
+    /**
+     * Drop a streamed file whose digest is not the one claimed for it: the
+     * temp file is deleted, the mismatch logged and counted, and the outcome
+     * is an integrity failure.
+     *
+     * @param primaryKey Cache key of the primary artifact
+     * @param upstreamUri Informational upstream URI, may be null
+     * @param tempFile Temp file holding the streamed bytes
+     * @param algo Digest algorithm
+     * @param source Where the claim came from: {@code sidecar} (a checksum
+     *  file) or {@code index} (a digest the index lists)
+     * @param claim Claimed hex digest
+     * @param have Hex digest of the streamed bytes
+     * @param ctx Request context, may be null
+     * @param outcome Outcome to complete
+     */
+    private void rejectStreamed(
+        final Key primaryKey,
+        final String upstreamUri,
+        final Path tempFile,
+        final ChecksumAlgo algo,
+        final String source,
+        final String claim,
+        final String have,
+        final RequestContext ctx,
+        final CompletableFuture<Result<Void>> outcome
+    ) {
+        deleteQuietly(tempFile);
+        this.logStreamIntegrityFailure(primaryKey, upstreamUri, algo, source, claim, have, ctx);
+        outcome.complete(Result.err(new Fault.UpstreamIntegrity(
+            upstreamUri == null ? primaryKey.string() : upstreamUri, algo, claim, have
+        )));
     }
 
     /**
@@ -724,7 +814,8 @@ public final class ProxyCacheWriter {
         final Key primaryKey,
         final String upstreamUri,
         final ChecksumAlgo algo,
-        final String sidecarClaim,
+        final String source,
+        final String claim,
         final String computed,
         final RequestContext ctx
     ) {
@@ -733,7 +824,7 @@ public final class ProxyCacheWriter {
             .message(
                 "Stream-through integrity mismatch — bytes were served to client"
                 + " but NOT committed to cache (algo=" + tag
-                + ", sidecar_claim=" + sidecarClaim
+                + ", " + source + "_claim=" + claim
                 + ", computed=" + computed + ")"
             )
             .eventCategory("web")

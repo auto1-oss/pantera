@@ -1,7 +1,15 @@
 ---
 repo:
   type: maven-proxy
+  # A Maven proxy needs storage: it checks the upstream sha1 against it.
+  storage:
+    type: fs
+    path: /var/pantera/data/
   port: 8081
   remotes:
     - url: "http://pantera-empty:8080/empty-maven"
+      username: alice
+      password: "123"
     - url: "http://pantera-origin:8080/origin-maven"
+      username: alice
+      password: "123"

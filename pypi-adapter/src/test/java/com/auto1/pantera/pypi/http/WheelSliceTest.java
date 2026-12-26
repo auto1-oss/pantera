@@ -522,6 +522,97 @@ class WheelSliceTest {
         );
     }
 
+    @Test
+    void refusesAFilenameLongerThan255Bytes() throws IOException {
+        final String filename = WheelSliceTest.wheelNameOfBytes(256);
+        final com.auto1.pantera.http.Response response = this.upload(
+            "/", filename,
+            new TestResource("pypi_repo/ABtests-0.0.2.1-py2.py3-none-any.whl").asBytes()
+        );
+        final String text = new String(response.body().asBytes(), StandardCharsets.UTF_8);
+        MatcherAssert.assertThat(
+            "a 256-byte filename is a 400",
+            response.status(),
+            new IsEqual<>(RsStatus.BAD_REQUEST)
+        );
+        MatcherAssert.assertThat(
+            "the 400 names the limit and the length",
+            text.contains("longer than 255 bytes (256 bytes)"),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "the 400 does not echo the filename",
+            text.contains("ABtests"),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "nothing of the request is left in storage",
+            this.asto.list(Key.ROOT).join(),
+            IsEmptyCollection.empty()
+        );
+    }
+
+    @Test
+    void storesAFilenameOf255Bytes() throws IOException {
+        final String filename = WheelSliceTest.wheelNameOfBytes(255);
+        final byte[] body = new TestResource("pypi_repo/ABtests-0.0.2.1-py2.py3-none-any.whl")
+            .asBytes();
+        final com.auto1.pantera.http.Response response = this.upload("/", filename, body);
+        response.body().asBytes();
+        MatcherAssert.assertThat(
+            "a 255-byte filename is accepted",
+            response.status(),
+            new IsEqual<>(RsStatus.CREATED)
+        );
+        MatcherAssert.assertThat(
+            "the file is stored under name/version/filename",
+            this.asto.value(new Key.From("abtests", "0.0.2.1", filename)).join().asBytes(),
+            new IsEqual<>(body)
+        );
+    }
+
+    @Test
+    void countsTheFilenameInBytes() throws IOException {
+        // 100 two-byte characters: 104 characters in all. The multipart header
+        // parser reads each non-ASCII byte as U+FFFD, so the name that reaches
+        // the check has 204 characters but 604 bytes: under the limit counted
+        // in characters, over it counted in bytes.
+        final String filename = String.format("%s.whl", "\u00e9".repeat(100));
+        final com.auto1.pantera.http.Response response = this.upload(
+            "/", filename,
+            new TestResource("pypi_repo/ABtests-0.0.2.1-py2.py3-none-any.whl").asBytes()
+        );
+        final String text = new String(response.body().asBytes(), StandardCharsets.UTF_8);
+        MatcherAssert.assertThat(
+            "a short-in-characters, long-in-bytes filename is a 400",
+            response.status(),
+            new IsEqual<>(RsStatus.BAD_REQUEST)
+        );
+        MatcherAssert.assertThat(
+            "the 400 gives the length in bytes",
+            text.contains("longer than 255 bytes ("),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "nothing of the request is left in storage",
+            this.asto.list(Key.ROOT).join(),
+            IsEmptyCollection.empty()
+        );
+    }
+
+    /**
+     * A wheel filename of the ABtests test package, padded to an exact byte length.
+     * @param bytes Length in bytes
+     * @return Filename
+     */
+    private static String wheelNameOfBytes(final int bytes) {
+        final String head = "ABtests-0.0.2.1-";
+        final String tail = "-py2.py3-none-any.whl";
+        return String.format(
+            "%s%s%s", head, "7".repeat(bytes - head.length() - tail.length()), tail
+        );
+    }
+
     private com.auto1.pantera.http.Response upload(
         final String path, final String filename, final byte[] body
     ) throws IOException {
@@ -601,7 +692,7 @@ class WheelSliceTest {
                 ),
                 "",
                 ""
-            ).getBytes(StandardCharsets.US_ASCII)
+            ).getBytes(StandardCharsets.UTF_8)
         );
         body.write(input);
         body.write(String.format("\r\n--%s--", boundary).getBytes(StandardCharsets.US_ASCII));

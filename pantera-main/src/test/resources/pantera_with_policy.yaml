@@ -1,4 +1,7 @@
 meta:
+  jwt:
+    private-key-path: ${JWT_PRIVATE_KEY_PATH}
+    public-key-path: ${JWT_PUBLIC_KEY_PATH}
   storage:
     type: fs
     path: /var/pantera/repo
@@ -10,5 +13,3 @@ meta:
     storage:
       type: fs
       path: /var/pantera/security
-  artifacts_database:
-    sqlite_data_file_path: /var/pantera/artifacts.db

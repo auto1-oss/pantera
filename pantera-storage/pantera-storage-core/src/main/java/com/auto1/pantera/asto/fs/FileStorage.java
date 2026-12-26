@@ -43,7 +43,6 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
@@ -258,16 +257,6 @@ public final class FileStorage implements Storage {
 
         final CompletableFuture<Void> result = this.keyPath(key).thenApplyAsync(
             path ->  {
-                // Create temp file in .tmp directory at storage root to avoid filename length issues
-                // Using parent directory could still exceed 255-byte limit if parent path is long
-                final Path tmpDir = this.dir.resolve(".tmp");
-                try {
-                    Files.createDirectories(tmpDir);
-                } catch (final IOException iex) {
-                    throw new PanteraIOException(iex);
-                }
-                final Path tmp = tmpDir.resolve(UUID.randomUUID().toString());
-
                 // Ensure target directory exists
                 final Path parent = path.getParent();
                 if (parent != null) {
@@ -277,7 +266,14 @@ public final class FileStorage implements Storage {
                         throw new PanteraIOException(iex);
                     }
                 }
-
+                // Create temp file in .tmp directory at storage root to avoid filename length issues
+                // Using parent directory could still exceed 255-byte limit if parent path is long
+                final Path tmp;
+                try {
+                    tmp = new TmpFile(this.dir.resolve(".tmp")).create();
+                } catch (final IOException iex) {
+                    throw new PanteraIOException(iex);
+                }
                 return ImmutablePair.of(path, tmp);
             }
         ).thenCompose(

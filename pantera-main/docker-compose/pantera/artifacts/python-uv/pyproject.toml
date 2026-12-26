@@ -15,7 +15,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.uv]
-index-url = "http://ayd:ayd@localhost:8081/test_prefix/api/pypi/pypi_group/simple/"
+index-url = "http://localhost:8081/test_prefix/api/pypi/pypi_group/simple/"
 
 # Wide cutoff — these packages resolve fine. The tight exclude-newer
 # tests against proxy and hosted packages run in pytest as isolated

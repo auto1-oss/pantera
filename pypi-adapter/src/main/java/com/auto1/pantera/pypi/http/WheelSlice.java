@@ -43,6 +43,7 @@ import io.reactivex.Flowable;
 import org.reactivestreams.Publisher;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Optional;
@@ -58,6 +59,12 @@ import java.util.function.Function;
 final class WheelSlice implements Slice {
 
     private static final String TYPE = "pypi";
+
+    /**
+     * Longest accepted upload filename, in UTF-8 bytes: the name limit of
+     * common file systems (ext4, APFS, NTFS). Valid PyPI filenames are ASCII.
+     */
+    private static final int MAX_FILENAME_BYTES = 255;
 
     private final Storage storage;
 
@@ -133,31 +140,7 @@ final class WheelSlice implements Slice {
     ) {
         final Key.From key = new Key.From(UUID.randomUUID().toString());
         return this.filePart(iterable, publisher, key).thenCompose(
-            filename -> this.storage.value(key).thenCompose(
-                val -> new ContentAsStream<PackageInfo>(val).process(
-                    input -> new Metadata.FromArchive(input, filename).read()
-                )
-            ).thenCompose(
-                info -> {
-                    final CompletionStage<Response> res;
-                    if (new ValidFilename(info, filename).valid()) {
-                        res = this.publish(key, filename, info, iterable);
-                    } else {
-                        res = this.storage.delete(key).thenApply(
-                            nothing -> ResponseBuilder.badRequest()
-                                .textBody(
-                                    String.format(
-                                        "Filename '%s' does not match the package metadata"
-                                            + " (name '%s', version '%s')",
-                                        filename, info.name(), info.version()
-                                    )
-                                )
-                                .build()
-                        );
-                    }
-                    return res;
-                }
-            )
+            filename -> this.checked(key, filename, iterable)
         ).handle(
             (response, throwable) -> {
                 final CompletionStage<Response> res;
@@ -173,6 +156,74 @@ final class WheelSlice implements Slice {
                 return res;
             }
         ).thenCompose(Function.identity()).toCompletableFuture();
+    }
+
+    /**
+     * Refuse a filename over the limit, otherwise validate and publish the upload.
+     *
+     * @param key Temporary upload key
+     * @param filename Uploaded filename
+     * @param iterable Request headers
+     * @return Response
+     */
+    private CompletionStage<Response> checked(
+        final Key key, final String filename, final Headers iterable
+    ) {
+        final int length = filename.getBytes(StandardCharsets.UTF_8).length;
+        final CompletionStage<Response> res;
+        if (length > WheelSlice.MAX_FILENAME_BYTES) {
+            res = this.storage.delete(key).thenApply(
+                nothing -> ResponseBuilder.badRequest()
+                    .textBody(
+                        String.format(
+                            "Filename is longer than %d bytes (%d bytes)",
+                            WheelSlice.MAX_FILENAME_BYTES, length
+                        )
+                    )
+                    .build()
+            );
+        } else {
+            res = this.validated(key, filename, iterable);
+        }
+        return res;
+    }
+
+    /**
+     * Read the archive metadata, then publish or refuse the upload.
+     *
+     * @param key Temporary upload key
+     * @param filename Uploaded filename
+     * @param iterable Request headers
+     * @return Response
+     */
+    private CompletionStage<Response> validated(
+        final Key key, final String filename, final Headers iterable
+    ) {
+        return this.storage.value(key).thenCompose(
+            val -> new ContentAsStream<PackageInfo>(val).process(
+                input -> new Metadata.FromArchive(input, filename).read()
+            )
+        ).thenCompose(
+            info -> {
+                final CompletionStage<Response> res;
+                if (new ValidFilename(info, filename).valid()) {
+                    res = this.publish(key, filename, info, iterable);
+                } else {
+                    res = this.storage.delete(key).thenApply(
+                        nothing -> ResponseBuilder.badRequest()
+                            .textBody(
+                                String.format(
+                                    "Filename '%s' does not match the package metadata"
+                                        + " (name '%s', version '%s')",
+                                    filename, info.name(), info.version()
+                                )
+                            )
+                            .build()
+                    );
+                }
+                return res;
+            }
+        );
     }
 
     /**

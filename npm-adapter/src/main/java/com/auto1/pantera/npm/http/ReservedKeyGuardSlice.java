@@ -56,7 +56,9 @@ public final class ReservedKeyGuardSlice implements Slice {
         final Headers headers,
         final Content body
     ) {
-        return body.asBytesFuture().handle(
+        // Drained, not buffered: no credential is checked before this answer,
+        // and buffering would size its buffer from the declared Content-Length.
+        return body.discard().handle(
             (ignored, err) -> ResponseBuilder.notFound().build()
         );
     }

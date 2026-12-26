@@ -1,5 +1,8 @@
 import { getApiClient } from './client'
-import type { AuthProvidersResponse, DockerSettings, TokenResponse, UserInfo } from '@/types'
+import type {
+  AuthProvidersResponse, DockerSettings, FileProxyMetadataSettings, PgpKey, PgpKeyAdded, PgpScopeMark,
+  TokenResponse, UserInfo,
+} from '@/types'
 
 export async function getProviders(): Promise<AuthProvidersResponse> {
   const { data } = await getApiClient().get<AuthProvidersResponse>('/auth/providers')
@@ -182,6 +185,21 @@ export async function updateDockerSettings(settings: DockerSettings): Promise<vo
   await getApiClient().put('/admin/docker-settings', settings)
 }
 
+// --- File-proxy metadata refresh ---
+
+export async function getFileProxyMetadataSettings(): Promise<FileProxyMetadataSettings> {
+  const { data } = await getApiClient().get<FileProxyMetadataSettings>(
+    '/admin/file-proxy-metadata-settings',
+  )
+  return data
+}
+
+export async function updateFileProxyMetadataSettings(
+  settings: FileProxyMetadataSettings,
+): Promise<void> {
+  await getApiClient().put('/admin/file-proxy-metadata-settings', settings)
+}
+
 // --- Security policy settings (2.2.9): request limits, egress ---
 
 /**
@@ -244,9 +262,11 @@ export async function updateEgressSettings(settings: Partial<EgressSettings>): P
  * behaviour so upgrading never breaks a deployment). `client_base_url` is
  * the canonical origin (+ optional path prefix, e.g.
  * `https://reg.example.com/artifactory`); when non-empty it is ENFORCED for
- * every repository without an explicit `url:` — `trust_forwarded_headers`
- * and `client_base_host_allowlist` stop being consulted for those repos
- * entirely. Empty string (the default) means unset. `client_base_scheme` is
+ * every repository on the main port without an explicit `url:` —
+ * `trust_forwarded_headers` and `client_base_host_allowlist` stop being
+ * consulted for those repos. A repository on its own port links to the
+ * origin it is served on, so all three other settings still apply to it.
+ * Empty string (the default) means unset. `client_base_scheme` is
  * `auto` (the default: derived from the request), `http` or `https`.
  */
 export interface ClientBaseUrlSettings {
@@ -274,4 +294,40 @@ export async function revokeAllUserTokens(username: string): Promise<{ revoked_c
     `/admin/revoke-user/${username}`
   )
   return data
+}
+
+export async function listPgpKeys(scope?: string): Promise<PgpKey[]> {
+  const { data } = await getApiClient().get<{ keys: PgpKey[] }>(
+    '/admin/pgp-keys', { params: scope ? { scope } : {} },
+  )
+  return data.keys
+}
+
+export async function uploadPgpKey(
+  scope: string, publicKeyArmored: string, description: string,
+): Promise<PgpKeyAdded[]> {
+  const { data } = await getApiClient().post<{ keys: PgpKeyAdded[] }>('/admin/pgp-keys', {
+    scope, public_key_armored: publicKeyArmored, description,
+  })
+  return data.keys
+}
+
+export async function approvePgpKey(scope: string, keyId: string): Promise<void> {
+  await getApiClient().post(`/admin/pgp-keys/${encodeURIComponent(keyId)}/approve`, null, { params: { scope } })
+}
+
+/** `force` drops the last trusted key of a `terraform:` scope (the only scopes that answer 409 without it). */
+export async function deletePgpKey(scope: string, keyId: string, force = false): Promise<void> {
+  await getApiClient().delete(`/admin/pgp-keys/${encodeURIComponent(keyId)}`, {
+    params: force ? { scope, force: true } : { scope },
+  })
+}
+
+export async function listPgpScopes(): Promise<PgpScopeMark[]> {
+  const { data } = await getApiClient().get<{ scopes: PgpScopeMark[] }>('/admin/pgp-scopes')
+  return data.scopes
+}
+
+export async function markPgpScope(scope: string, mark: 'unsigned_allowed' | 'none'): Promise<void> {
+  await getApiClient().put('/admin/pgp-scopes/mark', { scope, mark })
 }

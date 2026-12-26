@@ -11,6 +11,7 @@
 package com.auto1.pantera.publishdate.sources;
 
 import com.auto1.pantera.publishdate.PublishDateSource;
+import com.auto1.pantera.publishdate.SourceStatus;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.client.WebClient;
 
@@ -81,18 +82,16 @@ public final class GoProxySource implements PublishDateSource {
                     return;
                 }
                 final var resp = ar.result();
-                if (resp.statusCode() == 404 || resp.statusCode() == 410) {
+                if (SourceStatus.notFound(resp.statusCode())) {
                     out.complete(Optional.empty());
                     return;
                 }
-                if (resp.statusCode() >= 500) {
+                if (SourceStatus.failed(resp.statusCode())) {
                     out.completeExceptionally(
-                        new RuntimeException("Go proxy 5xx: " + resp.statusCode())
+                        new IllegalStateException(
+                            "Go proxy answered " + resp.statusCode() + " for " + path
+                        )
                     );
-                    return;
-                }
-                if (resp.statusCode() >= 400) {
-                    out.complete(Optional.empty());
                     return;
                 }
                 try {

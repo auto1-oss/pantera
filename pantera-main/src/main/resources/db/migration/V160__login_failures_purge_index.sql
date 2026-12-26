@@ -1,0 +1,24 @@
+-- V160__login_failures_purge_index.sql
+-- Rows of login_failures that hold nothing that counts any more are removed
+-- by every node, at most every 5 minutes and at most 1000 rows at a time
+-- (FailedLogins.refresh, FailedLoginStore.purge):
+--   * a row of an address without a lock whose failures are forgotten by
+--     time (setting failed_logins_forget_after_minutes; with 0 they never
+--     are);
+--   * a row of an address whose lock has ended by time, once its failures
+--     no longer count towards the lock of every address (the forget time,
+--     or a day with 0): the next login from that address removes it anyway;
+--   * the row of the user (address '*') once no other row of the name is
+--     left, with no lock in force, no failure that counts and no unconfirmed
+--     second factor within the pause time.
+-- A lock in force is never removed, whether it ends by time or only when an
+-- administrator unlocks it.
+--
+-- The purge reads the oldest failures first, and the list of the names
+-- whose failures still count reads the recent ones: both read only rows
+-- with failures, by the time of the last one. This partial index serves
+-- both; the primary key (username, address) and idx_login_failures_locked
+-- serve the rest. Building it locks the table against writes for as long as
+-- it takes, which on a table of this size is a moment.
+CREATE INDEX IF NOT EXISTS idx_login_failures_last_failure
+    ON login_failures (last_failure_at) WHERE failures > 0;

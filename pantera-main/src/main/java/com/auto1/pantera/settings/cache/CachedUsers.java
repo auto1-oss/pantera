@@ -224,6 +224,11 @@ public final class CachedUsers implements Authentication, Cleanable<String> {
 
     @Override
     public Optional<AuthUser> user(final String user, final String pass) {
+        if (user == null || pass == null) {
+            // Never from the cache: the key of a missing password is the
+            // key of the password "null".
+            return Optional.empty();
+        }
         return new UncheckedIOScalar<>(
             () -> {
                 // JWT-as-password: Skip cache, validate directly.

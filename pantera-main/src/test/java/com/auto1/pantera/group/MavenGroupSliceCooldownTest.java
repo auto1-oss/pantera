@@ -192,6 +192,64 @@ final class MavenGroupSliceCooldownTest {
     }
 
     @Test
+    void memberThatCannotCheckCooldownDoesNotEndTheWalk() throws Exception {
+        final String path = "/com/ext/young/maven-metadata.xml";
+        final MavenGroupSlice group = new MavenGroupSlice(
+            new NotFoundSlice(), "cd-group-unchecked", List.of("proxy-a", "proxy-b"),
+            new MapResolver(
+                Map.of(
+                    "proxy-a", new UncheckedSlice(),
+                    "proxy-b", (line, headers, body) -> CompletableFuture.completedFuture(
+                        ResponseBuilder.ok()
+                            .body("<metadata><version>1.0</version></metadata>"
+                                .getBytes(StandardCharsets.UTF_8))
+                            .build()
+                    )
+                )
+            ),
+            8080, 0, new GroupMetadataCache("cd-group-unchecked")
+        );
+        MatcherAssert.assertThat(
+            "the metadata the later member holds is served",
+            body(group, path), new IsEqual<>("<metadata><version>1.0</version></metadata>")
+        );
+    }
+
+    @Test
+    void cannotCheckIsTheAnswerWhenNoMemberServes() throws Exception {
+        final String path = "/com/ext/nowhere/maven-metadata.xml";
+        final GroupMetadataCache cache = new GroupMetadataCache("cd-group-refused");
+        final MavenGroupSlice group = new MavenGroupSlice(
+            new NotFoundSlice(), "cd-group-refused", List.of("proxy-a", "proxy-b"),
+            new MapResolver(
+                Map.of(
+                    "proxy-a", new UncheckedSlice(),
+                    "proxy-b", new NotFoundSlice()
+                )
+            ),
+            8080, 0, cache
+        );
+        final Response resp = group.response(
+            new RequestLine("GET", path), Headers.EMPTY, Content.EMPTY
+        ).get(10, TimeUnit.SECONDS);
+        MatcherAssert.assertThat(
+            "status of the refusal", resp.status(), new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "marker of the refusal",
+            resp.headers().values("X-Pantera-Cooldown"), new IsEqual<>(List.of("unavailable"))
+        );
+        MatcherAssert.assertThat(
+            "body of the refusal",
+            new String(resp.body().asBytes(), StandardCharsets.UTF_8),
+            new IsEqual<>("cooldown cannot check")
+        );
+        MatcherAssert.assertThat(
+            "the refusal is no remembered miss", cache.knownMiss(path), new IsEqual<>(false)
+        );
+    }
+
+    @Test
     void checksumOfBlockedMetadataRelaysTheVerdict() throws Exception {
         final MavenGroupSlice group = group(
             "cd-group-sha1", Map.of("blocked", new VerdictSlice())
@@ -237,6 +295,24 @@ final class MavenGroupSliceCooldownTest {
                 ResponseBuilder.forbidden()
                     .header("X-Pantera-Cooldown", "all-blocked")
                     .textBody("all versions blocked")
+                    .build()
+            );
+        }
+    }
+
+    /**
+     * Member whose cooldown cannot check a version it does not hold.
+     */
+    private static final class UncheckedSlice implements Slice {
+        @Override
+        public CompletableFuture<Response> response(
+            final RequestLine line, final Headers headers, final Content body
+        ) {
+            return CompletableFuture.completedFuture(
+                ResponseBuilder.forbidden()
+                    .header("X-Pantera-Cooldown", "unavailable")
+                    .header("Retry-After", "30")
+                    .textBody("cooldown cannot check")
                     .build()
             );
         }

@@ -13,6 +13,11 @@ import type { FailedLogins } from '@/types'
  * unlock loads the list again: another node, or the automatic unlock, may
  * have changed it meanwhile.
  */
+/** Identity of a row of the list: a name has one row per address. */
+export function rowKey(name: string, address?: string): string {
+  return `${name}\u0000${address ?? ''}`
+}
+
 export function useLockedUsers() {
   const auth = useAuthStore()
   const notify = useNotificationStore()
@@ -21,7 +26,7 @@ export function useLockedUsers() {
   const loading = ref(false)
   /** Why the last load failed; null after a load that worked. */
   const loadError = ref<string | null>(null)
-  /** Name whose unlock is running, for the spinner of its row. */
+  /** Row (name and address) whose unlock is running, for its spinner; see {@link rowKey}; a full lock is address `*`. */
   const unlocking = ref<string | null>(null)
   const unlockingAll = ref(false)
 
@@ -50,13 +55,20 @@ export function useLockedUsers() {
     }
   }
 
-  /** @returns false when the request failed; its error is shown as a toast */
-  async function unlock(name: string): Promise<boolean> {
-    unlocking.value = name
+  /**
+   * Unlock one name: at `address` only, or at every address when it is
+   * left out.
+   * @returns false when the request failed; its error is shown as a toast
+   */
+  async function unlock(name: string, address?: string): Promise<boolean> {
+    unlocking.value = rowKey(name, address ?? '*')
     try {
-      const wasLocked = await unlockUser(name)
+      const wasLocked = address === undefined
+        ? await unlockUser(name)
+        : await unlockUser(name, address)
       if (wasLocked) {
-        notify.success('User unlocked', name)
+        notify.success(address === undefined ? 'User unlocked' : 'Address unlocked',
+          address === undefined ? name : `${name} at ${address}`)
       } else {
         notify.info('User was not locked', `${name}: failed logins cleared`)
       }

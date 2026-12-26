@@ -1,4 +1,7 @@
 meta:
+  jwt:
+    private-key-path: ${JWT_PRIVATE_KEY_PATH}
+    public-key-path: ${JWT_PUBLIC_KEY_PATH}
   storage:
     type: fs
     path: /var/pantera/repo
@@ -8,3 +11,8 @@ meta:
       storage:
         type: fs
         path: /var/pantera/security
+  policy:
+    type: local
+    storage:
+      type: fs
+      path: /var/pantera/security

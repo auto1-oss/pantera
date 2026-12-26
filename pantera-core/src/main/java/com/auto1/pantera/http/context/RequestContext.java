@@ -118,7 +118,8 @@ public record RequestContext(
      *
      * <p>Permitted values: {@link #CALLER_TAG_FOREGROUND},
      * {@link #CALLER_TAG_COOLDOWN_HEAD},
-     * {@link #CALLER_TAG_METADATA_REFRESH}. Tests may use arbitrary tags.</p>
+     * {@link #CALLER_TAG_METADATA_REFRESH},
+     * {@link #CALLER_TAG_READ_AHEAD}. Tests may use arbitrary tags.</p>
      *
      * @since 2.2.0 (M1)
      */
@@ -139,6 +140,15 @@ public record RequestContext(
      * adapter's metadata-cache refresh path before the upstream call.
      */
     public static final String CALLER_TAG_METADATA_REFRESH = "metadata_refresh";
+
+    /**
+     * Background fetch of a packument an npm client is expected to ask for
+     * next (npm proxy read-ahead). Set by the npm adapter around the
+     * upstream call.
+     *
+     * @since 2.2.21
+     */
+    public static final String CALLER_TAG_READ_AHEAD = "read_ahead";
 
     /** Default deadline applied by {@link #minimal(String, String, String, String)}. */
     private static final Duration DEFAULT_BUDGET = Duration.ofSeconds(30);
@@ -342,7 +352,7 @@ public record RequestContext(
      *
      * @param tag one of {@link #CALLER_TAG_FOREGROUND},
      *     {@link #CALLER_TAG_COOLDOWN_HEAD}, {@link #CALLER_TAG_METADATA_REFRESH},
-     *     or a test-only value.
+     *     {@link #CALLER_TAG_READ_AHEAD}, or a test-only value.
      * @return an {@link AutoCloseable} that restores the prior {@code caller.tag}
      *     value on close. Idempotent — double-close is a no-op.
      * @since 2.2.0 (M1)

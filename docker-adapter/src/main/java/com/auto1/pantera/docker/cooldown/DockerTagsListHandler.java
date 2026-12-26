@@ -16,9 +16,11 @@ import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.metadata.MetadataParseException;
 import com.auto1.pantera.cooldown.metadata.MetadataRewriteException;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.docker.misc.OfficialImageName;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
@@ -374,8 +376,10 @@ public final class DockerTagsListHandler {
 
     /**
      * Evaluate every candidate against cooldown in parallel; collect
-     * the blocked set. Swallows per-version errors to "allowed" so a
-     * transient inspector failure never denies an entire tag list.
+     * the hidden set. A tag cooldown cannot check (no verdict, or a failed
+     * evaluation) is judged by its release date alone
+     * ({@link CooldownVerdicts#listHides}), so a cooldown outage never
+     * denies an entire tag list.
      */
     private CompletableFuture<Set<String>> blockedTags(
         final String image, final List<String> candidates, final String user
@@ -409,10 +413,9 @@ public final class DockerTagsListHandler {
             Instant.now()
         );
         return this.cooldown.evaluate(req, this.inspector)
-            .thenApply(result -> result.blocked())
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.docker")
-                    .message("Cooldown evaluation failed; treating tag as allowed")
+                    .message("Cooldown evaluation failed; the tag is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -422,8 +425,14 @@ public final class DockerTagsListHandler {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return false;
-            });
+                return CooldownResult.unchecked();
+            })
+            .thenCompose(
+                result -> CooldownVerdicts.listHides(
+                    this.cooldown, req, result,
+                    () -> this.inspector.releaseDate(image, tag)
+                )
+            );
     }
 
     /**

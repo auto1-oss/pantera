@@ -36,6 +36,7 @@ final class PhpComposerITCase {
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("composer/php.yml", "php")
             .withRepoConfig("composer/php-port.yml", "php-port")
+            .withUser("security/users/alice.yaml", "alice")
             .withExposedPorts(8081),
         () -> new TestDeployment.ClientContainer("composer:2.0.9")
             .withWorkingDirectory("/w")
@@ -63,14 +64,24 @@ final class PhpComposerITCase {
         this.containers.assertExec(
             "Failed to upload composer package archive",
             new ContainerResultMatcher(),
-            "curl", "-X", "PUT", String.format("%s/%s", url, PhpComposerITCase.PACK),
+            "curl", "--fail", "--user", "alice:123",
+            "-X", "PUT", String.format("%s/%s", url, PhpComposerITCase.PACK),
             "--upload-file", String.format("/w/%s", PhpComposerITCase.PACK),
             "--verbose"
         );
         this.containers.assertExec(
             "Failed to install uploaded package",
             new ContainerResultMatcher(),
+            // Composer takes the credentials of a host from COMPOSER_AUTH
+            // (or auth.json), keyed by host and port.
             "env", String.format("COMPOSER=/w/repo/%s", stn),
+            String.join(
+                "",
+                "COMPOSER_AUTH={\"http-basic\":{",
+                "\"pantera\":{\"username\":\"alice\",\"password\":\"123\"},",
+                "\"pantera:8080\":{\"username\":\"alice\",\"password\":\"123\"},",
+                "\"pantera:8081\":{\"username\":\"alice\",\"password\":\"123\"}}}"
+            ),
             "composer", "install", "--verbose", "--no-cache"
         );
     }

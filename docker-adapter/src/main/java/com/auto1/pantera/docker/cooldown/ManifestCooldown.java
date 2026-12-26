@@ -12,7 +12,9 @@ package com.auto1.pantera.docker.cooldown;
 
 import com.auto1.pantera.cooldown.api.CooldownInspector;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.log.EcsLogger;
 import java.time.Instant;
 import java.util.Optional;
@@ -22,8 +24,9 @@ import java.util.concurrent.CompletableFuture;
  * The cooldown decision on a manifest of a Docker proxy: the reference it
  * was asked by and, for a tag, the digest the tag resolves to. Either one
  * in cooldown refuses the manifest (see {@link DockerManifestByTagHandler}
- * for why both are checked). A check that fails allows: cooldown fails
- * open.
+ * for why both are checked). A check that cannot be made (no verdict, or a
+ * failed evaluation) answers {@code cooldown_unavailable}: the caller serves
+ * a manifest its cache holds and refuses one it does not.
  *
  * <p>The answer to a client's {@code GET} of a manifest by tag and the
  * copy of a manifest a {@code HEAD} read into the proxy's cache are decided
@@ -81,8 +84,9 @@ public final class ManifestCooldown {
      * @param digest Digest of the manifest, when known; ignored when it is
      *  the reference itself
      * @param user Requesting user
-     * @return {@code tag_blocked} or {@code digest_blocked}; empty when the
-     *  manifest is allowed
+     * @return {@code tag_blocked} or {@code digest_blocked};
+     *  {@link CooldownVerdicts#REASON} when cooldown could not check either;
+     *  empty when the manifest is allowed
      */
     public CompletableFuture<Optional<String>> refusal(
         final String artifact,
@@ -90,19 +94,21 @@ public final class ManifestCooldown {
         final Optional<String> digest,
         final String user
     ) {
-        final CompletableFuture<Boolean> byref = this.blocked(artifact, reference, user);
-        final CompletableFuture<Boolean> bydigest = digest
+        final CompletableFuture<CooldownResult> byref = this.verdict(artifact, reference, user);
+        final CompletableFuture<CooldownResult> bydigest = digest
             .filter(value -> !value.equals(reference))
-            .map(value -> this.blocked(artifact, value, user))
-            .orElseGet(() -> CompletableFuture.completedFuture(false));
+            .map(value -> this.verdict(artifact, value, user))
+            .orElseGet(() -> CompletableFuture.completedFuture(CooldownResult.allowed()));
         return byref.thenCombine(
             bydigest,
-            (refblocked, digestblocked) -> {
+            (ref, dig) -> {
                 final Optional<String> reason;
-                if (refblocked) {
+                if (ref.blocked()) {
                     reason = Optional.of("tag_blocked");
-                } else if (digestblocked) {
+                } else if (dig.blocked()) {
                     reason = Optional.of("digest_blocked");
+                } else if (!ref.evaluated() || !dig.evaluated()) {
+                    reason = Optional.of(CooldownVerdicts.REASON);
                 } else {
                     reason = Optional.empty();
                 }
@@ -112,14 +118,14 @@ public final class ManifestCooldown {
     }
 
     /**
-     * Whether cooldown blocks one version; a failed evaluation allows it.
+     * What cooldown says of one version; a failed evaluation is no verdict.
      *
      * @param artifact Canonical cooldown artifact name
      * @param version Tag or digest
      * @param user Requesting user
-     * @return Whether blocked
+     * @return Result
      */
-    private CompletableFuture<Boolean> blocked(
+    private CompletableFuture<CooldownResult> verdict(
         final String artifact, final String version, final String user
     ) {
         final CooldownRequest req = new CooldownRequest(
@@ -131,10 +137,9 @@ public final class ManifestCooldown {
             Instant.now()
         );
         return this.cooldown.evaluate(req, this.inspector)
-            .thenApply(result -> result.blocked())
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.docker")
-                    .message("Cooldown evaluation failed; treating as allowed")
+                    .message("Cooldown evaluation failed; the version is not checked")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -144,7 +149,7 @@ public final class ManifestCooldown {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return false;
+                return CooldownResult.unchecked();
             });
     }
 }

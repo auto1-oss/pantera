@@ -290,4 +290,41 @@ final class CachedNpmProxySliceTest {
             )
         );
     }
+
+    /**
+     * A 404 the origin marks as not to be remembered (the stored packument
+     * does not list the tarball's version yet) is not negative-cached: the
+     * next request reaches the origin again. The marker is kept on the
+     * answer, so a fronting group does not remember it either.
+     */
+    @Test
+    void doesNotRememberANotFoundTheOriginMarksAsSuch() throws Exception {
+        final AtomicInteger invocations = new AtomicInteger();
+        final Slice origin = (line, headers, content) -> {
+            final Response rsp;
+            if (invocations.incrementAndGet() == 1) {
+                rsp = ResponseBuilder.notFound()
+                    .header(com.auto1.pantera.http.cache.NegativeCache.SKIP_HEADER, "true")
+                    .build();
+            } else {
+                rsp = ResponseBuilder.ok().body("tgz".getBytes(StandardCharsets.UTF_8)).build();
+            }
+            return CompletableFuture.completedFuture(rsp);
+        };
+        final CachedNpmProxySlice slice = new CachedNpmProxySlice(
+            origin, Optional.empty(), "skip-404-repo", "upstream", "npm-proxy"
+        );
+        final RequestLine request = new RequestLine(
+            RqMethod.GET, "/@skip/pkg/-/pkg-1.0.1.tgz"
+        );
+        final Response first = slice.response(request, Headers.EMPTY, Content.EMPTY).get();
+        MatcherAssert.assertThat("first: 404", first.status(), new IsEqual<>(RsStatus.NOT_FOUND));
+        MatcherAssert.assertThat(
+            "first: marked for a group",
+            first.headers().values(com.auto1.pantera.http.cache.NegativeCache.SKIP_HEADER),
+            new IsEqual<>(java.util.List.of("true"))
+        );
+        final Response second = slice.response(request, Headers.EMPTY, Content.EMPTY).get();
+        MatcherAssert.assertThat("second: served", second.status(), new IsEqual<>(RsStatus.OK));
+    }
 }

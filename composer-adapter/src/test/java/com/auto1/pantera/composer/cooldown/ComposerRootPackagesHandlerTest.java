@@ -41,6 +41,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.stream.StreamSupport;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 
@@ -285,6 +286,57 @@ final class ComposerRootPackagesHandlerTest {
             equalTo("/p2/%package%.json"));
     }
 
+    @Test
+    void decidesByReleaseDateWhenCooldownCannotCheck() throws Exception {
+        final String body = String.format(
+            "{\"packages\":{\"acme/foo\":{"
+                + "\"1.0.0\":{\"name\":\"acme/foo\",\"version\":\"1.0.0\","
+                + "\"time\":\"2024-01-01T00:00:00+00:00\"},"
+                + "\"2.0.0\":{\"name\":\"acme/foo\",\"version\":\"2.0.0\",\"time\":\"%s\"},"
+                + "\"3.0.0\":{\"name\":\"acme/foo\",\"version\":\"3.0.0\"}}}}",
+            Instant.now().minus(java.time.Duration.ofDays(1)).toString()
+        );
+        this.upstream.put("/packages.json", body);
+        this.cooldown.unchecked();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/packages.json"),
+            "alice", com.auto1.pantera.audit.AuditContext.NONE
+        ).get();
+        final JsonNode foo = MAPPER.readTree(bodyToBytes(resp)).get("packages").get("acme/foo");
+        assertThat("released long ago: kept", foo.has("1.0.0"), is(true));
+        assertThat("released yesterday: hidden", foo.has("2.0.0"), is(false));
+        assertThat("no date: kept", foo.has("3.0.0"), is(true));
+    }
+
+    @Test
+    void versionReleasedBeforeTheWindowIsShownWithoutAskingCooldown() throws Exception {
+        final String body = String.format(
+            "{\"packages\":{\"acme/foo\":{"
+                + "\"1.0.0\":{\"name\":\"acme/foo\",\"version\":\"1.0.0\","
+                + "\"time\":\"2024-01-01T00:00:00+00:00\"},"
+                + "\"2.0.0\":{\"name\":\"acme/foo\",\"version\":\"2.0.0\",\"time\":\"%s\"},"
+                + "\"3.0.0\":{\"name\":\"acme/foo\",\"version\":\"3.0.0\"}}}}",
+            Instant.now().minus(java.time.Duration.ofDays(1)).toString()
+        );
+        this.upstream.put("/packages.json", body);
+        // Cooldown would hide every version it is asked about.
+        this.cooldown.blockPair("acme/foo", "1.0.0");
+        this.cooldown.blockPair("acme/foo", "2.0.0");
+        this.cooldown.blockPair("acme/foo", "3.0.0");
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/packages.json"),
+            "alice", com.auto1.pantera.audit.AuditContext.NONE
+        ).get();
+        final JsonNode foo = MAPPER.readTree(bodyToBytes(resp)).get("packages").get("acme/foo");
+        assertThat("released long ago: shown", foo.has("1.0.0"), is(true));
+        assertThat("released yesterday: asked, hidden", foo.has("2.0.0"), is(false));
+        assertThat("no date: asked, hidden", foo.has("3.0.0"), is(false));
+        assertThat(
+            "only versions inside the window or without a date are asked",
+            this.cooldown.asked(), containsInAnyOrder("2.0.0", "3.0.0")
+        );
+    }
+
     // ===== Helpers =====
 
     private static byte[] bodyToBytes(final Response resp) throws Exception {
@@ -340,6 +392,21 @@ final class ComposerRootPackagesHandlerTest {
     /** Scripted cooldown: blocks specific (pkg, version) pairs. */
     private static final class ScriptedCooldown implements CooldownService {
         private final Set<Map.Entry<String, String>> blocked = new HashSet<>();
+        private final List<String> asked = new java.util.concurrent.CopyOnWriteArrayList<>();
+        private boolean unchecked;
+
+        List<String> asked() {
+            return this.asked;
+        }
+
+        void unchecked() {
+            this.unchecked = true;
+        }
+
+        @Override
+        public java.time.Duration window(final CooldownRequest request) {
+            return java.time.Duration.ofDays(7);
+        }
 
         void blockPair(final String pkg, final String version) {
             this.blocked.add(
@@ -362,6 +429,10 @@ final class ComposerRootPackagesHandlerTest {
         }
 
         private CompletableFuture<CooldownResult> decide(final CooldownRequest request) {
+            this.asked.add(request.version());
+            if (this.unchecked) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
             final Map.Entry<String, String> key = new AbstractMap.SimpleEntry<>(
                 request.artifact(), request.version()
             );

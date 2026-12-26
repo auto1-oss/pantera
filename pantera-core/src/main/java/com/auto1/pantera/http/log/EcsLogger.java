@@ -75,6 +75,15 @@ public final class EcsLogger {
 
     private final org.apache.logging.log4j.Logger logger;
     private final LogLevel level;
+
+    /**
+     * Whether the logger writes records of this level. A record it does not
+     * write is not built: no value is masked and no stack trace rendered,
+     * which on hot paths (a DEBUG record per file of a project page) cost
+     * more than the work the record describes.
+     */
+    private final boolean written;
+
     private String message;
     private final Map<String, Object> fields = new HashMap<>();
 
@@ -112,6 +121,7 @@ public final class EcsLogger {
     private EcsLogger(final String loggerName, final LogLevel level) {
         this.logger = LogManager.getLogger(loggerName);
         this.level = level;
+        this.written = this.isLevelEnabled();
     }
 
     /**
@@ -184,6 +194,9 @@ public final class EcsLogger {
      * @return this
      */
     public EcsLogger error(final Throwable error) {
+        if (!this.written) {
+            return this;
+        }
         // error.type / error.message describe the real cause: CompletableFuture
         // wraps every async failure in a CompletionException (ExecutionException
         // for get()), whose type says nothing. The stack trace is rendered from
@@ -210,6 +223,9 @@ public final class EcsLogger {
      * @return this
      */
     public EcsLogger errorSummary(final Throwable error) {
+        if (!this.written) {
+            return this;
+        }
         final Throwable cause = new FailureCause(error).root();
         this.fields.put(
             "error.message",
@@ -350,6 +366,9 @@ public final class EcsLogger {
      * @return this
      */
     public EcsLogger field(final String key, final Object value) {
+        if (!this.written) {
+            return this;
+        }
         if (value instanceof String str && URL_FIELDS.contains(key)) {
             this.fields.put(key, LogSanitizer.sanitizeUrl(str));
         } else if (value instanceof String str) {
@@ -382,6 +401,9 @@ public final class EcsLogger {
      * (async continuations, CLI tools), the field() value is preserved.
      */
     public void log() {
+        if (!this.written) {
+            return;
+        }
         if (this.context.isEmpty()) {
             this.emit();
             return;
@@ -410,13 +432,12 @@ public final class EcsLogger {
      * Build and emit the record against the current {@link ThreadContext}.
      */
     private void emit() {
-        final String logMessage = this.message != null
-            ? LogSanitizer.sanitizeText(this.message) : "Application event";
-
         // Early out if the level is disabled — avoid building the payload at all.
-        if (!isLevelEnabled()) {
+        if (!this.written || !isLevelEnabled()) {
             return;
         }
+        final String logMessage = this.message != null
+            ? LogSanitizer.sanitizeText(this.message) : "Application event";
 
         // Build payload with typed values preserved. For MDC-owned keys, drop them
         // from the payload ONLY when the same key is already populated in ThreadContext —

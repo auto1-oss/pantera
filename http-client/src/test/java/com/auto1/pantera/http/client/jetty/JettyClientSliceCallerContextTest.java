@@ -86,7 +86,7 @@ final class JettyClientSliceCallerContextTest {
             )
         );
         this.client.start();
-        this.server = new ServerSocket(0);
+        this.server = new ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress());
     }
 
     @AfterEach
@@ -109,7 +109,7 @@ final class JettyClientSliceCallerContextTest {
         final Thread caller = Thread.currentThread();
         ThreadContext.put(TRACE, CALLER);
         final CompletableFuture<String[]> seen = new JettyClientSlice(
-            this.client, false, "localhost", this.server.getLocalPort(), 0L
+            this.client, false, "127.0.0.1", this.server.getLocalPort(), 0L
         ).response(
             new RequestLine(RqMethod.GET, "/go/mod/@v/list"), Headers.EMPTY, Content.EMPTY
         ).thenCompose(

@@ -10,6 +10,7 @@
  */
 package com.auto1.pantera.http;
 
+import com.auto1.pantera.asto.Concatenation;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.http.auth.Authentication;
 import com.auto1.pantera.http.auth.AuthUser;
@@ -20,6 +21,8 @@ import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.security.perms.Action;
 import com.auto1.pantera.security.perms.AdapterBasicPermission;
 import com.auto1.pantera.security.policy.Policy;
+import io.reactivex.Flowable;
+import java.lang.management.ManagementFactory;
 import java.security.PermissionCollection;
 import java.security.Permissions;
 import java.util.Optional;
@@ -27,6 +30,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.regex.Pattern;
 import org.hamcrest.MatcherAssert;
+import org.hamcrest.Matchers;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.Test;
 
@@ -153,6 +157,33 @@ final class RepoScopedAuthSliceTest {
         MatcherAssert.assertThat(
             "and must not be a 2xx",
             response.status().code() >= 400, new IsEqual<>(true)
+        );
+    }
+
+    /**
+     * A path with no repository is refused before any authentication, so the body it
+     * carries must be drained, not buffered: buffering sizes the buffer from the
+     * Content-Length the client declares. The body declares 1 GiB and sends nothing; the
+     * allocations of the thread that serves the request are measured.
+     */
+    @Test
+    void unparseableRepoPathReservesNothingForTheDeclaredBody() {
+        final RepoScopedAuthSlice slice = new RepoScopedAuthSlice(
+            new Sink(), new StubAuth(), new StubTokenAuth(), writerPolicy("alice", "repo-a"),
+            IMPORT_REPO, Action.Standard.WRITE
+        );
+        final RequestLine line = new RequestLine(RqMethod.PUT, "/.import/");
+        final com.sun.management.ThreadMXBean threads =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        final long thread = Thread.currentThread().threadId();
+        slice.response(line, Headers.EMPTY, new Content.From(1L, Flowable.never()));
+        final long before = threads.getThreadAllocatedBytes(thread);
+        slice.response(line, Headers.EMPTY, new Content.From(1L << 30, Flowable.never()));
+        final long allocated = threads.getThreadAllocatedBytes(thread) - before;
+        // A buffer sized from the declared length takes at least 1 MiB (the cap of the
+        // size hint); draining takes a few KiB. The bound is 4x below the cap.
+        MatcherAssert.assertThat(
+            allocated, Matchers.lessThan(Concatenation.MAX_PREALLOCATION / 4L)
         );
     }
 

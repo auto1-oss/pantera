@@ -12,8 +12,10 @@ package com.auto1.pantera;
 
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.auth.Authentication;
 import com.auto1.pantera.http.auth.BasicAuthzSlice;
 import com.auto1.pantera.http.auth.OperationControl;
+import com.auto1.pantera.http.headers.Authorization;
 import com.auto1.pantera.http.misc.RandomFreePort;
 import com.auto1.pantera.http.rt.MethodRule;
 import com.auto1.pantera.http.rt.RtRulePath;
@@ -38,13 +40,22 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.util.Optional;
 
 /**
  * Slices integration tests.
  */
 @EnabledForJreRange(min = JRE.JAVA_11, disabledReason = "HTTP client is not supported prior JRE_11")
 public final class SliceITCase {
+
+    /**
+     * User the client signs in as.
+     */
+    private static final String USER = "alice";
+
+    /**
+     * Password of the user.
+     */
+    private static final String PASSWORD = "secret";
 
     /**
      * Test target slice.
@@ -58,7 +69,7 @@ public final class SliceITCase {
                         .jsonBody(Json.createObjectBuilder().add("any", "any").build())
                         .build()
                 ),
-                (username, password) -> Optional.of(new com.auto1.pantera.http.auth.AuthUser(username, "test")),
+                new Authentication.Single(SliceITCase.USER, SliceITCase.PASSWORD),
                 new OperationControl(Policy.FREE, new AdapterBasicPermission("test", Action.ALL))
             )
         )
@@ -104,6 +115,11 @@ public final class SliceITCase {
         final HttpResponse<String> rsp = HttpClient.newHttpClient().send(
             HttpRequest.newBuilder(
                 URI.create(String.format("http://localhost:%d/any", this.port))
+            ).header(
+                // A repository serves no one without credentials unless its
+                // anonymous access is on: the client signs in as a real one does.
+                Authorization.NAME,
+                new Authorization.Basic(SliceITCase.USER, SliceITCase.PASSWORD).getValue()
             ).GET().build(),
             HttpResponse.BodyHandlers.ofString()
         );

@@ -68,7 +68,7 @@ final class JettyClientSliceGzipTest {
         final int port = this.server.start();
         this.client = new HttpClient();
         this.client.start();
-        this.slice = new JettyClientSlice(this.client, false, "localhost", port, 0L);
+        this.slice = new JettyClientSlice(this.client, false, "127.0.0.1", port, 0L);
     }
 
     @AfterEach

@@ -180,10 +180,19 @@ export interface User {
 export interface FailedLogins {
   name: string
   locked: boolean
+  /** In `GET /users/:name/failed-logins` only: locked at every address. */
+  fully_locked?: boolean
   failures: number
   locked_at?: string | null
   last_failure_at?: string | null
   client_ip?: string | null
+  /**
+   * The address the lock is for (in `GET /locked-users` only): a client
+   * address, or `*` for a lock at every address.
+   */
+  address?: string
+  /** `all` for a full lock (address `*`), else `address`. */
+  scope?: 'address' | 'all'
   user_agent?: string | null
   /** Where the login came in: the sign-in form, the API, a repository client. */
   path?: string | null
@@ -348,6 +357,18 @@ export interface DockerSettings {
   tag_refresh_seconds: number
 }
 
+/**
+ * GET/PUT /admin/file-proxy-metadata-settings. The globs of the file-proxy
+ * paths that are refreshed in the background once their stored copy is older
+ * than `file_proxy_metadata_max_age` (ISO-8601, e.g. `PT2H`). A list of
+ * strings and a duration string, unlike the string-valued settings endpoints.
+ * A repository overrides them with its own `metadata_paths` / `metadata_max_age`.
+ */
+export interface FileProxyMetadataSettings {
+  file_proxy_metadata_paths: string[]
+  file_proxy_metadata_max_age: string
+}
+
 // Health
 export interface HealthResponse {
   status: string
@@ -456,4 +477,35 @@ export interface RepoRestoreResult {
   name: string
   repo_key: string
   rejoined_groups: string[]
+}
+
+/** One key of the PGP keyring (`GET /admin/pgp-keys`). */
+export interface PgpKey {
+  /** Lower case: `maven` or `terraform:<registry host>/<namespace>`. */
+  scope: string
+  key_id_hex: string
+  fingerprint: string
+  state: 'trusted' | 'pending'
+  /** What offered the key on first use. */
+  requested_for: string | null
+  /** The admin who added the key, or `first-use`. */
+  uploaded_by: string
+  uploaded_at: string
+  description: string | null
+}
+
+/** A scope that carries a mark (`GET /admin/pgp-scopes`). */
+export interface PgpScopeMark {
+  scope: string
+  mark: 'unsigned_waiting' | 'unsigned_allowed'
+  requested_for: string | null
+  marked_by: string | null
+  marked_at: string
+}
+
+/** One key of the answer of `POST /admin/pgp-keys`. */
+export interface PgpKeyAdded {
+  scope: string
+  key_id_hex: string
+  fingerprint: string
 }

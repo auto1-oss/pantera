@@ -86,7 +86,7 @@ final class AuthHandlerTrustedProxyClientIpTest {
         final Router router = Router.router(vertx);
         router.route().handler(BodyHandler.create());
         handler.register(router);
-        this.server = vertx.createHttpServer().requestHandler(router).listen(0)
+        this.server = vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
             .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
         this.client = WebClient.create(vertx);
     }
@@ -136,7 +136,7 @@ final class AuthHandlerTrustedProxyClientIpTest {
     }
 
     private String recorded(final MultiMap headers) throws Exception {
-        this.client.post(this.server.actualPort(), "localhost", "/api/v1/auth/token")
+        this.client.post(this.server.actualPort(), "127.0.0.1", "/api/v1/auth/token")
             .putHeaders(headers)
             .sendJsonObject(new JsonObject().put("name", "victim").put("pass", "wrong"))
             .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);

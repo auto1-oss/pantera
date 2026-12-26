@@ -45,6 +45,10 @@ vi.mock('@/api/auth', () => ({
   updateUpstreamBreakerSettings: vi.fn().mockResolvedValue(undefined),
   getDockerSettings: () => Promise.resolve({ tag_refresh_seconds: 3600 }),
   updateDockerSettings: vi.fn().mockResolvedValue(undefined),
+  getFileProxyMetadataSettings: () => Promise.resolve({
+    file_proxy_metadata_paths: ['**/index.json'], file_proxy_metadata_max_age: 'PT2H',
+  }),
+  updateFileProxyMetadataSettings: vi.fn().mockResolvedValue(undefined),
   getClientBaseUrlSettings: () => Promise.resolve({}),
   getRequestLimitsSettings: () => Promise.resolve({}),
   updateRequestLimitsSettings: vi.fn().mockResolvedValue(undefined),
@@ -264,6 +268,25 @@ describe('SettingsView — unified save bar', () => {
     vm.clientBaseHostAllowlist = 'registry.example.com'
     await flushPromises()
     expect(wrapper.text()).not.toContain('PERMISSIVE')
+  })
+
+  // The canonical base names the main port: a repository on its own port
+  // still links to the Host it was reached by, under the allowlist, trust
+  // and scheme settings. An admin must not read them as switched off.
+  it('says the Host settings still apply to a repository on its own port while the canonical base is set', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { clientBaseUrl: string }
+    vm.clientBaseUrl = 'https://registry.example.com'
+    await flushPromises()
+    expect(wrapper.text(), 'the canonical base is limited to the main port')
+      .toContain('repository on the main port')
+    expect(wrapper.text(), 'the own-port exception is stated')
+      .toContain('repository on its own port')
+    expect(wrapper.text(), 'no claim that Host is never consulted')
+      .not.toContain('no longer consulted at all')
+    expect(wrapper.text(), 'no claim that trust is switched off')
+      .not.toContain('Ignored entirely')
   })
 
   it('clicking Discard reverts the edited section back to its baseline', async () => {

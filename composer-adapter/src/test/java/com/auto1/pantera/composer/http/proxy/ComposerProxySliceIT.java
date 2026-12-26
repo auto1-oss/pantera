@@ -15,16 +15,15 @@ import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.blocking.BlockingStorage;
 import com.auto1.pantera.asto.cache.Cache;
 import com.auto1.pantera.asto.fs.FileStorage;
-import com.auto1.pantera.asto.test.TestResource;
-import com.auto1.pantera.composer.AllPackages;
 import com.auto1.pantera.composer.AstoRepository;
 import com.auto1.pantera.composer.test.ComposerSimple;
+import com.auto1.pantera.composer.test.EmptyZip;
 import com.auto1.pantera.composer.test.PackageSimple;
-import com.auto1.pantera.composer.test.SourceServer;
 import com.auto1.pantera.http.client.auth.Authenticator;
 import com.auto1.pantera.http.client.jetty.JettyClientSlices;
 import com.auto1.pantera.http.misc.RandomFreePort;
 import com.auto1.pantera.http.slice.LoggingSlice;
+import com.auto1.pantera.http.slice.TrimPathSlice;
 import com.auto1.pantera.vertx.VertxSliceServer;
 import com.jcabi.log.Logger;
 import io.vertx.reactivex.core.Vertx;
@@ -40,6 +39,7 @@ import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -88,52 +88,55 @@ final class ComposerProxySliceIT {
      */
     private String url;
 
-    /**
-     * HTTP source server.
-     */
-    private SourceServer sourceserver;
-
-    /**
-     * Free port for starting source server.
-     */
-    private int sourceport;
-
     @BeforeEach
     void setUp() throws Exception {
         this.tmp = Files.createTempDirectory("");
         this.client.start();
         this.storage = new FileStorage(this.tmp);
+    }
+
+    /**
+     * Start the proxy in front of the given upstream and the Composer container.
+     * @param upstream Upstream the proxy would fetch from on a cache miss
+     * @throws Exception On failure
+     */
+    private void begin(final URI upstream) throws Exception {
         this.server = new VertxSliceServer(
             ComposerProxySliceIT.VERTX,
             new LoggingSlice(
-                new ComposerProxySlice(
-                    this.client,
-                    URI.create("https://packagist.org"),
-                    new AstoRepository(this.storage),
-                    Authenticator.ANONYMOUS,
-                    Cache.NOP
+                // Mounted under the repository name, as Pantera serves it:
+                // the links the proxy emits are rooted at /composer.
+                new TrimPathSlice(
+                    new ComposerProxySlice(
+                        this.client,
+                        upstream,
+                        new AstoRepository(this.storage),
+                        Authenticator.ANONYMOUS,
+                        Cache.NOP
+                    ),
+                    "composer"
                 )
             )
         );
         final int port = this.server.start();
-        this.sourceport = RandomFreePort.get();
-        Testcontainers.exposeHostPorts(port, this.sourceport);
+        Testcontainers.exposeHostPorts(port);
         this.cntn = new GenericContainer<>("composer:2.0.9")
             .withCommand("tail", "-f", "/dev/null")
             .withWorkingDirectory("/home/")
             .withFileSystemBind(this.tmp.toString(), "/home");
         this.cntn.start();
-        this.url = String.format("http://host.testcontainers.internal:%s", port);
+        this.url = String.format("http://host.testcontainers.internal:%s/composer", port);
     }
 
     @AfterEach
     void tearDown() throws Exception {
-        this.server.close();
-        if (this.sourceserver != null) {
-            this.sourceserver.close();
+        if (this.server != null) {
+            this.server.close();
         }
         this.client.stop();
-        this.cntn.stop();
+        if (this.cntn != null) {
+            this.cntn.stop();
+        }
         try {
             FileUtils.cleanDirectory(this.tmp.toFile());
             Files.deleteIfExists(this.tmp);
@@ -148,11 +151,11 @@ final class ComposerProxySliceIT {
     }
 
     @Test
+    @Tag("network")
     void installsPackageFromRemote() throws Exception {
+        this.begin(URI.create("https://packagist.org"));
         new ComposerSimple(this.url, "psr/log", "1.1.3")
             .writeTo(this.tmp.resolve("composer.json"));
-        new TestResource("packages-remote.json")
-            .saveTo(this.storage, new Key.From("packages.json"));
         MatcherAssert.assertThat(
             this.exec("composer", "install", "--verbose", "--no-cache"),
             new AllOf<>(
@@ -172,17 +175,25 @@ final class ComposerProxySliceIT {
     void installsPackageFromLocal() throws Exception {
         final String name = "pantera/d8687716-47c1-4de6-a378-0557428fcce7";
         final String vers = "1.1.2";
-        this.sourceserver = new SourceServer(ComposerProxySliceIT.VERTX, this.sourceport);
+        // An upstream nothing listens on: the install can only succeed
+        // from what the proxy already holds in its cache.
+        this.begin(URI.create(String.format("http://localhost:%d", RandomFreePort.get())));
         new ComposerSimple(this.url, name, vers)
             .writeTo(this.tmp.resolve("composer.json"));
         final String pkg = new String(
-            new PackageSimple(this.sourceserver.upload(), name).withSetVersion()
+            new PackageSimple("http://packages.invalid/pkg.zip", name).withSetVersion()
         );
-        new BlockingStorage(this.storage).save(
-            new AllPackages(),
-            String.format(
-                "{\"packages\":{\"%s\":{\"%s\":%s}}}", name, vers, pkg
-            ).getBytes()
+        final BlockingStorage blocking = new BlockingStorage(this.storage);
+        // The proxy reads package metadata from the cache entry <vendor>/<package>.json
+        // (ComposerStorageCache) and serves it at /p2/<vendor>/<package>.json ...
+        blocking.save(
+            new Key.From(String.format("%s.json", name)),
+            String.format("{\"packages\":{\"%s\":[%s]}}", name, pkg).getBytes()
+        );
+        // ... and the archive from dist/<vendor>/<package>/<version>.zip.
+        blocking.save(
+            new Key.From("dist", name.split("/")[0], name.split("/")[1], String.format("%s.zip", vers)),
+            new EmptyZip().value()
         );
         MatcherAssert.assertThat(
             this.exec("composer", "install", "--verbose", "--no-cache"),
@@ -200,12 +211,13 @@ final class ComposerProxySliceIT {
     }
 
     @Test
+    @Tag("network")
     void failsToInstallWhenPackageAbsent() throws Exception {
         final String name = "pantera/d8687716-47c1-4de6-a378-0557428fcce7";
         final String vers = "1.1.2";
+        this.begin(URI.create("https://packagist.org"));
         new ComposerSimple(this.url, name, vers)
             .writeTo(this.tmp.resolve("composer.json"));
-        new TestResource("packages.json").saveTo(this.storage, new AllPackages());
         MatcherAssert.assertThat(
             this.exec("composer", "install", "--verbose", "--no-cache"),
             new StringContains(false, String.format("Root composer.json requires %s, it could not be found in any version", name))

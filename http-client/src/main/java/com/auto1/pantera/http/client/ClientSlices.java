@@ -11,6 +11,7 @@
 package com.auto1.pantera.http.client;
 
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.slice.EcsLoggingSlice;
 import com.google.common.base.Strings;
 
 import java.net.URI;
@@ -19,6 +20,17 @@ import java.net.URI;
  * Slices collection that provides client slices by host and port.
  */
 public interface ClientSlices {
+
+    /**
+     * Request header that, with the value {@code true}, makes a client slice
+     * hand a redirect back to its caller instead of following it, whatever
+     * the client's {@code follow_redirects} setting says. The header itself
+     * is never sent upstream, and the client-facing edge drops it from client
+     * requests ({@code EcsLoggingSlice}). A caller that must check every hop
+     * of a redirect (the host allowlist of a download) sends it and follows
+     * the {@code Location} itself.
+     */
+    String NO_REDIRECTS = EcsLoggingSlice.NO_REDIRECTS_HEADER;
 
     /**
      * Create {@code Slice} form a URL string.

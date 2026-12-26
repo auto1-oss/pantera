@@ -18,11 +18,13 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Circuit breaker for cooldown service to prevent cascading failures.
- * Automatically degrades to ALLOW mode if cooldown service is slow or failing.
+ * While it is open cooldown cannot check a version: the evaluation answers
+ * "unchecked" without touching the database, so versions already cached are
+ * served, downloads of new ones are refused and lists decide by release date.
  *
  * States:
  * - CLOSED: Normal operation, all requests evaluated
- * - OPEN: Too many failures, automatically allow all requests
+ * - OPEN: Too many failures, every evaluation answers "unchecked"
  * - HALF_OPEN: Testing if service recovered
  *
  * @since 1.0
@@ -59,7 +61,7 @@ public final class CooldownCircuitBreaker {
     private final AtomicLong totalRequests;
 
     /**
-     * Total requests allowed due to open circuit.
+     * Total requests not evaluated (answered "unchecked") due to open circuit.
      */
     private final AtomicLong autoAllowed;
 
@@ -117,9 +119,10 @@ public final class CooldownCircuitBreaker {
     }
 
     /**
-     * Check if request should be evaluated or auto-allowed.
+     * Check if request should be evaluated, or answered "unchecked" because
+     * the circuit is open.
      *
-     * @return True if should evaluate, false if should auto-allow
+     * @return True if should evaluate, false if cooldown cannot check now
      */
     public boolean shouldEvaluate() {
         this.totalRequests.incrementAndGet();
@@ -142,7 +145,7 @@ public final class CooldownCircuitBreaker {
                     return true;
                 }
             }
-            // Still open, auto-allow
+            // Still open: not evaluated, the caller answers "unchecked"
             this.autoAllowed.incrementAndGet();
             return false;
         }

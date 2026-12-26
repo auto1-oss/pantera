@@ -31,13 +31,16 @@ import java.util.Objects;
  *  as it does when {@code Host} is absent, never emitting the rejected
  *  value.
  * @param canonicalBaseUrl Canonical origin (+ optional path prefix) used for
- *  EVERY repository that has no explicit {@code url:}, e.g. {@code
+ *  every repository on the main port that has no explicit {@code url:} (a
+ *  repository on its own port links to the origin it is served on, see
+ *  {@link ClientBaseUrl#served(String)}), e.g. {@code
  *  http://localhost:9999} or {@code https://reg.example.com/artifactory}. An
  *  <b>empty</b> string (the default) means unset -- {@link ClientBaseUrl}
  *  then falls back to deriving from the request ({@code Host} / {@code
  *  X-Forwarded-*}, tier 3). When non-empty, it is ENFORCED: {@code Host} and
- *  {@code X-Forwarded-*} are not consulted at all for a repository without
- *  {@code url:} -- see {@link ClientBaseUrl#derive(String, String)}.
+ *  {@code X-Forwarded-*} are not consulted at all for a repository on the
+ *  main port without {@code url:} -- see {@link ClientBaseUrl#derive(String,
+ *  String)}.
  *  Normalized to strip a single trailing slash so composing it with a
  *  derived repository path never doubles it.
  *

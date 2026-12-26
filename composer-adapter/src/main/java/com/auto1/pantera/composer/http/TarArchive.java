@@ -11,13 +11,13 @@
 package com.auto1.pantera.composer.http;
 
 import com.auto1.pantera.asto.Content;
+import com.auto1.pantera.asto.misc.Jsonp;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream;
 import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream;
 
-import javax.json.Json;
 import javax.json.JsonObject;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -73,7 +73,7 @@ public final class TarArchive implements Archive {
                                     while ((len = tar.read(buffer)) > 0) {
                                         out.write(buffer, 0, len);
                                     }
-                                    return Json.createReader(
+                                    return Jsonp.PROVIDER.createReader(
                                         new ByteArrayInputStream(out.toByteArray())
                                     ).readObject();
                                 }

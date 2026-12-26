@@ -215,7 +215,7 @@ final class CooldownConfigBlocksTest {
             this.settings, null, Policy.FREE
         ).register(router);
         final HttpServer server = vertx.createHttpServer().requestHandler(router)
-            .listen(0).toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            .listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
         return server.actualPort();
     }
 
@@ -228,7 +228,7 @@ final class CooldownConfigBlocksTest {
      */
     private static CompletableFuture<HttpResponse<Buffer>> put(final Vertx vertx, final int port) {
         return WebClient.create(vertx)
-            .put(port, "localhost", CooldownConfigBlocksTest.PATH)
+            .put(port, "127.0.0.1", CooldownConfigBlocksTest.PATH)
             .sendJsonObject(
                 new JsonObject()
                     .put("enabled", true)

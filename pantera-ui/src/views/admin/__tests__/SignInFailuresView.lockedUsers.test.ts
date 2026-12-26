@@ -45,6 +45,14 @@ const ALICE: FailedLogins = {
   client_ip: '192.0.2.7', user_agent: 'Apache-Maven/3.9.9', path: 'repository', credential: 'password',
 }
 
+/** The same name locked at a second address, and everywhere. */
+const ALICE_SECOND: FailedLogins = {
+  ...ALICE, client_ip: '203.0.113.9', address: '203.0.113.9', scope: 'address',
+}
+const ALICE_ALL: FailedLogins = {
+  ...ALICE, client_ip: '198.51.100.4', address: '*', scope: 'all',
+}
+
 /** A locked name that belongs to no Pantera user, with no origin recorded. */
 const STRANGER: FailedLogins = {
   name: 'no-such-user', locked: true, failures: 7,
@@ -144,8 +152,9 @@ describe('SignInFailuresView: the locked users', () => {
     const w = await mountPage()
 
     expect(section(w).text()).toContain(
-      'Names locked after failed logins, oldest lock first, with where their '
-      + 'last failed login came from. A name need not belong to a Pantera user.',
+      'Names locked after failed logins, oldest lock first, one row per name and client address, '
+      + 'with where the last failed login came from. A name failing at several addresses is locked '
+      + 'at every address. A name need not belong to a Pantera user.',
     )
   })
 
@@ -260,6 +269,42 @@ describe('SignInFailuresView: the locked users', () => {
     const w = await mountPage()
 
     expect(section(w).find('.p-paginator').exists()).toBe(false)
+  })
+
+  it('rowPerAddress: two items of one name are two rows', async () => {
+    listLockedUsersMock.mockResolvedValue([
+      { ...ALICE, address: '192.0.2.7', scope: 'address' }, ALICE_SECOND,
+    ])
+    const w = await mountPage()
+
+    expect(section(w).findAll('tbody tr').length, 'one row per name and address').toBe(2)
+    expect(section(w).text(), 'no all-addresses tag on a per-address lock').not.toContain('All addresses')
+  })
+
+  it('tags a full lock with All addresses and unlocks the user without an address', async () => {
+    listLockedUsersMock.mockResolvedValue([ALICE_ALL, ALICE_SECOND])
+    const w = await mountPage()
+    const rows = section(w).findAll('tbody tr')
+    const full = rows.find(r => r.text().includes('All addresses'))!
+
+    expect(full, 'the full lock has the tag').toBeDefined()
+    expect(full.find('[data-testid="locked-user-unlock"]').text(), 'the action').toContain('Unlock user')
+    await full.find('[data-testid="locked-user-unlock"]').trigger('click')
+    await flushPromises()
+
+    expect(unlockUserMock).toHaveBeenCalledWith('alice@example.com')
+    expect(unlockUserMock.mock.calls[0].length, 'no address: every row of the name').toBe(1)
+  })
+
+  it('unlockRowSendsAddress: a per-address row unlocks that address', async () => {
+    listLockedUsersMock.mockResolvedValue([ALICE_SECOND])
+    const w = await mountPage()
+
+    expect(section(w).find('[data-testid="locked-user-unlock"]').text()).toContain('Unlock')
+    await section(w).find('[data-testid="locked-user-unlock"]').trigger('click')
+    await flushPromises()
+
+    expect(unlockUserMock).toHaveBeenCalledWith('alice@example.com', '203.0.113.9')
   })
 
   it('unlocks one name and loads the list again', async () => {

@@ -69,6 +69,9 @@ public final class GithubAuth implements Authentication {
     @Override
     public Optional<AuthUser> user(final String username, final String password) {
         Optional<AuthUser> result = Optional.empty();
+        if (username == null || password == null) {
+            return result;
+        }
         final Matcher matcher = GithubAuth.PTN_NAME.matcher(username);
         if (matcher.matches()) {
             try {

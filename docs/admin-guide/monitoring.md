@@ -83,6 +83,8 @@ scrape_configs:
 | `jvm_gc_pause_seconds` | Summary | GC pause durations |
 | `jvm_threads_live_threads` | Gauge | Live thread count |
 | `jvm_threads_peak_threads` | Gauge | Peak thread count |
+| `process_files_open_files` | Gauge | File descriptors the process has open (v2.2.21+) |
+| `process_files_max_files` | Gauge | File descriptor limit of the process (v2.2.21+) |
 
 ### HTTP Metrics
 
@@ -119,6 +121,7 @@ Pantera 2.2.0 introduced a per-host upstream circuit breaker and a per-repo conc
 | `pantera_bulkhead_waiting` | Gauge | `repo` | Requests of a proxy repository waiting for a permit right now (v2.2.12+). Above zero: more concurrent requests than permits; they are served in turn. |
 | `pantera_bulkhead_permits_current` | Gauge | `repo` | Permits of a proxy repository: the requests it runs at the same time. Grows from `initial_permits` to `max_permits`, never falls. |
 | `pantera_proxy_429_total` | Counter | `upstream_host` | Upstream 429 responses (already in the repo since 2.1.x). |
+| `pantera_npm_read_ahead_total` | Counter | `repo_name`, `outcome` | Packages handled by the packument read-ahead of an `npm-proxy` (v2.2.21+): `fetched` (an upstream request read-ahead made), `stored` (already stored, or fetched by a client request it waited for), `not_found`, `failed` (read-ahead of that remote stops for 30 s) and `skipped` (the queue was full, or read-ahead was stopped). Its upstream requests are in `pantera_upstream_requests_total` with `caller_tag="read_ahead"`. |
 | `pantera_proxy_phase_seconds` | Histogram | `phase`, `repo_name` | Latency per phase of a proxy request (`cache_first_flow`, `cache_load`, `cooldown_and_fetch_miss`, `metadata_load_on_hit`, `negative_cache_short_circuit`, `pre_process_branch`, `serve_checksum_sidecar`, ...). |
 
 **Alerting hooks:** The v2.2.0 release ships Prometheus recording-rule alerts (`pantera-main/docker-compose/prometheus/rules/`) and four corresponding runbooks under `docs/runbooks/` — `upstream-circuit-breaker-open.md`, `bulkhead-overflow.md`, `upstream-429-sustained.md`, `low-conditional-get-hit-rate.md`. See [Runbooks](runbooks.md).
@@ -236,6 +239,7 @@ The following alert rules are recommended for production Pantera deployments. Ad
 |-------|-----------|-------------|
 | Read Pool Saturated | `pantera.pool.read.queue > 100` for 5m | Read thread pool is backlogged; increase `PANTERA_IO_READ_THREADS` |
 | Write Pool Saturated | `pantera.pool.write.queue > 50` for 5m | Write thread pool is backlogged; increase `PANTERA_IO_WRITE_THREADS` |
+| File Descriptors Running Out | `process_files_open_files / process_files_max_files > 0.8` for 5m | The process uses more than 80% of its file descriptor limit; see the [runbook](../runbooks/file-descriptors.md) |
 | High GC Pause | `rate(jvm_gc_pause_seconds_sum[5m]) > 0.1` | GC is consuming more than 10% of time |
 | Elevated Error Rate | `sum(rate(pantera_http_requests_total{status_code=~"5.."}[5m])) > 1` | More than 1 server error per second |
 | High Request Latency | `histogram_quantile(0.99, sum by (le) (rate(pantera_http_request_duration_seconds_bucket[5m]))) > 10` | p99 latency exceeds 10 seconds |

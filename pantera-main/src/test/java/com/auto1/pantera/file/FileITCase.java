@@ -34,6 +34,7 @@ final class FileITCase {
     @RegisterExtension
     final TestDeployment deployment = new TestDeployment(
         () -> TestDeployment.PanteraContainer.defaultDefinition()
+            .withUser("security/users/alice.yaml", "alice")
             .withRepoConfig("binary/bin.yml", "bin")
             .withRepoConfig("binary/bin-port.yml", "bin-port")
             .withExposedPorts(8081),
@@ -54,7 +55,8 @@ final class FileITCase {
         this.deployment.assertExec(
             "Failed to download artifact",
             new ContainerResultMatcher(ContainerResultMatcher.SUCCESS),
-            "curl", "-X", "GET", String.format("http://pantera:%s/%s/target", port, repo)
+            "curl", "--fail", "--user", "alice:123", "-X", "GET",
+            String.format("http://pantera:%s/%s/target", port, repo)
         );
     }
 
@@ -67,7 +69,7 @@ final class FileITCase {
         this.deployment.assertExec(
             "Failed to upload",
             new ContainerResultMatcher(ContainerResultMatcher.SUCCESS),
-            "curl", "-X", "PUT", "--data-binary", "123",
+            "curl", "--fail", "--user", "alice:123", "-X", "PUT", "--data-binary", "123",
             String.format("http://pantera:%s/%s/target", port, repo)
         );
         this.deployment.assertPanteraContent(

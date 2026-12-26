@@ -6,3 +6,5 @@ repo:
     path: /var/pantera/data
   remotes:
     - url: https://repo.packagist.org
+  cooldown:
+    duration: P7D

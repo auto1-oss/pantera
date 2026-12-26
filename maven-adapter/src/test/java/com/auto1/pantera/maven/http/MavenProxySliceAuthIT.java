@@ -12,9 +12,12 @@ package com.auto1.pantera.maven.http;
 
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
+import com.auto1.pantera.asto.cache.Cache;
 import com.auto1.pantera.asto.memory.InMemoryStorage;
 import com.auto1.pantera.asto.test.TestResource;
 import com.auto1.pantera.http.auth.Authentication;
+import com.auto1.pantera.cooldown.impl.NoopCooldownService;
+import com.auto1.pantera.http.client.auth.Authenticator;
 import com.auto1.pantera.http.client.auth.BasicAuthenticator;
 import com.auto1.pantera.http.client.jetty.JettyClientSlices;
 import com.auto1.pantera.http.hm.RsHasStatus;
@@ -101,7 +104,7 @@ final class MavenProxySliceAuthIT {
     @Test
     void shouldGet() {
         MatcherAssert.assertThat(
-            new MavenProxySlice(
+            MavenProxySliceAuthIT.proxy(
                 this.client,
                 URI.create(String.format("http://localhost:%d", this.port)),
                 new BasicAuthenticator(
@@ -117,16 +120,34 @@ final class MavenProxySliceAuthIT {
 
     @Test
     void shouldNotGetWithWrongUser() {
+        // Since 2.2.0 the proxy relays the upstream's 401, an authoritative
+        // answer, instead of a 404 (see CachedProxySliceStatusFidelityTest).
         MatcherAssert.assertThat(
-            new MavenProxySlice(
+            MavenProxySliceAuthIT.proxy(
                 this.client,
                 URI.create(String.format("http://localhost:%d", this.port)),
                 new BasicAuthenticator("any", "any")
             ),
             new SliceHasResponse(
-                new RsHasStatus(RsStatus.NOT_FOUND),
+                new RsHasStatus(RsStatus.UNAUTHORIZED),
                 new RequestLine(RqMethod.GET, "/com/pantera/helloworld/0.1/helloworld-0.1.pom")
             )
+        );
+    }
+
+    /**
+     * A Maven proxy of the origin, caching in memory.
+     * @param client HTTP client
+     * @param origin Origin URI
+     * @param auth Credentials for the origin
+     * @return Proxy slice
+     */
+    private static MavenProxySlice proxy(
+        final JettyClientSlices client, final URI origin, final Authenticator auth
+    ) {
+        return new MavenProxySlice(
+            client, origin, auth, Cache.NOP, Optional.empty(), "maven-proxy", "maven-proxy",
+            NoopCooldownService.INSTANCE, Optional.of(new InMemoryStorage())
         );
     }
 }
