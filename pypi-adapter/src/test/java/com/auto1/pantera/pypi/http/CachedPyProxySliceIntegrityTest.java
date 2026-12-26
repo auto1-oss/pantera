@@ -208,6 +208,85 @@ final class CachedPyProxySliceIntegrityTest {
         );
     }
 
+    @Test
+    @DisplayName("the origin is told the wheel is stored here, so it keeps no copy of its own")
+    void tellsTheOriginThatItStoresTheWheel() throws Exception {
+        final FakePyUpstream origin = new FakePyUpstream(WHEEL_BYTES, null, null, null);
+        buildSlice(origin, new InMemoryStorage(), new SimpleMeterRegistry()).response(
+            new RequestLine(RqMethod.GET, WHEEL_PATH), Headers.EMPTY, Content.EMPTY
+        ).join().body().asBytesFuture().join();
+        assertEquals(
+            java.util.List.of("true"),
+            origin.primaryHeaders().values(ProxySlice.STORED_BY_CALLER),
+            "the origin's own copy would be stored unchecked"
+        );
+    }
+
+    @Test
+    @DisplayName("a wheel that differs from the digest its stored page lists is not cached")
+    void doesNotCacheAWheelThatDiffersFromTheDigestItsPageLists() throws Exception {
+        final Storage storage = new InMemoryStorage();
+        final MeterRegistry registry = new SimpleMeterRegistry();
+        storePage(storage, "f".repeat(64));
+        final CachedPyProxySlice slice = buildSlice(
+            new FakePyUpstream(WHEEL_BYTES, null, null, null), storage, registry
+        );
+        final Response response = slice.response(
+            new RequestLine(RqMethod.GET, WHEEL_PATH), Headers.EMPTY, Content.EMPTY
+        ).join();
+        assertArrayEquals(
+            WHEEL_BYTES,
+            response.body().asBytesFuture().join(),
+            "the client gets the bytes, and checks them against the page itself"
+        );
+        Counter failures = null;
+        for (int attempt = 0; attempt < 100 && failures == null; ++attempt) {
+            Thread.sleep(50);
+            failures = registry.find("pantera.proxy.cache.integrity_failure")
+                .tags(Tags.of("algo", "sha256")).counter();
+        }
+        assertNotNull(failures, "the mismatch is counted");
+        assertEquals(1.0, failures.count(), "one mismatch");
+        assertFalse(storage.exists(WHEEL_KEY).join(), "the wheel is not cached");
+    }
+
+    @Test
+    @DisplayName("a wheel that matches the digest its stored page lists is cached without it")
+    void cachesAWheelThatMatchesTheDigestItsPageLists() throws Exception {
+        final Storage storage = new InMemoryStorage();
+        storePage(storage, sha256Hex(WHEEL_BYTES));
+        final CachedPyProxySlice slice = buildSlice(
+            new FakePyUpstream(WHEEL_BYTES, null, null, null), storage, new SimpleMeterRegistry()
+        );
+        slice.response(
+            new RequestLine(RqMethod.GET, WHEEL_PATH), Headers.EMPTY, Content.EMPTY
+        ).join().body().asBytesFuture().join();
+        for (int attempt = 0; attempt < 100 && !storage.exists(WHEEL_KEY).join(); ++attempt) {
+            Thread.sleep(50);
+        }
+        assertTrue(storage.exists(WHEEL_KEY).join(), "the wheel is cached");
+        assertFalse(
+            storage.exists(new Key.From(WHEEL_KEY.string() + ".sha256")).join(),
+            "the digest stays in the page, not next to the wheel"
+        );
+    }
+
+    /**
+     * Store the project page of the wheel, listing it with a sha256.
+     * @param storage Storage
+     * @param sha256 Digest the page lists
+     */
+    private static void storePage(final Storage storage, final String sha256) {
+        storage.save(
+            new Key.From("alarmtime.json"),
+            new Content.From(
+                ("{\"files\":[{\"filename\":\"alarmtime-0.1.5-py3-none-any.whl\","
+                    + "\"hashes\":{\"sha256\":\"" + sha256 + "\"}}]}")
+                    .getBytes(StandardCharsets.UTF_8)
+            )
+        ).join();
+    }
+
     private static CachedPyProxySlice buildSlice(
         final Slice origin, final Storage storage, final MeterRegistry registry
     ) throws Exception {

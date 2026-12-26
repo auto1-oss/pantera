@@ -91,6 +91,15 @@ import org.slf4j.MDC;
 final class ProxySlice implements Slice {
 
     /**
+     * Request header with which {@link CachedPyProxySlice} says it stores the
+     * distribution file it asks for, after checking it against the digests
+     * its project page lists: this slice then hands the upstream's bytes on
+     * without a copy of its own, which would be stored unchecked (and
+     * written twice).
+     */
+    static final String STORED_BY_CALLER = "X-Pantera-Stored-By-Caller";
+
+    /**
      * Path of a distribution file, of every kind PyPI has served: source
      * archives ({@code .tar.gz}, {@code .tgz}, {@code .tar.bz2}, {@code .tbz},
      * {@code .tar.xz}, {@code .txz}, {@code .tar.Z}, {@code .tar}, {@code .zip})
@@ -1319,22 +1328,24 @@ final class ProxySlice implements Slice {
     /**
      * Load content for a request. For a client it is loaded through the
      * cache, which keeps a copy of what the upstream sent. A Troubleshoot
-     * replay must leave the repository as it found it: what the upstream
-     * sent is handed on without a copy. When the upstream sent nothing the
-     * cache is asked as it is for a client whose upstream sent nothing, so
-     * that the replay ends with the answer a client gets.
+     * replay must leave the repository as it found it, and a file the
+     * caller stores is stored by the caller: what the upstream sent is
+     * handed on without a copy. When the upstream sent nothing the cache is
+     * asked as it is for a client whose upstream sent nothing, so that the
+     * request ends with the answer a client gets.
      *
-     * @param replay Whether the request is a Troubleshoot replay
+     * @param uncopied Whether what the upstream sends is handed on without
+     *  a copy: a Troubleshoot replay, or a file the caller stores
      * @param key Storage key
      * @param remote Upstream fetch
      * @param control Cache control
      * @return Content, empty when there is none
      */
     private CompletionStage<Optional<? extends Content>> load(
-        final boolean replay, final Key key, final Remote remote, final CacheControl control
+        final boolean uncopied, final Key key, final Remote remote, final CacheControl control
     ) {
         final CompletionStage<Optional<? extends Content>> res;
-        if (replay) {
+        if (uncopied) {
             res = remote.get().thenCompose(
                 content -> {
                     final CompletionStage<Optional<? extends Content>> found;
@@ -1786,9 +1797,12 @@ final class ProxySlice implements Slice {
         // neither stored nor announced to the search index, where it would
         // change which member a group asks from then on.
         final boolean replay = RequestTrace.instance().traced(rqheaders);
+        // A wheel or sdist the caller stores is handed on without a copy:
+        // the caller checks it against its project page before storing it.
+        final boolean uncopied = replay || ProxySlice.storedByCaller(line, rqheaders);
 
         return this.load(
-            replay,
+            uncopied,
             key,
             new Remote.WithErrorHandling(
                 () -> ProxySlice.recorded(() -> {
@@ -1924,6 +1938,20 @@ final class ProxySlice implements Slice {
     private static Response withoutFiles(final Headers rqheaders) {
         RequestReasons.instance().note(rqheaders, ProxySlice.NO_FILES);
         return new AnswerReason(ResponseBuilder.notFound().build()).stamped(ProxySlice.NO_FILES);
+    }
+
+    /**
+     * Whether the caller stores the file asked for: {@link CachedPyProxySlice}
+     * says so for the wheels and sdists it writes through its own cache
+     * writer, and only those are left to it.
+     *
+     * @param line Request line
+     * @param rqheaders Request headers
+     * @return True when this slice keeps no copy of the file
+     */
+    private static boolean storedByCaller(final RequestLine line, final Headers rqheaders) {
+        return !rqheaders.values(ProxySlice.STORED_BY_CALLER).isEmpty()
+            && CachedPyProxySlice.isPrimaryArtifact(line.uri().getPath());
     }
 
     /**
