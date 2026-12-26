@@ -16,6 +16,9 @@ import com.auto1.pantera.http.Slice;
 import com.auto1.pantera.http.client.ClientSlices;
 import com.auto1.pantera.http.client.UriClientSlice;
 import com.auto1.pantera.http.context.ContextualExecutor;
+import com.auto1.pantera.http.context.RequestContext;
+import com.auto1.pantera.http.resilience.SingleFlight;
+import com.auto1.pantera.asto.rx.RxFuture;
 import com.auto1.pantera.npm.proxy.model.NpmAsset;
 import com.auto1.pantera.npm.proxy.model.NpmPackage;
 import com.auto1.pantera.http.log.EcsLogger;
@@ -28,8 +31,10 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
 import com.auto1.pantera.http.resilience.InFlightGuard;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
@@ -155,6 +160,17 @@ public class NpmProxy {
      * of a tarball that is not cached ({@link #listing}).
      */
     private final PackumentDating dating;
+
+    /**
+     * Packument read-ahead.
+     */
+    private final ReadAhead ahead;
+
+    /**
+     * Packument fetches in flight, by package: one upstream fetch per
+     * package at a time, shared by client requests and read-ahead.
+     */
+    private final SingleFlight<String, ReadAhead.Outcome> fetching;
 
     /**
      * Ctor.
@@ -286,12 +302,40 @@ public class NpmProxy {
         final BiConsumer<String, Long> phaseRecorder
     ) {
         this(
+            storage, client, metadataTtl, cacheWriteHook, packumentWriteHook, phaseRecorder,
+            ReadAhead.Settings.OFF
+        );
+    }
+
+    /**
+     * Ctor with packument read-ahead ({@link ReadAhead}).
+     *
+     * @param storage Adapter storage
+     * @param client Client slice
+     * @param metadataTtl Metadata TTL duration
+     * @param cacheWriteHook Post-save hook on cache-miss tarball writes; null treated as no-op
+     * @param packumentWriteHook Post-save hook on packument writes; null treated as no-op
+     * @param phaseRecorder Sub-phase timer recorder; null treated as no-op
+     * @param readAhead Read-ahead settings
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    public NpmProxy(
+        final Storage storage,
+        final Slice client,
+        final Duration metadataTtl,
+        final Consumer<String> cacheWriteHook,
+        final Consumer<String> packumentWriteHook,
+        final BiConsumer<String, Long> phaseRecorder,
+        final ReadAhead.Settings readAhead
+    ) {
+        this(
             new RxNpmProxyStorage(new RxStorageWrapper(storage), phaseRecorder),
             new HttpNpmRemote(client),
             metadataTtl,
             cacheWriteHook,
             packumentWriteHook,
-            phaseRecorder
+            phaseRecorder,
+            readAhead
         );
     }
 
@@ -369,6 +413,33 @@ public class NpmProxy {
         final Consumer<String> packumentWriteHook,
         final BiConsumer<String, Long> phaseRecorder
     ) {
+        this(
+            storage, remote, metadataTtl, cacheWriteHook, packumentWriteHook, phaseRecorder,
+            ReadAhead.Settings.OFF
+        );
+    }
+
+    /**
+     * Default-scoped ctor with every hook and the read-ahead settings.
+     *
+     * @param storage NPM storage
+     * @param remote Remote repository client
+     * @param metadataTtl Metadata TTL duration
+     * @param cacheWriteHook Post-save hook on cache-miss tarball writes; null treated as no-op
+     * @param packumentWriteHook Post-save hook on packument writes; null treated as no-op
+     * @param phaseRecorder (phase, durationNs) recorder; null treated as no-op
+     * @param readAhead Read-ahead settings
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    NpmProxy(
+        final NpmProxyStorage storage,
+        final NpmRemote remote,
+        final Duration metadataTtl,
+        final Consumer<String> cacheWriteHook,
+        final Consumer<String> packumentWriteHook,
+        final BiConsumer<String, Long> phaseRecorder,
+        final ReadAhead.Settings readAhead
+    ) {
         this.storage = storage;
         this.remote = remote;
         this.metadataTtl = metadataTtl;
@@ -382,6 +453,129 @@ public class NpmProxy {
         this.packumentWriteHook = packumentWriteHook == null ? name -> { } : packumentWriteHook;
         this.phaseRecorder = phaseRecorder == null ? (phase, ns) -> { } : phaseRecorder;
         this.dating = new PackumentDating(this::storedPackument, this::refreshForDating);
+        this.fetching = new SingleFlight<>(Duration.ofMinutes(5), 10_000, ctxExec);
+        this.ahead = new ReadAhead(readAhead, this::prefetch, this::storedPackument);
+    }
+
+    /**
+     * Packument read-ahead of this proxy.
+     *
+     * @return Read-ahead; does nothing when switched off
+     */
+    public ReadAhead readAhead() {
+        return this.ahead;
+    }
+
+    /**
+     * Fetch a packument from upstream and store it, unless it is stored.
+     *
+     * @param name Package name
+     * @return What happened
+     */
+    CompletableFuture<ReadAhead.Outcome> prefetch(final String name) {
+        return this.storage.getPackageMetadata(name)
+            .map(meta -> true)
+            .toSingle(false)
+            .to(hu.akarnokd.rxjava2.interop.SingleInterop.get())
+            .toCompletableFuture()
+            .thenCompose(
+                stored -> {
+                    final CompletableFuture<ReadAhead.Outcome> result;
+                    if (stored) {
+                        result = CompletableFuture.completedFuture(ReadAhead.Outcome.STORED);
+                    } else {
+                        final AtomicBoolean led = new AtomicBoolean();
+                        result = this.fetching.load(
+                            name,
+                            () -> {
+                                led.set(true);
+                                return this.fetchAndSave(name, RequestContext.CALLER_TAG_READ_AHEAD);
+                            }
+                        ).thenApply(
+                            outcome -> {
+                                final ReadAhead.Outcome own;
+                                if (outcome == ReadAhead.Outcome.FETCHED && !led.get()) {
+                                    own = ReadAhead.Outcome.STORED;
+                                } else {
+                                    own = outcome;
+                                }
+                                return own;
+                            }
+                        );
+                    }
+                    return result;
+                }
+            );
+    }
+
+    /**
+     * Fetch a packument from upstream and store it, unless it is stored by
+     * now: one fetch per package at a time, shared by client requests and
+     * read-ahead. The storage is checked again inside the shared fetch, so a
+     * request that missed the cache while another fetch was saving does not
+     * fetch the package a second time.
+     *
+     * @param name Package name
+     * @return {@code FETCHED}, {@code STORED} or {@code NOT_FOUND}
+     */
+    private CompletableFuture<ReadAhead.Outcome> fetchOnce(final String name) {
+        return this.fetching.load(name, () -> this.fetchAndSave(name, null));
+    }
+
+    /**
+     * Fetch and store one packument unless it is stored.
+     *
+     * @param name Package name
+     * @param tag Caller tag the upstream request is made with; null keeps
+     *  the current one
+     * @return {@code FETCHED}, {@code STORED} or {@code NOT_FOUND}
+     */
+    private CompletableFuture<ReadAhead.Outcome> fetchAndSave(final String name, final String tag) {
+        return this.storage.getPackageMetadata(name)
+            .map(meta -> ReadAhead.Outcome.STORED)
+            .switchIfEmpty(
+                Maybe.defer(
+                    () -> {
+                        final Maybe<NpmPackage> pckg = this.load(name, tag);
+                        final Maybe<ReadAhead.Outcome> fetched;
+                        if (pckg == null) {
+                            fetched = Maybe.empty();
+                        } else {
+                            fetched = pckg.flatMap(
+                                pkg -> this.storage.save(pkg)
+                                    .doOnComplete(() -> this.firePackumentWriteHook(pkg.name()))
+                                    .andThen(Maybe.just(ReadAhead.Outcome.FETCHED))
+                            );
+                        }
+                        return fetched;
+                    }
+                )
+            )
+            .toSingle(ReadAhead.Outcome.NOT_FOUND)
+            .to(hu.akarnokd.rxjava2.interop.SingleInterop.get())
+            .toCompletableFuture();
+    }
+
+    /**
+     * Start the upstream request for a packument.
+     *
+     * @param name Package name
+     * @param tag Caller tag of the request; null keeps the current one
+     * @return Package; null when the remote has no answer to give
+     */
+    @SuppressWarnings("PMD.AvoidCatchingGenericException")
+    private Maybe<NpmPackage> load(final String name, final String tag) {
+        final Maybe<NpmPackage> pckg;
+        if (tag == null) {
+            pckg = this.remote.loadPackage(name);
+        } else {
+            try (AutoCloseable bound = RequestContext.bindCallerTag(tag)) { // NOPMD UnusedLocalVariable - 'bound' is the AutoCloseable handle for the try-with-resources block
+                pckg = this.remote.loadPackage(name);
+            } catch (final Exception ex) {
+                return Maybe.error(ex);
+            }
+        }
+        return pckg;
     }
 
     /**
@@ -452,7 +646,7 @@ public class NpmProxy {
             })
             .switchIfEmpty(Maybe.defer(() -> {
                 // Not in storage - fetch from remote, save, then reload content stream
-                return this.remotePackageAndSave(name).flatMap(
+                return this.coldFetch(name).flatMap(
                     saved -> this.storage.getPackageContent(name)
                 );
             }));
@@ -478,7 +672,7 @@ public class NpmProxy {
             })
             .switchIfEmpty(Maybe.defer(() -> {
                 // Not in storage - fetch from remote, save, then get abbreviated
-                return this.remotePackageAndSave(name).flatMap(
+                return this.coldFetch(name).flatMap(
                     saved -> this.storage.getAbbreviatedContent(name)
                 );
             }));
@@ -996,6 +1190,29 @@ public class NpmProxy {
     }
 
     /**
+     * Fetch a packument that is not stored, sharing the fetch with every
+     * other client request and read-ahead for the package
+     * ({@link #fetchOnce}). A refresh of a stored packument does not come
+     * here: it fetches whatever is stored ({@link #remotePackageAndSave}).
+     *
+     * @param name Package name
+     * @return True when it is stored; empty when upstream has no such package
+     */
+    private Maybe<Boolean> coldFetch(final String name) {
+        return RxFuture.maybe(this.fetchOnce(name)).flatMap(
+            outcome -> {
+                final Maybe<Boolean> saved;
+                if (outcome == ReadAhead.Outcome.NOT_FOUND) {
+                    saved = Maybe.empty();
+                } else {
+                    saved = Maybe.just(Boolean.TRUE);
+                }
+                return saved;
+            }
+        );
+    }
+
+    /**
      * Get package from remote repository, save it to storage, and return
      * metadata only.
      *
@@ -1007,20 +1224,11 @@ public class NpmProxy {
      * @return Package metadata or empty if not found
      */
     private Maybe<NpmPackage.Metadata> remotePackageMetadataAndSave(final String name) {
-        final Maybe<NpmPackage> pckg = this.remote.loadPackage(name);
-        if (pckg == null) {
-            return Maybe.empty();
-        }
-        return pckg.flatMap(
-            pkg -> this.storage.save(pkg)
-                .doOnComplete(() -> this.firePackumentWriteHook(pkg.name()))
-                // The stored meta.meta, not pkg.meta(): only the stored one
-                // carries the content hashes the served ETag derives from,
-                // so the first serve gets the same ETag as every later one.
-                .andThen(
-                    Maybe.defer(() -> this.storage.getPackageMetadata(name))
-                        .switchIfEmpty(Maybe.just(pkg.meta()))
-                )
+        // The stored meta.meta: only it carries the content hashes the
+        // served ETag derives from, so the first serve gets the same ETag
+        // as every later one.
+        return this.coldFetch(name).flatMap(
+            saved -> this.storage.getPackageMetadata(name)
         );
     }
 

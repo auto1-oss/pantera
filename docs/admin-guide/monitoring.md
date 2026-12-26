@@ -121,6 +121,7 @@ Pantera 2.2.0 introduced a per-host upstream circuit breaker and a per-repo conc
 | `pantera_bulkhead_waiting` | Gauge | `repo` | Requests of a proxy repository waiting for a permit right now (v2.2.12+). Above zero: more concurrent requests than permits; they are served in turn. |
 | `pantera_bulkhead_permits_current` | Gauge | `repo` | Permits of a proxy repository: the requests it runs at the same time. Grows from `initial_permits` to `max_permits`, never falls. |
 | `pantera_proxy_429_total` | Counter | `upstream_host` | Upstream 429 responses (already in the repo since 2.1.x). |
+| `pantera_npm_read_ahead_total` | Counter | `repo_name`, `outcome` | Packages handled by the packument read-ahead of an `npm-proxy` (v2.2.21+): `fetched` (an upstream request read-ahead made), `stored` (already stored, or fetched by a client request it waited for), `not_found`, `failed` (read-ahead of that remote stops for 30 s) and `skipped` (the queue was full, or read-ahead was stopped). Its upstream requests are in `pantera_upstream_requests_total` with `caller_tag="read_ahead"`. |
 | `pantera_proxy_phase_seconds` | Histogram | `phase`, `repo_name` | Latency per phase of a proxy request (`cache_first_flow`, `cache_load`, `cooldown_and_fetch_miss`, `metadata_load_on_hit`, `negative_cache_short_circuit`, `pre_process_branch`, `serve_checksum_sidecar`, ...). |
 
 **Alerting hooks:** The v2.2.0 release ships Prometheus alert rules

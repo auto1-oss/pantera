@@ -24,6 +24,7 @@ import com.auto1.pantera.http.client.auth.GenericAuthenticator;
 import com.auto1.pantera.http.group.RaceSlice;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.npm.proxy.NpmProxy;
+import com.auto1.pantera.npm.proxy.ReadAhead;
 import com.auto1.pantera.npm.proxy.http.CachedNpmProxySlice;
 import com.auto1.pantera.npm.proxy.http.NpmProxySlice;
 import com.auto1.pantera.scheduling.ProxyArtifactEvent;
@@ -126,7 +127,8 @@ public final class NpmProxyAdapter implements Slice {
                         NpmProxy.DEFAULT_METADATA_TTL,
                         null,
                         packumentWriteHook,
-                        phaseRecorder
+                        phaseRecorder,
+                        NpmProxyAdapter.readAhead(repoName)
                     );
                     proxies.add(npmProxy);
                     
@@ -158,6 +160,26 @@ public final class NpmProxyAdapter implements Slice {
         // every remote's own conditional-refresh path.
         com.auto1.pantera.cooldown.metadata.ProxyMetadataRevalidators.instance().register(
             cfg.name(), pkg -> NpmProxyAdapter.revalidateAll(proxies, pkg)
+        );
+    }
+
+    /**
+     * Packument read-ahead settings of a repository, from the environment
+     * ({@link ReadAhead.Settings#fromEnv}), with each outcome counted in
+     * {@code pantera_npm_read_ahead_total}.
+     *
+     * @param repo Repository name
+     * @return Settings
+     */
+    static ReadAhead.Settings readAhead(final String repo) {
+        return ReadAhead.Settings.fromEnv(
+            repo,
+            outcome -> {
+                if (com.auto1.pantera.metrics.MicrometerMetrics.isInitialized()) {
+                    com.auto1.pantera.metrics.MicrometerMetrics.getInstance()
+                        .recordNpmReadAhead(repo, outcome);
+                }
+            }
         );
     }
 

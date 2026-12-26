@@ -1409,6 +1409,18 @@ repo:
     path: /var/pantera/data
 ```
 
+#### npm packument read-ahead (`npm-proxy`)
+
+When an `npm-proxy` serves a packument, it fetches in the background the packuments of the dependencies of that package, and the packuments of their dependencies, two levels down, so they are stored by the time the client asks for them. Each dependency is followed at the version an npm client installs for the range its parent asks for: `latest` when it satisfies the range, else the newest version that does. A package no parent has named yet, such as one the client asks for first, is followed at the `latest` cooldown serves, or the stored `latest` in a repository without cooldown. `dependencies`, `optionalDependencies` and `peerDependencies` are followed, an alias (`npm:<name>@<range>`) to the package it installs; a peer marked optional, a bundled dependency and a `file:`, `link:`, git, URL, GitHub or `workspace:` spec are not. Only packuments that are not stored are fetched, never a tarball; a client request for a packument being read ahead waits for that fetch instead of making a second one. Each package is fetched at most once an hour, and each package version read at most once an hour at each level, on each node. Cooldown is unchanged: a packument read ahead is filtered when it is served, as any other. The level below a served packument is chosen from the stored versions without cooldown, so read-ahead can fetch a packument of a version cooldown holds back; it is stored, never served unfiltered.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `PANTERA_NPM_READ_AHEAD` (environment variable) | `true` | `false` turns read-ahead off for every `npm-proxy` of the node. Read at startup. |
+| `PANTERA_NPM_READ_AHEAD_CONCURRENCY` (environment variable) | `16` | Most read-ahead fetches at once, for each remote of each `npm-proxy`. A value below `1` keeps the default. Read at startup. |
+| `PANTERA_NPM_READ_AHEAD_RATE` (environment variable) | `100` | Most read-ahead fetches started per second, for each remote of each `npm-proxy`. A value below `1` keeps the default. Read at startup. |
+
+At most 2,048 packages wait to be read ahead; more are skipped. A failed read-ahead fetch (an upstream `429` or `5xx`, a timeout, an open circuit breaker) stops read-ahead of that remote for 30 seconds, with one `INFO` record (`event.action: npm_read_ahead`); client requests are not affected. The upstream requests read-ahead makes are counted in `pantera_upstream_requests_total` with `caller_tag="read_ahead"`, and each package it handles in `pantera_npm_read_ahead_total` (see [Monitoring](admin-guide/monitoring.md#resilience-metrics-v220)).
+
 #### npm audit (`npm-proxy`, `npm-group`)
 
 `npm audit` sends the dependency list of the project in the body of a `POST` to `/-/npm/v1/security/advisories/bulk`, `/-/npm/v1/security/audits` or `/-/npm/v1/security/audits/quick`. An `npm-proxy` reads that body whole and posts it to each of its remotes, an `npm-group` to each of its members, so the body is capped before anything reads it:
@@ -2042,6 +2054,9 @@ a Java system property using the lowercase, dot-separated equivalent (e.g.,
 | `PANTERA_BODY_BUFFER_THRESHOLD` | `1048576` | Request body size threshold (bytes). Below this: buffered in memory. Above: streamed from disk. The `request_timeout` applies to a request with no body or a declared body below this size, from the moment the body is in. |
 | `PANTERA_MAX_REQUEST_BODY_BYTES` | `10737418240` (10 GiB) | **Fallback tier only** -- the DB-backed `max_request_body_bytes` admin setting (see [Security policy settings](#security-policy-settings-auth_settings-table)) is primary; this variable is consulted only while no row has been saved. Hard cap on a single request body (bytes), metered on actual bytes for declared and chunked framing alike; exceeding it answers `413`. Applies regardless of per-repository `content-length-max`. |
 | `PANTERA_NPM_AUDIT_MAX_BODY_BYTES` | `16777216` (16 MiB) | Largest body of an `npm audit` request to an `npm-proxy` or `npm-group` (bytes), at least `1048576`; another value is ignored with a `WARN` and the default applies. Never above the repository's `content-length-max` or `max_request_body_bytes`. A larger body is answered `413`, unread when its `Content-Length` declares it, cut off at the cap otherwise. See [npm audit](#npm-audit-npm-proxy-npm-group). |
+| `PANTERA_NPM_READ_AHEAD` | `true` | `false` turns off the packument read-ahead of every `npm-proxy`. See [npm packument read-ahead](#npm-packument-read-ahead-npm-proxy). |
+| `PANTERA_NPM_READ_AHEAD_CONCURRENCY` | `16` | Most read-ahead fetches at once, for each remote of each `npm-proxy`; a value below `1` keeps the default. |
+| `PANTERA_NPM_READ_AHEAD_RATE` | `100` | Most read-ahead fetches started per second, for each remote of each `npm-proxy`; a value below `1` keeps the default. |
 
 ### 7.4 Metrics
 

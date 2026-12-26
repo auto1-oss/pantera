@@ -262,6 +262,7 @@ public final class DownloadPackageSlice implements Slice {
     ) {
         final String prefix = this.getTarballPrefix(headers);
         if (!this.cooldownActive()) {
+            this.npm.readAhead().served(stored.name());
             return this.raw(stored, prefix, headers, clientETag, Optional.of(auditCtx), owner);
         }
         return this.cooldownMetadata.filterMetadataLazily(
@@ -281,11 +282,13 @@ public final class DownloadPackageSlice implements Slice {
                 if (ex != null) {
                     result = this.filterFailed(stored, prefix, headers, clientETag, ex);
                 } else if (skeleton.isEmpty()) {
+                    this.npm.readAhead().served(stored.name());
                     result = this.raw(stored, prefix, headers, clientETag, Optional.empty(), owner);
                 } else {
-                    result = this.filtered(
-                        stored, new PackumentDecision(skeleton.get()), prefix, headers, clientETag
-                    );
+                    final PackumentDecision decision = new PackumentDecision(skeleton.get());
+                    // Read ahead the versions cooldown lets the client install.
+                    this.npm.readAhead().served(stored.name(), decision);
+                    result = this.filtered(stored, decision, prefix, headers, clientETag);
                 }
                 return result;
             }
