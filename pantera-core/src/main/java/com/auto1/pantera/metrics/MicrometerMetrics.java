@@ -623,6 +623,28 @@ public final class MicrometerMetrics {
     }
 
     /**
+     * Record what happened to one package of an npm proxy's packument
+     * read-ahead. Emits {@code pantera_npm_read_ahead_total{repo_name,
+     * outcome}}; {@code outcome} is {@code fetched} (an upstream request
+     * made by read-ahead), {@code stored} (already stored, or fetched by a
+     * client request it joined), {@code not_found}, {@code failed}
+     * (read-ahead pauses) or {@code skipped} (queue full or paused).
+     * {@code fetched} over the client's own packument fetches is the
+     * extra upstream traffic read-ahead costs.
+     *
+     * @param repoName Repository name
+     * @param outcome Outcome label
+     * @since 2.2.21
+     */
+    public void recordNpmReadAhead(final String repoName, final String outcome) {
+        Counter.builder("pantera.npm.read_ahead.total")
+            .description("Packages handled by an npm proxy's packument read-ahead, by outcome")
+            .tags("repo_name", repoName, "outcome", outcome)
+            .register(registry)
+            .increment();
+    }
+
+    /**
      * Record a self-imposed outbound rate-limit hit. Differs from
      * {@link #recordUpstream429}: this fires when Pantera's local
      * token-bucket gate denied an outbound request before it left the

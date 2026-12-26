@@ -319,8 +319,10 @@ public final class NpmProxyTest {
             final NpmPackage.Metadata stored = new NpmPackage.Metadata(
                 NpmProxyTest.LAST_MODIFIED, OffsetDateTime.now(), "full-hash", "abbreviated-hash"
             );
+            // Missing for the request, missing again when the shared fetch
+            // checks before asking upstream, stored once saved.
             Mockito.when(NpmProxyTest.this.storage.getPackageMetadata(name))
-                .thenReturn(Maybe.empty(), Maybe.just(stored));
+                .thenReturn(Maybe.empty(), Maybe.empty(), Maybe.just(stored));
             Mockito.doReturn(Maybe.just(fetched))
                 .when(NpmProxyTest.this.remote).loadPackage(name);
             Mockito.when(NpmProxyTest.this.storage.save(fetched)).thenReturn(Completable.complete());

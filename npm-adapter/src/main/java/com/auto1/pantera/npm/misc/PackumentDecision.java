@@ -14,6 +14,8 @@ import com.auto1.pantera.asto.Content;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.vdurmont.semver4j.Requirement;
+import com.vdurmont.semver4j.Semver;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -43,6 +45,11 @@ public final class PackumentDecision {
      * Mapper.
      */
     private static final ObjectMapper MAPPER = PackumentJson.SKELETON;
+
+    /**
+     * The {@code latest} dist-tag.
+     */
+    private static final String LATEST = "latest";
 
     /**
      * Filtered skeleton.
@@ -92,6 +99,106 @@ public final class PackumentDecision {
             final JsonNode tags = this.skeleton.get("dist-tags");
             if (tags != null && tags.has(ref) && this.allows(tags.get(ref).asText())) {
                 result = Optional.of(tags.get(ref).asText());
+            }
+        }
+        return result;
+    }
+
+    /**
+     * The surviving version an npm client installs for a dependency range.
+     *
+     * @param range Range, dist-tag or version
+     * @return Version; empty when none satisfies the range
+     */
+    public Optional<String> select(final String range) {
+        final String wanted = range.trim();
+        final Optional<String> latest = this.resolve(PackumentDecision.LATEST);
+        final JsonNode tags = this.skeleton.get("dist-tags");
+        final Optional<String> result;
+        if (wanted.isEmpty() || "*".equals(wanted) || PackumentDecision.LATEST.equals(wanted)) {
+            result = latest;
+        } else if (tags != null && tags.has(wanted)) {
+            result = this.resolve(wanted);
+        } else {
+            result = PackumentDecision.requirement(wanted).flatMap(
+                req -> {
+                    final Optional<String> chosen;
+                    if (latest.isPresent()
+                        && PackumentDecision.satisfies(req, wanted, latest.get())) {
+                        chosen = latest;
+                    } else {
+                        chosen = this.newest(req, wanted);
+                    }
+                    return chosen;
+                }
+            );
+        }
+        return result;
+    }
+
+    /**
+     * Newest surviving version that satisfies a requirement.
+     *
+     * @param req Requirement
+     * @param range Range it was built from
+     * @return Version
+     */
+    private Optional<String> newest(final Requirement req, final String range) {
+        final JsonNode versions = this.skeleton.get("versions");
+        String best = null;
+        Semver top = null;
+        if (versions != null && versions.isObject()) {
+            final java.util.Iterator<String> names = versions.fieldNames();
+            while (names.hasNext()) {
+                final String version = names.next();
+                if (PackumentDecision.satisfies(req, range, version)) {
+                    final Semver parsed = new Semver(version, Semver.SemverType.NPM);
+                    if (top == null || parsed.isGreaterThan(top)) {
+                        top = parsed;
+                        best = version;
+                    }
+                }
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    /**
+     * Requirement of an npm range.
+     *
+     * @param range Range
+     * @return Requirement; empty when the range cannot be read
+     */
+    @SuppressWarnings("PMD.AvoidCatchingGenericException")
+    private static Optional<Requirement> requirement(final String range) {
+        Optional<Requirement> result;
+        try {
+            result = Optional.of(Requirement.buildNPM(range));
+        } catch (final RuntimeException ex) {
+            result = Optional.empty();
+        }
+        return result;
+    }
+
+    /**
+     * Whether a version satisfies a requirement, as npm decides it: a
+     * prerelease only for a range that names a prerelease.
+     *
+     * @param req Requirement
+     * @param range Range it was built from
+     * @param version Version
+     * @return True when it does
+     */
+    @SuppressWarnings("PMD.AvoidCatchingGenericException")
+    private static boolean satisfies(final Requirement req, final String range, final String version) {
+        boolean result;
+        if (version.indexOf('-') >= 0 && range.indexOf('-') < 0) {
+            result = false;
+        } else {
+            try {
+                result = req.isSatisfiedBy(new Semver(version, Semver.SemverType.NPM));
+            } catch (final RuntimeException ex) {
+                result = false;
             }
         }
         return result;
