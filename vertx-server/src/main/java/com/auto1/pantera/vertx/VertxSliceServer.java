@@ -190,6 +190,21 @@ public final class VertxSliceServer implements Closeable {
     );
 
     /**
+     * File name endings of archives and other compressed files. A response
+     * without a Content-Type for a path with one of these endings is not
+     * compressed again: storage serves Go module zips, Python wheels and
+     * sdists, and the files of a file proxy without a type, and gzip spent
+     * the event loop's CPU on them for nothing. A response without a type
+     * for any other path (Helm index.yaml, Conda repodata.json) is still
+     * compressed.
+     */
+    private static final List<String> ARCHIVE_ENDINGS = List.of(
+        ".zip", ".whl", ".egg", ".jar", ".war", ".ear", ".aar",
+        ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z",
+        ".rpm", ".deb", ".gem", ".nupkg", ".snupkg", ".crate", ".conda"
+    );
+
+    /**
      * The Vert.x.
      */
     private final Vertx vertx;
@@ -1283,7 +1298,7 @@ public final class VertxSliceServer implements Closeable {
                         transaction.addLabel("http.status_code", String.valueOf(resp.status().code()));
                     }
 
-                    return VertxSliceServer.accept(req.response(), resp.status(), resp.headers(), resp.body(), isHead, req.version(), guardedResponse, cancelHook, ctx);
+                    return VertxSliceServer.accept(req.response(), req.path(), resp.status(), resp.headers(), resp.body(), isHead, req.version(), guardedResponse, cancelHook, ctx);
                 }
             )
             .whenComplete((result, error) -> {
@@ -1410,7 +1425,7 @@ public final class VertxSliceServer implements Closeable {
                         transaction.addLabel("http.status_code", String.valueOf(resp.status().code()));
                     }
 
-                    return VertxSliceServer.accept(req.response(), resp.status(), resp.headers(), resp.body(), isHead, req.version(), guardedResponse, cancelHook, ctx);
+                    return VertxSliceServer.accept(req.response(), req.path(), resp.status(), resp.headers(), resp.body(), isHead, req.version(), guardedResponse, cancelHook, ctx);
                 }
             )
             .whenComplete((result, error) -> {
@@ -1526,7 +1541,7 @@ public final class VertxSliceServer implements Closeable {
                         transaction.addLabel("http.status_code", String.valueOf(resp.status().code()));
                     }
 
-                    return VertxSliceServer.accept(req.response(), resp.status(), resp.headers(), resp.body(), isHead, req.version(), guardedResponse, cancelHook, ctx);
+                    return VertxSliceServer.accept(req.response(), req.path(), resp.status(), resp.headers(), resp.body(), isHead, req.version(), guardedResponse, cancelHook, ctx);
                 }
             )
             .whenComplete((result, error) -> {
@@ -1650,8 +1665,31 @@ public final class VertxSliceServer implements Closeable {
         return result;
     }
 
+    /**
+     * Whether a response is sent without compression: its type is a
+     * compressed or binary one, or it has no type and its path names an
+     * archive.
+     *
+     * @param type Content-Type of the response, null if none
+     * @param path Request path
+     * @return True to send it as is
+     */
+    static boolean incompressible(final String type, final String path) {
+        final boolean res;
+        if (type == null) {
+            final String name = path == null ? "" : path.toLowerCase(Locale.ROOT);
+            res = ARCHIVE_ENDINGS.stream().anyMatch(name::endsWith);
+        } else {
+            final int semi = type.indexOf(';');
+            res = INCOMPRESSIBLE_TYPES.contains(
+                (semi < 0 ? type : type.substring(0, semi)).trim().toLowerCase(Locale.ROOT)
+            );
+        }
+        return res;
+    }
+
     private static CompletionStage<Void> accept(
-        HttpServerResponse response, RsStatus status, Headers headers, Content body,
+        HttpServerResponse response, String path, RsStatus status, Headers headers, Content body,
         boolean isHead, io.vertx.core.http.HttpVersion version,
         GuardedHttpServerResponse guardedResponse,
         java.util.concurrent.atomic.AtomicReference<Runnable> cancelHook,
@@ -1697,14 +1735,8 @@ public final class VertxSliceServer implements Closeable {
         // Skip compression for already-compressed binary artifacts (jar, gz, tar, rpm, etc.)
         // Setting Content-Encoding: identity tells Vert.x not to apply gzip compression,
         // which would waste CPU for zero benefit on these content types.
-        final String contentType = response.headers().get("Content-Type");
-        if (contentType != null) {
-            final String baseType = contentType.contains(";")
-                ? contentType.substring(0, contentType.indexOf(';')).trim().toLowerCase(Locale.ROOT)
-                : contentType.trim().toLowerCase(Locale.ROOT);
-            if (INCOMPRESSIBLE_TYPES.contains(baseType)) {
-                response.putHeader("Content-Encoding", "identity");
-            }
+        if (VertxSliceServer.incompressible(response.headers().get("Content-Type"), path)) {
+            response.putHeader("Content-Encoding", "identity");
         }
 
         final ResponseTerminator terminator = new ResponseTerminator(

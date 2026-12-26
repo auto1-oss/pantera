@@ -39,6 +39,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
@@ -201,6 +202,34 @@ final class PypiJsonHandlerTest {
         assertThat("released long ago: kept", releases.has("1.0.0"), is(true));
         assertThat("released yesterday: hidden", releases.has("2.0.0"), is(false));
         assertThat("no upload time: kept", releases.has("3.0.0"), is(true));
+    }
+
+    @Test
+    void versionReleasedBeforeTheWindowIsShownWithoutAskingCooldown() throws Exception {
+        final String yesterday = Instant.now().minus(java.time.Duration.ofDays(1)).toString();
+        this.upstream.put(
+            "/pypi/foo/json",
+            "{\"info\":{\"name\":\"foo\",\"version\":\"1.0.0\"},\"releases\":{"
+                + "\"1.0.0\":[{\"filename\":\"foo-1.0.0.tar.gz\","
+                + "\"upload_time_iso_8601\":\"2024-01-01T00:00:00Z\"}],"
+                + "\"2.0.0\":[{\"filename\":\"foo-2.0.0.tar.gz\","
+                + "\"upload_time_iso_8601\":\"" + yesterday + "\"}],"
+                + "\"3.0.0\":[{\"filename\":\"foo-3.0.0.tar.gz\"}]"
+                + "},\"urls\":[]}"
+        );
+        // Cooldown would hide every version it is asked about.
+        this.cooldown.block("1.0.0", "2.0.0", "3.0.0");
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/pypi/foo/json"), "alice", Headers.EMPTY
+        ).get();
+        final JsonNode releases = MAPPER.readTree(bodyBytes(resp)).get("releases");
+        assertThat("released long ago: shown", releases.has("1.0.0"), is(true));
+        assertThat("released yesterday: asked, hidden", releases.has("2.0.0"), is(false));
+        assertThat("no upload time: asked, hidden", releases.has("3.0.0"), is(false));
+        assertThat(
+            "only versions inside the window or without a date are asked",
+            this.cooldown.asked(), containsInAnyOrder("2.0.0", "3.0.0")
+        );
     }
 
     @Test
@@ -389,6 +418,7 @@ final class PypiJsonHandlerTest {
         private final Set<String> blocked = new HashSet<>();
         private volatile String lastArtifact;
         private volatile boolean unchecked;
+        private final List<String> asked = new java.util.concurrent.CopyOnWriteArrayList<>();
 
         void unchecked() {
             this.unchecked = true;
@@ -409,6 +439,10 @@ final class PypiJsonHandlerTest {
             return this.lastArtifact;
         }
 
+        List<String> asked() {
+            return this.asked;
+        }
+
         @Override
         public CompletableFuture<CooldownResult> evaluate(
             final CooldownRequest request, final CooldownInspector inspector
@@ -425,6 +459,7 @@ final class PypiJsonHandlerTest {
 
         private CompletableFuture<CooldownResult> decide(final CooldownRequest request) {
             this.lastArtifact = request.artifact();
+            this.asked.add(request.version());
             if (this.unchecked) {
                 return CompletableFuture.completedFuture(CooldownResult.unchecked());
             }

@@ -63,13 +63,14 @@ final class ComposerPackageMetadataHandlerTest {
 
     /**
      * Composer v2 p2 document as packagist serves it: newest first, each
-     * entry carrying only what changed from the previous one.
+     * entry carrying only what changed from the previous one. The newest
+     * was released yesterday, inside the window; the others long before it.
      */
     private static final String MINIFIED = """
         {"minified":"composer/2.0","packages":{"acme/foo":[\
         {"name":"acme/foo","description":"Foo","version":"2.0.0",\
         "version_normalized":"2.0.0.0","license":["MIT"],\
-        "time":"2026-09-20T10:00:00+00:00",\
+        "time":"%s",\
         "dist":{"type":"zip","url":"https://example.org/foo-2.0.0.zip","reference":"c200","shasum":""},\
         "require":{"php":">=8.1"},"require-dev":{"phpunit/phpunit":"^10"}},\
         {"version":"1.1.0","version_normalized":"1.1.0.0",\
@@ -78,7 +79,10 @@ final class ComposerPackageMetadataHandlerTest {
         {"version":"1.0.0","version_normalized":"1.0.0.0",\
         "time":"2024-01-01T10:00:00+00:00",\
         "dist":{"type":"zip","url":"https://example.org/foo-1.0.0.zip","reference":"c100","shasum":""},\
-        "require":{"php":">=7.4"},"require-dev":"__unset"}]}}""";
+        "require":{"php":">=7.4"},"require-dev":"__unset"}]}}""".formatted(
+        Instant.now().minus(java.time.Duration.ofDays(1))
+            .truncatedTo(java.time.temporal.ChronoUnit.SECONDS)
+    );
 
     private ScriptedSlice upstream;
     private ScriptedCooldown cooldown;
@@ -300,16 +304,21 @@ final class ComposerPackageMetadataHandlerTest {
 
     @Test
     void releaseDateFromPackumentIsForwardedToCooldown() throws Exception {
+        // Both inside the window: a version released before it is not asked.
+        final Instant first = Instant.now().minus(java.time.Duration.ofDays(2))
+            .truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        final Instant second = Instant.now().minus(java.time.Duration.ofDays(1))
+            .truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
         final String body = """
             {
               "packages": {
                 "acme/foo": {
-                  "1.0.0": {"version": "1.0.0", "time": "2024-01-01T00:00:00+00:00"},
-                  "2.0.0": {"version": "2.0.0", "time": "2025-06-15T12:30:00+00:00"}
+                  "1.0.0": {"version": "1.0.0", "time": "%s"},
+                  "2.0.0": {"version": "2.0.0", "time": "%s"}
                 }
               }
             }
-            """;
+            """.formatted(first, second);
         this.upstream.put("/p2/acme/foo.json", body);
         this.handler.handle(
             new RequestLine(RqMethod.GET, "/p2/acme/foo.json"),
@@ -325,13 +334,38 @@ final class ComposerPackageMetadataHandlerTest {
             this.cooldown.evaluateCalls(),
             equalTo(0)
         );
+        assertThat(this.cooldown.knownDateFor("1.0.0"), equalTo(Optional.of(first)));
+        assertThat(this.cooldown.knownDateFor("2.0.0"), equalTo(Optional.of(second)));
+    }
+
+    @Test
+    void versionReleasedBeforeTheWindowIsShownWithoutAskingCooldown() throws Exception {
+        final String yesterday = Instant.now().minus(java.time.Duration.ofDays(1)).toString();
+        final String body = """
+            {
+              "packages": {
+                "acme/foo": {
+                  "1.0.0": {"version": "1.0.0", "time": "2024-01-01T00:00:00+00:00"},
+                  "2.0.0": {"version": "2.0.0", "time": "%s"},
+                  "3.0.0": {"version": "3.0.0"}
+                }
+              }
+            }
+            """.formatted(yesterday);
+        this.upstream.put("/p2/acme/foo.json", body);
+        // Cooldown would hide every version it is asked about.
+        this.cooldown.block("1.0.0", "2.0.0", "3.0.0");
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/p2/acme/foo.json"),
+            "alice", com.auto1.pantera.audit.AuditContext.NONE
+        ).get();
+        final String text = new String(bodyToBytes(resp), StandardCharsets.UTF_8);
+        assertThat("released long ago: shown", text.contains("\"1.0.0\""), is(true));
+        assertThat("released yesterday: asked, hidden", text.contains("\"2.0.0\""), is(false));
+        assertThat("no release date: asked, hidden", text.contains("\"3.0.0\""), is(false));
         assertThat(
-            this.cooldown.knownDateFor("1.0.0"),
-            equalTo(Optional.of(Instant.parse("2024-01-01T00:00:00Z")))
-        );
-        assertThat(
-            this.cooldown.knownDateFor("2.0.0"),
-            equalTo(Optional.of(Instant.parse("2025-06-15T12:30:00Z")))
+            "only versions inside the window or without a date are asked",
+            this.cooldown.askedVersions(), containsInAnyOrder("2.0.0", "3.0.0")
         );
     }
 
@@ -590,6 +624,10 @@ final class ComposerPackageMetadataHandlerTest {
 
         int knownDateCalls() {
             return this.knownDateCalls;
+        }
+
+        Set<String> askedVersions() {
+            return this.knownDates.keySet();
         }
 
         Optional<Instant> knownDateFor(final String version) {

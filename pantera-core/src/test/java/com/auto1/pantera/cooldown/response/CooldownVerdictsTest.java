@@ -308,6 +308,107 @@ final class CooldownVerdictsTest {
         );
     }
 
+    @Test
+    void listShowsAVersionReleasedBeforeTheWindowWithoutAsking() {
+        final CooldownService week = CooldownVerdictsTest.windowed(Duration.ofDays(7));
+        MatcherAssert.assertThat(
+            "released before the window",
+            CooldownVerdicts.releasedBeforeWindow(
+                week, CooldownVerdictsTest.request(),
+                Optional.of(CooldownVerdictsTest.NOW.minus(Duration.ofDays(30)))
+            ),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "released as the window opens",
+            CooldownVerdicts.releasedBeforeWindow(
+                week, CooldownVerdictsTest.request(),
+                Optional.of(CooldownVerdictsTest.NOW.minus(Duration.ofDays(7)))
+            ),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "released inside the window: cooldown decides",
+            CooldownVerdicts.releasedBeforeWindow(
+                week, CooldownVerdictsTest.request(),
+                Optional.of(CooldownVerdictsTest.NOW.minus(Duration.ofDays(1)))
+            ),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "no date: cooldown decides",
+            CooldownVerdicts.releasedBeforeWindow(
+                week, CooldownVerdictsTest.request(), Optional.empty()
+            ),
+            new IsEqual<>(false)
+        );
+        MatcherAssert.assertThat(
+            "cooldown does not apply (no window): shown",
+            CooldownVerdicts.releasedBeforeWindow(
+                CooldownVerdictsTest.windowed(Duration.ZERO), CooldownVerdictsTest.request(),
+                Optional.of(CooldownVerdictsTest.NOW)
+            ),
+            new IsEqual<>(true)
+        );
+        MatcherAssert.assertThat(
+            "a service that does not tell its window: cooldown decides",
+            CooldownVerdicts.releasedBeforeWindow(
+                CooldownVerdictsTest.windowed(null), CooldownVerdictsTest.request(),
+                Optional.of(CooldownVerdictsTest.NOW.minus(Duration.ofDays(30)))
+            ),
+            new IsEqual<>(false)
+        );
+    }
+
+    /**
+     * A service with the given window, or one that does not tell its window
+     * when null.
+     *
+     * @param window Window, or null
+     * @return Service
+     */
+    private static CooldownService windowed(final Duration window) {
+        return new CooldownService() {
+            @Override
+            public CompletableFuture<CooldownResult> evaluate(
+                final CooldownRequest request,
+                final com.auto1.pantera.cooldown.api.CooldownInspector inspector
+            ) {
+                return CompletableFuture.completedFuture(CooldownResult.allowed());
+            }
+
+            @Override
+            public Duration window(final CooldownRequest request) {
+                if (window == null) {
+                    throw new UnsupportedOperationException("no window");
+                }
+                return window;
+            }
+
+            @Override
+            public CompletableFuture<Void> unblock(
+                final String type, final String name, final String artifact,
+                final String version, final String actor
+            ) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> unblockAll(
+                final String type, final String name, final String actor
+            ) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<List<CooldownBlock>> activeBlocks(
+                final String type, final String name
+            ) {
+                return CompletableFuture.completedFuture(List.of());
+            }
+        };
+    }
+
     private static boolean hides(
         final CooldownResult result, final CompletableFuture<Optional<Instant>> date
     ) {

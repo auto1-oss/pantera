@@ -500,6 +500,10 @@ public final class ComposerRootPackagesHandler {
             user == null ? "composer-root" : user,
             Instant.now()
         );
+        if (CooldownVerdicts.releasedBeforeWindow(this.cooldown, req, releaseDate)) {
+            // Released before the window: shown without a lookup.
+            return CompletableFuture.completedFuture(false);
+        }
         return this.cooldown.evaluateWithKnownDate(req, releaseDate)
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.composer")

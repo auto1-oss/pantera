@@ -836,6 +836,10 @@ public final class PypiSimpleHandler {
             user == null ? "pypi-simple" : user,
             Instant.now()
         );
+        if (CooldownVerdicts.releasedBeforeWindow(this.cooldown, req, Optional.ofNullable(releaseDate))) {
+            // Released before the window: shown without a lookup.
+            return CompletableFuture.completedFuture(new BlockDecision(version, false, null));
+        }
         return this.cooldown.evaluateWithKnownDate(req, Optional.ofNullable(releaseDate))
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.pypi")
