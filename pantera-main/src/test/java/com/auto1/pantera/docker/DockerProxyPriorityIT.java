@@ -61,9 +61,20 @@ public class DockerProxyPriorityIT {
 
     @AfterEach
     void tearDown() {
-        bob.stop();
-        proxy.close();
-        servers.vertx.close();
+        // The servers hold fixed ports: close them even when the client did
+        // not start, or every later test fails to bind.
+        try {
+            if (bob != null) {
+                bob.stop();
+            }
+        } finally {
+            if (proxy != null) {
+                proxy.close();
+            }
+            if (servers != null) {
+                servers.vertx.close();
+            }
+        }
     }
 
     @Test

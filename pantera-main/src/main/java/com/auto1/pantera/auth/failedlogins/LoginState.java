@@ -35,6 +35,21 @@ import java.time.Instant;
  *   the previous one; from the limit on, password sign-in is paused until
  *   the pause time has passed since the last one. Like the delay, the
  *   pause is not stored.</li>
+ *   <li>Failures are counted per client address, and a lock of an address
+ *   holds there only. The state of the user as a whole carries the lock for
+ *   every address and the second factors:
+ *   {@link #admission(LoginState, Instant, FailedLoginsConfig)} puts the
+ *   two together. The lock for every address ends like any other.</li>
+ *   <li>An address whose lock is in force counts towards the lock for
+ *   every address. Another address counts while its failures are recent:
+ *   its last failure came after the start of that count (the last
+ *   successful password login of the user, or the last time an
+ *   administrator ended the lock for every address), is not forgotten by
+ *   time, and without a forget time is less than {@link #FULL_LOCK_WINDOW}
+ *   old ({@link #countsTowardsFullLock(LoginState, Instant, FailedLoginsConfig)}).
+ *   Starting the count again ends that part of the failures before it, not
+ *   their count: the delay and the lock of each address go on
+ *   ({@link #succeeded(Instant)}, {@link #restarted(Instant)}).</li>
  * </ul>
  *
  * @param failures Failed logins counted
@@ -42,17 +57,43 @@ import java.time.Instant;
  * @param lockedAt Time the user was locked, null when not locked
  * @param unconfirmed Second factors not confirmed, counted
  * @param lastUnconfirmed Time of the last one, null when there is none
+ * @param fullLockCountStart Start of the count towards the lock of every
+ *  address: the time of the last successful password login of the user, or
+ *  of the last time an administrator ended that lock. Kept on the state of
+ *  the user as a whole; null when the count was not started again
  * @since 2.2.15
  */
 public record LoginState(
     int failures, Instant lastFailure, Instant lockedAt,
-    int unconfirmed, Instant lastUnconfirmed
+    int unconfirmed, Instant lastUnconfirmed, Instant fullLockCountStart
 ) {
 
     /**
      * State of a name without failed logins.
      */
     public static final LoginState NONE = new LoginState(0, null, null, 0, null);
+
+    /**
+     * How long the failures of an address count towards the lock of every
+     * address when no forget time is set.
+     */
+    public static final Duration FULL_LOCK_WINDOW = Duration.ofHours(24);
+
+    /**
+     * State without a recorded success.
+     *
+     * @param failures Failed logins counted
+     * @param lastFailure Time of the last one, null when there is none
+     * @param lockedAt Time the user was locked, null when not locked
+     * @param unconfirmed Second factors not confirmed, counted
+     * @param lastUnconfirmed Time of the last one, null when there is none
+     */
+    public LoginState(
+        final int failures, final Instant lastFailure, final Instant lockedAt,
+        final int unconfirmed, final Instant lastUnconfirmed
+    ) {
+        this(failures, lastFailure, lockedAt, unconfirmed, lastUnconfirmed, null);
+    }
 
     /**
      * State without unconfirmed second factors.
@@ -97,6 +138,34 @@ public record LoginState(
     }
 
     /**
+     * Whether a login from a client address may be checked now, this being
+     * the state of that address and {@code user} the state of the user as a
+     * whole: its lock for every address and its unconfirmed second factors.
+     * While the lock of the user is in force, every address is refused as
+     * locked; otherwise the failures and the lock of the address apply, with
+     * the pause of the user.
+     *
+     * @param user State of the user as a whole
+     * @param now Current time
+     * @param policy Policy
+     * @return Admission
+     */
+    public Admission admission(
+        final LoginState user, final Instant now, final FailedLoginsConfig policy
+    ) {
+        final Admission res;
+        if (user.locked() && !user.lockExpired(now, policy)) {
+            res = Admission.LOCKED;
+        } else {
+            res = new LoginState(
+                this.failures, this.lastFailure, this.lockedAt,
+                user.unconfirmed, user.lastUnconfirmed
+            ).admission(now, policy);
+        }
+        return res;
+    }
+
+    /**
      * The state after one more sign-in whose password was accepted but
      * whose second factor was not confirmed. The failed logins, their delay
      * and the lock stay as they are.
@@ -116,7 +185,9 @@ public record LoginState(
         } else {
             count = this.unconfirmed + 1;
         }
-        return new LoginState(this.failures, this.lastFailure, this.lockedAt, count, now);
+        return new LoginState(
+            this.failures, this.lastFailure, this.lockedAt, count, now, this.fullLockCountStart
+        );
     }
 
     /**
@@ -146,8 +217,9 @@ public record LoginState(
     public LoginState failed(final Instant now, final FailedLoginsConfig policy) {
         final LoginState res;
         if (this.lockExpired(now, policy) || this.forgotten(now, policy)) {
-            res = new LoginState(0, null, null, this.unconfirmed, this.lastUnconfirmed)
-                .failed(now, policy);
+            res = new LoginState(
+                0, null, null, this.unconfirmed, this.lastUnconfirmed, this.fullLockCountStart
+            ).failed(now, policy);
         } else {
             final int count;
             if (this.failures == Integer.MAX_VALUE) {
@@ -159,9 +231,70 @@ public record LoginState(
             if (lock == null && policy.locks(count)) {
                 lock = now;
             }
-            res = new LoginState(count, now, lock, this.unconfirmed, this.lastUnconfirmed);
+            res = new LoginState(
+                count, now, lock, this.unconfirmed, this.lastUnconfirmed, this.fullLockCountStart
+            );
         }
         return res;
+    }
+
+    /**
+     * The state of the user as a whole, this state, after a successful
+     * password login: the state {@link #restarted(Instant)} at the time of
+     * the success, so that no failure before it at an address that is not
+     * locked counts towards the lock of every address any more. A success
+     * ends no lock: a state with a recorded lock stays as it is.
+     *
+     * <p>The failures of the addresses are not part of it: only the
+     * address the success came from starts again, so the user's own
+     * successes never reset the count of a guesser at another address.</p>
+     *
+     * @param now Time of the success
+     * @return New state
+     */
+    public LoginState succeeded(final Instant now) {
+        final LoginState res;
+        if (this.locked()) {
+            res = this;
+        } else {
+            res = this.restarted(now);
+        }
+        return res;
+    }
+
+    /**
+     * The state of the user as a whole with the count towards the lock of
+     * every address started again at a time: no lock, no failures, no
+     * unconfirmed second factors, and {@code now} as the start of the
+     * count, before which no failure of an address that is not locked
+     * counts ({@link #countsTowardsFullLock(LoginState, Instant, FailedLoginsConfig)}).
+     * What an administrator's unlock of every address leaves, so that it
+     * does not bring old failures back into the count.
+     *
+     * @param now Time the count starts again
+     * @return New state
+     */
+    public LoginState restarted(final Instant now) {
+        return new LoginState(0, null, null, 0, null, now);
+    }
+
+    /**
+     * Whether a successful password login has something to change in the
+     * state of the user as a whole, this state: unconfirmed second factors
+     * or failures to forget, or a failure on record after the start of the
+     * count towards the lock of every address, whose part in that count the
+     * success ends. When it has not, starting the count again changes
+     * nothing.
+     *
+     * @param rows Every row of the user combined
+     *  (see {@link FailedLoginStore#combined(java.util.Collection)})
+     * @return True when {@link #succeeded(Instant)} would change something
+     *  that counts
+     */
+    public boolean changedBySuccess(final LoginState rows) {
+        return !this.locked() && (
+            this.failures > 0 || this.unconfirmed > 0 || rows.failedAfter(this.fullLockCountStart)
+        );
     }
 
     /**
@@ -177,6 +310,121 @@ public record LoginState(
             && !now.isBefore(
                 this.lastFailure.plus(Duration.ofMinutes(policy.forgetAfterMinutes()))
             );
+    }
+
+    /**
+     * Whether nothing in this row counts any more, so that a store may
+     * remove it ({@link FailedLoginStore#purge(FailedLoginsConfig, int)}):
+     * no lock in force (a lock that has ended by time, or under a policy
+     * without a lock, is none), no failure that counts, and no unconfirmed
+     * second factor within the pause time. Failures without a lock count
+     * until they are forgotten by time; without a forget time they never
+     * are, so their row is kept until a success at its address or an
+     * unlock. The failures of a lock that has ended count only towards the
+     * lock of every address, for {@link #countingWindow(FailedLoginsConfig)}:
+     * the next login at their address removes them
+     * ({@link FailedLogins#admission(String, String)}). Of the row of the
+     * user the store also asks that no other row of the name is left: it
+     * holds the start of the count towards the lock of every address.
+     *
+     * @param now Current time
+     * @param policy Policy
+     * @return True when the row can go without changing any answer
+     */
+    public boolean purgeable(final Instant now, final FailedLoginsConfig policy) {
+        final boolean unlocked = !this.locked() || this.lockExpired(now, policy);
+        final boolean forgotten;
+        if (this.failures == 0) {
+            forgotten = true;
+        } else if (this.locked()) {
+            forgotten = this.lastFailure == null || !now.isBefore(
+                this.lastFailure.plus(LoginState.countingWindow(policy))
+            );
+        } else {
+            forgotten = policy.forgetAfterMinutes() > 0 && this.lastFailure != null
+                && !now.isBefore(
+                    this.lastFailure.plus(Duration.ofMinutes(policy.forgetAfterMinutes()))
+                );
+        }
+        final boolean unpaused = this.lastUnconfirmed == null
+            || !now.isBefore(
+                this.lastUnconfirmed.plus(Duration.ofMinutes(policy.secondFactorPauseMinutes()))
+            );
+        return unlocked && forgotten && unpaused;
+    }
+
+    /**
+     * Whether this address counts towards the lock of every address,
+     * {@code user} being the state of the user as a whole. An address whose
+     * lock is in force always counts: a guesser who moves on after each
+     * lock of an address still adds up to the lock everywhere, whatever the
+     * user signs in meanwhile. Another address counts while its failures
+     * are recent ({@link #pending(LoginState, Instant, FailedLoginsConfig)}):
+     * the last of them came after the start of the count
+     * ({@link #fullLockCountStart()}: the user's last successful password
+     * login or the last unlock of every address), and it is not forgotten
+     * by time when a forget time is set, else less than
+     * {@link #FULL_LOCK_WINDOW} old; an address whose lock has ended is one
+     * of those. Without a forget time the failures of
+     * an address count for its own lock until a success there or an unlock,
+     * but stray typos made days apart at a few addresses, or typos with a
+     * sign-in between them, must not add up to a lock everywhere.
+     *
+     * @param user State of the user as a whole, with the start of the count
+     * @param now Current time
+     * @param policy Policy
+     * @return True when this address is one of the addresses the full lock
+     *  counts
+     */
+    public boolean countsTowardsFullLock(
+        final LoginState user, final Instant now, final FailedLoginsConfig policy
+    ) {
+        return this.locked() && !this.lockExpired(now, policy)
+            || this.pending(user, now, policy);
+    }
+
+    /**
+     * Whether the failures of this row keep its name pending: the logins of
+     * the name are then checked, not answered from a remembered one
+     * ({@link FailedLogins#pending(String)}), so that a success is counted.
+     * They do while they still count: the last of them came after the start
+     * of the count ({@link #fullLockCountStart()} of {@code user}) and less
+     * than {@link #countingWindow(FailedLoginsConfig)} ago, which is also
+     * when they are not forgotten. A stray failure at an address the user
+     * never comes back to stops keeping the name pending once it is that
+     * old. A lock in force keeps the name pending by itself, through the
+     * locks in force {@link FailedLogins} holds; its failures need not.
+     *
+     * @param user State of the user as a whole, with the start of the count
+     * @param now Current time
+     * @param policy Policy
+     * @return True when the failures of this row still count
+     */
+    public boolean pending(
+        final LoginState user, final Instant now, final FailedLoginsConfig policy
+    ) {
+        return this.failedAfter(user.fullLockCountStart)
+            && now.isBefore(this.lastFailure.plus(LoginState.countingWindow(policy)));
+    }
+
+    /**
+     * How long after its last failure an address without a lock in force
+     * can still count towards the lock of every address: the forget time
+     * when one is set, else {@link #FULL_LOCK_WINDOW}. A store may use it to
+     * pick the rows worth reading; whether one counts is
+     * {@link #countsTowardsFullLock(LoginState, Instant, FailedLoginsConfig)}.
+     *
+     * @param policy Policy
+     * @return Time after the last failure
+     */
+    public static Duration countingWindow(final FailedLoginsConfig policy) {
+        final Duration res;
+        if (policy.forgetAfterMinutes() > 0) {
+            res = Duration.ofMinutes(policy.forgetAfterMinutes());
+        } else {
+            res = LoginState.FULL_LOCK_WINDOW;
+        }
+        return res;
     }
 
     /**
@@ -222,6 +470,18 @@ public record LoginState(
             res = Admission.OPEN;
         }
         return res;
+    }
+
+    /**
+     * Whether failures are on record whose last one came after a success.
+     *
+     * @param success Time of the success, null when none is recorded
+     * @return True when there are failures and the last of them is later
+     *  than the success, or no success is recorded
+     */
+    private boolean failedAfter(final Instant success) {
+        return this.failures > 0 && this.lastFailure != null
+            && (success == null || this.lastFailure.isAfter(success));
     }
 
     /**

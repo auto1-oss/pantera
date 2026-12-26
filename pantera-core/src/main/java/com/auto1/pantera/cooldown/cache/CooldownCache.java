@@ -30,7 +30,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
-import org.checkerframework.checker.index.qual.NonNegative;
 
 /**
  * High-performance cache for cooldown block decisions.
@@ -67,6 +66,11 @@ public final class CooldownCache implements Cleanable<String> {
      * TTL for allowed (false) entries in L2 cache (seconds).
      */
     private final long l2AllowedTtlSeconds;
+
+    /**
+     * How long L1 remembers a decision.
+     */
+    private final Duration l1AllowedTtl;
 
     /**
      * In-flight requests to prevent duplicate concurrent evaluations.
@@ -145,11 +149,40 @@ public final class CooldownCache implements Cleanable<String> {
         this.l2 = this.twoTier ? valkey.async() : null;
         this.l2AllowedTtlSeconds = l2AllowedTtl.getSeconds();
         
+        this.l1AllowedTtl = l1AllowedTtl;
         // L1 Boolean cache: Simple true/false for block decisions
-        // TTL: Configurable for allowed entries
+        // TTL: Configurable for allowed entries; an allowed verdict on a
+        // version whose date is not known yet (putAllowedFor) carries its
+        // own, shorter time.
+        final long nanos = l1AllowedTtl.toNanos();
         this.decisions = Caffeine.newBuilder()
             .maximumSize(decisionMaxSize)
-            .expireAfterWrite(l1AllowedTtl)
+            .expireAfter(
+                new Expiry<String, Boolean>() {
+                    @Override
+                    public long expireAfterCreate(
+                        final String key, final Boolean value, final long now
+                    ) {
+                        return nanos;
+                    }
+
+                    @Override
+                    public long expireAfterUpdate(
+                        final String key, final Boolean value, final long now,
+                        final long current
+                    ) {
+                        return nanos;
+                    }
+
+                    @Override
+                    public long expireAfterRead(
+                        final String key, final Boolean value, final long now,
+                        final long current
+                    ) {
+                        return current;
+                    }
+                }
+            )
             .recordStats()
             .build();
         
@@ -303,6 +336,49 @@ public final class CooldownCache implements Cleanable<String> {
         if (this.twoTier) {
             this.putL2Boolean(key, blocked, this.l2AllowedTtlSeconds);
         }
+    }
+
+    /**
+     * Remember an allowed verdict for at most the given time, never longer
+     * than any allowed verdict, in L1 only: a version whose release date is
+     * not known yet and may be learnt later. It is evaluated again once the
+     * time is up. Not written to L2, whose entries other nodes copy into
+     * their L1 for the full time.
+     *
+     * @param repoName Repository name
+     * @param artifact Artifact name
+     * @param version Version
+     * @param most Longest time to remember it
+     */
+    public void putAllowedFor(
+        final String repoName,
+        final String artifact,
+        final String version,
+        final Duration most
+    ) {
+        final Duration time;
+        if (most.compareTo(this.l1AllowedTtl) < 0) {
+            time = most;
+        } else {
+            time = this.l1AllowedTtl;
+        }
+        this.decisions.policy().expireVariably().orElseThrow()
+            .put(blockKey(repoName, artifact, version), false, time);
+    }
+
+    /**
+     * How long L1 still remembers the decision on a version.
+     *
+     * @param repoName Repository name
+     * @param artifact Artifact name
+     * @param version Version
+     * @return Time left; empty when nothing is remembered
+     */
+    public Optional<Duration> expiresIn(
+        final String repoName, final String artifact, final String version
+    ) {
+        return this.decisions.policy().expireVariably().orElseThrow()
+            .getExpiresAfter(blockKey(repoName, artifact, version));
     }
 
     /**

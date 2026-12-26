@@ -4,8 +4,7 @@ This is the repeatable harness for the **2.3.0 headline claim**: the
 index-accelerated S3 cache (`cache.mode: index`) sustains **≥1000 req/s reads
 AND ≥1000 req/s writes** against an S3-compatible object store, with reads
 served from the local disk tier (zero blob-store round trips on a hit) and
-writes acked from local disk with the S3 upload draining asynchronously
-(WS1 spec `docs/specs/2.3.0/WS1-storage-for-scale.md` §5 acceptance #8).
+writes acked from local disk with the S3 upload draining asynchronously.
 
 It drives the **real production stack** — `CachedBlobStorage` →
 `MeteredBlobStore` → `S3Storage`, exactly as `S3StorageFactory` builds it for a

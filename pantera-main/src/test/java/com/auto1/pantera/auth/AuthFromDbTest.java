@@ -10,12 +10,17 @@
  */
 package com.auto1.pantera.auth;
 
+import com.auto1.pantera.LogCapture;
 import com.auto1.pantera.db.DbManager;
 import com.auto1.pantera.db.PostgreSQLTestConfig;
 import com.auto1.pantera.http.auth.AuthUser;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import java.util.List;
 import java.util.Optional;
+import org.apache.commons.codec.digest.DigestUtils;
+import org.hamcrest.MatcherAssert;
+import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -165,6 +170,35 @@ class AuthFromDbTest {
     // user(name, pass) bcrypt verification — sanity check
     // ---------------------------------------------------------------
 
+    /**
+     * A login without a password is no match and no error: 2.2.20 threw a
+     * NullPointerException from the hash check and logged it as an ERROR
+     * with its stack trace.
+     */
+    @Test
+    void userWithoutPasswordIsNoMatchAndNoError() throws Exception {
+        insertUser("carol", BCrypt.hashpw("Correct!Horse123", BCrypt.gensalt()),
+            "local", true);
+        insertUser("dave", DigestUtils.sha256Hex("Correct!Horse123"), "local", true);
+        try (LogCapture logs = LogCapture.of("com.auto1.pantera.auth")) {
+            MatcherAssert.assertThat(
+                "no password is no match for a bcrypt hash",
+                this.auth.user("carol", null), new IsEqual<>(Optional.empty())
+            );
+            MatcherAssert.assertThat(
+                "nor for a legacy SHA-256 hash",
+                this.auth.user("dave", null), new IsEqual<>(Optional.empty())
+            );
+            MatcherAssert.assertThat(
+                "no user name is no match",
+                this.auth.user(null, "Correct!Horse123"), new IsEqual<>(Optional.empty())
+            );
+            MatcherAssert.assertThat(
+                "and no failure is logged", logs.action("db_auth"), new IsEqual<>(List.of())
+            );
+        }
+    }
+
     @Test
     void userAuthenticatesWithCorrectPassword() throws Exception {
         insertUser("alice", BCrypt.hashpw("Correct!Horse123", BCrypt.gensalt()),
@@ -201,5 +235,19 @@ class AuthFromDbTest {
             this.auth.user("keycloak-user", "Correct!Horse123");
         assertTrue(result.isEmpty(),
             "non-local provider rows must not authenticate via AuthFromDb");
+    }
+
+    @Test
+    void userWithoutPasswordNeverSignsIn() throws Exception {
+        insertUser("nohash", null, "local", true);
+        insertUser("emptyhash", "", "local", true);
+        for (final String name : new String[] {"nohash", "emptyhash"}) {
+            for (final String pass : new String[] {"", "secret", "null", "Correct!Horse123"}) {
+                MatcherAssert.assertThat(
+                    String.format("%s signs in with the password '%s'", name, pass),
+                    this.auth.user(name, pass), new IsEqual<>(Optional.empty())
+                );
+            }
+        }
     }
 }

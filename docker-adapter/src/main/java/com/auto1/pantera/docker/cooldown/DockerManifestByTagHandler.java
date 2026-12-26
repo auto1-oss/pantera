@@ -15,8 +15,10 @@ import com.auto1.pantera.asto.Remaining;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownInspector;
+import com.auto1.pantera.cooldown.api.CooldownRequest;
 import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.response.CooldownResponseFactory;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.docker.misc.OfficialImageName;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
@@ -70,6 +72,12 @@ import java.util.stream.StreamSupport;
  * found in the repository". Docker clients handle 404 cleanly; a
  * 403 here causes some client versions to retry forever. This is
  * the same rationale PyPI uses for all-blocked {@code /simple/}.</p>
+ *
+ * <p>When cooldown cannot check the tag or its digest (no verdict, or a
+ * failed evaluation), a manifest the proxy's cache holds
+ * ({@link StoredManifests}) is served and one it does not hold is refused
+ * with 403 {@code X-Pantera-Cooldown: unavailable} (see
+ * {@code CooldownVerdicts}).</p>
  *
  * <p>Scope guardrails:</p>
  * <ul>
@@ -136,6 +144,11 @@ public final class DockerManifestByTagHandler {
     private final ManifestReleaseRecorder recorder;
 
     /**
+     * Whether the proxy's cache holds a manifest.
+     */
+    private final StoredManifests stored;
+
+    /**
      * Ctor.
      *
      * @param upstream Upstream Docker registry proxy slice
@@ -178,6 +191,37 @@ public final class DockerManifestByTagHandler {
         final CooldownImageName names,
         final ManifestReleaseRecorder recorder
     ) {
+        this(
+            upstream, cooldown, inspector, repoType, repoName, names, recorder,
+            StoredManifests.NONE
+        );
+    }
+
+    /**
+     * Ctor.
+     *
+     * @param upstream Upstream Docker registry proxy slice
+     * @param cooldown Cooldown evaluation service
+     * @param inspector Cooldown inspector
+     * @param repoType Repository type (e.g. {@code "docker-proxy"})
+     * @param repoName Repository name
+     * @param names Canonical cooldown artifact naming
+     * @param recorder Release-date recorder run before evaluation
+     * @param stored Whether the proxy's cache holds a manifest
+     * @checkstyle ParameterNumberCheck (10 lines)
+     */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
+    public DockerManifestByTagHandler(
+        final Slice upstream,
+        final CooldownService cooldown,
+        final CooldownInspector inspector,
+        final String repoType,
+        final String repoName,
+        final CooldownImageName names,
+        final ManifestReleaseRecorder recorder,
+        final StoredManifests stored
+    ) {
+        this.stored = stored;
         this.upstream = upstream;
         this.check = new ManifestCooldown(cooldown, inspector, repoType, repoName);
         this.repoType = repoType;
@@ -239,7 +283,7 @@ public final class DockerManifestByTagHandler {
                     this.recorder.record(image, artifact, tag, digest, resp.headers(), bytes)
                         .exceptionally(err -> null)
                         .thenCompose(ignored -> this.evaluateAndRespond(
-                            resp.headers(), bytes, artifact, tag, user, ctx
+                            resp.headers(), bytes, image, artifact, tag, user, ctx, headers
                         ))
                 );
             });
@@ -252,16 +296,42 @@ public final class DockerManifestByTagHandler {
      * upstream headers (including {@code Docker-Content-Digest} and
      * {@code Content-Type}).
      */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
     private CompletableFuture<Response> evaluateAndRespond(
         final Headers upstreamHeaders,
         final byte[] manifestBytes,
+        final String name,
         final String image,
         final String tag,
         final String user,
-        final AuditContext ctx
+        final AuditContext ctx,
+        final Headers headers
     ) {
         final Optional<String> digest = digestHeader(upstreamHeaders);
-        return this.check.refusal(image, tag, digest, user).thenApply(refusal -> {
+        return this.check.refusal(image, tag, digest, user).thenCompose(
+            refusal -> {
+                final CompletableFuture<Optional<String>> res;
+                if (refusal.isPresent() && CooldownVerdicts.REASON.equals(refusal.get())) {
+                    // Cooldown could not check: the cache's own copy is
+                    // served, a manifest it does not hold is refused.
+                    res = digest.map(dig -> this.stored.holds(name, dig))
+                        .orElseGet(() -> CompletableFuture.completedFuture(false))
+                        .thenApply(held -> held ? Optional.<String>empty() : refusal);
+                } else {
+                    res = CompletableFuture.completedFuture(refusal);
+                }
+                return res;
+            }
+        ).thenApply(refusal -> {
+            if (refusal.isPresent() && CooldownVerdicts.REASON.equals(refusal.get())) {
+                return DockerCooldownResponseFactory.unavailable(
+                    new CooldownRequest(
+                        this.repoType, this.repoName, image, tag,
+                        user == null ? "docker-manifest" : user, java.time.Instant.now()
+                    ),
+                    headers
+                );
+            }
             if (refusal.isPresent()) {
                 EcsLogger.info("com.auto1.pantera.docker")
                     .message("Manifest-by-tag blocked by cooldown — returning 404")

@@ -82,7 +82,7 @@ final class PypiS3ITCase {
         this.containers.assertExec(
             "panteratestpkg-0.0.3.tar.gz must not exist in S3 storage after test",
             new ContainerResultMatcher(new IsEqual<>(PypiS3ITCase.CURL_NOT_FOUND)),
-            "curl -f -kv http://minioc:%s/buck1/my-python/panteratestpkg/panteratestpkg-0.0.3.tar.gz".formatted(s3port, repo).split(" ")
+            "curl -f -kv http://minioc:%s/buck1/my-python/panteratestpkg/0.0.3/panteratestpkg-0.0.3.tar.gz".formatted(s3port, repo).split(" ")
         );
         this.containers.assertExec(
             "Failed to upload",
@@ -105,10 +105,13 @@ final class PypiS3ITCase {
                 Matchers.equalTo(0),
                 new StringContainsInOrder(
                     new ListOf<>(
-                        String.format("Looking in indexes: http://pantera:%s/%s", port, repo),
+                        // pip masks the password of the index URL it prints.
+                        String.format(
+                            "Looking in indexes: http://alice:****@pantera:%s/%s", port, repo
+                        ),
                         "Collecting panteratestpkg",
                         String.format(
-                            "  Downloading http://pantera:%s/%s/panteratestpkg/%s",
+                            "pantera:%s/%s/panteratestpkg/0.0.3/%s",
                             port, repo, "panteratestpkg-0.0.3.tar.gz"
                         ),
                         "Building wheels for collected packages: panteratestpkg",
@@ -124,13 +127,14 @@ final class PypiS3ITCase {
                 )
             ),
             "python", "-m", "pip", "install", "--trusted-host", "pantera", "--index-url",
-            String.format("http://pantera:%s/%s", port, repo),
+            // pip signs in with the credentials of the index URL.
+            String.format("http://alice:123@pantera:%s/%s", port, repo),
             "panteratestpkg"
         );
         this.containers.assertExec(
             "panteratestpkg-0.0.3.tar.gz must exist in S3 storage after test",
             new ContainerResultMatcher(new IsEqual<>(0)),
-            "curl -f -kv http://minioc:%s/buck1/my-python/panteratestpkg/panteratestpkg-0.0.3.tar.gz".formatted(s3port, repo).split(" ")
+            "curl -f -kv http://minioc:%s/buck1/my-python/panteratestpkg/0.0.3/panteratestpkg-0.0.3.tar.gz".formatted(s3port, repo).split(" ")
         );
     }
 
@@ -141,7 +145,7 @@ final class PypiS3ITCase {
         this.containers.assertExec(
             "panteratestpkg-0.0.3.tar.gz must not exist in S3 storage after test",
             new ContainerResultMatcher(new IsEqual<>(PypiS3ITCase.CURL_NOT_FOUND)),
-            "curl -f -kv http://minioc:%s/buck1/my-python/panteratestpkg/panteratestpkg-0.0.3.tar.gz".formatted(s3port, repo).split(" ")
+            "curl -f -kv http://minioc:%s/buck1/my-python/panteratestpkg/0.0.3/panteratestpkg-0.0.3.tar.gz".formatted(s3port, repo).split(" ")
         );
         this.containers.assertExec(
             "Failed to upload",
@@ -161,7 +165,7 @@ final class PypiS3ITCase {
         this.containers.assertExec(
             "panteratestpkg-0.0.3.tar.gz must exist in S3 storage after test",
             new ContainerResultMatcher(new IsEqual<>(0)),
-            "curl -f -kv http://minioc:%s/buck1/my-python/panteratestpkg/panteratestpkg-0.0.3.tar.gz".formatted(s3port, repo).split(" ")
+            "curl -f -kv http://minioc:%s/buck1/my-python/panteratestpkg/0.0.3/panteratestpkg-0.0.3.tar.gz".formatted(s3port, repo).split(" ")
         );
     }
 }

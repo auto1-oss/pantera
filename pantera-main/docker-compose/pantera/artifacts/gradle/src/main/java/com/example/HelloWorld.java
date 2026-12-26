@@ -4,7 +4,7 @@ import com.google.common.base.Joiner;
 import org.apache.commons.lang3.StringUtils;
 
 /**
- * Simple Hello World application demonstrating Artipie Gradle integration.
+ * Simple Hello World application demonstrating Pantera Gradle integration.
  */
 public class HelloWorld {
     
@@ -13,7 +13,7 @@ public class HelloWorld {
      * @param args Command line arguments
      */
     public static void main(String[] args) {
-        String message = createMessage("Hello", "from", "Artipie", "Gradle", "Repository");
+        String message = createMessage("Hello", "from", "Pantera", "Gradle", "Repository");
         System.out.println(message);
         System.out.println(StringUtils.repeat("=", message.length()));
     }

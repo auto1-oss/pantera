@@ -20,23 +20,39 @@ import com.auto1.pantera.http.client.RemoteConfig;
 import org.junit.jupiter.api.Assertions;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.BindException;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.OptionalInt;
+import java.util.function.IntSupplier;
 
 /**
  * Pantera server builder.
  */
 public class TestVertxMainBuilder {
 
+    /**
+     * A port that nothing listens on, on the wildcard address or on the loopback
+     * address alone. The probe socket does not reuse the address: with reuse, a
+     * port bound by another program at {@code 127.0.0.1} still looks free, and
+     * that program then answers the requests of the test. The port is free only
+     * for the moment of the call; use {@link #build()} to retry a lost race.
+     *
+     * @return Port
+     */
     public static int freePort() {
-        try (ServerSocket socket = new ServerSocket(0)) {
+        try (ServerSocket socket = new ServerSocket()) {
+            socket.setReuseAddress(false);
+            socket.bind(new InetSocketAddress(0));
             return socket.getLocalPort();
         } catch (IOException e) {
-            throw new RuntimeException(e);
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -62,6 +78,26 @@ public class TestVertxMainBuilder {
         }
     }
 
+    /**
+     * Attempts to start on a fresh port when the port was taken meanwhile.
+     */
+    private static final int BIND_ATTEMPTS = 5;
+
+    /**
+     * Where the ports the builder picks itself come from.
+     */
+    private IntSupplier ports = TestVertxMainBuilder::freePort;
+
+    /**
+     * Port of the metrics endpoint; 0 when metrics are off.
+     */
+    private int metrics;
+
+    /**
+     * Crontab of the server; none when null.
+     */
+    private YamlSequence crontab;
+
     private final Path base;
     private final Path repos;
     private final Path security;
@@ -79,6 +115,44 @@ public class TestVertxMainBuilder {
         this.security = createDirIfNotExists(this.base.resolve("security"));
         this.users = createDirIfNotExists(this.security.resolve("users"));
         this.roles = createDirIfNotExists(this.security.resolve("roles"));
+    }
+
+    /**
+     * Replaces where the ports the builder picks itself come from. For tests of the
+     * builder: it lets a test hand out a port that is taken.
+     *
+     * @param source Gives the next port
+     * @return TestVertxMainBuilder
+     */
+    public TestVertxMainBuilder withPortSource(final IntSupplier source) {
+        this.ports = source;
+        return this;
+    }
+
+    /**
+     * Turns metrics on, served at {@code /metrics} on the given port. The port is
+     * the caller's choice and never picked anew: when it is taken,
+     * {@link #build(int, int)} and {@link #build(int)} fail at once and
+     * {@link #build()} fails once its attempts with other main and API ports
+     * are spent.
+     *
+     * @param port Metrics port
+     * @return TestVertxMainBuilder
+     */
+    public TestVertxMainBuilder withMetrics(final int port) {
+        this.metrics = port;
+        return this;
+    }
+
+    /**
+     * Sets the crontab of the server ({@code meta.crontab}).
+     *
+     * @param entries Crontab entries
+     * @return TestVertxMainBuilder
+     */
+    public TestVertxMainBuilder withCrontab(final YamlSequence entries) {
+        this.crontab = entries;
+        return this;
     }
 
     /**
@@ -207,13 +281,30 @@ public class TestVertxMainBuilder {
      * @throws IOException If the create operation failed
      */
     public TestVertxMainBuilder withDockerProxyRepo(String name, Path data, URI... remotes) throws IOException {
-        RemoteConfig[] configs = Arrays.stream(remotes)
-            .map(uri -> new RemoteConfig(uri, 0, null, null))
-            .toArray(RemoteConfig[]::new);
+        return this.withDockerProxyRepo(
+            name, data,
+            Arrays.stream(remotes)
+                .map(uri -> new RemoteConfig(uri, 0, null, null))
+                .toArray(RemoteConfig[]::new)
+        );
+    }
+
+    /**
+     * Creates a docker-proxy repository config file with storage in the
+     * server's work directory.
+     *
+     * @param name    Repository name
+     * @param data    Repository data path
+     * @param remotes Remotes registry configs, with their credentials
+     * @return TestVertxMainBuilder
+     * @throws IOException If the create operation failed
+     */
+    public TestVertxMainBuilder withDockerProxyRepo(String name, Path data, RemoteConfig... remotes)
+        throws IOException {
         saveRepoConfig(name,
                 Yaml.createYamlMappingBuilder()
                         .add("type", "docker-proxy")
-                        .add("remotes", remotesYaml(configs))
+                        .add("remotes", remotesYaml(remotes))
                         .add("storage", fileStorageCfg(data))
                         .build()
         );
@@ -237,31 +328,112 @@ public class TestVertxMainBuilder {
     }
 
     /**
-     * Builds and starts Pantera server.
+     * Builds and starts Pantera server on ports it picks itself. When one of
+     * them was taken by another program meanwhile (a {@link BindException} in
+     * the cause chain of the failure), it picks both again and starts anew,
+     * up to {@code BIND_ATTEMPTS} attempts in total.
      *
      * @return TestVertxMain
      * @throws IOException If failed
      */
     public TestVertxMain build() throws IOException {
-        return build(freePort());
+        return this.start(OptionalInt.empty());
     }
 
     /**
-     * Builds and starts Pantera server.
+     * Builds and starts Pantera server on the given port. The port is the
+     * caller's choice, often written into a repository config already, so a
+     * port that is taken fails the build at once. The API port is the
+     * builder's own: when it was taken meanwhile, the builder picks another one
+     * and starts anew on the same main port, up to {@code BIND_ATTEMPTS}
+     * attempts in total.
      *
      * @param port Pantera http server port
      * @return TestVertxMain
      * @throws IOException If failed
      */
     public TestVertxMain build(int port) throws IOException {
+        return this.start(OptionalInt.of(port));
+    }
+
+    public TestVertxMain build(int port, int api) throws IOException {
         Path cfg = new MetaBuilder()
                 .withRepoDir(this.repos)
                 .withSecurityDir(this.security)
+                .withMetrics(this.metrics)
+                .withCrontab(this.crontab)
                 .build(this.base);
         VertxMain server = new VertxMain(cfg, port);
-        Assertions.assertEquals(port, server.start(freePort()));
-
+        try {
+            Assertions.assertEquals(port, server.start(api));
+        } catch (final RuntimeException | AssertionError err) {
+            server.stop();
+            throw err;
+        }
         return new TestVertxMain(port, server);
+    }
+
+    /**
+     * Starts the server on the main port of the caller or, without one, on a
+     * main port of its own, and on an API port of its own. A port of its own
+     * that was taken meanwhile is picked anew: the main port and the API port
+     * without a main port of the caller, the API port only with one.
+     *
+     * @param main Main port of the caller, if any
+     * @return TestVertxMain
+     * @throws IOException If failed
+     */
+    private TestVertxMain start(final OptionalInt main) throws IOException {
+        TestVertxMain res = null;
+        for (int attempt = 1; res == null; attempt++) {
+            final int port = main.isPresent() ? main.getAsInt() : this.ports.getAsInt();
+            final int api = this.ports.getAsInt();
+            try {
+                res = build(port, api);
+            } catch (final RuntimeException | AssertionError err) {
+                if (attempt >= BIND_ATTEMPTS || !lostPort(err)
+                    || main.isPresent() && !TestVertxMainBuilder.failedOn(err, api)) {
+                    throw err;
+                }
+            }
+        }
+        return res;
+    }
+
+    /**
+     * Whether the start failed on the given port: a listener of the server
+     * could not bind it or did not listen on it.
+     *
+     * @param err Failure
+     * @param port Port
+     * @return True if a {@link VertxMain.ListenerFailure} of that port is in the cause chain
+     */
+    private static boolean failedOn(final Throwable err, final int port) {
+        Throwable cur = err;
+        for (int depth = 0; cur != null && depth < 10; depth++) {
+            if (cur instanceof VertxMain.ListenerFailure failure && failure.port() == port) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    /**
+     * Whether the start failed because a port was taken by another program.
+     *
+     * @param err Failure
+     * @return True if a {@link BindException} is in the cause chain
+     */
+    public static boolean lostPort(final Throwable err) {
+        Throwable cur = err;
+        for (int depth = 0; cur != null && depth < 10; depth++) {
+            if (cur instanceof BindException) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     private void saveRepoConfig(String name, YamlMapping cfg) throws IOException {

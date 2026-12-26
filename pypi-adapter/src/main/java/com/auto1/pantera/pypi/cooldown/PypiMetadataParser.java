@@ -391,12 +391,14 @@ public final class PypiMetadataParser implements MetadataParser<PypiSimpleIndex>
     }
 
     /**
-     * Extract a version string from a PyPI distribution filename.
+     * Extract a version string from a PyPI distribution filename. The proxy
+     * reads the version of a file it does not hold with it too, so the file
+     * is dated as the page filter dates the version.
      *
      * @param filename The distribution filename (e.g., "my-pkg-1.0.0.tar.gz")
      * @return Extracted version, or {@code null} if version cannot be determined
      */
-    static String extractVersionFromFilename(final String filename) {
+    public static String extractVersionFromFilename(final String filename) {
         if (filename == null || filename.isEmpty()) {
             return null;
         }

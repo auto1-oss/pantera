@@ -365,6 +365,7 @@ defineExpose({ selected, typeFilter, modeFilter, sortField, sortOrder, rows, err
         v-model:visible="bulkPolicyVisible"
         selector-type="all"
         :selected-names="selectedNames"
+        :selected-items="selected"
         :scope-count="selected.length"
         @applied="onBulkApplied"
       />

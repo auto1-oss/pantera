@@ -31,7 +31,7 @@ routing patterns.
    - [Proxy Repository](#23-proxy-repository)
    - [Group Repository](#24-group-repository)
    - [Type-Specific Settings](#25-type-specific-settings)
-   - [HTTP/3 Protocol Support](#26-http3-protocol-support-experimental)
+   - [HTTP/3 Protocol Support](#26-http3-protocol-support)
    - [Repository Filters](#27-repository-filters)
 3. [Storage Configuration](#3-storage-configuration)
    - [Filesystem (fs)](#31-filesystem-fs)
@@ -95,15 +95,15 @@ the first provider that recognizes the credentials authenticates the request.
 
 | Index | `type` value | Description |
 |-------|-------------|-------------|
-| -- | `env` | Reads username/password from `PANTERA_USER_NAME` / `PANTERA_USER_PASS` environment variables |
-| -- | `pantera` | Native file-based users stored in `_credentials.yaml` or individual user YAML files under the policy storage |
+| -- | `env` | Reads username/password from `PANTERA_USER_NAME` / `PANTERA_USER_PASS` environment variables. Without a database only: with `artifacts_database` set it is ignored |
+| -- | `local` | Native file-based users: the user YAML files under `users/` of the policy storage. Skipped with a database, whose users sign in first |
 | -- | `keycloak` | OpenID Connect via Keycloak |
 | -- | `okta` | OpenID Connect via Okta |
 | -- | `jwt-password` | Accepts a signed JWT token as the password field in HTTP Basic auth |
 
 #### Provider: `env`
 
-No additional keys. Authentication credentials are taken from environment variables.
+No additional keys. Authentication credentials are taken from environment variables. Used only on a server without a database; with `artifacts_database` set the entry is ignored (one `WARN` at start) and users sign in as database users.
 
 ```yaml
 credentials:
@@ -115,14 +115,16 @@ credentials:
 | `PANTERA_USER_NAME` | Username for env-based auth |
 | `PANTERA_USER_PASS` | Password for env-based auth |
 
-#### Provider: `pantera`
+#### Provider: `local`
 
-Uses user YAML files stored in the policy storage path (see [Section 5](#5-user-files)).
+Uses the user YAML files under `users/` of the policy storage (see [Section 5](#5-user-files)): the `storage` of this entry, else that of `meta.policy` when its `type` is `local`.
 
 ```yaml
 credentials:
-  - type: pantera
+  - type: local
 ```
+
+With a database (`artifacts_database`), the users of the database sign in before the providers of this list, and a `local` entry is skipped: the user files are imported into the database once (see [Upgrade Procedures](admin-guide/upgrade-procedures.md)). A type that no provider registers, such as `pantera`, is not loaded: an `ERROR` (`event.action: auth_init`) names it at the start, and the logins that rely on it fail.
 
 #### Provider: `keycloak`
 
@@ -209,8 +211,7 @@ meta:
       group-roles:
         - pantera_readers: "reader"
         - pantera_admins: "admin"
-    - type: env
-    - type: pantera
+    - type: local
 ```
 
 ---
@@ -221,14 +222,14 @@ Defines the authorization policy engine that maps users to permissions.
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `type` | string | Yes | -- | Policy engine type: `pantera` |
+| `type` | string | Yes | -- | Policy engine type: `local`. Without a database, another value stops the start. With a database the policy is read from the database and `type` is not read |
 | `eviction_millis` | int | No | `180000` (3 min) | Cache eviction interval for permission data (ms) |
 | `storage` | map | Yes | -- | Storage backend for role/permission YAML files |
 
 ```yaml
 meta:
   policy:
-    type: pantera
+    type: local
     eviction_millis: 180000
     storage:
       type: fs
@@ -280,15 +281,17 @@ Governs how [`ClientBaseUrl`](#22-local-repository) derives the absolute base UR
 Precedence for the base used to build a repository's emitted URLs:
 
 1. **The repository's own `url:`** -- always wins when explicitly set, regardless of any setting below.
-2. **`client_base_url`** (canonical, below) -- used for every repository with no `url:`. When set, it is ENFORCED: `Host` and `X-Forwarded-*` are not consulted at all for those repositories, so Host-spoofing is structurally impossible rather than merely filtered.
+2. **`client_base_url`** (canonical, below) -- used for every repository on the main port with no `url:`. When set, it is ENFORCED for those repositories: `Host` and `X-Forwarded-*` are not consulted at all for them, so a spoofed `Host` cannot steer their links. It does not cover a repository on its own `port`: that one links to the origin it is served on, so `client_base_host_allowlist`, `trust_forwarded_headers` and `client_base_scheme` still apply to it, and a non-empty allowlist must list its `host:port`.
 3. **Request-derived** (`Host` / `X-Forwarded-*`, subject to `client_base_host_allowlist`) -- today's behaviour, only reached when `client_base_url` is unset.
+
+**A repository on its own port (`port:`) never uses `client_base_url`.** The canonical base names the main port, and the main port does not serve a repository that has its own port (it answers `404` there). Without `url:`, such a repository links to the origin it was served on: the request's `Host`, with `http`, or `https` when `client_base_scheme` forces it, and with `X-Forwarded-Proto`/`-Host`/`-Prefix` honoured where `trust_forwarded_headers` is on. A non-empty `client_base_host_allowlist` must then list the `host:port` clients use for that port. A configured `url:` still wins (2.2.21).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `client_base_url` | string (absolute URL) | `` (empty) | Canonical origin (+ optional path prefix) used for every repository with no explicit `url:`, e.g. `http://localhost:9999` or `https://reg.example.com/artifactory`. Must parse as an absolute `http`/`https` URL with a host; a trailing slash is stripped so it never doubles when composed with the derived repository path. The repository-relative path portion is always still derived from the request (preserving any global path prefix and the `/api/<type>/<name>` route style) -- only the origin (and optional prefix) comes from this setting. **Empty (the default) is unset** -- falls through to tier 3 above, making `Host`/`trust_forwarded_headers`/`client_base_host_allowlist` unnecessary once set. |
-| `trust_forwarded_headers` | boolean | `false` | Honour `X-Forwarded-Proto`/`-Host`/`-Prefix`. Enable only when a fronting reverse proxy overwrites these on every inbound request -- they are otherwise client-suppliable. Ignored entirely while `client_base_url` is set. |
-| `client_base_host_allowlist` | string (comma-separated) | `` (empty) | `Host` header values permitted for derivation, matched case-insensitively including port. **Empty is PERMISSIVE**: any `Host` is honoured -- this is the default so upgrading an existing deployment never breaks it, but it means a client can steer emitted URLs at any host it supplies. A non-matching `Host` is treated exactly as an absent one (falls through to the repository's configured `url:` or the request's own further fallback), never emitted verbatim. Pantera logs a startup WARN (`event.action=client_base_host_allowlist_permissive`) while this stays empty. Ignored entirely while `client_base_url` is set. |
-| `client_base_scheme` | `auto` \| `http` \| `https` | `auto` | Scheme used in the absolute links Pantera emits. `auto` derives it from the request: `X-Forwarded-Proto` when `trust_forwarded_headers` is on, otherwise `http`. Set to `https` when Pantera sits behind a TLS-terminating **layer-4** load balancer (an AWS NLB with a TLS listener forwarding to a TCP target group, say): such a deployment gives Pantera neither a TLS connection of its own nor an `X-Forwarded-Proto` header, so `auto` has no signal and every emitted link says `http`. The host is still derived per request, so several client-facing DNS names each keep their own URLs -- which is what distinguishes this from `client_base_url`, which pins host and scheme together. Ignored entirely while `client_base_url` is set. |
+| `client_base_url` | string (absolute URL) | `` (empty) | Canonical origin (+ optional path prefix) used for every repository on the main port with no explicit `url:`, e.g. `http://localhost:9999` or `https://reg.example.com/artifactory`. Must parse as an absolute `http`/`https` URL with a host; a trailing slash is stripped so it never doubles when composed with the derived repository path. The repository-relative path portion is always still derived from the request (preserving any global path prefix and the `/api/<type>/<name>` route style) -- only the origin (and optional prefix) comes from this setting. **Empty (the default) is unset** -- falls through to tier 3 above, making `Host`/`trust_forwarded_headers`/`client_base_host_allowlist` unnecessary once set. |
+| `trust_forwarded_headers` | boolean | `false` | Honour `X-Forwarded-Proto`/`-Host`/`-Prefix`. Enable only when a fronting reverse proxy overwrites these on every inbound request -- they are otherwise client-suppliable. While `client_base_url` is set it is ignored on the main port, but it still applies to every repository on its own `port`, which links to the origin it is served on. Repository listeners follow the same switch for the client address they log and use for failed-login tracking: with it on, the right-most `X-Forwarded-For` entry (then `X-Real-IP`, then the connection peer) is the client address; with it off, always the connection peer. A listener with `proxy_protocol` on ignores forwarding headers and uses the address the load balancer reports. |
+| `client_base_host_allowlist` | string (comma-separated) | `` (empty) | `Host` header values permitted for derivation, matched case-insensitively including port. **Empty is PERMISSIVE**: any `Host` is honoured -- this is the default so upgrading an existing deployment never breaks it, but it means a client can steer emitted URLs at any host it supplies. A non-matching `Host` is treated exactly as an absent one (falls through to the repository's configured `url:` or the request's own further fallback), never emitted verbatim. Pantera logs a startup WARN (`event.action=client_base_host_allowlist_permissive`) while this stays empty. While `client_base_url` is set it is ignored on the main port, but it still applies to every repository on its own `port`, which links to the origin it is served on. Keep it set, listing each such port's client-facing `host:port`, when you serve repositories on their own ports. |
+| `client_base_scheme` | `auto` \| `http` \| `https` | `auto` | Scheme used in the absolute links Pantera emits. `auto` derives it from the request: `X-Forwarded-Proto` when `trust_forwarded_headers` is on, otherwise `http`. Set to `https` when Pantera sits behind a TLS-terminating **layer-4** load balancer (an AWS NLB with a TLS listener forwarding to a TCP target group, say): such a deployment gives Pantera neither a TLS connection of its own nor an `X-Forwarded-Proto` header, so `auto` has no signal and every emitted link says `http`. The host is still derived per request, so several client-facing DNS names each keep their own URLs -- which is what distinguishes this from `client_base_url`, which pins host and scheme together. While `client_base_url` is set it is ignored on the main port, but it still applies to every repository on its own `port`, which links to the origin it is served on. |
 
 #### Security policy settings (auth_settings table)
 
@@ -296,12 +299,12 @@ Since 2.2.9 the security limits introduced in that release are DB-backed admin s
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `max_request_body_bytes` | integer (bytes, ≥ 1048576) | `10737418240` (10 GiB) | Hard cap on a single request body, applied to every request regardless of per-repository `content-length-max`. A declared `Content-Length` above it is rejected with `413` before any body byte is read; a chunked body is metered as it streams. Set it above your largest artifact. Env fallback `PANTERA_MAX_REQUEST_BODY_BYTES`. |
+| `max_request_body_bytes` | integer (bytes, ≥ 1048576) | `10737418240` (10 GiB) | Hard cap on a single request body, applied to every request regardless of per-repository `content-length-max`. A declared `Content-Length` above it is rejected with `413` before any body byte is read; a chunked body is metered as it streams. Over HTTP/1.1 this `413`, like any answer given before the request body was read to its end (a `413` of `content-length-max`, a `401` or `403` to a large upload), carries `Connection: close`. The rest of the body is then read and thrown away for at most 30 seconds, and the connection is closed and never reused (v2.2.21+). A body read to its end keeps the connection, and HTTP/2 keeps it in every case. Set it above your largest artifact. Env fallback `PANTERA_MAX_REQUEST_BODY_BYTES`. |
 | `fs_storage_roots` | string (path-separator delimited absolute directories) | `/var/pantera/data` | Directories under which a local-filesystem storage `path` (`fs` or `vertx-file`) submitted through the REST API or admin UI may live -- an inline repository storage block or a storage alias (`PUT /api/v1/storages/<name>`, `PUT /api/v1/repositories/<name>/storages/<alias>`). The check follows symlinks: a path is accepted only when its real location is under an approved root. An update that keeps a repository's (or alias's) saved path is not re-validated, so repositories and aliases created before the roots existed stay editable; changing the path is validated. Env fallback `PANTERA_FS_STORAGE_ROOTS`. |
 | `egress_block_private` | boolean | `false` | Outbound egress strictness for every connection Pantera makes on its own behalf (proxy remotes, index links, bearer realms, storage-alias endpoints). Link-local, any-local, multicast and the cloud metadata service (`169.254.169.254`, `fd00:ec2::254`, `fd20:ce::254`, `100.100.100.200`, `metadata.google.internal`, matched with or without a trailing dot) are always refused; `true` also refuses loopback and private ranges (RFC1918, `fc00::/7` unique-local, `100.64.0.0/10` shared address space). Enforced after DNS resolution on every connect, redirect hops included. Behind an outbound HTTP proxy (`meta.http_client.proxies` or the JVM `http.proxyHost`/`https.proxyHost` properties), each request target and redirect hop is checked by name and against Pantera's own DNS answer before the connection to the proxy opens; the proxy resolves the name itself, so a target Pantera cannot resolve is left to the proxy -- enforce the same deny list on the proxy. Env fallback `PANTERA_EGRESS_BLOCK_PRIVATE`. |
 | `egress_allow_hosts` | string (comma-separated host names) | `` (empty) | Hosts exempt from the strict-mode loopback/private-range refusal, e.g. an internal mirror that must stay reachable in strict mode. The allowlist never exempts the cloud metadata service, link-local, any-local or multicast destinations, even when an allowlisted name resolves to one. Env fallback `PANTERA_EGRESS_ALLOW_HOSTS`. |
 | `upstream_credential_allow_hosts` | string (comma-separated host names) | `` (empty) | Additional hosts that may receive an upstream's configured credentials: the host of a bearer-token realm, or of an index/mirror link. Only the upstream host itself qualifies by default: there is no parent-domain rule, because on shared suffixes a sibling subdomain is a different tenant. **Docker Hub is the common case:** its registry is `registry-1.docker.io` and its token realm is `auth.docker.io`, a different host, so a Docker Hub proxy with credentials pulls as anonymous (and hits the anonymous rate limit, and cannot see private images) until `auth.docker.io` is listed here. Pantera logs it once per upstream and host, then at most hourly (`event.action: bearer_realm_untrusted` or `mirror_credentials_withheld`). Env fallback `PANTERA_UPSTREAM_CREDENTIAL_ALLOW_HOSTS`. |
-| `failed_logins_delay_from_failure` | integer (0-100) | `2` | Failed login number from which logins of that user are delayed; `0` switches the delay off. See [Failed Logins](admin-guide/failed-logins.md) for this and the nine keys below (2.2.15). |
+| `failed_logins_delay_from_failure` | integer (0-100) | `2` | Failed login number from which logins of that user are delayed; `0` switches the delay off. See [Failed Logins](admin-guide/failed-logins.md) for this and the keys below (2.2.15). |
 | `failed_logins_first_delay_seconds` | integer (1-60) | `1` | Unit of the delay: a delay lasts this many seconds times the square of the failure count. |
 | `failed_logins_max_delay_seconds` | integer (1-3600) | `60` | Longest delay; not below the first delay. |
 | `failed_logins_lock_after` | integer (0-100) | `3` | Failed logins after which the user is locked; `0` switches the lock off and unlocks every locked user. |
@@ -309,6 +312,8 @@ Since 2.2.9 the security limits introduced in that release are DB-backed admin s
 | `failed_logins_forget_after_minutes` | integer (0-43200) | `0` | Minutes without a new failure after which the count starts again; `0` = failures are never forgotten by time. Ends no lock. |
 | `failed_logins_count_rejected_keys` | boolean | `false` | Whether a rejected API key counts as a failed login, sent as a password or as a Bearer token. |
 | `failed_logins_lock_all_credentials` | boolean | `true` | Whether a lock blocks every credential of the user (password, API keys, sessions, an identity provider's button) or password sign-in only. |
+| `failed_logins_full_lock_enabled` | boolean | `true` | Whether a user who fails from `failed_logins_full_lock_addresses` distinct client addresses is locked at every address (2.2.21). Failed logins are counted per user and address. Switching it off unlocks nobody. |
+| `failed_logins_full_lock_addresses` | integer (2-100) | `3` | Distinct client addresses with failed logins that set the lock at every address. Requests of unknown address do not count. |
 | `failed_logins_second_factor_limit` | integer (0-100) | `5` | Sign-ins whose password was right but whose second factor was not confirmed (a push denied or not answered, a wrong code) after which password sign-in of the user is paused; `0` = no pause. Such a sign-in is never a failed login: it neither delays nor locks. |
 | `failed_logins_second_factor_pause_minutes` | integer (1-1440) | `15` | How long the pause lasts. Unconfirmed second factors count while each comes within this time of the previous one. |
 | `password_sign_in_okta`, `password_sign_in_keycloak`, `password_sign_in_github` | `all`, `form` or `off` | `all` | Where the provider of that type checks a user name and password: the sign-in form and repository requests, the sign-in form and `POST /api/v1/auth/token` only, or nowhere. See [Password sign-in](admin-guide/authentication.md#password-sign-in-where-a-provider-takes-passwords) (v2.2.15+). |
@@ -326,6 +331,19 @@ How long a `docker-proxy` repository serves a cached image **tag** (e.g. `latest
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `docker_tag_refresh_seconds` | integer (0-31536000) | `3600` | Seconds a cached tag is served from the cache, counted per node from the moment that node last fetched or checked the tag. When a cached tag is older, Pantera asks the upstream for the tag's digest with a `HEAD` request (Docker Hub does not count a `HEAD` against its pull limit): the same digest serves the cached manifest; a new digest fetches and stores the new manifest -- when cooldown allows it; while cooldown blocks the new image, clients keep getting the cached one; an unreachable upstream serves the cached manifest. `0` checks the tag on every request. A digest reference (`@sha256:...`) is never checked again: it cannot change. The age is held in memory, so after a restart each tag is checked once on its first request. A `PUT` with any other key, or a value that is not a JSON integer in range, answers `400` and writes nothing. |
+
+#### File proxy metadata refresh (auth_settings table)
+
+Which paths of a `file-proxy` repository are refreshed in the background and how old their cached copy may get first (stale-while-revalidate; see [Generic Files](user-guide/repositories/generic-files.md#metadata-files-refreshed-in-the-background)). Editable in the admin UI (System Settings → *File proxy metadata*) or through `GET`/`PUT /api/v1/admin/file-proxy-metadata-settings` (see the [REST API reference](rest-api-reference.md#get-apiv1adminfile-proxy-metadata-settings)). Each key resolves **DB row → environment variable → default**; a value that is not valid is skipped. A `PUT` applies to the next request of the node that served it, without a restart; every other node of a cluster re-reads the rows every 30 seconds. A repository overrides the values with its own [`metadata_paths` and `metadata_max_age`](#23-proxy-repository).
+
+| Key | Type | Default | Environment fallback | Description |
+|-----|------|---------|----------------------|-------------|
+| `file_proxy_metadata_paths` | JSON array of strings | `["**/index.json"]` | `PANTERA_FILE_PROXY_METADATA_PATHS` (a JSON array) | Globs (`java.nio.file.PathMatcher` syntax) relative to the repository root, without a leading slash. A glob that starts with `**/` also matches at the root. `[]` refreshes nothing. |
+| `file_proxy_metadata_max_age` | ISO-8601 duration | `PT2H` | `PANTERA_FILE_PROXY_METADATA_MAX_AGE` | Age of the cached copy (its modification time in the repository storage) after which a request starts a background refresh. Must be positive. |
+
+A metadata path is not blocked by cooldown, on a first fetch or on a refresh. A `PUT` with an unknown key, a glob that does not compile, a blank glob or a duration that is not ISO-8601 and positive answers `400` and writes nothing; every update is audited (`FILE_PROXY_METADATA_SETTINGS`).
+
+> **Choose patterns carefully.** A pattern should match only small files that really change upstream. A matched file is not held by cooldown and is fetched again every period, by every node on its own. `repo.metadata_paths` cannot be set to the empty list in the UI form (an empty field means "use the global setting"); to refresh nothing for one repository set `metadata_paths: []` in the YAML file or through the repository API.
 
 ---
 
@@ -730,11 +748,10 @@ meta:
       group-roles:
         - pantera_readers: "reader"
         - pantera_admins: "admin"
-    - type: env
-    - type: pantera
+    - type: local
 
   policy:
-    type: pantera
+    type: local
     eviction_millis: 180000
     storage:
       type: fs
@@ -823,6 +840,7 @@ All repository files live under the `repo:` top-level key.
 | `file` | Local | Generic binary / file storage |
 | `file-proxy` | Proxy | Proxies remote file servers |
 | `file-group` | Group | Virtual group of file repositories |
+| `terraform-proxy` | Proxy | Proxies one Terraform or OpenTofu registry, with cooldown, signature checks and signed HashiCorp releases -- see [Terraform and OpenTofu](user-guide/repositories/terraform.md) |
 | `php` | Local | PHP Composer (Packagist) repository |
 | `php-proxy` | Proxy | Proxies remote Composer repositories |
 | `php-group` | Group | Virtual group of Composer repositories |
@@ -849,17 +867,20 @@ A local repository stores artifacts directly in the configured storage backend.
 | `url` | string | No | -- | Client-facing base URL for this repository (see note below); still required for some types -- [2.5](#25-type-specific-settings) |
 | `port` | int | No | -- | Dedicated port (conan only) |
 | `immutable` | boolean | No | `true` | Whether a stored artifact can be overwritten -- see [Immutable artifacts](#immutable-artifacts) below. Not used by `docker` |
+| `anonymous_read` | boolean | No | `false` | Serve `GET`/`HEAD`/`OPTIONS` without an `Authorization` header as the user `anonymous`; wrong credentials still get `401` -- see [Anonymous access](admin-guide/authorization.md#anonymous-access) |
+| `anonymous_write` | boolean | No | `false` | Serve uploads without credentials (hosted repositories only; never a delete) |
 | `settings` | map | No | -- | Type-specific settings |
 | `download-mode` | string | No | `stream` | `stream`\|`redirect`\|`auto` -- presigned direct-download of binary artifacts from S3-backed storage; see [3.8](#38-presigned-direct-download-ws17) |
 | `presign-ttl-seconds` | long | No | `600` | Presigned URL validity window; only read when `download-mode` is not `stream` -- see [3.8](#38-presigned-direct-download-ws17) |
 
 `url` is optional for most local repository types. When set, it is used
 verbatim as the client-facing base URL for absolute URLs this repository
-emits (e.g. npm `dist.tarball`). When unset, the base comes from the
-DB-backed `client_base_url` admin setting if one is configured (canonical
-origin, enforced -- `Host`/`X-Forwarded-*` are not consulted at all); only
-when that setting is also unset does the base fall back to deriving from
-the inbound request -- scheme `http` and the `Host` header by default
+emits (e.g. npm `dist.tarball`). When unset, a repository on the main
+port takes its base from the DB-backed `client_base_url` admin setting if
+one is configured (canonical origin, enforced -- `Host`/`X-Forwarded-*` are
+not consulted at all). When `client_base_url` is unset, and always for a
+repository on its own `port`, the base is derived from the inbound
+request -- scheme `http` and the `Host` header by default
 (subject to the `client_base_host_allowlist` admin setting), or
 `X-Forwarded-Proto`/`-Host`/`-Prefix` when the `trust_forwarded_headers`
 admin setting is enabled (see [7.8](#78-miscellaneous)). All three settings
@@ -1011,7 +1032,7 @@ artifact from search. Docker deletes through the registry API
 (`/v2/.../manifests|blobs/...`).
 
 On `file-proxy`, `maven-proxy`, `gradle-proxy`, `npm-proxy`, `pypi-proxy`,
-`go-proxy` and `php-proxy`, the same request evicts the cached copy (file or
+`go-proxy`, `php-proxy` and `terraform-proxy`, the same request evicts the cached copy (file or
 subtree, checksum and metadata sidecars, search index rows, and the
 repository's negative-cache and metadata-cache entries for the path) without
 contacting the upstream. `docker-proxy` and group repositories answer `405`.
@@ -1029,7 +1050,12 @@ A proxy repository caches artifacts from one or more remote upstream servers.
 | `remotes` | list | Yes | -- | Ordered list of upstream servers |
 | `url` | string | No | -- | Client-facing base URL for this repository -- same optionality and derivation as [2.2](#22-local-repository); proxy adapters that support the derivation (including `npm-proxy`) never hard-require it |
 | `path` | string | No | -- | URL path segment override |
+| `anonymous_read` | boolean | No | `false` | Serve `GET`/`HEAD`/`OPTIONS` without an `Authorization` header as the user `anonymous`; wrong credentials still get `401` -- see [Anonymous access](admin-guide/authorization.md#anonymous-access) |
+| `anonymous_write` | boolean | No | `false` | Not allowed on a proxy: the API answers `400` (`anonymous_write is allowed on hosted repositories only`); a stored `true` is ignored with a `WARN` (`anonymous_write_not_hosted`) |
 | `tag_refresh_seconds` | int | No | global `docker_tag_refresh_seconds` (`3600`) | `docker-proxy` only. Seconds this repository serves a cached image tag before it asks the upstream for the tag's digest again; `0` checks on every request. An integer from `0` to `31536000`; the repository API and UI refuse any other value with `400`, and a value in a YAML file that is not one is ignored with a `WARN` (`event.action=repository_config_invalid`), so the global setting applies. Leave it out to use the global setting -- see [Docker proxy tag refresh](#docker-proxy-tag-refresh-auth_settings-table) for what the check does. |
+| `metadata_paths` | list of strings | No | global `file_proxy_metadata_paths` (`["**/index.json"]`) | `file-proxy` only. Globs (`PathMatcher` syntax, relative to the repository root, no leading slash) of the files refreshed in the background once their cached copy is older than `metadata_max_age`; `**/index.json` matches `index.json` and `a/b/index.json`. The repository API and UI refuse a glob that does not compile with `400`; in a YAML file an invalid value is ignored with a `WARN` (`event.action=repository_config_invalid`) and the global setting applies. See [File proxy metadata refresh](#file-proxy-metadata-refresh-auth_settings-table). |
+| `download_hosts` | list of strings | No | `releases.hashicorp.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `codeload.github.com` | `terraform-proxy` only. Bare host names (no scheme, port or path; compared in lower case) a provider package, module archive or HashiCorp release may be downloaded from; a redirect is followed only to an allowed host. A list you set replaces the defaults. The repository API and UI refuse an empty or invalid list with `400`; in a YAML file only the valid entries count (an empty list allows no host, every download is refused) and a `WARN` (`event.action=repository_config_invalid`, `event.reason=download_hosts`) is logged. A `terraform-proxy` needs `anonymous_read: true` and exactly one remote: the API refuses it with `400` otherwise. See [Terraform and OpenTofu](user-guide/repositories/terraform.md#download-hosts). |
+| `metadata_max_age` | ISO-8601 duration | No | global `file_proxy_metadata_max_age` (`PT2H`) | `file-proxy` only. Age of the cached copy of a metadata path that starts a background refresh, for example `PT30M` or `P1D`. Must be positive; invalid values are handled as for `metadata_paths`. |
 
 Each entry in `remotes`:
 
@@ -1103,6 +1129,8 @@ other groups). Requests are resolved against members in order; the first match w
 |-----|------|----------|---------|-------------|
 | `type` | string | Yes | -- | Must end in `-group` (e.g., `maven-group`) |
 | `members` | list | Yes | -- | Ordered list of member repository names |
+| `anonymous_read` | boolean | No | `false` | Serve reads without credentials through this group. The group's flag decides for everything read through it; the members' own flags do not matter for reads through the group |
+| `anonymous_write` | boolean | No | `false` | Not allowed on a group: the API answers `400` (`anonymous_write is allowed on hosted repositories only`); a stored `true` is ignored with a `WARN` (`anonymous_write_not_hosted`) |
 | `url` | string | No | -- | Client-facing base URL for the group itself -- same optionality and derivation as [2.2](#22-local-repository) |
 | `routing` | list | No | -- | Rules that limit a member to the paths it can have, see [Routing rules](#routing-rules) |
 
@@ -1358,7 +1386,7 @@ repo:
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `verifyPgp` | bool | No | `false` | Applies to `local` **and** `proxy` modes. When `true`, a detached `.asc`/`.sig` signature is verified against the admin-managed PGP keyring (`/api/v1/admin/pgp-keys`) before the primary artifact is trusted. `proxy` mode: verified before the fetched artifact is committed to cache. `local` (hosted) mode: an uploaded primary's own `PUT` always returns `201 Created`, but the artifact is quarantined (not resolvable by any client, excluded from `maven-metadata.xml`) until a matching signature verifies — regardless of whether the primary or its signature is uploaded first. A primary that never gets a valid signature is never servable. An empty keyring rejects every signed artifact — enabling this without uploading trusted keys blocks all signed fetches/uploads (fail-closed by design, never fail-open). |
+| `verifyPgp` | bool | No | `false` | Applies to `local` **and** `proxy` modes. When `true`, a detached `.asc`/`.sig` signature is verified against the trusted keys of scope `maven` in the admin-managed PGP keyring (`/api/v1/admin/pgp-keys`) before the primary artifact is trusted. `proxy` mode: checked once the fetched artifact is cached, after it was streamed to the client that asked; an artifact whose signature is missing, does not verify or cannot be checked is removed from the cache, so it is never served from the cache (the requesting client still receives the bytes). `local` (hosted) mode: an uploaded primary's own `PUT` always returns `201 Created`, but the artifact is quarantined (not resolvable by any client, excluded from `maven-metadata.xml`) until a matching signature verifies — regardless of whether the primary or its signature is uploaded first. A primary that never gets a valid signature is never servable. A `maven` scope without a trusted key verifies no artifact — enabling this without adding trusted keys quarantines every hosted upload and keeps every proxied artifact out of the cache (fail-closed by design, never fail-open). |
 | `releaseImmutable` | bool | No | -- | **Deprecated** alias of the repository-level [`immutable`](#immutable-artifacts) key, read only when `immutable` is absent. Use `immutable` instead. |
 
 ```yaml
@@ -1381,39 +1409,37 @@ repo:
     path: /var/pantera/data
 ```
 
+#### npm audit (`npm-proxy`, `npm-group`)
+
+`npm audit` sends the dependency list of the project in the body of a `POST` to `/-/npm/v1/security/advisories/bulk`, `/-/npm/v1/security/audits` or `/-/npm/v1/security/audits/quick`. An `npm-proxy` reads that body whole and posts it to each of its remotes, an `npm-group` to each of its members, so the body is capped before anything reads it:
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `PANTERA_NPM_AUDIT_MAX_BODY_BYTES` (environment variable) | `16777216` (16 MiB) | Largest audit body, in bytes, at least `1048576` (1 MiB). Another value is ignored with a `WARN` (`event.action: npm_audit_cap_load`) and the default applies. Read at startup. |
+
+The cap in force is the lowest of this setting, the repository's `content-length-max` and `max_request_body_bytes`. An audit whose `Content-Length` declares more is answered `413` before any byte is read (a body above `content-length-max` or `max_request_body_bytes` by those limits, which are checked first); a body without `Content-Length` is counted as it arrives and answered `413` once it passes the cap. The audit cap answers `{"error":"audit request body is too large"}`, its access record carries `event.reason: audit_body_too_large`, and a `WARN` record (`event.action: npm_audit`) names the repository, the cap and the bytes. A group posts its members a body within its own cap; a member whose cap is lower answers `413` and is left out of the group's report with a `WARN` (`event.action: group_audit_member_refused`); when every proxy member of the group answers `413` (every member, in a group without a proxy member), the group answers `413` with the same body. An audit needs read access to the repository, see [Package manager notes](admin-guide/authorization.md#package-manager-notes).
+
 ---
 
-### 2.6 HTTP/3 Protocol Support (Experimental)
+### 2.6 HTTP/3 Protocol Support
 
-HTTP/3 (via Jetty HTTP/3) can be enabled per repository. Experimental — protocol support and client tooling maturity vary by package ecosystem.
+HTTP/3 is not available in 2.2.x or 2.3.0. Repositories are served over HTTP/1.1 and HTTP/2, and requests to upstream registries use HTTP/1.1. The HTTP/3 settings are ignored, with a `WARN` for each one that turns HTTP/3 on:
 
-**Server-side (per-repository):**
+| Setting | Where | What Pantera does |
+|---------|-------|-------------------|
+| `http3: true` | Repository configuration | The repository starts on its `port` over HTTP/1.1 and HTTP/2 (TCP), as a repository without the key does. One `WARN` at every start of the repository: at server start and each time it is added or changed at runtime. |
+| `http3_ssl` | Repository configuration | Never read. |
+| `http_client.http3: true` | Repository configuration | Upstream requests of the repository use HTTP/1.1. One `WARN` at every start of the repository. |
+| `meta.http_client.http3: true` | `pantera.yml` | Upstream requests use HTTP/1.1. One `WARN` at server start. |
 
-| Key | Type | Required | Default | Description |
-|-----|------|----------|---------|-------------|
-| `http3` | boolean | No | `false` | Enable HTTP/3 listener for this repo's port |
-| `http3_ssl.jks.path` | string | If `http3: true` | -- | Path to JKS keystore (HTTP/3 requires TLS) |
-| `http3_ssl.jks.password` | string | If `http3: true` | -- | Keystore password |
+The `WARN` has `event.action: http3_unavailable`, `event.category: configuration` and `event.outcome: failure`. For a repository it carries `repository.name` and says `HTTP/3 is not available in this version; repository <name> is served over HTTP/1.1 and HTTP/2 only`, or, for its `http_client`, `HTTP/3 is not available in this version; outbound requests use HTTP/1.1`.
 
-```yaml
-repo:
-  type: maven
-  storage: default
-  port: 5647
-  http3: true
-  http3_ssl:
-    jks:
-      path: keystore.jks
-      password: secret
-```
+What to do:
 
-Multiple repositories can share the same HTTP/3 port.
-
-**Client-side (outbound proxy requests):**
-
-| Environment variable | Default | Description |
-|---------------------|---------|-------------|
-| `http3.client` | `false` | Use HTTP/3 for all outbound proxy requests when upstream supports it |
+1. Remove `http3` and `http3_ssl` from repository configurations and `http3` from `http_client` settings. The `WARN` stops.
+2. A repository that had `http3: true` was served on its `port` over UDP only. It is now served on the same port over TCP, in cleartext HTTP/1.1 and HTTP/2 like every repository port: publish and allow the port for TCP, and terminate TLS in front of it (a load balancer TLS listener or a reverse proxy), as for the main port. Point clients at the address that the TLS terminator serves.
+3. The UDP port mapping, firewall rule, security group rule or load-balancer UDP listener opened for HTTP/3 can be removed.
+4. A repository with `http3: true` whose `port` is also the main port, the API port, the metrics port or the `port` of another repository is not started on that port: up to 2.2.20 the shared number was a UDP port beside a TCP one, and now both would be TCP. Pantera logs an `ERROR` (`event.action: repo_start`, `event.outcome: failure`, `event.reason: http3_port_shared`) that names the port and what else uses it, and starts everything else. Give the repository a port of its own.
 
 ---
 
@@ -1869,7 +1895,7 @@ User files are YAML files stored under the policy storage path, typically inside
 | `email` | string | No | -- | User email address |
 | `roles` | list | No | `[]` | List of role names assigned to this user |
 | `enabled` | boolean | No | `true` | Whether the user account is active |
-| `permissions` | map | No | -- | Inline permissions (alternative to roles) |
+| `permissions` | map | No | -- | Inline permissions (alternative to roles). Without a database only: the import into a database takes `roles` and leaves `permissions` out |
 
 ### Inline Permission Types
 
@@ -2013,8 +2039,9 @@ a Java system property using the lowercase, dot-separated equivalent (e.g.,
 | `PANTERA_DEDUP_MAX_AGE_MS` | `300000` | Maximum age of in-flight dedup entries (ms) -- 5 minutes |
 | `PANTERA_DOCKER_CACHE_EXPIRY_HOURS` | `24` | Docker proxy cache entry lifetime (hours) |
 | `PANTERA_DOCKER_TAG_REFRESH_SECONDS` | `3600` | **Fallback tier only** -- the DB-backed `docker_tag_refresh_seconds` admin setting (see [Docker proxy tag refresh](#docker-proxy-tag-refresh-auth_settings-table)) is primary, and migration V152 seeds its row, so with a database this variable applies only while the row is absent. Seconds a `docker-proxy` serves a cached image tag before it checks the tag against the upstream, `0`-`31536000`; another value is ignored. |
-| `PANTERA_BODY_BUFFER_THRESHOLD` | `1048576` | Request body size threshold (bytes). Below this: buffered in memory. Above: streamed from disk. |
+| `PANTERA_BODY_BUFFER_THRESHOLD` | `1048576` | Request body size threshold (bytes). Below this: buffered in memory. Above: streamed from disk. The `request_timeout` applies to a request with no body or a declared body below this size, from the moment the body is in. |
 | `PANTERA_MAX_REQUEST_BODY_BYTES` | `10737418240` (10 GiB) | **Fallback tier only** -- the DB-backed `max_request_body_bytes` admin setting (see [Security policy settings](#security-policy-settings-auth_settings-table)) is primary; this variable is consulted only while no row has been saved. Hard cap on a single request body (bytes), metered on actual bytes for declared and chunked framing alike; exceeding it answers `413`. Applies regardless of per-repository `content-length-max`. |
+| `PANTERA_NPM_AUDIT_MAX_BODY_BYTES` | `16777216` (16 MiB) | Largest body of an `npm audit` request to an `npm-proxy` or `npm-group` (bytes), at least `1048576`; another value is ignored with a `WARN` and the default applies. Never above the repository's `content-length-max` or `max_request_body_bytes`. A larger body is answered `413`, unread when its `Content-Length` declares it, cut off at the cap otherwise. See [npm audit](#npm-audit-npm-proxy-npm-group). |
 
 ### 7.4 Metrics
 
@@ -2047,7 +2074,7 @@ Group response-body drain concurrency is sized automatically per repository by t
 | `PANTERA_EGRESS_BLOCK_PRIVATE` | `false` | **Fallback tier only** -- the DB-backed `egress_block_private` admin setting (see [Security policy settings](#security-policy-settings-auth_settings-table)) is primary; this variable is consulted only while no row has been saved. Egress policy strictness: link-local/metadata/any-local/multicast destinations are always denied; `true` also denies loopback and private ranges (RFC1918, `fc00::/7` unique-local, `100.64.0.0/10` shared address space) (2.2.9). |
 | `PANTERA_EGRESS_ALLOW_HOSTS` | *(empty)* | **Fallback tier only** -- the DB-backed `egress_allow_hosts` admin setting (see [Security policy settings](#security-policy-settings-auth_settings-table)) is primary; this variable is consulted only while no row has been saved. Hostnames exempt from the strict-mode loopback/private-range refusal; never from the always-denied metadata, link-local, any-local and multicast destinations (2.2.9). |
 | `PANTERA_UPSTREAM_CREDENTIAL_ALLOW_HOSTS` | *(empty)* | **Fallback tier only** -- the DB-backed `upstream_credential_allow_hosts` admin setting (see [Security policy settings](#security-policy-settings-auth_settings-table)) is primary; this variable is consulted only while no row has been saved. Extra hosts allowed to receive an upstream's credentials on Bearer realms / mirror links; the default is the upstream host only (2.2.9) -- Docker Hub needs `auth.docker.io` listed for authenticated pulls. |
-| `PANTERA_FAILED_LOGINS_DELAY_FROM_FAILURE`, `PANTERA_FAILED_LOGINS_FIRST_DELAY_SECONDS`, `PANTERA_FAILED_LOGINS_MAX_DELAY_SECONDS`, `PANTERA_FAILED_LOGINS_LOCK_AFTER`, `PANTERA_FAILED_LOGINS_UNLOCK_AFTER_MINUTES`, `PANTERA_FAILED_LOGINS_FORGET_AFTER_MINUTES`, `PANTERA_FAILED_LOGINS_COUNT_REJECTED_KEYS`, `PANTERA_FAILED_LOGINS_LOCK_ALL_CREDENTIALS`, `PANTERA_FAILED_LOGINS_SECOND_FACTOR_LIMIT`, `PANTERA_FAILED_LOGINS_SECOND_FACTOR_PAUSE_MINUTES` | `2`, `1`, `60`, `3`, `0`, `0`, `false`, `true`, `5`, `15` | **Fallback tier only** -- the DB-backed `failed_logins_*` admin settings are primary (see [Failed Logins](admin-guide/failed-logins.md)). |
+| `PANTERA_FAILED_LOGINS_DELAY_FROM_FAILURE`, `PANTERA_FAILED_LOGINS_FIRST_DELAY_SECONDS`, `PANTERA_FAILED_LOGINS_MAX_DELAY_SECONDS`, `PANTERA_FAILED_LOGINS_LOCK_AFTER`, `PANTERA_FAILED_LOGINS_UNLOCK_AFTER_MINUTES`, `PANTERA_FAILED_LOGINS_FORGET_AFTER_MINUTES`, `PANTERA_FAILED_LOGINS_COUNT_REJECTED_KEYS`, `PANTERA_FAILED_LOGINS_LOCK_ALL_CREDENTIALS`, `PANTERA_FAILED_LOGINS_FULL_LOCK_ENABLED`, `PANTERA_FAILED_LOGINS_FULL_LOCK_ADDRESSES`, `PANTERA_FAILED_LOGINS_SECOND_FACTOR_LIMIT`, `PANTERA_FAILED_LOGINS_SECOND_FACTOR_PAUSE_MINUTES` | `2`, `1`, `60`, `3`, `0`, `0`, `false`, `true`, `true`, `3`, `5`, `15` | **Fallback tier only** -- the DB-backed `failed_logins_*` admin settings are primary (see [Failed Logins](admin-guide/failed-logins.md)). |
 | `PANTERA_PASSWORD_SIGN_IN_OKTA`, `PANTERA_PASSWORD_SIGN_IN_KEYCLOAK`, `PANTERA_PASSWORD_SIGN_IN_GITHUB` | `all` | **Fallback tier only** -- the DB-backed `password_sign_in_<type>` admin settings are primary. Where that provider checks passwords: `all`, `form` or `off` (2.2.15). |
 | `PANTERA_SIGN_IN_REPORT_ENABLED`, `PANTERA_SIGN_IN_REPORT_RETENTION_DAYS` | `true`, `90` | **Fallback tier only** -- the DB-backed `sign_in_report_*` admin settings are primary. Whether sign-in failures are recorded, and for how many days a line is kept (2.2.15). |
 
@@ -2058,9 +2085,9 @@ Group response-body drain concurrency is sized automatically per repository by t
 | `PANTERA_DIAGNOSTICS_DISABLED` | `false` | Set to `true` to disable blocked-thread diagnostics |
 | `PANTERA_INIT` | `false` | Set to `true` to initialize default example configs on first start |
 | `PANTERA_BUF_ACCUMULATOR_MAX_BYTES` | `104857600` (100 MB) | Maximum buffer size for HTTP header/multipart boundary parsing. Safety limit to prevent OOM from malformed requests. Not used for artifact streaming. |
-| `PANTERA_CLIENT_BASE_URL` | `` (empty) | **Fallback tier only**, mirrors the DB-backed `client_base_url` admin setting -- see [Client-facing base URL settings](#client-facing-base-url-settings-auth_settings-table). Canonical origin (+ optional path prefix, e.g. `https://reg.example.com/artifactory`) used for every repository with no explicit `url:`. Once set, it is ENFORCED: `Host` and `X-Forwarded-*` are not consulted at all for those repositories -- making `PANTERA_TRUST_FORWARDED_HEADERS`/`PANTERA_CLIENT_BASE_HOST_ALLOWLIST` below unnecessary. Must be an absolute `http`/`https` URL; an invalid value is rejected with `400` at the admin endpoint (this env var itself is not validated until the loader reads it, at which point an invalid value falls back to the hardcoded default rather than crashing the boot). |
-| `PANTERA_TRUST_FORWARDED_HEADERS` | `false` | **Fallback tier only** -- since 2.3.0 this is the DB-backed `trust_forwarded_headers` admin setting (see [Client-facing base URL settings](#client-facing-base-url-settings-auth_settings-table)); this env var is consulted only when no `auth_settings` row is present, and the key name is unchanged so an existing deployment's setting keeps working unmodified. Set to `true` only when a fronting reverse proxy overwrites `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-Prefix` on every inbound request. Controls whether `ClientBaseUrl` (used to build absolute URLs Pantera emits, e.g. npm `dist.tarball`) honours those client-suppliable headers. When `false`, the base URL is derived from `Host` alone (scheme `http`, subject to `client_base_host_allowlist` below) and `X-Forwarded-Prefix` is ignored entirely. Ignored entirely while `PANTERA_CLIENT_BASE_URL`/`client_base_url` is set. **Interaction with `url:`:** setting an explicit `url:` on the addressed repository (see [2.2](#22-local-repository), [2.3](#23-proxy-repository)) overrides the derived base entirely, so a fixed, correctly-configured `url:` is the other -- and often simpler -- way to get correct absolute URLs behind a reverse proxy, without trusting any forwarded headers at all. |
-| `PANTERA_CLIENT_BASE_HOST_ALLOWLIST` | `` (empty) | **Fallback tier only**, mirrors the DB-backed `client_base_host_allowlist` admin setting -- see [Client-facing base URL settings](#client-facing-base-url-settings-auth_settings-table). Comma-separated `Host` values permitted for base-URL derivation. Empty is PERMISSIVE (any `Host` honoured); Pantera logs a startup WARN while it stays empty. Ignored entirely while `PANTERA_CLIENT_BASE_URL`/`client_base_url` is set. |
+| `PANTERA_CLIENT_BASE_URL` | `` (empty) | **Fallback tier only**, mirrors the DB-backed `client_base_url` admin setting -- see [Client-facing base URL settings](#client-facing-base-url-settings-auth_settings-table). Canonical origin (+ optional path prefix, e.g. `https://reg.example.com/artifactory`) used for every repository on the main port with no explicit `url:`. Once set, it is ENFORCED: `Host` and `X-Forwarded-*` are not consulted at all for those repositories. A repository on its own `port` is not covered: it links to the origin it is served on, so `PANTERA_TRUST_FORWARDED_HEADERS`/`PANTERA_CLIENT_BASE_HOST_ALLOWLIST` below still apply to it. Must be an absolute `http`/`https` URL; an invalid value is rejected with `400` at the admin endpoint (this env var itself is not validated until the loader reads it, at which point an invalid value falls back to the hardcoded default rather than crashing the boot). |
+| `PANTERA_TRUST_FORWARDED_HEADERS` | `false` | **Fallback tier only** -- since 2.3.0 this is the DB-backed `trust_forwarded_headers` admin setting (see [Client-facing base URL settings](#client-facing-base-url-settings-auth_settings-table)); this env var is consulted only when no `auth_settings` row is present, and the key name is unchanged so an existing deployment's setting keeps working unmodified. Set to `true` only when a fronting reverse proxy overwrites `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-Prefix` on every inbound request. Controls whether `ClientBaseUrl` (used to build absolute URLs Pantera emits, e.g. npm `dist.tarball`) honours those client-suppliable headers. When `false`, the base URL is derived from `Host` alone (scheme `http`, subject to `client_base_host_allowlist` below) and `X-Forwarded-Prefix` is ignored entirely. While `PANTERA_CLIENT_BASE_URL`/`client_base_url` is set it is ignored on the main port, but it still applies to every repository on its own `port`. **Interaction with `url:`:** setting an explicit `url:` on the addressed repository (see [2.2](#22-local-repository), [2.3](#23-proxy-repository)) overrides the derived base entirely, so a fixed, correctly-configured `url:` is the other -- and often simpler -- way to get correct absolute URLs behind a reverse proxy, without trusting any forwarded headers at all. |
+| `PANTERA_CLIENT_BASE_HOST_ALLOWLIST` | `` (empty) | **Fallback tier only**, mirrors the DB-backed `client_base_host_allowlist` admin setting -- see [Client-facing base URL settings](#client-facing-base-url-settings-auth_settings-table). Comma-separated `Host` values permitted for base-URL derivation. Empty is PERMISSIVE (any `Host` honoured); Pantera logs a startup WARN while it stays empty. While `PANTERA_CLIENT_BASE_URL`/`client_base_url` is set it is ignored on the main port, but it still applies to every repository on its own `port`. |
 
 ---
 
@@ -2074,8 +2101,8 @@ Java application directly (unless noted).
 | Variable | Description |
 |----------|-------------|
 | `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` | Initial password for the auto-created `admin` user, consumed once on the first database-backed start. Unset → a random password is written to `<pantera.home>/bootstrap-admin-password` (default `/var/pantera/bootstrap-admin-password`, mode 0600); the log records only that path. |
-| `PANTERA_USER_NAME` | Username for the `env` credential provider (`type: env`) |
-| `PANTERA_USER_PASS` | Password for the `env` credential provider. Not the bootstrap admin -- see `PANTERA_BOOTSTRAP_ADMIN_PASSWORD`. |
+| `PANTERA_USER_NAME` | Username for the `env` credential provider (`type: env`); used only without a database |
+| `PANTERA_USER_PASS` | Password for the `env` credential provider (without a database only). Not the bootstrap admin -- see `PANTERA_BOOTSTRAP_ADMIN_PASSWORD`. |
 | `PANTERA_CONFIG` | Path to pantera.yml inside the container (default: `/etc/pantera/pantera.yml`) |
 | `PANTERA_VERSION` | Docker image tag / application version |
 
@@ -2149,8 +2176,6 @@ complete variable reference for the Docker Compose stack.
 |----------|--------------|-------------|
 | **Pantera** | | |
 | `PANTERA_VERSION` | `2.0.0` | Docker image version tag |
-| `PANTERA_USER_NAME` | `pantera` | Username for the `env` auth provider (dev stack); not the bootstrap admin |
-| `PANTERA_USER_PASS` | (set one) | Password for the `env` auth provider (dev stack) |
 | `PANTERA_CONFIG` | `/etc/pantera/pantera.yml` | Config file path in container |
 | **AWS** | | |
 | `AWS_CONFIG_FILE` | `/home/.aws/config` | AWS config path in container |
@@ -2213,18 +2238,33 @@ available:
 
 ### Dockerfile Default Command
 
-Before starting Java, the command adds the start time and host name to a
-`-XX:HeapDumpPath` in `JVM_ARGS` that ends in `.hprof`
-(`heapdump.hprof` becomes `heapdump-20261028-090100-<host>.hprof`), because the
-JVM never overwrites an existing dump.
+The image has no shell. Its entrypoint, `/usr/local/bin/pantera-start`, does
+what the shell command of the images before 2.2.21 did, then runs the command
+in its place, so Java is process 1:
+
+- It raises the open-file and process limits to `ULIMIT_NOFILE` and
+  `ULIMIT_NPROC`, or to the hard limits when they are lower, and prints them
+  (`Ulimits - nofile: <n> nproc: <n>`).
+- It adds the start time and host name to a `-XX:HeapDumpPath` in `JVM_ARGS`
+  that ends in `.hprof` (`heapdump.hprof` becomes
+  `heapdump-20261028-090100-<host>.hprof`), because the JVM never overwrites an
+  existing dump.
+- It replaces the argument `$JVM_ARGS` of the command with the words of
+  `JVM_ARGS`, split at spaces, tabs and newlines and expanded as `sh` expands
+  an unquoted `$JVM_ARGS`: quotes do not group words.
+
+To override the command (the image's `CMD`), keep `"$JVM_ARGS"` as an argument
+of its own where the JVM options go. The command is in exec form, so nothing
+else expands it.
 
 The image runs a JDK that carries the fix for CVE-2026-114938 (the Base64
 decoder of OpenJDK 17.0.6 and later on x86-64 with AVX-512 VBMI), so the
 command no longer passes `-XX:-UseBASE64Intrinsics`.
 
-`-Dorg.bouncycastle.native.cpu_variant=java` selects BouncyCastle's Java
-implementation: its native libraries are built for glibc and cannot be loaded
-on the Alpine image. Leave it out on a glibc system to use the native code.
+`-Dorg.bouncycastle.native.cpu_variant=java` keeps BouncyCastle on its Java
+implementation, as in every earlier image: its native libraries, built for
+glibc, could not load on the Alpine base those images had. The image keeps the
+flag; using the native code is a change of its own.
 
 ```
 java \

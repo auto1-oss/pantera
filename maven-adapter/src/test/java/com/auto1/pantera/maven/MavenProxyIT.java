@@ -14,6 +14,7 @@ import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.cache.FromStorageCache;
 import com.auto1.pantera.asto.memory.InMemoryStorage;
+import com.auto1.pantera.cooldown.impl.NoopCooldownService;
 import com.auto1.pantera.http.client.auth.Authenticator;
 import com.auto1.pantera.http.client.jetty.JettyClientSlices;
 import com.auto1.pantera.http.slice.LoggingSlice;
@@ -26,6 +27,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Optional;
 import org.cactoos.list.ListOf;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.AllOf;
@@ -34,6 +36,7 @@ import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -45,6 +48,7 @@ import org.testcontainers.containers.GenericContainer;
  * Integration test for {@link com.auto1.pantera.maven.http.MavenProxySlice}.
  */
 @EnabledOnOs({OS.LINUX, OS.MAC})
+@Tag("network")
 final class MavenProxyIT {
 
     /**
@@ -90,7 +94,12 @@ final class MavenProxyIT {
                     slices,
                     URI.create("https://repo.maven.apache.org/maven2"),
                     Authenticator.ANONYMOUS,
-                    new FromStorageCache(this.storage)
+                    new FromStorageCache(this.storage),
+                    Optional.empty(),
+                    "maven-proxy",
+                    "maven-proxy",
+                    NoopCooldownService.INSTANCE,
+                    Optional.of(this.storage)
             ))
         );
         this.port = this.server.start();

@@ -155,13 +155,22 @@ final class DbPublishDateRegistryTest {
             });
         final DbPublishDateRegistry reg = new DbPublishDateRegistry(this.ds, Map.of("maven", flaky));
 
-        assertEquals(Optional.empty(), reg.publishDate("maven", "x.y", "1.0").get());
-        // Within the 60s negative TTL, repeated lookups short-circuit on the
-        // negative L1 cache instead of hammering the failing upstream — this
-        // is the fix for "many timeout errors" under degraded upstream.
-        assertEquals(Optional.empty(), reg.publishDate("maven", "x.y", "1.0").get());
+        // A failed fetch is a failure the caller can tell from "no date",
+        // not an empty answer. Within the 60s TTL repeated lookups fail
+        // fast from the remembered failure instead of hammering the
+        // failing upstream — the fix for "many timeout errors" under a
+        // degraded upstream.
+        for (int idx = 0; idx < 2; idx += 1) {
+            final java.util.concurrent.ExecutionException err = org.junit.jupiter.api.Assertions
+                .assertThrows(
+                    java.util.concurrent.ExecutionException.class,
+                    () -> reg.publishDate("maven", "x.y", "1.0").get()
+                );
+            assertTrue(err.getCause() instanceof PublishDateUnavailable,
+                "a failed fetch is reported as unavailable");
+        }
         assertEquals(1, sourceCalls.get(),
-            "second lookup must hit negativeL1, not call source again");
+            "second lookup must hit the remembered failure, not call source again");
     }
 
     @Test

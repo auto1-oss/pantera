@@ -419,4 +419,29 @@ describe('SearchView', () => {
       expect(link.props('to')).toBe('/repositories/docker_local?path=%2F&from=search')
     })
   })
+
+  // The badge shows the version the way the format records it. A Composer
+  // tag or a Go module version already starts with "v", and a branch, a
+  // Docker tag or a Maven qualifier is no number at all, so the view adds
+  // nothing in front.
+  describe('version badge', () => {
+    it.each([
+      ['php', 'v1.1.1'],
+      ['php', 'dev-master'],
+      ['go', 'v0.3.0'],
+      ['docker', 'latest'],
+      ['maven', '31.0-jre'],
+      ['npm', '1.0.0'],
+    ])('%s version %s is shown as recorded', async (repoType, version) => {
+      const wrapper = await mountWithResult(makeResult({
+        repo_type: repoType,
+        repo_name: 'repo',
+        artifact_path: 'vendor/pkg',
+        version,
+      }))
+
+      const badge = wrapper.findAll('span').find((s) => s.text().endsWith(version))
+      expect(badge?.text()).toBe(version)
+    })
+  })
 })

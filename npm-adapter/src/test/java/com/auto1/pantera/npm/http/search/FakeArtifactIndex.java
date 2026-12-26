@@ -27,6 +27,14 @@ import java.util.stream.Collectors;
  */
 final class FakeArtifactIndex implements ArtifactIndex {
 
+    @Override
+    public CompletableFuture<Integer> removeVersion(
+        final String repoName, final String name, final String version
+    ) {
+        return CompletableFuture.completedFuture(0);
+    }
+
+
     /**
      * Fixed document set searched against.
      */

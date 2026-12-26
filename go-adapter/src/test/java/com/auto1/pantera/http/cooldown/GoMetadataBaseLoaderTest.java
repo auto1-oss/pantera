@@ -169,7 +169,7 @@ final class GoMetadataBaseLoaderTest {
         loader.load("/mod/@v/list", "mod").get(5, TimeUnit.SECONDS);
         awaitPersisted(storage, key);
 
-        storage.stamp(key, Instant.now().minus(13, ChronoUnit.HOURS));
+        storage.stamp(key, Instant.now().minus(11, ChronoUnit.MINUTES));
         upstream.put("/mod/@v/list", "v1.0.0\nv1.1.0\n");
 
         final GoMetadataBaseLoader.Outcome outcome =
@@ -195,7 +195,7 @@ final class GoMetadataBaseLoaderTest {
 
         loader.load("/mod/@v/list", "mod").get(5, TimeUnit.SECONDS);
         awaitPersisted(storage, key);
-        storage.stamp(key, Instant.now().minus(1, ChronoUnit.HOURS));
+        storage.stamp(key, Instant.now().minus(9, ChronoUnit.MINUTES));
 
         loader.load("/mod/@v/list", "mod").get(5, TimeUnit.SECONDS);
         MatcherAssert.assertThat(

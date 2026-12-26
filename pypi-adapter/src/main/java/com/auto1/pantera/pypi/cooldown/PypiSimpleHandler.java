@@ -15,10 +15,13 @@ import com.auto1.pantera.asto.Remaining;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
+import com.auto1.pantera.cooldown.metadata.AllVersionsBlockedException;
 import com.auto1.pantera.cooldown.metadata.FilteredMetadataCache;
 import com.auto1.pantera.cooldown.metadata.MetadataParseException;
 import com.auto1.pantera.cooldown.metadata.MetadataRewriteException;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -53,6 +56,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Orchestrates cooldown-aware filtering of PyPI {@code /simple/<name>/}
@@ -366,7 +370,8 @@ public final class PypiSimpleHandler {
             return this.computeFilteredEntry(upstreamBytes, parsed, versions, pkg, user)
                 .thenApply(entry -> this.serveFromEntry(
                     entry, versionCount, clientWantsJson, pkg, user, ctx
-                ));
+                ))
+                .exceptionally(err -> this.allHiddenUnchecked(err, pkg, user, ctx));
         }
         this.bustOnContentChange(pkg, upstreamBytes);
         return this.metadataCache.getEntry(
@@ -374,7 +379,39 @@ public final class PypiSimpleHandler {
             () -> this.computeFilteredEntry(upstreamBytes, parsed, versions, pkg, user)
         ).thenApply(entry -> this.serveFromEntry(
             entry, versionCount, clientWantsJson, pkg, user, ctx
-        ));
+        )).exceptionally(err -> this.allHiddenUnchecked(err, pkg, user, ctx));
+    }
+
+    /**
+     * The answer for a list whose every version was hidden while cooldown
+     * could not check ({@link AllVersionsBlockedException#unchecked()}): such
+     * a list is never cached, and answers {@code X-Pantera-Cooldown:
+     * unavailable}. Any other failure is passed on.
+     *
+     * @param err Failure of the filtered-index computation
+     * @param pkg Package name
+     * @param user Requesting user
+     * @param ctx Audit context
+     * @return Response
+     */
+    private Response allHiddenUnchecked(
+        final Throwable err, final String pkg, final String user, final AuditContext ctx
+    ) {
+        Throwable cause = err;
+        if (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        if (cause instanceof AllVersionsBlockedException hidden) {
+            AuditLogger.resolution(
+                ctx, this.repoType, this.repoName, pkg, user,
+                List.copyOf(hidden.blockedVersions())
+            );
+            return this.allBlockedResponse(pkg, hidden.unchecked());
+        }
+        if (cause instanceof RuntimeException runtime) {
+            throw runtime;
+        }
+        throw new java.util.concurrent.CompletionException(cause);
     }
 
     /**
@@ -392,7 +429,8 @@ public final class PypiSimpleHandler {
         final List<String> versions, final String pkg, final String user
     ) {
         final Map<String, Instant> releaseDates = this.parser.extractReleaseDates(parsed);
-        return this.blockDecisions(pkg, versions, releaseDates, user).thenApply(decisions -> {
+        final AtomicBoolean unchecked = new AtomicBoolean();
+        return this.blockDecisions(pkg, versions, releaseDates, user, unchecked).thenApply(decisions -> {
             final Set<String> blocked = new HashSet<>();
             Instant earliest = null;
             for (final BlockDecision decision : decisions) {
@@ -403,6 +441,11 @@ public final class PypiSimpleHandler {
                         earliest = until;
                     }
                 }
+            }
+            if (unchecked.get() && blocked.size() >= versions.size()) {
+                // Every version hidden while cooldown could not check: the
+                // answer says so (unavailable) and is never cached.
+                throw new AllVersionsBlockedException(pkg, blocked, true);
             }
             final byte[] materialised = this.materialise(parsed, upstreamBytes, blocked, pkg);
             if (!blocked.isEmpty()) {
@@ -417,6 +460,14 @@ public final class PypiSimpleHandler {
                     .field("package.name", pkg)
                     .field("log.source", "application")
                     .log();
+            }
+            if (unchecked.get()) {
+                // A list decided by dates because cooldown could not check
+                // is kept only until cooldown may work again.
+                final Instant soon = Instant.now().plusSeconds(CooldownVerdicts.RETRY_AFTER);
+                if (earliest == null || soon.isBefore(earliest)) {
+                    earliest = soon;
+                }
             }
             if (earliest != null) {
                 return FilteredMetadataCache.CacheEntry.withBlockedVersions(
@@ -494,7 +545,7 @@ public final class PypiSimpleHandler {
             allBlocked = this.parseOrEmpty(data).links().isEmpty();
         }
         if (allBlocked) {
-            return this.allBlockedResponse(pkg);
+            return this.allBlockedResponse(pkg, false);
         }
         if (clientWantsJson && looksLikeJson(data)) {
             return ResponseBuilder.ok()
@@ -716,7 +767,7 @@ public final class PypiSimpleHandler {
      * empty HTML index would work but is more likely to produce weird
      * secondary failures in some client versions.
      */
-    private Response allBlockedResponse(final String pkg) {
+    private Response allBlockedResponse(final String pkg, final boolean unchecked) {
         EcsLogger.info("com.auto1.pantera.pypi")
             .message("/simple/ has no non-blocked versions — returning 404")
             .eventCategory("web")
@@ -728,7 +779,7 @@ public final class PypiSimpleHandler {
             .field("log.source", "application")
             .log();
         return ResponseBuilder.notFound()
-            .header("X-Pantera-Cooldown", "all-blocked")
+            .header("X-Pantera-Cooldown", CooldownVerdicts.allHidden(unchecked))
             .textBody(
                 "All versions of '" + pkg
                     + "' are under cooldown; no versions available."
@@ -745,19 +796,21 @@ public final class PypiSimpleHandler {
      * {@code DbPublishDateRegistry} where no upstream
      * {@code PublishDateSource} is registered for {@code pypi}/{@code
      * pypi-proxy} and silently fail open). Mirrors the npm/composer
-     * packument-inline shortcut from commit {@code dbdde1736}. Per-version
-     * errors swallowed to "allowed" so a transient cooldown-service
-     * hiccup never denies an entire index.
+     * packument-inline shortcut from commit {@code dbdde1736}. A version
+     * cooldown cannot check (no verdict, or a failed evaluation) is judged
+     * by its release date alone ({@link CooldownVerdicts#listHides}), so a
+     * cooldown outage never denies an entire index.
      */
     private CompletableFuture<List<BlockDecision>> blockDecisions(
         final String pkg, final List<String> candidates,
-        final Map<String, Instant> releaseDates, final String user
+        final Map<String, Instant> releaseDates, final String user,
+        final AtomicBoolean unchecked
     ) {
         final List<CompletableFuture<BlockDecision>> futures =
             new ArrayList<>(candidates.size());
         for (final String version : candidates) {
             futures.add(
-                this.decide(pkg, version, releaseDates.get(version), user)
+                this.decide(pkg, version, releaseDates.get(version), user, unchecked)
             );
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
@@ -772,7 +825,8 @@ public final class PypiSimpleHandler {
 
     private CompletableFuture<BlockDecision> decide(
         final String pkg, final String version,
-        final Instant releaseDate, final String user
+        final Instant releaseDate, final String user,
+        final AtomicBoolean unchecked
     ) {
         final CooldownRequest req = new CooldownRequest(
             this.repoType,
@@ -783,18 +837,9 @@ public final class PypiSimpleHandler {
             Instant.now()
         );
         return this.cooldown.evaluateWithKnownDate(req, Optional.ofNullable(releaseDate))
-            .thenApply(result -> {
-                if (result.blocked()) {
-                    final Instant until = result.block()
-                        .map(block -> block.blockedUntil())
-                        .orElse(null);
-                    return new BlockDecision(version, true, until);
-                }
-                return new BlockDecision(version, false, null);
-            })
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.pypi")
-                    .message("Cooldown evaluation failed; treating version as allowed")
+                    .message("Cooldown evaluation failed; the version is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -804,7 +849,19 @@ public final class PypiSimpleHandler {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return new BlockDecision(version, false, null);
+                return CooldownResult.unchecked();
+            })
+            .thenCompose(result -> {
+                final CooldownResult noted = CooldownVerdicts.noted(result, unchecked);
+                return CooldownVerdicts.listHides(
+                    this.cooldown, req, noted,
+                    () -> CompletableFuture.completedFuture(Optional.ofNullable(releaseDate))
+                ).thenApply(
+                    hidden -> new BlockDecision(
+                        version, hidden,
+                        noted.block().map(block -> block.blockedUntil()).orElse(null)
+                    )
+                );
             });
     }
 

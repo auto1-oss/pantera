@@ -29,7 +29,18 @@ public final class AuthFromEnvFactory implements AuthFactory {
 
     @Override
     public Authentication getAuthentication(final YamlMapping yaml) {
-        final Authentication auth = new AuthFromEnv();
+        return this.getAuthentication(yaml, System.getenv());
+    }
+
+    /**
+     * Construct auth instance over given environment.
+     * @param yaml Yaml configuration
+     * @param env Environment
+     * @return Instance of {@link Authentication}
+     */
+    public Authentication getAuthentication(final YamlMapping yaml,
+        final java.util.Map<String, String> env) {
+        final Authentication auth = new AuthFromEnv(env);
         final List<String> domains = parseUserDomains(yaml, "env");
         if (domains.isEmpty()) {
             return auth;

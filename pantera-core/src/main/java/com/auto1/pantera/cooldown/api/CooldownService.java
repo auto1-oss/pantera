@@ -10,6 +10,7 @@
  */
 package com.auto1.pantera.cooldown.api;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -25,7 +26,8 @@ public interface CooldownService {
      *
      * @param request Request details
      * @param inspector Repository-specific inspector to fetch data such as release date
-     * @return Evaluation result
+     * @return Evaluation result; {@link CooldownResult#unchecked()} when the
+     *  service could not check the version
      */
     CompletableFuture<CooldownResult> evaluate(CooldownRequest request, CooldownInspector inspector);
 
@@ -43,6 +45,24 @@ public interface CooldownService {
     }
 
     /**
+     * The cooldown window in force for a request: a version released less
+     * than this long before the request is inside it. Read from the
+     * settings, never from the database, so it answers while the service
+     * cannot evaluate; a list decides by it when an evaluation was not a
+     * verdict (see {@code CooldownVerdicts}).
+     *
+     * @param request Request
+     * @return Window; zero when cooldown does not apply
+     * @throws UnsupportedOperationException When the service does not tell:
+     *  there is no window to assume, as any would let versions through
+     */
+    default Duration window(final CooldownRequest request) {
+        throw new UnsupportedOperationException(
+            "The cooldown service does not tell its window: " + this.getClass().getName()
+        );
+    }
+
+    /**
      * Evaluate request with a known release date. Skips the inspector
      * release_date fetch entirely (no network I/O). Used by the metadata
      * filter path where the release date is already in the parsed packument.
@@ -57,6 +77,40 @@ public interface CooldownService {
         final CooldownRequest request, final Optional<Instant> knownReleaseDate
     ) {
         return CompletableFuture.completedFuture(CooldownResult.allowed());
+    }
+
+    /**
+     * The verdict of the block row stored for a version, read without any
+     * release-date lookup: blocked for a block in force, allowed for one an
+     * administrator released or that has ended. A list asks this for a
+     * version whose date lookup failed: the row decides it as it would a
+     * download, and without a row the version cannot be checked.
+     *
+     * @param request Request
+     * @return The row's verdict; empty when there is no row, or none can be
+     *  read now (the future may also fail then)
+     */
+    default CompletableFuture<Optional<CooldownResult>> storedVerdict(
+        final CooldownRequest request
+    ) {
+        return CompletableFuture.completedFuture(Optional.empty());
+    }
+
+    /**
+     * A release-date lookup for the request, made outside the service,
+     * failed: a caller looked the date up itself (a Maven proxy that fetches
+     * an artifact, the date backfill of a version list) and could not get it.
+     * It is counted as the service counts its own lookups: a failed read of
+     * the publish-date table
+     * ({@link com.auto1.pantera.publishdate.PublishDateUnavailable#database()})
+     * counts against the cooldown circuit breaker like any cooldown database
+     * failure; a date source that failed or timed out does not.
+     *
+     * @param request Request whose date could not be looked up
+     * @param error Why the lookup failed
+     */
+    default void releaseDateFailed(final CooldownRequest request, final Throwable error) {
+        // Counted by a service with a circuit breaker only.
     }
 
     /**

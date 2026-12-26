@@ -24,6 +24,7 @@ import com.auto1.pantera.asto.factory.Config;
 import com.auto1.pantera.asto.factory.StoragesLoader;
 import com.auto1.pantera.auth.AuthFromDb;
 import com.auto1.pantera.auth.AuthFromEnv;
+import com.auto1.pantera.auth.CachedMustChangePassword;
 import com.auto1.pantera.cache.ArtifactIndexCacheConfig;
 import com.auto1.pantera.cache.CacheInvalidationPubSub;
 import com.auto1.pantera.cache.GlobalCacheConfig;
@@ -36,6 +37,7 @@ import com.auto1.pantera.cooldown.YamlCooldownSettings;
 import com.auto1.pantera.cooldown.metadata.FilteredMetadataCacheConfig;
 import com.auto1.pantera.db.ArtifactDbFactory;
 import com.auto1.pantera.db.DbConsumer;
+import com.auto1.pantera.db.dao.UserDao;
 import com.auto1.pantera.auth.failedlogins.CountedKeys;
 import com.auto1.pantera.auth.failedlogins.DbFailedLoginStore;
 import com.auto1.pantera.auth.failedlogins.FailedLoginStore;
@@ -278,6 +280,12 @@ public final class YamlSettings implements Settings {
     private final com.auto1.pantera.auth.CachedLocalEnabledFilter cachedLocalEnabledFilter;
 
     /**
+     * Whether a user must change the password before using the management
+     * API, cached; {@code null} when no dataSource is configured.
+     */
+    private final CachedMustChangePassword mustChange;
+
+    /**
      * Failed logins behind the login delay and the account lock.
      */
     private final FailedLogins logins;
@@ -387,6 +395,13 @@ public final class YamlSettings implements Settings {
         );
         final CachedUsers auth = authChain.cachedUsers();
         this.cachedLocalEnabledFilter = authChain.enabledFilter();
+        // One flag cache for every API verticle of the process; a password
+        // change drops its entry here and, through psEarly, on the peers.
+        this.mustChange = this.artifactsDb
+            .map(
+                ds -> new CachedMustChangePassword(new UserDao(ds)::mustChangePassword, psEarly)
+            )
+            .orElse(null);
         this.logins = authChain.logins();
         this.lockWatch = YamlSettings.watchLocks(this.logins);
         this.security = new PanteraSecurity.FromYaml(
@@ -582,6 +597,11 @@ public final class YamlSettings implements Settings {
     public Optional<com.auto1.pantera.auth.CachedLocalEnabledFilter>
         cachedLocalEnabledFilter() {
         return Optional.ofNullable(this.cachedLocalEnabledFilter);
+    }
+
+    @Override
+    public Optional<CachedMustChangePassword> mustChangePassword() {
+        return Optional.ofNullable(this.mustChange);
     }
 
     @Override
@@ -972,14 +992,20 @@ public final class YamlSettings implements Settings {
      * @param type Provider type
      * @param settings Settings ({@code meta}) YAML
      * @param dataSource Database (nullable)
+     * @param env Environment of the {@code env} provider
      * @return Authentication
+     * @checkstyle ParameterNumberCheck (5 lines)
      */
     private static Authentication newProvider(
         final AuthLoader loader, final String type,
-        final YamlMapping settings, final DataSource dataSource
+        final YamlMapping settings, final DataSource dataSource,
+        final java.util.Map<String, String> env
     ) {
         Authentication auth;
-        if (dataSource != null && "okta".equals(type)) {
+        if ("env".equals(type)) {
+            auth = new com.auto1.pantera.auth.AuthFromEnvFactory()
+                .getAuthentication(settings, env);
+        } else if (dataSource != null && "okta".equals(type)) {
             auth = new com.auto1.pantera.auth.AuthFromOktaFactory()
                 .getAuthentication(settings, dataSource);
         } else {
@@ -997,6 +1023,36 @@ public final class YamlSettings implements Settings {
             );
         }
         return auth;
+    }
+
+    /**
+     * Whether a credentials entry is the env provider on a server with a
+     * database, where it is not used.
+     * @param type Provider type
+     * @param dataSource Database (nullable)
+     * @return True when the entry is ignored
+     */
+    private static boolean envIgnored(final String type, final DataSource dataSource) {
+        return dataSource != null && "env".equals(type);
+    }
+
+    /**
+     * Say once at start that the env provider is not used.
+     */
+    private static void logEnvIgnored() {
+        EcsLogger.warn("com.auto1.pantera.settings")
+            .message(
+                "The credentials entry of type env is ignored because a database is "
+                    + "configured: PANTERA_USER_NAME and PANTERA_USER_PASS sign nobody in. "
+                    + "Remove the entry and sign in as a database user, such as the "
+                    + "bootstrap administrator"
+            )
+            .eventCategory("authentication")
+            .eventAction("auth_init")
+            .field("event.provider", "env")
+            .field("event.reason", "env_ignored_with_database")
+            .field("log.source", "application")
+            .log();
     }
 
     /**
@@ -1031,7 +1087,9 @@ public final class YamlSettings implements Settings {
      * this method returns, so a lock set before a restart is in force from
      * the first request, and then every {@link #LOCK_REFRESH_SECONDS}
      * seconds: that picks up a lock or an unlock made on another node, and
-     * a lock an operator removed in the database.
+     * a lock an operator removed in the database. The same run removes, at
+     * most every 5 minutes, the failed logins that no longer count
+     * ({@link FailedLogins#refresh()}).
      * @param logins Failed logins
      * @return The scheduler that reloads, to shut down on close
      */
@@ -1091,29 +1149,41 @@ public final class YamlSettings implements Settings {
      * @param dataSource Database (nullable)
      * @param enabledCache Enabled provider types (nullable without a database)
      * @param logins Failed logins behind the login delay and the account lock
+     * @param env Environment of the {@code env} provider
      * @return The chain
      */
-    private static Authentication withProviders(
+    static Authentication withProviders(
         final Authentication primary,
         final YamlMapping settings,
         final DataSource dataSource,
         final com.auto1.pantera.auth.DbGatedAuth.EnabledTypesCache enabledCache,
-        final FailedLogins logins
+        final FailedLogins logins,
+        final java.util.Map<String, String> env
     ) {
         Authentication passwords = primary;
         Authentication keys = null;
         final YamlSequence creds = settings.yamlSequence(YamlSettings.NODE_CREDENTIALS);
         if (creds != null && !creds.isEmpty()) {
             final AuthLoader loader = new AuthLoader();
+            boolean warned = false;
             for (final YamlNode node : creds.values()) {
                 final String type = node.asMapping().string(YamlSettings.NODE_TYPE);
                 // Skip "local" file-based auth when DB is primary
                 if (dataSource != null && "local".equals(type)) {
                     continue;
                 }
+                // With a database the env provider is off: users are
+                // database users.
+                if (YamlSettings.envIgnored(type, dataSource)) {
+                    if (!warned) {
+                        YamlSettings.logEnvIgnored();
+                        warned = true;
+                    }
+                    continue;
+                }
                 try {
                     final Authentication auth = YamlSettings.newProvider(
-                        loader, type, settings, dataSource
+                        loader, type, settings, dataSource, env
                     );
                     // Wrap in DbGatedAuth so disable/delete via the UI
                     // actually takes effect on the running chain.
@@ -1222,7 +1292,9 @@ public final class YamlSettings implements Settings {
                 com.auto1.pantera.settings.policy.SignInReportSettingsLoader.activeSupplier()
             )
         );
-        res = YamlSettings.withProviders(res, settings, dataSource, enabledCache, logins);
+        res = YamlSettings.withProviders(
+            res, settings, dataSource, enabledCache, logins, System.getenv()
+        );
         // Final enabled-state gate on the whole chain. Rejects any
         // successful authentication whose local user row is disabled.
         // This closes the hole where a user disabled in Pantera is

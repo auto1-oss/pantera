@@ -36,6 +36,7 @@ import com.auto1.pantera.security.policy.Policy;
 import com.auto1.pantera.settings.PanteraSecurity;
 import com.auto1.pantera.test.TestPanteraCaches;
 import com.auto1.pantera.test.TestSettings;
+import com.auto1.pantera.test.vertxmain.TestVertxMainBuilder;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.vertx.core.Vertx;
@@ -106,7 +107,7 @@ final class CooldownHandlerFilterTest {
     @Container
     static final PostgreSQLContainer<?> PG = PostgreSQLTestConfig.createContainer();
 
-    private static final String HOST = "localhost";
+    private static final String HOST = "127.0.0.1";
 
     private static final long TEST_TIMEOUT = Duration.ofSeconds(10).toSeconds();
 
@@ -197,7 +198,7 @@ final class CooldownHandlerFilterTest {
         final AsyncApiVerticle verticle = new AsyncApiVerticle(
             new TestPanteraCaches(),
             storage,
-            0,
+            TestVertxMainBuilder.freePort(),
             security,
             Optional.empty(),
             null,

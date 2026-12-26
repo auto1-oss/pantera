@@ -17,7 +17,9 @@ import com.auto1.pantera.asto.cache.Cache;
 import com.auto1.pantera.audit.AuditContext;
 import com.auto1.pantera.audit.AuditLogger;
 import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
 import com.auto1.pantera.cooldown.api.CooldownService;
+import com.auto1.pantera.cooldown.response.CooldownVerdicts;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
@@ -46,6 +48,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Orchestrates cooldown-aware filtering of PyPI JSON API responses
@@ -339,10 +342,12 @@ public final class PypiJsonHandler {
                             .build()
                     );
                 }
-                return this.isBlocked(pkg, version, this.versionReleaseDate(bytes), user)
-                    .thenApply(blocked -> this.versionResponse(
-                        bytes, pkg, version, blocked, user, ctx
-                    ));
+                final AtomicBoolean unchecked = new AtomicBoolean();
+                return this.isBlocked(
+                    pkg, version, this.versionReleaseDate(bytes), user, unchecked
+                ).thenApply(blocked -> this.versionResponse(
+                    bytes, pkg, version, blocked, user, ctx, unchecked.get()
+                ));
             }));
     }
 
@@ -357,9 +362,11 @@ public final class PypiJsonHandler {
      * @param ctx Audit context
      * @return Response
      */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
     private Response versionResponse(
         final byte[] bytes, final String pkg, final String version,
-        final boolean blocked, final String user, final AuditContext ctx
+        final boolean blocked, final String user, final AuditContext ctx,
+        final boolean unchecked
     ) {
         final Response result;
         if (blocked) {
@@ -378,7 +385,10 @@ public final class PypiJsonHandler {
                 .field("log.source", "application")
                 .log();
             result = ResponseBuilder.notFound()
-                .header("X-Pantera-Cooldown", "blocked")
+                .header(
+                    "X-Pantera-Cooldown",
+                    unchecked ? CooldownVerdicts.UNAVAILABLE : "blocked"
+                )
                 .textBody(
                     "Version '" + version + "' of '" + pkg + "' is under cooldown."
                 )
@@ -459,14 +469,15 @@ public final class PypiJsonHandler {
             );
         }
         final Map<String, Instant> releaseDates = extractReleaseDates(root);
-        return this.blockedVersions(pkg, versions, releaseDates, user).thenApply(blocked -> {
+        final AtomicBoolean unchecked = new AtomicBoolean();
+        return this.blockedVersions(pkg, versions, releaseDates, user, unchecked).thenApply(blocked -> {
             final PypiJsonMetadataFilter.Result result =
                 this.filter.filter(upstreamBytes, blocked);
             if (result instanceof PypiJsonMetadataFilter.Result.AllBlocked) {
                 AuditLogger.resolution(
                     ctx, this.repoType, this.repoName, pkg, user, List.copyOf(blocked)
                 );
-                return this.allBlockedResponse(pkg);
+                return this.allBlockedResponse(pkg, unchecked.get());
             }
             if (result instanceof PypiJsonMetadataFilter.Filtered filtered) {
                 EcsLogger.info("com.auto1.pantera.pypi")
@@ -510,7 +521,7 @@ public final class PypiJsonHandler {
      * some tools treat it as "package exists but has zero releases" —
      * a distinct-and-confusing error class.
      */
-    private Response allBlockedResponse(final String pkg) {
+    private Response allBlockedResponse(final String pkg, final boolean unchecked) {
         EcsLogger.info("com.auto1.pantera.pypi")
             .message("/pypi/<pkg>/json has no non-blocked versions — returning 404")
             .eventCategory("web")
@@ -522,7 +533,7 @@ public final class PypiJsonHandler {
             .field("log.source", "application")
             .log();
         return ResponseBuilder.notFound()
-            .header("X-Pantera-Cooldown", "all-blocked")
+            .header("X-Pantera-Cooldown", CooldownVerdicts.allHidden(unchecked))
             .textBody(
                 "All versions of '" + pkg
                     + "' are under cooldown; no versions available."
@@ -643,17 +654,19 @@ public final class PypiJsonHandler {
      * set. Uses {@code evaluateWithKnownDate} with release dates
      * extracted from {@code releases[ver][].upload_time_iso_8601} —
      * skips the inspector entirely (no DB or upstream lookup needed).
-     * Per-version evaluation errors → "allowed".
+     * A version cooldown cannot check (no verdict, or a failed evaluation)
+     * is judged by its release date alone ({@link CooldownVerdicts#listHides}).
      */
     private CompletableFuture<Set<String>> blockedVersions(
         final String pkg, final List<String> candidates,
-        final Map<String, Instant> releaseDates, final String user
+        final Map<String, Instant> releaseDates, final String user,
+        final AtomicBoolean unchecked
     ) {
         final List<CompletableFuture<Boolean>> futures =
             new ArrayList<>(candidates.size());
         for (final String version : candidates) {
             futures.add(
-                this.isBlocked(pkg, version, releaseDates.get(version), user)
+                this.isBlocked(pkg, version, releaseDates.get(version), user, unchecked)
             );
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
@@ -670,7 +683,8 @@ public final class PypiJsonHandler {
 
     private CompletableFuture<Boolean> isBlocked(
         final String pkg, final String version,
-        final Instant releaseDate, final String user
+        final Instant releaseDate, final String user,
+        final AtomicBoolean unchecked
     ) {
         final CooldownRequest req = new CooldownRequest(
             this.repoType,
@@ -681,10 +695,9 @@ public final class PypiJsonHandler {
             Instant.now()
         );
         return this.cooldown.evaluateWithKnownDate(req, Optional.ofNullable(releaseDate))
-            .thenApply(result -> result.blocked())
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.pypi")
-                    .message("Cooldown evaluation failed; treating version as allowed")
+                    .message("Cooldown evaluation failed; the version is judged by its release date")
                     .eventCategory("database")
                     .eventAction("cooldown_evaluate")
                     .eventOutcome("failure")
@@ -694,8 +707,14 @@ public final class PypiJsonHandler {
                     .error(err)
                     .field("log.source", "application")
                     .log();
-                return false;
-            });
+                return CooldownResult.unchecked();
+            })
+            .thenCompose(
+                result -> CooldownVerdicts.listHides(
+                    this.cooldown, req, CooldownVerdicts.noted(result, unchecked),
+                    () -> CompletableFuture.completedFuture(Optional.ofNullable(releaseDate))
+                )
+            );
     }
 
     /**

@@ -13,11 +13,14 @@ package com.auto1.pantera.npm;
 import com.auto1.pantera.asto.test.TestResource;
 import com.auto1.pantera.test.ContainerResultMatcher;
 import com.auto1.pantera.test.TestDeployment;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Map;
 import org.cactoos.map.MapEntry;
 import org.hamcrest.core.IsEqual;
 import org.hamcrest.text.StringContainsInOrder;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -51,18 +54,39 @@ final class NpmProxyITCase {
                 "pantera",
                 () -> TestDeployment.PanteraContainer.defaultDefinition()
                     .withRepoConfig("npm/npm.yml", "my-npm")
+                    .withUser("security/users/alice.yaml", "alice")
             ),
             new MapEntry<>(
                 "pantera-proxy",
                 () -> TestDeployment.PanteraContainer.defaultDefinition()
                     .withRepoConfig("npm/npm-proxy.yml", "my-npm-proxy")
                     .withRepoConfig("npm/npm-proxy-port.yml", "my-npm-proxy-port")
+                    .withUser("security/users/alice.yaml", "alice")
                     .withExposedPorts(8081)
             )
         ),
         () -> new TestDeployment.ClientContainer("node:14-alpine")
             .withWorkingDirectory("/w")
     );
+
+    @BeforeEach
+    void signIn() {
+        // npm 6 keys the credentials of a registry URL without a trailing
+        // slash (--registry http://pantera-proxy:8080/my-npm-proxy) on its
+        // host and port.
+        final String auth = Base64.getEncoder().encodeToString(
+            "alice:123".getBytes(StandardCharsets.UTF_8)
+        );
+        this.containers.putBinaryToClient(
+            String.join(
+                "\n",
+                String.format("//pantera-proxy:8080/:_auth=%s", auth),
+                String.format("//pantera-proxy:8081/:_auth=%s", auth),
+                ""
+            ).getBytes(StandardCharsets.UTF_8),
+            "/root/.npmrc"
+        );
+    }
 
     @ParameterizedTest
     @CsvSource({

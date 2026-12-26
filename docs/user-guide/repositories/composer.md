@@ -40,6 +40,8 @@ Set `secure-http` to `false` only if your Pantera instance does not use HTTPS.
 
 You can also point Composer at a `php-proxy` repository (for example `http://pantera-host:8080/php-proxy`) when you only need upstream packages. The proxy answers `packages.json` itself and sends the per-package lookups back to its own `/p2/` endpoint. The root never depends on the upstream, so packages Pantera has already cached keep installing while the upstream is unavailable. Use a group when you also need packages from a local repository.
 
+A version published upstream is listed by the proxy within about 10 minutes. The proxy keeps each package list (`p2/<vendor>/<package>.json`) for 10 minutes; the first request after that is answered from the kept list and refreshes it in the background, asking the upstream whether it changed (`If-Modified-Since`). An unchanged list costs the upstream a `304` and is kept for another 10 minutes.
+
 Dev-branch dists (`dev-*`, `*-dev`) downloaded through a proxy are tied to the commit named in the metadata. The dist URL ends in `?ref=<commit>`, so after the branch moves, `composer update` downloads the new commit rather than a cached copy of the old one.
 
 ### Configure Authentication

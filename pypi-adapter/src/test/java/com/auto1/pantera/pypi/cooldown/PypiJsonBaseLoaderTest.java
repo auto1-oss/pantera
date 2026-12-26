@@ -164,7 +164,7 @@ final class PypiJsonBaseLoaderTest {
 
         loader.load("/pypi/requests/json").get(5, TimeUnit.SECONDS);
         awaitPersisted(storage, key);
-        storage.stamp(key, Instant.now().minus(1, ChronoUnit.HOURS));
+        storage.stamp(key, Instant.now().minus(9, ChronoUnit.MINUTES));
 
         loader.load("/pypi/requests/json").get(5, TimeUnit.SECONDS);
         MatcherAssert.assertThat(

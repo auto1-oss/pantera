@@ -13,7 +13,13 @@ package com.auto1.pantera.pypi.http;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
+import com.auto1.pantera.asto.fs.FileStorage;
 import com.auto1.pantera.asto.memory.InMemoryStorage;
+import com.auto1.pantera.cooldown.api.CooldownBlock;
+import com.auto1.pantera.cooldown.api.CooldownInspector;
+import com.auto1.pantera.cooldown.api.CooldownRequest;
+import com.auto1.pantera.cooldown.api.CooldownResult;
+import com.auto1.pantera.cooldown.api.CooldownService;
 import com.auto1.pantera.cooldown.impl.NoopCooldownService;
 import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
@@ -29,7 +35,9 @@ import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.scheduling.ProxyArtifactEvent;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +53,7 @@ import org.hamcrest.core.StringContains;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -154,6 +163,116 @@ final class PyProxySliceReplayTest {
             "the upstream was asked once for the replay and once for the client",
             this.upstream.asked(path), new IsEqual<>(2)
         );
+    }
+
+    @Test
+    @Timeout(120)
+    void replayOfAFileDatedByTheProjectPageStoresNeitherThePageNorTheFile() throws Exception {
+        final byte[] bytes = "distribution bytes".getBytes(StandardCharsets.UTF_8);
+        this.upstream.serve(
+            PyProxySliceReplayTest.UPSTREAM_PAGE,
+            PyProxySliceReplayTest.page("https://files.pythonhosted.org", "1.0.0")
+        );
+        this.upstream.serve(PyProxySliceReplayTest.WHEEL, bytes);
+        final DatingCooldown cooldown = new DatingCooldown();
+        this.proxy = PyProxySliceReplayTest.proxy(
+            "pypi_replay_dated", this.upstream, this.storage, this.events, cooldown
+        );
+        final Answer replay = this.replay(PyProxySliceReplayTest.WHEEL, "*/*");
+        MatcherAssert.assertThat(
+            "the replay says the file is there", replay.status(), new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat(
+            "and hands on what the upstream sent", replay.body(), new IsEqual<>(bytes)
+        );
+        MatcherAssert.assertThat(
+            "the version is judged by the date of the project page",
+            cooldown.dated(), new IsEqual<>(List.of("example-pkg 1.0.0 2020-01-01T00:00:00Z"))
+        );
+        MatcherAssert.assertThat(
+            "which the replay asks the upstream for",
+            this.upstream.asked(PyProxySliceReplayTest.UPSTREAM_PAGE), new IsEqual<>(1)
+        );
+        this.assertNothingStored();
+        MatcherAssert.assertThat(
+            "the replay writes no event for the search index",
+            this.events.size(), new IsEqual<>(0)
+        );
+    }
+
+    @Test
+    @Timeout(120)
+    void replayOfAFileWhileTheUpstreamFailsThePageAnswersAsAClient(@TempDir final Path dir)
+        throws Exception {
+        // A file storage keeps the time of the page: it is fresh, so the
+        // proxy would serve it while the upstream fails
+        final Storage files = new FileStorage(dir);
+        files.save(
+            PyProxySliceReplayTest.PAGE_KEY,
+            new Content.From(PyProxySliceReplayTest.page("https://files.pythonhosted.org", "0.9.0"))
+        ).join();
+        this.upstream.fail(PyProxySliceReplayTest.UPSTREAM_PAGE);
+        this.upstream.serve(
+            PyProxySliceReplayTest.WHEEL, "bytes".getBytes(StandardCharsets.UTF_8)
+        );
+        this.proxy = PyProxySliceReplayTest.proxy(
+            "pypi_replay_page_down", this.upstream, files, this.events,
+            new DatingCooldown()
+        );
+        final RsStatus replay = this.replay(PyProxySliceReplayTest.WHEEL, "*/*").status();
+        final RsStatus client = this.get(PyProxySliceReplayTest.WHEEL, Headers.EMPTY).status();
+        MatcherAssert.assertThat(
+            "the replay ends with the status a client gets", replay, new IsEqual<>(client)
+        );
+        MatcherAssert.assertThat(
+            "which refuses the file as one cooldown cannot check",
+            client, new IsEqual<>(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "neither asks for the file",
+            this.upstream.asked(PyProxySliceReplayTest.WHEEL), new IsEqual<>(0)
+        );
+    }
+
+    @Test
+    @Timeout(120)
+    void replayOfAFileTheStoredPageDoesNotListLeavesThePageAsItWas() throws Exception {
+        final byte[] stored = PyProxySliceReplayTest.page("https://files.pythonhosted.org", "0.9.0");
+        this.storage.save(PyProxySliceReplayTest.PAGE_KEY, new Content.From(stored)).join();
+        this.upstream.serve(
+            PyProxySliceReplayTest.UPSTREAM_PAGE,
+            PyProxySliceReplayTest.page("https://files.pythonhosted.org", "1.0.0")
+        );
+        this.upstream.serve(
+            PyProxySliceReplayTest.WHEEL, "bytes".getBytes(StandardCharsets.UTF_8)
+        );
+        final DatingCooldown cooldown = new DatingCooldown();
+        this.proxy = PyProxySliceReplayTest.proxy(
+            "pypi_replay_refresh", this.upstream, this.storage, this.events, cooldown
+        );
+        final Answer replay = this.replay(PyProxySliceReplayTest.WHEEL, "*/*");
+        MatcherAssert.assertThat(
+            "the replay says the file is there", replay.status(), new IsEqual<>(RsStatus.OK)
+        );
+        MatcherAssert.assertThat(
+            "the version is judged by the date of the upstream's page",
+            cooldown.dated(), new IsEqual<>(List.of("example-pkg 1.0.0 2020-01-01T00:00:00Z"))
+        );
+        for (int idx = 0; idx < 20; idx += 1) {
+            MatcherAssert.assertThat(
+                "the stored page is not replaced",
+                new String(this.stored(PyProxySliceReplayTest.PAGE_KEY), StandardCharsets.UTF_8),
+                new IsEqual<>(new String(stored, StandardCharsets.UTF_8))
+            );
+            MatcherAssert.assertThat(
+                "the file is not stored",
+                this.storage.exists(
+                    new Key.From(PyProxySliceReplayTest.WHEEL.substring(1))
+                ).join(),
+                new IsEqual<>(false)
+            );
+            TimeUnit.MILLISECONDS.sleep(15L);
+        }
     }
 
     @ParameterizedTest
@@ -436,11 +555,29 @@ final class PyProxySliceReplayTest {
         final String name, final ClientSlices upstream, final Storage storage,
         final Queue<ProxyArtifactEvent> events
     ) {
+        return PyProxySliceReplayTest.proxy(
+            name, upstream, storage, events, NoopCooldownService.INSTANCE
+        );
+    }
+
+    /**
+     * A PyPI proxy as the server builds it, with a cooldown.
+     * @param name Repository name
+     * @param upstream Upstream
+     * @param storage Repository storage
+     * @param events Artifact events queue
+     * @param cooldown Cooldown
+     * @return Proxy
+     */
+    private static Slice proxy(
+        final String name, final ClientSlices upstream, final Storage storage,
+        final Queue<ProxyArtifactEvent> events, final CooldownService cooldown
+    ) {
         return new CachedPyProxySlice(
             new PyProxySlice(
                 upstream, URI.create("https://pypi.example/simple"),
                 Authenticator.ANONYMOUS, storage, Optional.of(events),
-                name, "pypi-proxy", NoopCooldownService.INSTANCE
+                name, "pypi-proxy", cooldown
             ),
             Optional.of(storage), Duration.ofHours(24), true,
             name, "https://pypi.example/simple", "pypi-proxy"
@@ -514,6 +651,68 @@ final class PyProxySliceReplayTest {
      * @param body Body
      */
     private record Answer(RsStatus status, byte[] body) {
+    }
+
+    /**
+     * Cooldown that applies and allows every version, and records the
+     * versions it was asked about with a release date.
+     */
+    private static final class DatingCooldown implements CooldownService {
+
+        /**
+         * Versions asked about with a date, as {@code <artifact> <version> <date>}.
+         */
+        private final Queue<String> evaluations = new ConcurrentLinkedQueue<>();
+
+        @Override
+        public CompletableFuture<CooldownResult> evaluate(
+            final CooldownRequest request, final CooldownInspector inspector
+        ) {
+            return CompletableFuture.completedFuture(CooldownResult.allowed());
+        }
+
+        @Override
+        public CompletableFuture<CooldownResult> evaluateWithKnownDate(
+            final CooldownRequest request, final Optional<Instant> date
+        ) {
+            this.evaluations.add(
+                String.format(
+                    "%s %s %s", request.artifact(), request.version(),
+                    date.map(Instant::toString).orElse("none")
+                )
+            );
+            return CompletableFuture.completedFuture(CooldownResult.allowed());
+        }
+
+        @Override
+        public CompletableFuture<Void> unblock(
+            final String type, final String name, final String artifact,
+            final String version, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Void> unblockAll(
+            final String type, final String name, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<List<CooldownBlock>> activeBlocks(
+            final String type, final String name
+        ) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+
+        /**
+         * Versions asked about with a date.
+         * @return Evaluations
+         */
+        List<String> dated() {
+            return List.copyOf(this.evaluations);
+        }
     }
 
     /**

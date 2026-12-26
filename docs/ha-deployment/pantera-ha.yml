@@ -42,7 +42,6 @@ meta:
     refresh-token-expiry-seconds: 604800
 
   credentials:
-    - type: env
     - type: local
 
   policy:

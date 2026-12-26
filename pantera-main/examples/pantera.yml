@@ -1,5 +1,5 @@
 # Pantera Server Configuration
-# For complete documentation, see: docs/SETTINGS_MASTER_INDEX.md
+# For complete documentation, see: docs/configuration-reference.md
 
 meta:
   # Repository layout: 'flat' (default) or 'org' (multi-tenant)
@@ -12,20 +12,26 @@ meta:
   
   # Authentication providers (evaluated in order)
   credentials:
-    - type: env      # Environment variables (PANTERA_USER_NAME, PANTERA_USER_PASS)
-    - type: pantera  # Native users (_credentials.yaml)
+    # With artifacts_database (below) users are database users: sign in as the
+    # bootstrap administrator (PANTERA_BOOTSTRAP_ADMIN_PASSWORD). A type: env
+    # entry is ignored with a database.
+    - type: local    # Native users: the files under users/ of the policy storage (skipped with a database)
   
-  # Authorization policy
+  # Authorization policy (with artifacts_database the database is the policy)
   policy:
-    type: pantera
+    type: local
     storage:
       type: fs
       path: /var/pantera/cfg/security
   
-  # Cooldown service (prevents repeated upstream failures)
+  # Cooldown (supply-chain quarantine): a proxy repository blocks a version
+  # that its upstream published less than minimum_allowed_age ago, until the
+  # version is that old. Needs artifacts_database: without one, cooldown is
+  # off. Settings saved in the UI or the API take precedence over these.
+  # See docs/admin-guide/cooldown.md
   cooldown:
     enabled: true
-    minimum_allowed_age: 72h  # 3 days before retrying failed upstream
+    minimum_allowed_age: 72h  # The default (3 days); formats: 15m, 3h, 4d
   
   # Artifact metadata database (PostgreSQL)
   artifacts_database:
@@ -52,25 +58,3 @@ meta:
     endpoint: /metrics/vertx
     port: 8087
     types: [jvm, storage, http]
-
-# Global cache profiles for all proxy repository types
-# See: docs/MAVEN_SETTINGS_COMPLETE.md (applicable to all proxy types)
-cache:
-  profiles:
-    # Default profile
-    default:
-      metadata:
-        ttl: PT24H
-        maxSize: 10000
-      negative:
-        enabled: true
-        ttl: PT24H
-        maxSize: 50000
-    
-    # Snapshot/pre-release repositories
-    snapshots:
-      metadata:
-        ttl: PT5M
-        maxSize: 25000
-      negative:
-        enabled: false

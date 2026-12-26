@@ -53,6 +53,12 @@ import java.util.concurrent.atomic.AtomicLong;
  *       {@code X-Pantera-Cooldown} marker, e.g. the all-versions-blocked
  *       403) ends the walk: the verdict is relayed verbatim, never cached,
  *       never replaced by stale bytes.</li>
+ *   <li>A member whose cooldown could not check
+ *       ({@code X-Pantera-Cooldown: unavailable}) does not end the walk:
+ *       its refusal is kept and the next member is asked. It is the
+ *       group's answer only when no member serves the metadata; it is never
+ *       cached, never remembered as a miss, never replaced by stale
+ *       bytes.</li>
  *   <li>If no member returns 200, falls back to last-known-good stale
  *       cache, otherwise 404.</li>
  * </ul>
@@ -545,6 +551,14 @@ public final class MavenGroupSlice implements Slice {
         final MetadataWalk walk
     ) {
         if (idx >= this.members.size()) {
+            final java.util.Optional<Response> refused = walk.unavailable();
+            if (refused.isPresent()) {
+                // A member could not check cooldown and no member served
+                // the metadata: its refusal is the answer, nothing is
+                // remembered.
+                walk.abandon();
+                return CompletableFuture.completedFuture(refused.get());
+            }
             return staleFallbackOrNotFound(headers, path, cacheKey, fetchStartTime)
                 .thenApply(answer -> this.walkTerminal(walk, answer, headers, path));
         }
@@ -560,6 +574,32 @@ public final class MavenGroupSlice implements Slice {
             headers
         )
             .thenCompose(resp -> {
+                if (GroupResolver.isCooldownUnavailable(resp)) {
+                    // Its cooldown could not check: not the group's answer
+                    // while a later member may serve the metadata. Kept for
+                    // the end of the walk.
+                    EcsLogger.info("com.auto1.pantera.group")
+                        .requestContext(headers)
+                        .message("Member cannot check cooldown for metadata; trying next")
+                        .eventCategory("web")
+                        .eventAction("metadata_fetch")
+                        .eventOutcome("failure")
+                        .field("event.reason", "cooldown_unavailable")
+                        .field("repository.name", this.group)
+                        .field("member.name", member)
+                        .field("http.response.status_code", resp.status().code())
+                        .field("url.path", path)
+                        .field("log.source", "application")
+                        .log();
+                    return resp.body().asBytesFuture()
+                        .exceptionally(err -> new byte[0])
+                        .thenCompose(bytes -> {
+                            walk.noteUnavailable(resp, bytes);
+                            return tryMembersSequentially(
+                                line, headers, path, cacheKey, idx + 1, fetchStartTime, walk
+                            );
+                        });
+                }
                 if (isCooldownVerdict(resp)) {
                     // The member's own cooldown verdict (e.g. every version
                     // blocked) is authoritative for the whole group: a later
@@ -819,8 +859,33 @@ public final class MavenGroupSlice implements Slice {
          */
         private final AtomicLong retryAfter = new AtomicLong();
 
+        /**
+         * First refusal of a member whose cooldown could not check.
+         */
+        private final java.util.concurrent.atomic.AtomicReference<Response> refusal =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
         MetadataWalk(final GroupMetadataCache.Walk handle) {
             this.handle = handle;
+        }
+
+        /**
+         * Keep the first refusal of a member whose cooldown could not check.
+         * @param resp Member answer
+         * @param bytes Its body, read
+         */
+        void noteUnavailable(final Response resp, final byte[] bytes) {
+            this.refusal.compareAndSet(
+                null, new Response(resp.status(), resp.headers(), new Content.From(bytes))
+            );
+        }
+
+        /**
+         * The kept refusal of a member whose cooldown could not check.
+         * @return Answer, empty when no member refused that way
+         */
+        java.util.Optional<Response> unavailable() {
+            return java.util.Optional.ofNullable(this.refusal.get());
         }
 
         /**

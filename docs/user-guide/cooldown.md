@@ -149,11 +149,12 @@ Administrators can unblock individual artifacts or all artifacts in a repository
 
 Your build fails with a message like:
 
-- npm: `ETARGET no matching version`, or `E403` with `version in cooldown` and a `blocked_until` date when a pinned version's tarball is requested directly
+- npm: `ETARGET no matching version`, or `E403` with `version in cooldown` and a `blocked_until` date when a pinned version's tarball is requested directly (`npm ci` from a lock file)
 - Maven (pinned version): `Could not transfer artifact ... status code: 403, reason phrase: Forbidden (403)`. Maven does not print the response body, so the `blocked_until` date is only visible in the cooldown panel or API
 - Maven (version range or dynamic version): `No versions available for ... within specified range`, or `Could not resolve dependencies`, because blocked versions are left out of `maven-metadata.xml`
 - Gradle: `Could not GET '...'. Received status code 403 from server: Forbidden`
-- pip: `No matching distribution found`
+- pip: `No matching distribution found`; uv or pip installing a pinned version from a lock file: `403 Forbidden` on the file
+- Composer: `could not be found in any version` when the version list hides it; installing from `composer.lock`: the archive `could not be downloaded (HTTP/1.1 403 Forbidden)`
 
 And the package version exists on the public registry but is not available through Pantera.
 

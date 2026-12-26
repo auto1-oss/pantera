@@ -609,8 +609,19 @@ public final class NpmSlice implements Slice {
                     MethodRule.POST,
                     new RtRule.ByPath(".*/-/npm/v1/security/.*")
                 ),
-                // Use LocalAuditSlice (returns empty) - anonymous access
-                new com.auto1.pantera.npm.http.audit.LocalAuditSlice()
+                // An audit reads in meaning: it needs what a read of the
+                // repository needs, as on a proxy or a group. Credentials that
+                // do not authenticate get 401, a user who may not read 403;
+                // anonymous_read lets a request without credentials through.
+                // LocalAuditSlice answers the honest empty report.
+                NpmSlice.createAuthSlice(
+                    new com.auto1.pantera.npm.http.audit.LocalAuditSlice(),
+                    basicAuth,
+                    npmTokenAuth,
+                    new OperationControl(
+                        policy, new AdapterBasicPermission(name, Action.Standard.READ)
+                    )
+                )
             ),
             new RtRulePath(
                 com.auto1.pantera.npm.http.auth.OAuthLoginSlice.LEGACY_LOGIN,

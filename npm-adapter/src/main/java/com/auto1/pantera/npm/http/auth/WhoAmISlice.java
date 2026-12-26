@@ -15,6 +15,7 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.auth.AuthUser;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqHeaders;
 import java.util.concurrent.CompletableFuture;
@@ -42,7 +43,8 @@ public final class WhoAmISlice implements Slice {
                 .findFirst()
                 .orElse(null);
 
-            if (username == null || username.isEmpty()) {
+            if (username == null || username.isEmpty()
+                || AuthUser.ANONYMOUS.name().equals(username)) {
                 return ResponseBuilder.unauthorized()
                     .jsonBody(Json.createObjectBuilder()
                         .add("error", "Not authenticated")
