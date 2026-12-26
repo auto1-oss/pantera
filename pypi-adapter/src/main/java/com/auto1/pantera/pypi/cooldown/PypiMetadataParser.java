@@ -277,14 +277,16 @@ public final class PypiMetadataParser implements MetadataParser<PypiSimpleIndex>
         if (metadata == null || metadata.links().isEmpty()) {
             return Collections.emptyList();
         }
-        final List<String> versions = new ArrayList<>();
+        // A set, not a list scan per file: a page lists every file of every
+        // version (tens of thousands for nightly-build projects).
+        final java.util.Set<String> versions = new java.util.LinkedHashSet<>();
         for (final PypiSimpleIndex.Link link : metadata.links()) {
             final String ver = link.version();
-            if (ver != null && !ver.isEmpty() && !versions.contains(ver)) {
+            if (ver != null && !ver.isEmpty()) {
                 versions.add(ver);
             }
         }
-        return versions;
+        return new ArrayList<>(versions);
     }
 
     /**
