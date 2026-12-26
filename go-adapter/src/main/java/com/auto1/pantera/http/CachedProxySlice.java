@@ -36,14 +36,12 @@ import com.auto1.pantera.http.cooldown.GoLatestHandler;
 import com.auto1.pantera.http.cooldown.GoListHandler;
 import com.auto1.pantera.http.context.RequestContext;
 import com.auto1.pantera.http.fault.Fault;
-import com.auto1.pantera.http.fault.Fault.ChecksumAlgo;
 import com.auto1.pantera.http.fault.Result;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.headers.Login;
 import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.resilience.SingleFlight;
 import com.auto1.pantera.http.rq.RequestLine;
-import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.http.slice.KeyFromPath;
 import com.auto1.pantera.scheduling.ProxyArtifactEvent;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -52,13 +50,10 @@ import org.apache.commons.codec.DecoderException;
 import org.apache.commons.codec.binary.Hex;
 import org.slf4j.MDC;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.Collections;
-import java.util.EnumMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -70,7 +65,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
-import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.StreamSupport;
@@ -78,13 +72,13 @@ import java.util.stream.StreamSupport;
 /**
  * Go proxy slice with cache support.
  *
- * <p>Primary artifact writes (the {@code *.zip} module archives) flow
- * through {@link ProxyCacheWriter} so the Go checksum-database SHA-256
- * sidecar is verified against the downloaded bytes before anything
- * lands in the cache — giving the Go adapter the same primary+sidecar
- * integrity guarantee the Maven adapter received in WI-07 (§9.5).
- * {@code *.info} and {@code *.mod} paths have no upstream sidecars and
- * are handled by the legacy {@code fetchThroughCache} flow unchanged.
+ * <p>Primary artifact writes (the {@code *.zip} module archives) stream
+ * through {@link ProxyCacheWriter}: the client gets the bytes as they
+ * arrive and the zip is committed to the cache once complete. No checksum
+ * file is fetched: the GOPROXY protocol has none, and the go command
+ * checks every module against go.sum and the checksum database.
+ * {@code *.info} and {@code *.mod} paths are handled by the legacy
+ * {@code fetchThroughCache} flow unchanged.
  *
  * @since 1.0
  */
@@ -163,10 +157,9 @@ final class CachedProxySlice implements Slice {
 
     /**
      * Single-source-of-truth cache writer introduced by WI-07 (§9.5 of the
-     * v2.2 target architecture). Fetches the primary {@code *.zip} + the
-     * Go checksum SHA-256 sidecar in one coupled batch, verifies the
-     * declared claim against the bytes we just downloaded, and atomically
-     * commits the pair. Null when {@link #storage} is empty.
+     * v2.2 target architecture). Streams the primary {@code *.zip} to the
+     * client and to storage and commits it atomically once complete; no
+     * checksum file is fetched. Null when {@link #storage} is empty.
      */
     private final ProxyCacheWriter cacheWriter;
 
@@ -572,10 +565,9 @@ final class CachedProxySlice implements Slice {
         final AuditContext ctx,
         final Headers request
     ) {
-        // WI-07 §9.5 — integrity-verified atomic primary+sidecar write for
-        // Go module archives. Only *.zip has an upstream .ziphash (SHA-256)
-        // sidecar; *.info / *.mod have no sidecars and fall through to the
-        // legacy flow. Runs only when we have a file-backed storage.
+        // Stream-through write for Go module archives; *.info / *.mod fall
+        // through to the legacy flow. Runs only when we have a file-backed
+        // storage.
         if (this.cacheWriter != null
             && this.storage.isPresent()
             && key.string().endsWith(".zip")) {
@@ -994,11 +986,10 @@ final class CachedProxySlice implements Slice {
      * {@link ProxyCacheWriter#streamThroughAndCommit}; followers wait on
      * the gate then re-enter against the now-warm cache.
      *
-     * <p>Trade-off vs. the legacy buffered path: integrity failures no
-     * longer fail-closed for the in-flight client (bytes are already in
-     * the response stream when the sidecar comparison runs) — the cache
-     * stays empty so the next request re-fetches cleanly. Matches the
-     * Maven primary-path decision.
+     * <p>Trade-off vs. the legacy buffered path: a body that breaks off
+     * reaches the in-flight client as a broken response (bytes are already
+     * in the stream) — the cache stays empty so the next request re-fetches
+     * cleanly.
      */
     private CompletableFuture<Response> verifyAndServePrimary(
         final RequestLine line,
@@ -1080,9 +1071,6 @@ final class CachedProxySlice implements Slice {
             this.rname,
             key.string()
         );
-        final Map<ChecksumAlgo, Supplier<CompletionStage<Optional<InputStream>>>> sidecars =
-            new EnumMap<>(ChecksumAlgo.class);
-        sidecars.put(ChecksumAlgo.SHA256, () -> this.fetchSidecar(line, ".ziphash"));
         return this.client.response(line, Headers.EMPTY, Content.EMPTY)
             .thenCompose(resp -> {
                 if (!resp.status().success()) {
@@ -1133,11 +1121,10 @@ final class CachedProxySlice implements Slice {
                     key.string(),
                     resp.body().size(),
                     resp.body(),
-                    sidecars,
-                    // Go's only sidecar is .ziphash (SHA-256), which lives
-                    // in NON_BLOCKING_DEFAULT; pass an empty non-blocking
-                    // set so the verification keeps the cache empty on
-                    // mismatch.
+                    // No checksum file: the GOPROXY protocol has none
+                    // (<zip>.ziphash is a file of the go command's own
+                    // module cache), so asking for one was a 404 per zip.
+                    Map.of(),
                     Collections.emptySet(),
                     ctx
                 ).toCompletableFuture().thenApply(result -> {
@@ -1209,31 +1196,6 @@ final class CachedProxySlice implements Slice {
                     auditCtx.requestHeaders()
                 ).failed(err, "Go stream-through primary fetch failed");
             });
-    }
-
-    /**
-     * Fetch a sidecar for the primary at {@code line}. Returns
-     * {@link Optional#empty()} for 4xx/5xx and I/O errors so the writer
-     * treats the sidecar as absent and a transient sidecar failure never
-     * blocks the primary write.
-     */
-    private CompletionStage<Optional<InputStream>> fetchSidecar(
-        final RequestLine primary, final String extension
-    ) {
-        final String sidecarPath = primary.uri().getPath() + extension;
-        final RequestLine sidecarLine = new RequestLine(RqMethod.GET, sidecarPath);
-        return this.client.response(sidecarLine, Headers.EMPTY, Content.EMPTY)
-            .thenCompose(resp -> {
-                if (!resp.status().success()) {
-                    return resp.body().asBytesFuture()
-                        .thenApply(ignored -> Optional.<InputStream>empty());
-                }
-                return resp.body().asBytesFuture()
-                    .thenApply(bytes -> Optional.<InputStream>of(
-                        new ByteArrayInputStream(bytes)
-                    ));
-            })
-            .exceptionally(ignored -> Optional.<InputStream>empty());
     }
 
     /**

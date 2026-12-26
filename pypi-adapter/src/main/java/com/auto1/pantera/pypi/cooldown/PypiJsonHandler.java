@@ -247,7 +247,7 @@ public final class PypiJsonHandler {
                 }
                 final AtomicBoolean unchecked = new AtomicBoolean();
                 return this.isBlocked(
-                    pkg, version, this.versionReleaseDate(bytes), user, unchecked
+                    pkg, version, this.versionReleaseDate(bytes), user, unchecked, false
                 ).thenApply(blocked -> this.versionResponse(
                     bytes, pkg, version, blocked, user, ctx, unchecked.get()
                 ));
@@ -569,7 +569,7 @@ public final class PypiJsonHandler {
             new ArrayList<>(candidates.size());
         for (final String version : candidates) {
             futures.add(
-                this.isBlocked(pkg, version, releaseDates.get(version), user, unchecked)
+                this.isBlocked(pkg, version, releaseDates.get(version), user, unchecked, true)
             );
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
@@ -584,10 +584,17 @@ public final class PypiJsonHandler {
             });
     }
 
+    /**
+     * Whether cooldown hides a version.
+     *
+     * @param listed True for a version of a list: one released before the
+     *  window is shown without a lookup. A single version asked for by its
+     *  own path is always evaluated.
+     */
     private CompletableFuture<Boolean> isBlocked(
         final String pkg, final String version,
         final Instant releaseDate, final String user,
-        final AtomicBoolean unchecked
+        final AtomicBoolean unchecked, final boolean listed
     ) {
         final CooldownRequest req = new CooldownRequest(
             this.repoType,
@@ -597,6 +604,12 @@ public final class PypiJsonHandler {
             user == null ? "pypi-json" : user,
             Instant.now()
         );
+        if (listed && CooldownVerdicts.releasedBeforeWindow(
+            this.cooldown, req, Optional.ofNullable(releaseDate)
+        )) {
+            // Released before the window: shown without a lookup.
+            return CompletableFuture.completedFuture(false);
+        }
         return this.cooldown.evaluateWithKnownDate(req, Optional.ofNullable(releaseDate))
             .exceptionally(err -> {
                 EcsLogger.warn("com.auto1.pantera.pypi")

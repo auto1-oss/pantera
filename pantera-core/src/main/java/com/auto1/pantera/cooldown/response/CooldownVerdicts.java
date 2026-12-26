@@ -184,6 +184,38 @@ public final class CooldownVerdicts {
     }
 
     /**
+     * Whether a list shows a version without asking cooldown: its release
+     * date is known and lies before the window (or cooldown does not apply).
+     * A list judges every version it carries, and a version this old is
+     * allowed whatever is stored for it, as a stored block is judged again
+     * by the current window; {@link #listHides} keeps it on the same grounds
+     * when cooldown could not check it. Asking would cost one cache or
+     * database lookup per old version. A download still asks.
+     *
+     * @param cooldown Cooldown service
+     * @param request Request for the version
+     * @param released Release date the list gives, empty if none
+     * @return True when the version is shown without asking; false when the
+     *  date is unknown, lies inside the window, or the service does not tell
+     *  its window
+     */
+    public static boolean releasedBeforeWindow(
+        final CooldownService cooldown, final CooldownRequest request,
+        final Optional<Instant> released
+    ) {
+        boolean res = false;
+        if (released.isPresent()) {
+            try {
+                res = !released.get().plus(cooldown.window(request))
+                    .isAfter(request.requestedAt());
+            } catch (final UnsupportedOperationException ignored) {
+                res = false;
+            }
+        }
+        return res;
+    }
+
+    /**
      * Whether a list hides a version, with the window of the service.
      *
      * @param cooldown Cooldown service that evaluated the version

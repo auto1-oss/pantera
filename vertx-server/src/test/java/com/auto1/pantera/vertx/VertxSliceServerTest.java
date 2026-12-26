@@ -33,6 +33,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.HttpURLConnection;
 import java.nio.ByteBuffer;
@@ -472,6 +474,66 @@ public final class VertxSliceServerTest {
             "Body content should match original (not compressed)",
             response.body().length(),
             Matchers.equalTo(jarContent.length)
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "/go/github.com/acme/foo/@v/v1.0.0.zip",
+        "/pypi/packages/ab/cd/foo-1.0.0-py3-none-any.whl",
+        "/pypi/packages/ab/cd/foo-1.0.0.tar.gz",
+        "/files/dist/Foo-1.0.0.TGZ"
+    })
+    void doesNotCompressAnArchiveServedWithoutAType(final String path) throws Exception {
+        final byte[] archive = new byte[4096];
+        java.util.Arrays.fill(archive, (byte) 'Z');
+        final Slice slice = (line, headers, body) -> CompletableFuture.completedFuture(
+            ResponseBuilder.ok()
+                .header("Content-Length", String.valueOf(archive.length))
+                .body(archive)
+                .build()
+        );
+        this.server = this.startServer(() -> new VertxSliceServer(
+            this.vertx, slice, 0,
+            java.time.Duration.ofMinutes(1)
+        ));
+        final HttpResponse<Buffer> response = this.client
+            .get(this.port, VertxSliceServerTest.HOST, path)
+            .putHeader("Accept-Encoding", "gzip")
+            .rxSend()
+            .blockingGet();
+        MatcherAssert.assertThat(
+            "an archive is not compressed again",
+            response.getHeader("Content-Encoding"),
+            new IsNot<>(new IsEqual<>("gzip"))
+        );
+        MatcherAssert.assertThat(
+            "body sent as stored",
+            response.body().length(), Matchers.equalTo(archive.length)
+        );
+    }
+
+    @Test
+    void compressesTextServedWithoutAType() throws Exception {
+        final byte[] index = "entries:\n  foo:\n  - version: 1.0.0\n".repeat(200)
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        final Slice slice = (line, headers, body) -> CompletableFuture.completedFuture(
+            ResponseBuilder.ok()
+                .header("Content-Length", String.valueOf(index.length))
+                .body(index)
+                .build()
+        );
+        this.server = this.startServer(() -> new VertxSliceServer(
+            this.vertx, slice, 0,
+            java.time.Duration.ofMinutes(1)
+        ));
+        final HttpResponse<Buffer> response = this.client
+            .get(this.port, VertxSliceServerTest.HOST, "/helm/index.yaml")
+            .putHeader("Accept-Encoding", "gzip")
+            .rxSend()
+            .blockingGet();
+        MatcherAssert.assertThat(
+            response.getHeader("Content-Encoding"), new IsEqual<>("gzip")
         );
     }
 
