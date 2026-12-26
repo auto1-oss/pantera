@@ -13,12 +13,12 @@ package com.auto1.pantera.composer;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
+import com.auto1.pantera.asto.misc.Jsonp;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import javax.json.Json;
 import javax.json.JsonObject;
 import javax.json.JsonObjectBuilder;
 
@@ -86,8 +86,8 @@ public final class SatisLayout {
                         } else {
                             // Create new per-package provider
                             loadStage = CompletableFuture.completedFuture(
-                                Json.createObjectBuilder()
-                                    .add("packages", Json.createObjectBuilder())
+                                Jsonp.PROVIDER.createObjectBuilder()
+                                    .add("packages", Jsonp.PROVIDER.createObjectBuilder())
                                     .build()
                             );
                         }
@@ -98,14 +98,14 @@ public final class SatisLayout {
                         return pack.json().thenCompose(packageJson -> 
                             pack.version(version).thenApply(ver -> {
                                 // Build updated per-package provider
-                                final JsonObjectBuilder packagesBuilder = Json.createObjectBuilder();
+                                final JsonObjectBuilder packagesBuilder = Jsonp.PROVIDER.createObjectBuilder();
                                 if (existing.containsKey("packages")) {
                                     final JsonObject packages = existing.getJsonObject("packages");
                                     packages.forEach(packagesBuilder::add);
                                 }
                                 
                                 // Add or update versions for this package
-                                final JsonObjectBuilder versionsBuilder = Json.createObjectBuilder();
+                                final JsonObjectBuilder versionsBuilder = Jsonp.PROVIDER.createObjectBuilder();
                                 if (existing.containsKey("packages") 
                                     && existing.getJsonObject("packages").containsKey(packageName.string())) {
                                     final JsonObject versions = existing.getJsonObject("packages")
@@ -115,7 +115,7 @@ public final class SatisLayout {
                                 
                                 // Add the new version with UID for Composer v2
                                 ver.ifPresent(v -> {
-                                    final JsonObjectBuilder versionWithUid = Json.createObjectBuilder(packageJson);
+                                    final JsonObjectBuilder versionWithUid = Jsonp.PROVIDER.createObjectBuilder(packageJson);
                                     // Add UID if not present (required by Composer v2)
                                     if (!packageJson.containsKey("uid")) {
                                         versionWithUid.add("uid", java.util.UUID.randomUUID().toString());
@@ -132,7 +132,7 @@ public final class SatisLayout {
                                     versionsBuilder.build()
                                 );
                                 
-                                return Json.createObjectBuilder()
+                                return Jsonp.PROVIDER.createObjectBuilder()
                                     .add("packages", packagesBuilder.build())
                                     .build();
                             })
@@ -162,10 +162,10 @@ public final class SatisLayout {
      */
     public byte[] rootPackagesJson() {
         // Build minimal packages.json with metadata-url pattern
-        final JsonObjectBuilder root = Json.createObjectBuilder();
+        final JsonObjectBuilder root = Jsonp.PROVIDER.createObjectBuilder();
         
         // Empty packages object - all packages loaded on-demand
-        root.add("packages", Json.createObjectBuilder());
+        root.add("packages", Jsonp.PROVIDER.createObjectBuilder());
         
         // Metadata URL pattern - Composer will replace %package% with actual package name
         // Composer v2 will try both stable and dev files automatically

@@ -17,6 +17,7 @@ import javax.json.Json;
 import javax.json.JsonObject;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
+import org.hamcrest.number.OrderingComparison;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -60,6 +61,26 @@ final class MetadataUrlRewriterTest {
             "original_url is recorded",
             dist.getString("original_url"),
             new IsEqual<>("https://up.example/lib-2.0.zip")
+        );
+    }
+
+    @Test
+    void manyVersionsAreRewrittenWithoutAProviderLookUpEach() {
+        final StringBuilder json = new StringBuilder("{\"packages\":{\"acme/lib\":{");
+        for (int idx = 0; idx < 300; idx += 1) {
+            if (idx > 0) {
+                json.append(',');
+            }
+            json.append("\"1.").append(idx).append("\":{\"version\":\"1.").append(idx)
+                .append("\",\"dist\":{\"type\":\"zip\",\"url\":\"https://up.example/lib-1.")
+                .append(idx).append(".zip\"}}");
+        }
+        json.append("}}}");
+        final MetadataUrlRewriter rewriter = new MetadataUrlRewriter("https://b.example/php_proxy");
+        MatcherAssert.assertThat(
+            "a 300-version document costs no JSON-P provider look-up per version",
+            JsonProviderLookups.during(() -> rewriter.rewrite(json.toString())),
+            OrderingComparison.lessThanOrEqualTo(1)
         );
     }
 

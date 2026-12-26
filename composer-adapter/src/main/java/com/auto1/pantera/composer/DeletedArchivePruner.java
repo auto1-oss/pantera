@@ -13,11 +13,11 @@ package com.auto1.pantera.composer;
 import com.auto1.pantera.asto.Content;
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Storage;
+import com.auto1.pantera.asto.misc.Jsonp;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import javax.json.Json;
 import javax.json.JsonArrayBuilder;
 import javax.json.JsonObject;
 import javax.json.JsonObjectBuilder;
@@ -140,7 +140,7 @@ public final class DeletedArchivePruner {
         if (packages == null) {
             return CompletableFuture.completedFuture(0);
         }
-        final JsonObjectBuilder kept = Json.createObjectBuilder();
+        final JsonObjectBuilder kept = Jsonp.PROVIDER.createObjectBuilder();
         int removed = 0;
         int left = 0;
         for (final String name : packages.keySet()) {
@@ -159,7 +159,7 @@ public final class DeletedArchivePruner {
         if (left == 0) {
             return target.delete(file).thenApply(nothing -> count);
         }
-        final JsonObjectBuilder doc = Json.createObjectBuilder(json).add("packages", kept);
+        final JsonObjectBuilder doc = Jsonp.PROVIDER.createObjectBuilder(json).add("packages", kept);
         return target.save(
             file, new Content.From(doc.build().toString().getBytes(StandardCharsets.UTF_8))
         ).thenApply(nothing -> count);
@@ -175,7 +175,7 @@ public final class DeletedArchivePruner {
         final Pruned res;
         if (versions.getValueType() == JsonValue.ValueType.OBJECT) {
             final JsonObject map = versions.asJsonObject();
-            final JsonObjectBuilder kept = Json.createObjectBuilder();
+            final JsonObjectBuilder kept = Jsonp.PROVIDER.createObjectBuilder();
             int remaining = 0;
             for (final String version : map.keySet()) {
                 final JsonValue entry = map.get(version);
@@ -187,7 +187,7 @@ public final class DeletedArchivePruner {
             res = new Pruned(kept.build(), map.size() - remaining, remaining);
         } else if (versions.getValueType() == JsonValue.ValueType.ARRAY) {
             final List<JsonValue> list = versions.asJsonArray();
-            final JsonArrayBuilder kept = Json.createArrayBuilder();
+            final JsonArrayBuilder kept = Jsonp.PROVIDER.createArrayBuilder();
             int remaining = 0;
             for (final JsonValue entry : list) {
                 if (!DeletedArchivePruner.points(entry, deleted)) {
