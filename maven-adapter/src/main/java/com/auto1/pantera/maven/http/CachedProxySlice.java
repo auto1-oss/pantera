@@ -123,6 +123,24 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
     private static final String METADATA = "maven-metadata.xml";
 
     /**
+     * Header carrying a file's SHA-1, as Maven Central sends it.
+     */
+    private static final String SHA1_HEADER = "X-Checksum-SHA1";
+
+    /**
+     * Header carrying a file's MD5, as Maven Central sends it.
+     */
+    private static final String MD5_HEADER = "X-Checksum-MD5";
+
+    /**
+     * Hex length of each checksum a cached file can carry in an
+     * {@code X-Checksum-*} header.
+     */
+    private static final Map<String, Integer> DIGEST_LENGTHS = Map.of(
+        "md5", 32, "sha1", 40, "sha256", 64, "sha512", 128
+    );
+
+    /**
      * Checksum sidecar extension of {@code maven-metadata.xml} to JCA
      * digest algorithm.
      */
@@ -1450,6 +1468,9 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                 artifact.body().size().ifPresent(
                     size -> freshResp.header(new com.auto1.pantera.http.headers.ContentLength(size))
                 );
+                // The upstream's checksum headers go with the file, so Maven
+                // checks it without asking for <file>.sha1.
+                CachedProxySlice.upstreamChecksums(body.headers()).forEach(freshResp::header);
                 return freshResp.body(artifact.body()).build();
             });
             })
@@ -2230,7 +2251,7 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                 ).toCompletableFuture();
             }
             return storage.metadata(key).thenCombine(
-                new RepositoryChecksums(storage).checksums(key),
+                CachedProxySlice.storedChecksums(storage, key),
                 (meta, checksums) -> {
                     final String etag = checksums.get("sha1");
                     final Header lastModified = LastModifiedHeader.from(meta);
@@ -2250,6 +2271,104 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                 }
             ).thenCompose(Function.identity());
         });
+    }
+
+    /**
+     * The checksums stored with a cached artifact, for its
+     * {@code X-Checksum-*} headers and {@code ETag}: the values this proxy
+     * answers {@code <file>.sha1} and the like with. Maven checks a file
+     * against {@code X-Checksum-SHA1} and then does not ask for
+     * {@code <file>.sha1}, as against Maven Central, which sends it with
+     * every file.
+     *
+     * <p>The files are found by listing the artifact's key, which on an
+     * object store returns the files next to it; a file system lists a
+     * file's key as the file alone, so {@code <file>.sha1} is then read by
+     * its own key.</p>
+     *
+     * <p>Never fails: a stored file that is no digest of its algorithm's
+     * length (an upstream may follow the digest with the file name, or a
+     * line break no header may carry) is left out, and a listing or read
+     * that fails leaves its files out; the client then asks for the
+     * checksum file as before.</p>
+     *
+     * @param storage Cache storage
+     * @param key Artifact key
+     * @return Lower-case hex digest by algorithm ({@code sha1}, {@code md5},
+     *  ...), empty when none is stored
+     */
+    private static CompletionStage<Map<String, String>> storedChecksums(
+        final Storage storage, final Key key
+    ) {
+        return new RepositoryChecksums(storage).checksums(key).<Map<String, String>>thenApply(
+            stored -> {
+                final Map<String, String> valid = new java.util.HashMap<>(stored.size());
+                stored.forEach(
+                    (alg, text) -> Optional.ofNullable(CachedProxySlice.DIGEST_LENGTHS.get(alg))
+                        .flatMap(length -> CachedProxySlice.digest(text, length))
+                        .ifPresent(hex -> valid.put(alg, hex))
+                );
+                return valid;
+            }
+        ).exceptionally(err -> Map.of()).thenCompose(
+            found -> {
+                if (found.containsKey("sha1")) {
+                    return CompletableFuture.completedFuture(found);
+                }
+                return storage.value(new Key.From(key.string() + ".sha1"))
+                    .thenCompose(Content::asBytesFuture)
+                    .<Map<String, String>>thenApply(
+                        bytes -> {
+                            final Map<String, String> all = new java.util.HashMap<>(found);
+                            CachedProxySlice.digest(
+                                new String(bytes, java.nio.charset.StandardCharsets.UTF_8), 40
+                            ).ifPresent(hex -> all.put("sha1", hex));
+                            return all;
+                        }
+                    )
+                    .exceptionally(err -> found);
+            }
+        );
+    }
+
+    /**
+     * Checksum headers the upstream sent with a file, passed on with it
+     * when each is a digest of the right length; Maven Central sends both.
+     *
+     * @param upstream Headers of the upstream response
+     * @return Headers to add
+     */
+    private static Headers upstreamChecksums(final Headers upstream) {
+        final Headers sums = new Headers();
+        upstream.values(CachedProxySlice.SHA1_HEADER).stream().findFirst()
+            .flatMap(value -> CachedProxySlice.digest(value, 40))
+            .ifPresent(hex -> sums.add(CachedProxySlice.SHA1_HEADER, hex));
+        upstream.values(CachedProxySlice.MD5_HEADER).stream().findFirst()
+            .flatMap(value -> CachedProxySlice.digest(value, 32))
+            .ifPresent(hex -> sums.add(CachedProxySlice.MD5_HEADER, hex));
+        return sums;
+    }
+
+    /**
+     * The hex digest a checksum file or header holds: its first word,
+     * which some files follow with the file name.
+     *
+     * @param text Checksum file or header value
+     * @param length Hex length of the digest (40 for SHA-1, 32 for MD5)
+     * @return Lower-case digest, empty when the first word is no digest
+     */
+    private static Optional<String> digest(final String text, final int length) {
+        final String trimmed = text.trim();
+        int end = 0;
+        while (end < trimmed.length() && !Character.isWhitespace(trimmed.charAt(end))) {
+            end += 1;
+        }
+        final String word = trimmed.substring(0, end).toLowerCase(java.util.Locale.ROOT);
+        boolean hex = word.length() == length;
+        for (int idx = 0; hex && idx < word.length(); idx += 1) {
+            hex = Character.digit(word.charAt(idx), 16) >= 0;
+        }
+        return hex ? Optional.of(word) : Optional.empty();
     }
 
     /**
