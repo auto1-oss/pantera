@@ -104,6 +104,16 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
     private static final String METADATA = "maven-metadata.xml";
 
     /**
+     * Header carrying a file's SHA-1, as Maven Central sends it.
+     */
+    private static final String SHA1_HEADER = "X-Checksum-SHA1";
+
+    /**
+     * Header carrying a file's MD5, as Maven Central sends it.
+     */
+    private static final String MD5_HEADER = "X-Checksum-MD5";
+
+    /**
      * Checksum sidecar extension of {@code maven-metadata.xml} to JCA
      * digest algorithm.
      */
@@ -1319,10 +1329,12 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
                 // The copy is being stored now; the next request is dated
                 // with its storage time. Generic HTTP clients (CI tool
                 // installers) refuse a download without Last-Modified.
-                return ResponseBuilder.ok()
-                    .header(new LastModified(Instant.now()))
-                    .body(artifact.body())
-                    .build();
+                // The upstream's checksum headers go with the file, so
+                // Maven checks it without asking for <file>.sha1.
+                final ResponseBuilder ok = ResponseBuilder.ok()
+                    .header(new LastModified(Instant.now()));
+                CachedProxySlice.upstreamChecksums(body.headers()).forEach(ok::header);
+                return ok.body(artifact.body()).build();
             });
             })
         ).exceptionally(err -> {
@@ -1890,13 +1902,88 @@ public final class CachedProxySlice extends BaseCachedProxySlice {
         final com.auto1.pantera.audit.AuditContext auditCtx,
         final String path, final Headers headers, final LastModified modified
     ) {
-        return storage.value(key).thenApply(content -> {
-            this.auditPrimaryAccess(
-                auditCtx, path, headers, content.size().orElse(0L),
-                com.auto1.pantera.audit.AuditLogger.OUTCOME_SUCCESS, null
-            );
-            return ResponseBuilder.ok().header(modified).body(content).build();
-        });
+        return storage.value(key).thenCombine(
+            CachedProxySlice.storedSha1(storage, key),
+            (content, sha1) -> {
+                this.auditPrimaryAccess(
+                    auditCtx, path, headers, content.size().orElse(0L),
+                    com.auto1.pantera.audit.AuditLogger.OUTCOME_SUCCESS, null
+                );
+                final ResponseBuilder ok = ResponseBuilder.ok().header(modified);
+                sha1.ifPresent(hex -> ok.header(CachedProxySlice.SHA1_HEADER, hex));
+                return ok.body(content).build();
+            }
+        );
+    }
+
+    /**
+     * The SHA-1 stored with a cached artifact, for its
+     * {@code X-Checksum-SHA1} header: the value this proxy answers a
+     * {@code <file>.sha1} request with. Maven checks a file against that
+     * header and then does not ask for {@code <file>.sha1}, as against
+     * Maven Central, which sends it with every file: without it a build
+     * made two requests per file. The file is read alongside the artifact,
+     * so a hit waits for no extra round trip.
+     *
+     * <p>Never fails: a missing, unreadable or malformed {@code .sha1}
+     * file only means no header, and the client asks for the file as
+     * before.</p>
+     *
+     * @param storage Cache storage
+     * @param key Artifact key
+     * @return Lower-case hex SHA-1, empty when none is stored
+     */
+    private static CompletableFuture<Optional<String>> storedSha1(
+        final Storage storage, final Key key
+    ) {
+        return storage.value(new Key.From(key.string() + ".sha1"))
+            .thenCompose(Content::asBytesFuture)
+            .thenApply(
+                bytes -> CachedProxySlice.digest(
+                    new String(bytes, java.nio.charset.StandardCharsets.UTF_8), 40
+                )
+            )
+            .exceptionally(err -> Optional.empty());
+    }
+
+    /**
+     * Checksum headers the upstream sent with a file, passed on with it
+     * when each is a digest of the right length; Maven Central sends both.
+     *
+     * @param upstream Headers of the upstream response
+     * @return Headers to add
+     */
+    private static Headers upstreamChecksums(final Headers upstream) {
+        final Headers sums = new Headers();
+        upstream.values(CachedProxySlice.SHA1_HEADER).stream().findFirst()
+            .flatMap(value -> CachedProxySlice.digest(value, 40))
+            .ifPresent(hex -> sums.add(CachedProxySlice.SHA1_HEADER, hex));
+        upstream.values(CachedProxySlice.MD5_HEADER).stream().findFirst()
+            .flatMap(value -> CachedProxySlice.digest(value, 32))
+            .ifPresent(hex -> sums.add(CachedProxySlice.MD5_HEADER, hex));
+        return sums;
+    }
+
+    /**
+     * The hex digest a checksum file or header holds: its first word,
+     * which some files follow with the file name.
+     *
+     * @param text Checksum file or header value
+     * @param length Hex length of the digest (40 for SHA-1, 32 for MD5)
+     * @return Lower-case digest, empty when the first word is no digest
+     */
+    private static Optional<String> digest(final String text, final int length) {
+        final String trimmed = text.trim();
+        int end = 0;
+        while (end < trimmed.length() && !Character.isWhitespace(trimmed.charAt(end))) {
+            end += 1;
+        }
+        final String word = trimmed.substring(0, end).toLowerCase(java.util.Locale.ROOT);
+        boolean hex = word.length() == length;
+        for (int idx = 0; hex && idx < word.length(); idx += 1) {
+            hex = Character.digit(word.charAt(idx), 16) >= 0;
+        }
+        return hex ? Optional.of(word) : Optional.empty();
     }
 
     /**
