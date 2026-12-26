@@ -18,6 +18,7 @@
  *   PHP     — #777BB4 (lavender, from PHP logo)
  *   File    — #8B8B8B (gray)
  *   Binary  — #6B7280 (gray)
+ *   Terraform — #844FBA (purple, from Terraform logo)
  */
 
 interface TechInfo {
@@ -48,6 +49,7 @@ const TECH_MAP: Record<string, TechInfo> = {
   conan:    { label: 'Conan',    icon: 'pi pi-box',    color: '#6699CB', bgClass: 'bg-[#6699CB]/10', textClass: 'text-[#6699CB]' },
   hexpm:    { label: 'Hex',      icon: 'pi pi-box',    color: '#6E4A7E', bgClass: 'bg-[#6E4A7E]/10', textClass: 'text-[#6E4A7E]' },
   php:      { label: 'PHP',      icon: 'pi pi-box',    color: '#777BB4', bgClass: 'bg-[#777BB4]/10', textClass: 'text-[#777BB4]' },
+  terraform: { label: 'Terraform', icon: 'pi pi-box', color: '#844FBA', bgClass: 'bg-[#844FBA]/10', textClass: 'text-[#844FBA]' },
   file:     { label: 'File',     icon: 'pi pi-folder', color: '#8B8B8B', bgClass: 'bg-gray-500/10',  textClass: 'text-gray-400' },
   binary:   { label: 'Binary',   icon: 'pi pi-file',   color: '#6B7280', bgClass: 'bg-gray-500/10',  textClass: 'text-gray-400' },
 }
@@ -156,6 +158,7 @@ export const REPO_TYPE_FILTERS: SelectOption<string | null>[] = [
   { label: 'Conan',    value: 'conan' },
   { label: 'Hex',      value: 'hexpm' },
   { label: 'PHP',      value: 'php' },
+  { label: 'Terraform', value: 'terraform' },
   { label: 'File',     value: 'file' },
 ]
 
@@ -193,6 +196,7 @@ export const REPO_TYPE_DESCRIPTIONS: Record<string, string> = {
   conan:  'C and C++ packages for Conan',
   hexpm:  'Elixir and Erlang packages for Hex',
   php:    'Composer packages for PHP',
+  terraform: 'Terraform / OpenTofu registry proxy with cooldown and signature checks',
   file:   'Any file, served by path',
 }
 
@@ -227,6 +231,7 @@ export const REPO_TYPE_CREATE_OPTIONS: SelectOption<string>[] = [
   { label: 'PHP (Local)',      value: 'php' },
   { label: 'PHP (Proxy)',      value: 'php-proxy' },
   { label: 'PHP (Group)',      value: 'php-group' },
+  { label: 'Terraform (Proxy)', value: 'terraform-proxy' },
   { label: 'File (Local)',     value: 'file' },
   { label: 'File (Proxy)',     value: 'file-proxy' },
   { label: 'File (Group)',     value: 'file-group' },

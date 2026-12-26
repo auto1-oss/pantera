@@ -180,6 +180,7 @@ public final class AsyncMetricsVerticle extends AbstractVerticle {
                     .eventCategory("configuration")
                     .eventAction("metrics_server_start")
                     .eventOutcome("failure")
+                    .field("destination.port", this.port)
                     .error(ar.cause())
                     .field("log.source", "application")
                     .log();

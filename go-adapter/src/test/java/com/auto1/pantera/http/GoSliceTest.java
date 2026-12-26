@@ -371,7 +371,7 @@ class GoSliceTest {
     @Test
     void uploadInvalidatesRegisteredGoProxyMetadataBaseCache() throws Exception {
         // WS4-go.2: a hosted publish inside a go-group must not stay hidden
-        // behind a sibling go-proxy member's 12h @v/list / @latest TTL cache.
+        // behind a sibling go-proxy member's @v/list / @latest TTL cache.
         // GoMetadataCacheRegistry is the process-wide bridge between the
         // hosted repo's storage (used here) and the proxy repo's storage
         // (simulated below via a direct registration, matching what

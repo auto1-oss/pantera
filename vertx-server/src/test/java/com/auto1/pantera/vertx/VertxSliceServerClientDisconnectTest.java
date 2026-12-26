@@ -64,7 +64,7 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(120)
 final class VertxSliceServerClientDisconnectTest {
 
-    private static final String HOST = "localhost";
+    private static final String HOST = "127.0.0.1";
 
     private static final String CAP = "ClientDisconnectCap";
 

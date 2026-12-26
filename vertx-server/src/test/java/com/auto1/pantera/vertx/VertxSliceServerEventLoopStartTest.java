@@ -47,7 +47,7 @@ final class VertxSliceServerEventLoopStartTest {
             (line, headers, body) -> CompletableFuture.completedFuture(
                 ResponseBuilder.ok().build()
             ),
-            new HttpServerOptions().setPort(0).setHost("localhost"),
+            new HttpServerOptions().setPort(0).setHost("127.0.0.1"),
             Duration.ZERO
         );
     }

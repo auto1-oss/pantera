@@ -273,7 +273,9 @@ public final class SignInFailuresHandler {
     }
 
     private JsonArray passwordItems(final List<SignInFailure> lines) {
-        final Map<String, JsonObject> states = new HashMap<>();
+        // A line is one user at one client address: its state is the one
+        // of that address, with the lock of every address.
+        final Map<List<String>, JsonObject> states = new HashMap<>();
         final JsonArray items = new JsonArray();
         for (final SignInFailure line : lines) {
             items.add(
@@ -283,25 +285,32 @@ public final class SignInFailuresHandler {
                     .put("last_reason", line.reason())
                     .put("first_failure_at", SignInFailuresHandler.iso(line.firstSeen()))
                     .put("last_failure_at", SignInFailuresHandler.iso(line.lastSeen()))
-                    .put("state", states.computeIfAbsent(line.username(), this::state))
+                    .put(
+                        "state",
+                        states.computeIfAbsent(
+                            List.of(line.username(), line.clientIp()),
+                            key -> this.state(line.username(), line.clientIp())
+                        )
+                    )
             );
         }
         return items;
     }
 
     /**
-     * What applies to a user now: the count, a delay, a lock, and the
-     * last unlock by an administrator.
+     * What applies to a user at a client address now: the count, a delay, a
+     * lock, and the last unlock by an administrator.
      *
      * @param name User name
+     * @param address Client address of the line
      * @return State
      */
-    private JsonObject state(final String name) {
+    private JsonObject state(final String name, final String address) {
         final Optional<LockedName> entry = this.logins.details(name);
-        final Admission admission = this.logins.admission(name);
+        final Admission admission = this.logins.admission(name, address);
         final JsonObject state = new JsonObject()
             .put("failures", entry.map(LockedName::failures).orElse(0))
-            .put("locked", this.logins.passwordLocked(name))
+            .put("locked", this.logins.passwordLocked(name, address))
             .put(
                 "locked_at",
                 entry.map(LockedName::lockedAt).map(SignInFailuresHandler::iso).orElse(null)

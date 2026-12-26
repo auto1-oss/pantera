@@ -74,7 +74,8 @@ public final class SecurityPolicySettingsHandler {
         FailedLoginsSettingsLoader.KEY_UNLOCK_AFTER, FailedLoginsSettingsLoader.KEY_FORGET_AFTER,
         FailedLoginsSettingsLoader.KEY_COUNT_KEYS, FailedLoginsSettingsLoader.KEY_LOCK_ALL,
         FailedLoginsSettingsLoader.KEY_SECOND_FACTOR_LIMIT,
-        FailedLoginsSettingsLoader.KEY_SECOND_FACTOR_PAUSE
+        FailedLoginsSettingsLoader.KEY_SECOND_FACTOR_PAUSE,
+        FailedLoginsSettingsLoader.KEY_FULL_LOCK, FailedLoginsSettingsLoader.KEY_FULL_LOCK_ADDRESSES
     );
 
     /**
@@ -201,8 +202,9 @@ public final class SecurityPolicySettingsHandler {
 
     /**
      * The policy of failed sign-ins ("Failed logins" card): the delay and
-     * the lock after wrong passwords, the pause after unconfirmed second
-     * factors.
+     * the lock after wrong passwords, per client address, the lock for every
+     * address after failures from several, the pause after unconfirmed
+     * second factors.
      * @return Section
      */
     static Section failedLogins() {
@@ -226,6 +228,14 @@ public final class SecurityPolicySettingsHandler {
                     .put(
                         FailedLoginsSettingsLoader.KEY_SECOND_FACTOR_PAUSE,
                         String.valueOf(current.secondFactorPauseMinutes())
+                    )
+                    .put(
+                        FailedLoginsSettingsLoader.KEY_FULL_LOCK,
+                        String.valueOf(current.fullLockEnabled())
+                    )
+                    .put(
+                        FailedLoginsSettingsLoader.KEY_FULL_LOCK_ADDRESSES,
+                        String.valueOf(current.fullLockAddresses())
                     );
             },
             merged -> new FailedLoginsConfig(
@@ -238,7 +248,9 @@ public final class SecurityPolicySettingsHandler {
                 Section.parseBoolean(merged, FailedLoginsSettingsLoader.KEY_COUNT_KEYS),
                 Section.parseBoolean(merged, FailedLoginsSettingsLoader.KEY_LOCK_ALL),
                 Section.parseInt(merged, FailedLoginsSettingsLoader.KEY_SECOND_FACTOR_LIMIT),
-                Section.parseInt(merged, FailedLoginsSettingsLoader.KEY_SECOND_FACTOR_PAUSE)
+                Section.parseInt(merged, FailedLoginsSettingsLoader.KEY_SECOND_FACTOR_PAUSE),
+                Section.parseBoolean(merged, FailedLoginsSettingsLoader.KEY_FULL_LOCK),
+                Section.parseInt(merged, FailedLoginsSettingsLoader.KEY_FULL_LOCK_ADDRESSES)
             ),
             () -> {
                 final FailedLoginsSettingsLoader loader = FailedLoginsSettingsLoader.installed();

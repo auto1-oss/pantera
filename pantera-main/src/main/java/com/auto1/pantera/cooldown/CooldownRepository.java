@@ -1033,6 +1033,29 @@ public final class CooldownRepository {
     }
 
     /**
+     * Mark a single ACTIVE block {@code INACTIVE} (manual release) without
+     * writing a history row. For a row an unblock created itself, only to
+     * hold the release under a second name: the unblock is already in the
+     * history under the name that was blocked.
+     * @param blockId Id of the row in {@code artifact_cooldowns}.
+     * @param actor Username performing the release.
+     * @return {@code true} when an ACTIVE row was released.
+     */
+    public boolean release(final long blockId, final String actor) {
+        final String sql = "UPDATE artifact_cooldowns SET status = 'INACTIVE', "
+            + "unblocked_at = ?, unblocked_by = ? WHERE id = ? AND status = 'ACTIVE'";
+        try (Connection conn = this.dataSource.getConnection();
+            PreparedStatement upd = conn.prepareStatement(sql)) {
+            upd.setLong(1, Instant.now().toEpochMilli());
+            upd.setString(2, actor);
+            upd.setLong(3, blockId);
+            return upd.executeUpdate() > 0;
+        } catch (final SQLException err) {
+            throw new IllegalStateException("release failed", err);
+        }
+    }
+
+    /**
      * Delete manually released ({@code INACTIVE}) rows whose cooldown window
      * has ended. They were archived to history at release time, so this is a
      * plain delete. Mirrors the V144 {@code purge-released-cooldowns} cron.

@@ -24,6 +24,6 @@ python -m build
 #Verify metadata
 twine check dist/*
 
-#Publish to Artipie
-twine upload --repository-url http://localhost:8081/pypi -u artipie -p artipie dist/*
+#Publish to Pantera
+twine upload --repository-url http://localhost:8081/pypi -u <user> -p <password> dist/*
 ```

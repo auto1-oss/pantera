@@ -280,6 +280,50 @@ final class GroupResolverTest {
     }
 
     @Test
+    void memberThatCannotCheckCooldownDoesNotEndTheWalk() {
+        // Proxy A has no copy and its cooldown cannot check the version: it
+        // answers 403 "unavailable". Proxy B holds the version in its cache:
+        // the group serves B's copy.
+        final RecordingIndex idx = new RecordingIndex(Optional.of(List.of()));
+        final AtomicInteger laterCalls = new AtomicInteger();
+        final Map<String, Slice> slices = new HashMap<>();
+        slices.put(PROXY_A, cooldownSlice(RsStatus.FORBIDDEN, "unavailable"));
+        slices.put(PROXY_B, countingSlice(laterCalls, RsStatus.OK));
+        final GroupResolver resolver = buildResolver(
+            idx, List.of(PROXY_A, PROXY_B), Set.of(PROXY_A, PROXY_B), buildNegativeCache(), slices
+        );
+        final Response resp = resolver.response(
+            new RequestLine("GET", JAR_PATH), Headers.EMPTY, Content.EMPTY
+        ).join();
+        assertEquals(200, resp.status().code(), "the cached copy of a later member is served");
+        assertEquals(1, laterCalls.get(), "the later member is asked");
+    }
+
+    @Test
+    void cannotCheckIsTheAnswerWhenNoMemberServes() {
+        final RecordingIndex idx = new RecordingIndex(Optional.of(List.of()));
+        final NegativeCache negCache = buildNegativeCache();
+        final Map<String, Slice> slices = new HashMap<>();
+        slices.put(PROXY_A, cooldownSlice(RsStatus.FORBIDDEN, "unavailable"));
+        slices.put(PROXY_B, notFoundSlice());
+        final GroupResolver resolver = buildResolver(
+            idx, List.of(PROXY_A, PROXY_B), Set.of(PROXY_A, PROXY_B), negCache, slices
+        );
+        final Response resp = resolver.response(
+            new RequestLine("GET", JAR_PATH), Headers.EMPTY, Content.EMPTY
+        ).join();
+        assertEquals(403, resp.status().code(), "the member's refusal is the answer");
+        assertEquals(List.of("unavailable"),
+            resp.headers().values("X-Pantera-Cooldown"), "marker preserved");
+        assertEquals("{\"error\":\"version in cooldown\"}",
+            new String(resp.body().asBytes(), java.nio.charset.StandardCharsets.UTF_8),
+            "the member's body is relayed");
+        assertFalse(negCache.isKnown404(new com.auto1.pantera.http.cache.NegativeCacheKey(
+            GROUP, REPO_TYPE, PARSED_NAME, PARSED_VERSION)),
+            "nothing is negative-cached");
+    }
+
+    @Test
     void cooldownForbiddenIsRelayedWithBody() {
         final RecordingIndex idx = new RecordingIndex(Optional.of(List.of()));
         final Map<String, Slice> slices = new HashMap<>();
@@ -1861,6 +1905,14 @@ final class GroupResolverTest {
      * Minimal no-op index base class.
      */
     private static class NopIndex implements ArtifactIndex {
+
+        @Override
+        public CompletableFuture<Integer> removeVersion(
+            final String repoName, final String name, final String version
+        ) {
+            return CompletableFuture.completedFuture(0);
+        }
+
         @Override
         public CompletableFuture<Void> index(final ArtifactDocument doc) {
             return CompletableFuture.completedFuture(null);

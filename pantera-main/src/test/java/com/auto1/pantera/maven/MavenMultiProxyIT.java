@@ -41,17 +41,20 @@ final class MavenMultiProxyIT {
                 () -> TestDeployment.PanteraContainer.defaultDefinition()
                     .withRepoConfig("maven/maven-multi-proxy.yml", "my-maven")
                     .withRepoConfig("maven/maven-multi-proxy-port.yml", "my-maven-port")
+                    .withUser("security/users/alice.yaml", "alice")
                     .withExposedPorts(8081)
             ),
             new MapEntry<>(
                 "pantera-empty",
                 () -> TestDeployment.PanteraContainer.defaultDefinition()
                     .withRepoConfig("maven/maven.yml", "empty-maven")
+                    .withUser("security/users/alice.yaml", "alice")
             ),
             new MapEntry<>(
                 "pantera-origin",
                 () -> TestDeployment.PanteraContainer.defaultDefinition()
                     .withRepoConfig("maven/maven.yml", "origin-maven")
+                    .withUser("security/users/alice.yaml", "alice")
             )
         ),
         () -> new TestDeployment.ClientContainer("pantera/maven-tests:1.0")
@@ -68,7 +71,7 @@ final class MavenMultiProxyIT {
         this.containers.putResourceToPantera(
             "pantera-origin",
             "com/auto1/pantera/helloworld/maven-metadata.xml",
-            "/var/pantera/data/origin-maven/com/pantera/helloworld/maven-metadata.xml"
+            "/var/pantera/data/origin-maven/com/auto1/pantera/helloworld/maven-metadata.xml"
         );
         MavenITCase.getResourceFiles("com/auto1/pantera/helloworld/0.1")
             .stream().map(item -> String.join("/", "com/auto1/pantera/helloworld/0.1", item))

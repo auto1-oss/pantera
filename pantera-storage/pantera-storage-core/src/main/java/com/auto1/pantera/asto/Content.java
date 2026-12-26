@@ -11,12 +11,12 @@
 package com.auto1.pantera.asto;
 
 import com.auto1.pantera.asto.log.EcsLogger;
+import com.auto1.pantera.asto.misc.Jsonp;
 import hu.akarnokd.rxjava2.interop.SingleInterop;
 import io.reactivex.Flowable;
 import org.reactivestreams.Publisher;
 import org.reactivestreams.Subscriber;
 
-import javax.json.Json;
 import javax.json.JsonObject;
 import javax.json.JsonReader;
 import java.io.InputStream;
@@ -153,7 +153,7 @@ public interface Content extends Publisher<ByteBuffer> {
      */
     default CompletableFuture<JsonObject> asJsonObjectFuture() {
         return this.asStringFuture().thenApply(val -> {
-            try (JsonReader reader = Json.createReader(new StringReader(val))) {
+            try (JsonReader reader = Jsonp.PROVIDER.createReader(new StringReader(val))) {
                 return reader.readObject();
             }
         });

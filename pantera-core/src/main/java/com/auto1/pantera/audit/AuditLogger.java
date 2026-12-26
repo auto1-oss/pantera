@@ -86,6 +86,12 @@ public final class AuditLogger {
     /** {@code event.reason} — cooldown policy denied the fetch. */
     public static final String REASON_COOLDOWN_ACTIVE = "cooldown_active";
 
+    /**
+     * Failure reason: cooldown could not check the version, which is not
+     * cached, so it was refused.
+     */
+    public static final String REASON_COOLDOWN_UNAVAILABLE = "cooldown_unavailable";
+
     /** {@code event.reason} — the artifact does not exist locally or upstream. */
     public static final String REASON_NOT_FOUND = "not_found";
 

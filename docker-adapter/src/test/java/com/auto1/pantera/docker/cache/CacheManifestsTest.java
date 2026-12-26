@@ -329,13 +329,14 @@ final class CacheManifestsTest {
 
     /**
      * Fault-injection: if the first child of a manifest list cannot be
-     * fetched (upstream hiccup, GC, permission surprise), releaseTimestamp
-     * must fall through to empty rather than throwing. The existing
-     * "no release date → allow" branch in JdbcCooldownService then
-     * preserves the pre-fix behaviour on transient failures.
+     * fetched (upstream hiccup, GC, permission surprise), the release date
+     * cannot be read. The copy goes on without a date and nothing throws,
+     * but the date is not "no date": the inspector fails the lookup of the
+     * tag and of the manifest, so cooldown cannot check them (up to 2.2.20
+     * it read "no date" and allowed them).
      */
     @Test
-    void manifestListChildMissingFallsThroughToEmpty() throws Exception {
+    void manifestListChildMissingCannotBeChecked() throws Exception {
         final Digest childDigest = new Digest.Sha256(
             "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
         );
@@ -385,8 +386,17 @@ final class CacheManifestsTest {
         Assertions.assertNotNull(recorded, "Event should still be queued even without release date");
         Assertions.assertTrue(
             recorded.releaseDate().isEmpty(),
-            "Release date must be empty when the child cannot be resolved — "
-                + "the cooldown service treats this as 'unknown, allow' on purpose"
+            "Release date must be empty when the child cannot be resolved"
+        );
+        Assertions.assertThrows(
+            java.util.concurrent.CompletionException.class,
+            () -> inspector.releaseDate("library/nginx", "latest").join(),
+            "the tag cannot be checked"
+        );
+        Assertions.assertThrows(
+            java.util.concurrent.CompletionException.class,
+            () -> inspector.releaseDate("library/nginx", listManifest.digest().string()).join(),
+            "nor can the manifest"
         );
     }
 

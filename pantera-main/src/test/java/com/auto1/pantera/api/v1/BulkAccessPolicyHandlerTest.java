@@ -156,6 +156,90 @@ public final class BulkAccessPolicyHandlerTest extends AsyncApiTestBase {
     }
 
     @Test
+    void writeOnProxySkippedWithReason(final Vertx vertx, final VertxTestContext ctx)
+        throws Exception {
+        this.seed(vertx, "bulk-write-proxy", proxyBody());
+        final JsonObject body = new JsonObject()
+            .put("selector", new JsonObject().put("type", "all")
+                .put("names", new JsonArray().add("bulk-write-proxy")))
+            .put("anonymous_write", true);
+        final JsonObject json = this.postBulk(vertx, body).bodyAsJsonObject();
+        Assertions.assertEquals(0, json.getJsonArray("updated").size(), "nothing is updated");
+        final JsonArray skipped = json.getJsonArray("skipped");
+        Assertions.assertEquals(1, skipped.size(), "the proxy is skipped");
+        Assertions.assertEquals(
+            "anonymous_write_not_hosted", skipped.getJsonObject(0).getString("reason"),
+            "with the reason"
+        );
+        Assertions.assertFalse(
+            this.fetch(vertx, "bulk-write-proxy").getJsonObject("repo")
+                .containsKey("anonymous_write"),
+            "the stored config is untouched"
+        );
+        ctx.completeNow();
+    }
+
+    @Test
+    void terraformProxyKeepsAnonymousRead(final Vertx vertx, final VertxTestContext ctx)
+        throws Exception {
+        this.seed(
+            vertx, "bulk-tf",
+            new JsonObject().put(
+                "repo",
+                new JsonObject()
+                    .put("type", "terraform-proxy")
+                    .put("storage", new JsonObject().put("type", "fs").put("path", "/tmp"))
+                    .put("anonymous_read", true)
+                    .put(
+                        "remotes",
+                        new JsonArray().add(
+                            new JsonObject().put("url", "https://registry.terraform.io")
+                        )
+                    )
+            )
+        );
+        final JsonObject json = this.postBulk(
+            vertx,
+            new JsonObject()
+                .put(
+                    "selector",
+                    new JsonObject().put("type", "all")
+                        .put("names", new JsonArray().add("bulk-tf"))
+                )
+                .put("anonymous_read", false)
+        ).bodyAsJsonObject();
+        Assertions.assertEquals(0, json.getJsonArray("updated").size(), "nothing is updated");
+        Assertions.assertEquals(
+            "anonymous_read_required",
+            json.getJsonArray("skipped").getJsonObject(0).getString("reason"),
+            "with the reason"
+        );
+        Assertions.assertTrue(
+            this.fetch(vertx, "bulk-tf").getJsonObject("repo").getBoolean("anonymous_read"),
+            "the stored config is untouched"
+        );
+        ctx.completeNow();
+    }
+
+    @Test
+    void readDefaultsFalseForProxy(final Vertx vertx, final VertxTestContext ctx)
+        throws Exception {
+        this.seed(vertx, "bulk-read-proxy", proxyBody());
+        final JsonObject body = new JsonObject()
+            .put("selector", new JsonObject().put("type", "proxy")
+                .put("names", new JsonArray().add("bulk-read-proxy")))
+            .put("anonymous_read", true);
+        final JsonObject json = this.postBulk(vertx, body).bodyAsJsonObject();
+        final JsonArray updated = json.getJsonArray("updated");
+        Assertions.assertEquals(1, updated.size(), "the flag changed, so it is updated");
+        Assertions.assertFalse(
+            updated.getJsonObject(0).getJsonObject("previous").getBoolean("anonymous_read"),
+            "an unset anonymous_read reads as false on a proxy, as the gate treats it"
+        );
+        ctx.completeNow();
+    }
+
+    @Test
     void noOverridesReturns400(final Vertx vertx, final VertxTestContext ctx)
         throws Exception {
         final JsonObject body = new JsonObject()

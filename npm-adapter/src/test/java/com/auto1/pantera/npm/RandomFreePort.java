@@ -28,7 +28,11 @@ public final class RandomFreePort {
      * @throws IOException if fails to open port
      */
     public RandomFreePort() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0)) {
+        try (ServerSocket socket = new ServerSocket()) {
+            // No address reuse: a port that another program holds on one address
+            // must not look free.
+            socket.setReuseAddress(false);
+            socket.bind(new java.net.InetSocketAddress(0));
             this.port = socket.getLocalPort();
         }
     }

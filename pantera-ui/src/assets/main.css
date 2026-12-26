@@ -119,6 +119,9 @@ body {
 
 /* Tooltip: prevent line breaks */
 .p-tooltip .p-tooltip-text { white-space: nowrap !important; }
+/* Help text of an info icon (InfoTip) wraps at a readable width */
+.p-tooltip.info-tip { max-width: 26rem; }
+.p-tooltip.info-tip .p-tooltip-text { white-space: normal !important; line-height: 1.4; }
 
 /* Scrollbar */
 ::-webkit-scrollbar { width: 6px; height: 6px; }

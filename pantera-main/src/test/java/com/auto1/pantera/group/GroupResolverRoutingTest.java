@@ -639,6 +639,14 @@ final class GroupResolverRoutingTest {
      * Index whose {@code locateByName} answer can be changed mid-test.
      */
     private static final class MutableIndex implements ArtifactIndex {
+
+        @Override
+        public CompletableFuture<Integer> removeVersion(
+            final String repoName, final String name, final String version
+        ) {
+            return CompletableFuture.completedFuture(0);
+        }
+
         private final AtomicReference<List<String>> repos;
 
         MutableIndex(final List<String> repos) {

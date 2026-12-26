@@ -73,6 +73,7 @@ final class SecurityAuditProxySlice implements Slice {
                 if ("host".equals(name)
                     || "authorization".equals(name)
                     || "pantera_login".equals(name)
+                    || name.startsWith("x-pantera-")  // internal: grant, member call, context
                     || name.startsWith("x-real")      // x-real-ip, etc.
                     || name.startsWith("x-forwarded") // x-forwarded-for, x-forwarded-proto
                     || name.startsWith("x-fullpath")  // internal pantera header

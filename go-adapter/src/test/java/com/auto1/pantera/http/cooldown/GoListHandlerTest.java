@@ -329,6 +329,62 @@ final class GoListHandlerTest {
     }
 
     @Test
+    void listAndLatestDecideByDateWhenCooldownCannotCheck() throws Exception {
+        this.upstream.put(
+            "/github.com/foo/bar/@v/list",
+            "v1.0.0\nv1.1.0\nv1.2.0\nv1.3.0\n"
+        );
+        this.upstream.put(
+            "/github.com/foo/bar/@latest",
+            "{\"Version\":\"v1.3.0\",\"Time\":\"2024-05-12T00:00:00Z\"}"
+        );
+        this.cooldown.unchecked();
+        final CooldownInspector dated = new DatedInspector();
+        final GoMetadataBaseLoader loader = newBaseLoader(this.upstream, this.cacheStorage);
+        final Response list = new GoListHandler(
+            loader, this.cooldown, dated, "go-proxy", "go-test"
+        ).handle(
+            new RequestLine(RqMethod.GET, "/github.com/foo/bar/@v/list"),
+            com.auto1.pantera.http.Headers.EMPTY,
+            "alice"
+        ).get();
+        assertThat(
+            "old and undated kept; young and failed-date hidden",
+            new String(bodyToBytes(list), StandardCharsets.UTF_8),
+            equalTo("v1.0.0\nv1.2.0\n")
+        );
+        final Response latest = new GoLatestHandler(
+            loader, this.cooldown, dated, "go-proxy", "go-test"
+        ).handle(
+            new RequestLine(RqMethod.GET, "/github.com/foo/bar/@latest"),
+            com.auto1.pantera.http.Headers.EMPTY,
+            "alice"
+        ).get();
+        assertThat(
+            "latest falls back past the hidden versions",
+            MAPPER.readTree(bodyToBytes(latest)).get("Version").asText(),
+            equalTo("v1.2.0")
+        );
+    }
+
+    @Test
+    void allHiddenWhileCooldownCannotCheckSaysSo() throws Exception {
+        this.upstream.put("/github.com/foo/bar/@v/list", "v1.1.0\n");
+        this.cooldown.unchecked();
+        final Response resp = new GoListHandler(
+            newBaseLoader(this.upstream, this.cacheStorage), this.cooldown,
+            new DatedInspector(), "go-proxy", "go-test"
+        ).handle(
+            new RequestLine(RqMethod.GET, "/github.com/foo/bar/@v/list"),
+            com.auto1.pantera.http.Headers.EMPTY,
+            "alice"
+        ).get();
+        assertThat(
+            resp.headers().values("X-Pantera-Cooldown"), equalTo(List.of("unavailable"))
+        );
+    }
+
+    @Test
     void integrationBothHandlersCoexistOnSameRepo() throws Exception {
         // Seed three versions; block v1.1.0. /@v/list must drop it AND
         // /@latest must not fall back because its version (v1.2.0) is allowed.
@@ -527,6 +583,16 @@ final class GoListHandlerTest {
     private static final class ScriptedCooldown implements CooldownService {
         private final Set<String> blocked = new HashSet<>();
         private final AtomicInteger evaluateCalls = new AtomicInteger(0);
+        private volatile boolean unchecked;
+
+        void unchecked() {
+            this.unchecked = true;
+        }
+
+        @Override
+        public java.time.Duration window(final CooldownRequest request) {
+            return java.time.Duration.ofDays(7);
+        }
 
         void block(final String... versions) {
             for (final String v : versions) {
@@ -548,6 +614,9 @@ final class GoListHandlerTest {
             final CooldownRequest request, final CooldownInspector inspector
         ) {
             this.evaluateCalls.incrementAndGet();
+            if (this.unchecked) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
             if (!this.blocked.contains(request.version())) {
                 return CompletableFuture.completedFuture(CooldownResult.allowed());
             }
@@ -582,6 +651,41 @@ final class GoListHandlerTest {
         @Override
         public CompletableFuture<List<CooldownBlock>> activeBlocks(
             final String repoType, final String repoName
+        ) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+    }
+
+    /**
+     * Inspector: v1.0.0 released long ago, v1.1.0 yesterday, v1.2.0 has no
+     * date, the lookup of v1.3.0 fails.
+     */
+    private static final class DatedInspector implements CooldownInspector {
+
+        @Override
+        public CompletableFuture<Optional<Instant>> releaseDate(
+            final String artifact, final String version
+        ) {
+            final CompletableFuture<Optional<Instant>> res;
+            if ("v1.0.0".equals(version)) {
+                res = CompletableFuture.completedFuture(
+                    Optional.of(Instant.parse("2024-01-01T00:00:00Z"))
+                );
+            } else if ("v1.1.0".equals(version)) {
+                res = CompletableFuture.completedFuture(
+                    Optional.of(Instant.now().minus(java.time.Duration.ofDays(1)))
+                );
+            } else if ("v1.3.0".equals(version)) {
+                res = CompletableFuture.failedFuture(new IllegalStateException("proxy down"));
+            } else {
+                res = CompletableFuture.completedFuture(Optional.empty());
+            }
+            return res;
+        }
+
+        @Override
+        public CompletableFuture<List<CooldownDependency>> dependencies(
+            final String artifact, final String version
         ) {
             return CompletableFuture.completedFuture(List.of());
         }

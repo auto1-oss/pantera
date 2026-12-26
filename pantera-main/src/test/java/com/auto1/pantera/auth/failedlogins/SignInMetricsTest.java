@@ -153,7 +153,7 @@ final class SignInMetricsTest {
         this.logins.unlock("alice", "root");
         this.logins.failed("bob", LoginOrigin.UNKNOWN);
         this.clock.set(this.clock.get().plusSeconds(30L * 60L));
-        this.logins.admission("bob");
+        this.logins.admission("bob", "");
         this.logins.failed("carol", LoginOrigin.UNKNOWN);
         this.logins.failed("dave", LoginOrigin.UNKNOWN);
         this.policy.set(new FailedLoginsConfig(0, 1, 60, 0, 0, 0, false));

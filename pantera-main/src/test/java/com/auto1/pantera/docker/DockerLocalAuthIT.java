@@ -45,8 +45,17 @@ final class DockerLocalAuthIT {
 
     @AfterEach
     void tearDown() {
-        client.stop();
-        server.close();
+        // The server holds a fixed port: close it even when the client did
+        // not start, or every later test fails to bind.
+        try {
+            if (client != null) {
+                client.stop();
+            }
+        } finally {
+            if (server != null) {
+                server.close();
+            }
+        }
     }
 
     @Test

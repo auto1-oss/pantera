@@ -216,17 +216,57 @@ final class DownloadPackageSliceCooldownEtagTest {
     }
 
     @Test
-    void cooldownBackendFailureStillServesUnfiltered() {
+    void cooldownBackendFailureServesTheListDecidedByReleaseDate() {
+        final FailingFilterService service = new FailingFilterService(
+            new IllegalStateException("db down", new java.sql.SQLException("connection refused"))
+        );
         MatcherAssert.assertThat(
             "a database outage does not break installs",
-            this.statusWhenFilterFails(
-                new IllegalStateException("db down", new java.sql.SQLException("connection refused"))
-            ),
-            new IsEqual<>(200)
+            this.statusWhenFilterFails(service), new IsEqual<>(200)
+        );
+        MatcherAssert.assertThat(
+            "the packument is decided by release date, not served unfiltered",
+            service.dated.get(), new IsEqual<>(1)
         );
     }
 
+    @Test
+    void allHiddenWhileCooldownCannotCheckSaysSo() {
+        final Storage storage = new InMemoryStorage();
+        this.saveFilesToStorage(storage);
+        try (
+            VertxSliceServer server = new VertxSliceServer(
+                DownloadPackageSliceCooldownEtagTest.VERTX,
+                new DownloadPackageSlice(
+                    new NpmProxy(storage, new SliceSimple(ResponseBuilder.notFound().build())),
+                    new PackagePath("ctx"),
+                    Optional.empty(),
+                    new FailingFilterService(
+                        new com.auto1.pantera.cooldown.metadata.AllVersionsBlockedException(
+                            PKG, java.util.Set.of("1.0.0"), true
+                        )
+                    ),
+                    "npm",
+                    "npm-proxy"
+                ),
+                0
+            )
+        ) {
+            final int bound = server.start();
+            MatcherAssert.assertThat(
+                WebClient.create(DownloadPackageSliceCooldownEtagTest.VERTX)
+                    .getAbs(String.format("http://127.0.0.1:%d/ctx/%s", bound, PKG))
+                    .rxSend().blockingGet().getHeader("X-Pantera-Cooldown"),
+                new IsEqual<>("unavailable")
+            );
+        }
+    }
+
     private int statusWhenFilterFails(final Throwable failure) {
+        return this.statusWhenFilterFails(new FailingFilterService(failure));
+    }
+
+    private int statusWhenFilterFails(final FailingFilterService service) {
         final Storage storage = new InMemoryStorage();
         this.saveFilesToStorage(storage);
         try (
@@ -239,7 +279,7 @@ final class DownloadPackageSliceCooldownEtagTest {
                     ),
                     new PackagePath("ctx"),
                     Optional.empty(),
-                    new FailingFilterService(failure),
+                    service,
                     "npm",
                     "npm-proxy"
                 ),
@@ -343,8 +383,24 @@ final class DownloadPackageSliceCooldownEtagTest {
 
         private final Throwable failure;
 
+        /**
+         * Lists decided by release date.
+         */
+        private final java.util.concurrent.atomic.AtomicInteger dated =
+            new java.util.concurrent.atomic.AtomicInteger();
+
         FailingFilterService(final Throwable failure) {
             this.failure = failure;
+        }
+
+        @Override
+        public <T> CompletableFuture<byte[]> filterByReleaseDates(
+            final String repoType, final String repoName, final String packageName,
+            final byte[] rawMetadata, final MetadataParser<T> parser,
+            final MetadataFilter<T> filter, final MetadataRewriter<T> rewriter
+        ) {
+            this.dated.incrementAndGet();
+            return CompletableFuture.completedFuture(rawMetadata);
         }
 
         @Override

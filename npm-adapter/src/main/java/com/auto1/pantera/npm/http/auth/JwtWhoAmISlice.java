@@ -16,6 +16,7 @@ import com.auto1.pantera.http.log.EcsLogger;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.auth.AuthUser;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqHeaders;
 import java.util.concurrent.CompletableFuture;
@@ -45,9 +46,12 @@ public final class JwtWhoAmISlice implements Slice {
                 .findFirst()
                 .orElse(null);
 
-            if (username == null || username.isEmpty()) {
+            if (username == null || username.isEmpty()
+                || AuthUser.ANONYMOUS.name().equals(username)) {
+                // No login, or the "anonymous" identity of a repository that
+                // allows anonymous reads: nobody is logged in.
                 EcsLogger.warn("com.auto1.pantera.npm")
-                    .message("NPM whoami called without authentication")
+                    .message("NPM whoami called without a logged-in user")
                     .eventCategory("authentication")
                     .eventAction("whoami")
                     .eventOutcome("failure")

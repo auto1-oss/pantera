@@ -59,6 +59,8 @@ Every 5xx response that Pantera generates internally carries an `X-Pantera-Fault
 
 **Action:** Usually resolves within a refetch cycle. If sustained, verify the upstream registry is not itself serving drift; the corresponding cache entry is naturally absent so the next client request re-fetches from scratch.
 
+**A file sent while it was checked.** A PyPI proxy sends a wheel or sdist to the client as it arrives and checks it against the hashes its stored project page lists for it (the `hashes` of the PEP 691 JSON page, the `#sha256=` of the HTML page's link). When they differ the client has already had a `200`, and pip, uv or Poetry refuse the file on their own check of the same hash; the proxy does not store it. The same counter counts it, and an `ERROR` (`event.action: cache_write`, `event.outcome: integrity_failure`) names the file, the hash the page lists (`index_claim=`) and the hash of the bytes (`computed=`). A file whose project page is not stored, or does not list it, is stored unchecked. If the mismatch persists, compare the upstream's page with its file: an index whose page and files come from different mirrors or epochs shows this.
+
 ---
 
 ## AllProxiesFailed pass-through (behavior change in v2.2.0)
@@ -86,6 +88,12 @@ The 2.2.0 release ships four alert-specific runbooks under `docs/runbooks/`. Ope
 | `bulkhead-overflow` | [Bulkhead Overflow](../runbooks/bulkhead-overflow.md) |
 | `upstream-429-sustained` | [Upstream 429 Sustained](../runbooks/upstream-429-sustained.md) |
 | `low-conditional-get-hit-rate` | [Low Conditional-GET Hit Rate](../runbooks/low-conditional-get-hit-rate.md) |
+
+From 2.2.21 one more runbook covers the open-files alert (`process_files_open_files / process_files_max_files > 0.8` for 5 minutes, see [Monitoring](monitoring.md#alerting-recommendations)):
+
+| Alert | Runbook |
+|---|---|
+| file descriptors running out | [File descriptors running out](../runbooks/file-descriptors.md) |
 
 Each runbook covers what the signal means, the metric to confirm the diagnosis, and the immediate operator action. The companion Grafana dashboards live under [Observability: Grafana Dashboards](../observability/dashboards.md).
 

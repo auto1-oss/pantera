@@ -68,6 +68,7 @@ import com.auto1.pantera.pypi.cooldown.PypiMetadataRewriter;
  *   <li>php, php-proxy &rarr; Composer bundle</li>
  *   <li>gradle &rarr; reuses Maven bundle</li>
  *   <li>file-proxy &rarr; 403 factory only (no metadata)</li>
+ *   <li>terraform-proxy &rarr; 403 factory only</li>
  * </ul>
  *
  * @since 2.2.0
@@ -215,6 +216,13 @@ public final class CooldownWiring {
         // used when FileProxySlice blocks a fetch. Without it a block threw
         // IllegalStateException from getOrThrow and surfaced as a 5xx.
         responses.register(new FileProxyCooldownResponseFactory());
+
+        // --- terraform-proxy ---
+        // The versions lists are filtered by the handlers themselves; only the
+        // 403 factory is registered here, for a blocked download.
+        responses.register(
+            new com.auto1.pantera.terraform.TerraformCooldownResponseFactory()
+        );
 
         EcsLogger.info("com.auto1.pantera.cooldown")
             .message("Registered cooldown adapter bundles: " + adapters.registeredTypes()

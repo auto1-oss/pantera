@@ -62,6 +62,22 @@ class ValidFilenameTest {
         );
     }
 
+    @ParameterizedTest
+    @CsvSource({
+        "six,1.16.0,six-1.16.0-py2.py3-none-any.whl,true",
+        "six,1.16.0,six-1.16.0-py3.-none-any.whl,false",
+        "six,1.16.0,six-1.16.0-py3-none-any_whl,false"
+    })
+    void checksPythonTagSetAndExtension(final String name, final String version,
+        final String filename, final boolean valid) {
+        MatcherAssert.assertThat(
+            new ValidFilename(
+                new PackageInfo.FromMetadata(this.metadata(name, version)), filename
+            ).valid(),
+            new IsEqual<>(valid)
+        );
+    }
+
     private String metadata(final String name, final String version) {
         return String.join(
             "\n",

@@ -81,6 +81,11 @@ public final class AuthHandler {
     private static final String PAUSED = "sign_in_paused";
 
     /**
+     * Reason of a token request without a usable user name or password.
+     */
+    private static final String MISSING_FIELD = "sign_in_field_missing";
+
+    /**
      * Status of a sign-in that could not be checked.
      */
     private static final int UNAVAILABLE = 503;
@@ -218,8 +223,38 @@ public final class AuthHandler {
             ApiResponse.sendError(ctx, 400, "BAD_REQUEST", "Request body is required");
             return;
         }
-        final String name = body.getString("name");
-        final String pass = body.getString("pass");
+        final Object rawname = body.getValue("name");
+        final Object rawpass = body.getValue("pass");
+        final boolean noname = !(rawname instanceof String) || ((String) rawname).isEmpty();
+        final boolean nopass = !(rawpass instanceof String) || ((String) rawpass).isEmpty();
+        if (noname || nopass) {
+            // A request without both fields is malformed (a client that
+            // sends "password", say): it is not a failed login, is not
+            // counted and never reaches the chain.
+            final String message;
+            if (noname && nopass) {
+                message = "Fields 'name' and 'pass' are required";
+            } else if (noname) {
+                message = "Field 'name' is required and must be a non-empty string";
+            } else {
+                message = "Field 'pass' is required and must be a non-empty string";
+            }
+            EcsLogger.info("com.auto1.pantera.api.v1")
+                .message("Sign-in request refused: " + message)
+                .eventCategory("authentication")
+                .eventAction("api_request")
+                .eventOutcome("failure")
+                .field("event.reason", AuthHandler.MISSING_FIELD)
+                .field("http.request.method", "POST")
+                .field("url.path", ctx.request().path())
+                .field("http.response.status_code", 400)
+                .field("log.source", "application")
+                .log();
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST", message);
+            return;
+        }
+        final String name = (String) rawname;
+        final String pass = (String) rawpass;
         final String mfa = body.getString("mfa_code");
         // Failed sign-ins are decided inside the chain, by the failed-logins
         // policy, for this endpoint and for repository clients alike: a
@@ -343,15 +378,19 @@ public final class AuthHandler {
 
     /**
      * The session of a user who signed in through an identity provider's
-     * button. A locked user gets none: the lock holds for every way in.
+     * button. A user locked at the client address of the sign-in, or at
+     * every address, gets none: the lock holds for every way in.
      *
      * @param username User name
      * @param provider Provider type
+     * @param address Client address of the sign-in, null when unknown
      * @return Token pair
      * @throws LockedAccount When the user is locked after failed logins
      */
-    Tokens.TokenPair ssoSession(final String username, final String provider) {
-        if (this.failedLogins != null && this.failedLogins.locked(username)) {
+    Tokens.TokenPair ssoSession(
+        final String username, final String provider, final String address
+    ) {
+        if (this.failedLogins != null && this.failedLogins.locked(username, address)) {
             throw new LockedAccount(username);
         }
         return this.tokens.generatePair(new AuthUser(username, provider));
@@ -537,6 +576,9 @@ public final class AuthHandler {
         final RoutingContext ctx, final String code, final String provider,
         final String callbackUrl, final String expectedNonce
     ) {
+        // Where the sign-in comes from, read before the hop: a lock of that
+        // address refuses the session.
+        final String address = AuthHandler.clientIp(ctx);
         CompletableFuture.supplyAsync(
             (java.util.function.Supplier<Tokens.TokenPair>) () -> {
                 final javax.json.JsonObject prov = findProvider(provider);
@@ -876,7 +918,7 @@ public final class AuthHandler {
                     .field("log.source", "application")
                     .log();
                 // Generate Pantera JWT pair, unless the user is locked.
-                return AuthHandler.this.ssoSession(username, provider);
+                return AuthHandler.this.ssoSession(username, provider, address);
             },
             HandlerExecutor.get()
         ).whenComplete((pair, err) -> {
@@ -1342,7 +1384,7 @@ public final class AuthHandler {
                         )
                     );
                 }
-            } else {
+            } else if (this.users instanceof com.auto1.pantera.db.dao.UserDao) {
                 // Authenticated JWT but no matching DB row — this is the
                 // root cause of "/me returns empty permissions". Most
                 // likely a username case/format mismatch between the
@@ -1355,6 +1397,16 @@ public final class AuthHandler {
                     .eventCategory("authentication")
                     .eventAction("me_user_lookup")
                     .eventOutcome("failure")
+                    .field("user.name", sub)
+                    .field("log.source", "application")
+                    .log();
+            } else {
+                // Without a database the users are the files of the policy
+                // storage, and a user without a file (the env user) is usual.
+                EcsLogger.debug("com.auto1.pantera.api.v1")
+                    .message("/me: authenticated user has no user file in the policy storage")
+                    .eventCategory("authentication")
+                    .eventAction("me_user_lookup")
                     .field("user.name", sub)
                     .field("log.source", "application")
                     .log();
@@ -1474,8 +1526,9 @@ public final class AuthHandler {
     }
 
     /**
-     * Client address of a sign-in, for the failed-logins records and the
-     * sign-in failures report (SecOps import-misc, B16).
+     * Client address of a sign-in, for the failed-logins records, the lock
+     * of that address and the sign-in failures report (SecOps import-misc,
+     * B16). The management API keys its token lock checks on it too.
      * Forwarding headers are client-supplied: they count only when the
      * deployment declares a trusted reverse proxy
      * ({@code trust_forwarded_headers}); otherwise the TCP peer is used.
@@ -1488,7 +1541,7 @@ public final class AuthHandler {
      * @param ctx Routing context
      * @return Client IP, or {@code null} when indeterminable
      */
-    private static String clientIp(final RoutingContext ctx) {
+    static String clientIp(final RoutingContext ctx) {
         final io.vertx.core.http.HttpServerRequest req = ctx.request();
         final io.vertx.core.net.SocketAddress remote = req.remoteAddress();
         return new com.auto1.pantera.api.ClientIpResolver(

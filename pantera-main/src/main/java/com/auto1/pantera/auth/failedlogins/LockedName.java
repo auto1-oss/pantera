@@ -16,6 +16,8 @@ import java.time.Instant;
  * A user name with a recorded lock.
  *
  * @param name User name as it is counted (lower case)
+ * @param address Client address of the row, {@link FailedLoginStore#USER_WIDE} for
+ *  the lock of the user for every address, empty when the address was not known
  * @param lockedAt Time of the lock
  * @param failures Failed logins counted
  * @param lastFailure Time of the last failed login
@@ -23,6 +25,6 @@ import java.time.Instant;
  * @since 2.2.15
  */
 public record LockedName(
-    String name, Instant lockedAt, int failures, Instant lastFailure, LoginOrigin origin
+    String name, String address, Instant lockedAt, int failures, Instant lastFailure, LoginOrigin origin
 ) {
 }

@@ -62,7 +62,7 @@ final class VertxSliceServerExpectContinueTest {
                 bytes -> ResponseBuilder.created()
                     .textBody(Integer.toString(bytes.length)).build()
             ),
-            new HttpServerOptions().setPort(0).setHost("localhost"),
+            new HttpServerOptions().setPort(0).setHost("127.0.0.1"),
             Duration.ZERO
         );
         this.port = this.server.start();
@@ -78,7 +78,7 @@ final class VertxSliceServerExpectContinueTest {
     @Timeout(60)
     void smallBodyGetsContinueBeforeTheBodyIsSent() throws Exception {
         final String body = "hello, world!";
-        try (Socket socket = new Socket("localhost", this.port)) {
+        try (Socket socket = new Socket("127.0.0.1", this.port)) {
             socket.setSoTimeout(READ_TIMEOUT_MS);
             final OutputStream out = socket.getOutputStream();
             out.write(

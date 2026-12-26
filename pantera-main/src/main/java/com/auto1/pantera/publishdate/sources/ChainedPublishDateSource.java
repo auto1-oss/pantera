@@ -19,9 +19,12 @@ import java.util.concurrent.CompletableFuture;
 /**
  * Composes a primary {@link PublishDateSource} with a fallback.
  *
- * <p>The primary source is tried first. If it returns {@code Optional.empty()}
- * or completes exceptionally, the fallback source is queried. If both fail,
- * the fallback's exception is propagated to the caller.</p>
+ * <p>The primary source is tried first. Only when it answered that it has no
+ * date ({@code Optional.empty()}: the artifact is not there) is the fallback
+ * asked. A primary that failed (timeout, {@code 429}, {@code 5xx}, a
+ * connection error) fails the lookup: it said nothing about the artifact, and
+ * the fallback's "not found" would be read as "no date", which cooldown
+ * allows. A failure of the fallback fails the lookup too.</p>
  *
  * <p>Example: {@link MavenHeadSource} (fast, ~67ms) as primary,
  * {@link JFrogStorageApiSource} (~500ms) as fallback. ~95% of artifacts
@@ -61,9 +64,6 @@ public final class ChainedPublishDateSource implements PublishDateSource {
                     return CompletableFuture.completedFuture(opt);
                 }
                 return this.fallback.fetch(name, version);
-            })
-            .exceptionallyCompose(err ->
-                this.fallback.fetch(name, version)
-            );
+            });
     }
 }

@@ -23,13 +23,25 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -->
 <settings>
-  <mirrors>
-    <mirror>
-      <id>allow-http</id>
-      <mirrorOf>!my-maven,!my-repo,!my-proxy</mirrorOf>
-      <url>https://repo.maven.apache.org/maven2</url>
-    </mirror>
-  </mirrors>
+  <!-- Maven signs in to a repository with the server of the same id. -->
+  <servers>
+    <server>
+      <id>my-maven</id>
+      <username>alice</username>
+      <password>123</password>
+    </server>
+    <server>
+      <id>my-maven-port</id>
+      <username>alice</username>
+      <password>123</password>
+    </server>
+    <server>
+      <id>pantera-proxy</id>
+      <username>alice</username>
+      <password>123</password>
+    </server>
+  </servers>
+    <!-- One mirrors element: Maven refuses settings with two. -->
     <mirrors>
         <mirror>
             <id>pantera-proxy</id>

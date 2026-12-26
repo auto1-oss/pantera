@@ -109,6 +109,19 @@ final class UserDaoAccountsIT {
     }
 
     @Test
+    void anUpdateLeavesADisabledUserDisabled() {
+        this.users.addOrUpdate(
+            Json.createObjectBuilder()
+                .add("pass", "Carol-Secret-12!").add("email", "carol@example.com").build(),
+            "carol"
+        );
+        MatcherAssert.assertThat(
+            this.users.accounts(List.of("carol")),
+            new IsEqual<>(Map.of("carol", new UserAccounts.Account("carol", false)))
+        );
+    }
+
+    @Test
     void noNamesFindNoUsers() {
         MatcherAssert.assertThat(this.users.accounts(List.of()), new IsEqual<>(Map.of()));
     }

@@ -10,7 +10,12 @@
  */
 package com.auto1.pantera.auth;
 
+import com.auto1.pantera.http.auth.LoginSource;
+import com.auto1.pantera.http.auth.PasswordCheck;
 import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
 import org.junit.jupiter.api.AfterEach;
@@ -83,6 +88,47 @@ final class TokenRevocationRegistryTest {
             "a valid, non-revoked access token for an enabled user is allowed",
             TokenRevocationRegistry.instance().allows(TokenType.ACCESS, "j", "alice", Instant.now()),
             new IsEqual<>(true)
+        );
+    }
+
+    @Test
+    void lockIsAskedForTheAddressOfTheLogin() {
+        final List<String> asked = new CopyOnWriteArrayList<>();
+        TokenRevocationRegistry.instance().install(
+            null, null,
+            new UserEnabledCheck() {
+                @Override
+                public boolean isEnabled(final String username) {
+                    return true;
+                }
+
+                @Override
+                public boolean isLocked(final String username, final String address) {
+                    asked.add(address);
+                    return "192.0.2.66".equals(address);
+                }
+            }
+        );
+        final List<Boolean> allowed = new CopyOnWriteArrayList<>();
+        for (final String address : List.of("192.0.2.66", "198.51.100.9")) {
+            new PasswordCheck(
+                (name, pass) -> {
+                    allowed.add(
+                        TokenRevocationRegistry.instance()
+                            .allows(TokenType.API, "j", "alice", Instant.now())
+                    );
+                    return Optional.empty();
+                },
+                new LoginSource(address, "curl/8", LoginSource.REPOSITORY)
+            ).now("alice", "key");
+        }
+        MatcherAssert.assertThat(
+            "the check is asked for the address the login came from",
+            asked, new IsEqual<>(List.of("192.0.2.66", "198.51.100.9"))
+        );
+        MatcherAssert.assertThat(
+            "and the key is refused there only",
+            allowed, new IsEqual<>(List.of(false, true))
         );
     }
 

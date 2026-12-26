@@ -70,7 +70,8 @@ final class FileProxySliceTest {
             ),
             new URI("http://host/path")
         ).response(
-            new RequestLine(RqMethod.GET, "/"),
+            // A path ending with a slash is a listing and never reaches the upstream.
+            new RequestLine(RqMethod.GET, "/file.bin"),
             Headers.from("X-Name", "Value"),
             new Content.From("data".getBytes())
         ).join();

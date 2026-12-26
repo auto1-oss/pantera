@@ -34,12 +34,13 @@ public final class MetadataDockerITCase {
         () -> new TestDeployment.PanteraContainer().withConfig("pantera-db.yaml")
             .withRepoConfig("docker/registry.yml", "registry")
             .withRepoConfig("docker/docker-proxy-port.yml", "my-docker-proxy")
-            .withUser("security/users/alice.yaml", "alice")
+            .withUser("security/users/alice-db.yaml", "alice")
+            .withRole("security/roles/all-repositories.yaml", "all-repositories")
             .withExposedPorts(8081),
         () -> new TestDeployment.ClientContainer("alpine:3.11")
             .withPrivilegedMode(true)
             .withWorkingDirectory("/w")
-    );
+    ).withPostgres();
 
     @BeforeEach
     void setUp() throws Exception {
@@ -71,12 +72,13 @@ public final class MetadataDockerITCase {
     @Test
     void shouldPullFromProxy(final @TempDir Path temp) throws Exception {
         final Image image = new Image.ForOs();
+        // By tag: a pull by digest names no version, so it records no artifact.
         final String img = new Image.From(
             "pantera:8081",
             String.format("my-docker-proxy/%s", image.name()),
             image.digest(),
             image.layer()
-        ).remoteByDigest();
+        ).remote();
         new TestDeployment.DockerTest(this.deployment, "pantera:8081")
             .loginAsAlice()
             .pull(img)

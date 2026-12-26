@@ -49,7 +49,7 @@ import org.junit.jupiter.api.Timeout;
  */
 final class VertxSliceServerErrorResponseTest {
 
-    private static final String HOST = "localhost";
+    private static final String HOST = "127.0.0.1";
 
     private static final String CAP = "VertxSliceServerErrorCap";
 
@@ -178,7 +178,7 @@ final class VertxSliceServerErrorResponseTest {
                     String.format("cannot create directory %s", INTERNAL)
                 )
             ),
-            new HttpServerOptions().setPort(this.port)
+            new HttpServerOptions().setPort(this.port).setHost(HOST)
         );
         // Ephemeral port, read back from start(): probing then binding races (-T8).
         this.port = this.server.start();

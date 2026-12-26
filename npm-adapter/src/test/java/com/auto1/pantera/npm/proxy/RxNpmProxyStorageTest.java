@@ -24,6 +24,7 @@ import java.time.LocalDateTime;
 import java.time.Month;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.concurrent.CompletableFuture;
 import org.apache.commons.io.IOUtils;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.core.IsEqual;
@@ -174,6 +175,34 @@ public final class RxNpmProxyStorageTest {
         MatcherAssert.assertThat(
             "Unexpected package found",
             this.storage.getPackage("not-found").isEmpty().blockingGet()
+        );
+    }
+
+    @Test
+    void emfileOnCachedEntryIsNotCalledARace() {
+        final Storage failing = new Storage.Wrap(new InMemoryStorage()) {
+            @Override
+            public CompletableFuture<Content> value(final Key key) {
+                return CompletableFuture.failedFuture(new IOException("Too many open files"));
+            }
+        };
+        final NpmProxyStorage proxy = new RxNpmProxyStorage(new RxStorageWrapper(failing));
+        final String path = "asdas/-/asdas-1.0.0.tgz";
+        failing.save(new Key.From(path), new Content.From(new byte[] {1})).join();
+        failing.save(new Key.From(path + ".meta"), new Content.From(new byte[] {1})).join();
+        MatcherAssert.assertThat(
+            "Unreadable entry is served as a miss",
+            proxy.getAsset(path).isEmpty().blockingGet()
+        );
+        MatcherAssert.assertThat(
+            "Descriptor exhaustion is not a cache race",
+            RxNpmProxyStorage.readFailureAction(new IOException("Too many open files")),
+            new IsEqual<>("file_descriptors_exhausted")
+        );
+        MatcherAssert.assertThat(
+            "Any other failure stays a cache race",
+            RxNpmProxyStorage.readFailureAction(new IOException("boom")),
+            new IsEqual<>("cache_read_race")
         );
     }
 

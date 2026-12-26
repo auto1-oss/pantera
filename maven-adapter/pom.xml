@@ -55,6 +55,15 @@ SOFTWARE.
       <artifactId>pantera-core</artifactId>
       <version>2.3.0</version>
     </dependency>
+    <!-- TestPgpKeys: keys with signing subkeys for the verifyPgp tests. -->
+    <dependency>
+      <groupId>com.auto1.pantera</groupId>
+      <artifactId>pantera-core</artifactId>
+      <version>2.3.0</version>
+      <type>test-jar</type>
+      <classifier>pgp-contract</classifier>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>com.jcabi.incubator</groupId>
       <artifactId>xembly</artifactId>
@@ -88,14 +97,6 @@ SOFTWARE.
       <artifactId>quartz</artifactId>
       <version>2.5.2</version>
       <scope>compile</scope>
-    </dependency>
-    <!-- T-S03: PGP signature verification for Maven .asc sidecars.
-         Uses the BC LTS distribution already on the project's classpath
-         (debian-adapter / rpm-adapter pull bcpg-lts8on too). -->
-    <dependency>
-      <groupId>org.bouncycastle</groupId>
-      <artifactId>bcpg-lts8on</artifactId>
-      <version>${bouncycastle-lts.version}</version>
     </dependency>
     
     <dependency>

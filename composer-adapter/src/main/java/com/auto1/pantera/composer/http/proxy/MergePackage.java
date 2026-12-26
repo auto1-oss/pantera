@@ -11,11 +11,11 @@
 package com.auto1.pantera.composer.http.proxy;
 
 import com.auto1.pantera.asto.Content;
+import com.auto1.pantera.asto.misc.Jsonp;
 import com.auto1.pantera.composer.JsonPackage;
 import com.auto1.pantera.composer.MinifiedMetadata;
 import com.auto1.pantera.http.log.EcsLogger;
 
-import javax.json.Json;
 import javax.json.JsonObject;
 import javax.json.JsonObjectBuilder;
 import javax.json.JsonReader;
@@ -82,8 +82,8 @@ public interface MergePackage {
                         } else {
                             res = Optional.of(
                                 new Content.From(
-                                    Json.createObjectBuilder().add(
-                                        "packages", Json.createObjectBuilder().add(
+                                    Jsonp.PROVIDER.createObjectBuilder().add(
+                                        "packages", Jsonp.PROVIDER.createObjectBuilder().add(
                                             this.name, builded
                                         ).build()
                                     ).build()
@@ -124,7 +124,7 @@ public interface MergePackage {
                 return CompletableFuture.completedFuture(Optional.empty());
             }
             return pkgs.get().asBytesFuture().thenApply(bytes -> {
-                try (JsonReader reader = Json.createReader(
+                try (JsonReader reader = Jsonp.PROVIDER.createReader(
                     new ByteArrayInputStream(new MinifiedMetadata().expandBytes(bytes))
                 )) {
                     return Optional.ofNullable(reader.readObject().getJsonObject("packages"));
@@ -140,7 +140,7 @@ public interface MergePackage {
          */
         private JsonObject packageByNameFrom(final Optional<JsonObject> json) {
             return json.isPresent() && json.get().containsKey(this.name)
-                ? json.get().getJsonObject(this.name) : Json.createObjectBuilder().build();
+                ? json.get().getJsonObject(this.name) : Jsonp.PROVIDER.createObjectBuilder().build();
         }
 
         /**
@@ -153,7 +153,7 @@ public interface MergePackage {
             final JsonObject lcl, final Optional<JsonObject> rmt
         ) {
             final Set<String> vrsns = lcl.keySet();
-            final JsonObjectBuilder bldr = Json.createObjectBuilder();
+            final JsonObjectBuilder bldr = Jsonp.PROVIDER.createObjectBuilder();
             EcsLogger.debug("com.auto1.pantera.composer")
                 .message("Merging package versions (" + vrsns.size() + " local versions, remote present: " + rmt.isPresent() + ")")
                 .eventCategory("web")
@@ -163,7 +163,7 @@ public interface MergePackage {
                 .log();
             vrsns.forEach(
                 vers -> bldr.add(
-                    vers, Json.createObjectBuilder(lcl.getJsonObject(vers))
+                    vers, Jsonp.PROVIDER.createObjectBuilder(lcl.getJsonObject(vers))
                         .add("uid", UUID.randomUUID().toString())
                         .build()
                 )
@@ -180,7 +180,7 @@ public interface MergePackage {
                                 final String vers = entry.getString(JsonPackage.VRSN);
                                 if (!vrsns.contains(vers)) {
                                     final JsonObjectBuilder rmtblbdr;
-                                    rmtblbdr = Json.createObjectBuilder(entry);
+                                    rmtblbdr = Jsonp.PROVIDER.createObjectBuilder(entry);
                                     if (!entry.containsKey("name")) {
                                         rmtblbdr.add("name", this.name);
                                     }
@@ -195,7 +195,7 @@ public interface MergePackage {
                     remoteObj.keySet().forEach(vers -> {
                         if (!vrsns.contains(vers)) {
                             final JsonObject entry = remoteObj.getJsonObject(vers);
-                            final JsonObjectBuilder rmtblbdr = Json.createObjectBuilder(entry);
+                            final JsonObjectBuilder rmtblbdr = Jsonp.PROVIDER.createObjectBuilder(entry);
                             if (!entry.containsKey("name")) {
                                 rmtblbdr.add("name", this.name);
                             }

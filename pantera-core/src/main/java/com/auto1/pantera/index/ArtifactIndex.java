@@ -91,6 +91,21 @@ public interface ArtifactIndex extends Closeable {
     }
 
     /**
+     * Remove the row of one version of a package, matched on {@code name}
+     * and {@code version}. Used where a stored file of a version is evicted
+     * and the other versions of the package share the path prefix, so no
+     * path matches the version alone.
+     *
+     * @param repoName Repository name (exact match)
+     * @param name Package name as indexed
+     * @param version Version as indexed
+     * @return Future carrying the number of rows removed
+     */
+    CompletableFuture<Integer> removeVersion(
+        String repoName, String name, String version
+    );
+
+    /**
      * Remove every row of a repository. Used when the repository itself is
      * deleted, so search, locate and group routing stop returning
      * artifacts of a repository that no longer exists (and do not
@@ -265,6 +280,13 @@ public interface ArtifactIndex extends Closeable {
         @Override
         public CompletableFuture<Void> remove(final String rn, final String ap) {
             return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Integer> removeVersion(
+            final String rn, final String name, final String version
+        ) {
+            return CompletableFuture.completedFuture(0);
         }
 
         @Override

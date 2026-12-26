@@ -41,6 +41,7 @@ public final class DebianGpgITCase {
     final TestDeployment containers = new TestDeployment(
         () -> TestDeployment.PanteraContainer.defaultDefinition()
             .withRepoConfig("debian/debian-gpg.yml", "my-debian")
+            .withUser("security/users/alice.yaml", "alice")
             .withClasspathResourceMapping(
                 "debian/secret-keys.gpg", "/var/pantera/repo/secret-keys.gpg", BindMode.READ_ONLY
             ),
@@ -65,6 +66,17 @@ public final class DebianGpgITCase {
             "deb http://pantera:8080/my-debian my-debian main".getBytes(),
             "/etc/apt/sources.list"
         );
+        // apt reads credentials from auth.conf.d; an entry for plain http
+        // names the scheme.
+        this.containers.putBinaryToClient(
+            String.join(
+                "\n",
+                "machine http://pantera:8080 login alice password 123",
+                "machine http://pantera:8081 login alice password 123",
+                ""
+            ).getBytes(),
+            "/etc/apt/auth.conf.d/pantera.conf"
+        );
     }
 
     @Test
@@ -72,7 +84,8 @@ public final class DebianGpgITCase {
         this.containers.assertExec(
             "Failed to upload deb package",
             new ContainerResultMatcher(),
-            "curl", "http://pantera:8080/my-debian/main/aglfn_1.7-3_amd64.deb",
+            "curl", "--fail", "--user", "alice:123",
+            "http://pantera:8080/my-debian/main/aglfn_1.7-3_amd64.deb",
             "--upload-file", "/w/aglfn_1.7-3_amd64.deb"
         );
         this.containers.assertExec(

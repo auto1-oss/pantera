@@ -15,6 +15,7 @@ import { gemSnippets } from './gem'
 import { conanSnippets } from './conan'
 import { hexpmSnippets } from './hexpm'
 import { fileSnippets } from './file'
+import { terraformSnippets } from './terraform'
 
 export * from './types'
 export * from './context'
@@ -37,4 +38,5 @@ export const FORMAT_SNIPPETS: Record<string, FormatSnippets> = {
   conan: conanSnippets,
   hexpm: hexpmSnippets,
   file: fileSnippets,
+  terraform: terraformSnippets,
 }

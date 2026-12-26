@@ -245,6 +245,49 @@ final class ClientBaseUrlTest {
 
     // --- Canonical base URL setting (fixwave-h, 2.3.0) ---
 
+    @Test
+    void absoluteStripsOneTrailingSlashOnly() {
+        MatcherAssert.assertThat(
+            new ClientBaseUrl(Headers.from("Host", "pantera:8080"), false).absolute("/x//"),
+            new IsEqual<>("http://pantera:8080/x/")
+        );
+    }
+
+    @Test
+    void servedVaryIgnoresTheCanonicalBase() {
+        ClientBaseUrlSettingsRegistry.install(
+            () -> new ClientBaseUrlSettings(true, List.of(), "https://registry.example.com")
+        );
+        MatcherAssert.assertThat(
+            "the canonical base varies on nothing",
+            new ClientBaseUrl(Headers.from("Host", "pantera:8081")).varyHeaderValue(),
+            new IsEqual<>("")
+        );
+        MatcherAssert.assertThat(
+            "the served origin varies on Host and the trusted forwarded headers",
+            new ClientBaseUrl(Headers.from("Host", "pantera:8081")).servedVaryHeaderValue(),
+            new IsEqual<>("Host, X-Forwarded-Proto, X-Forwarded-Host, X-Forwarded-Prefix")
+        );
+    }
+
+    @Test
+    void servedOriginIgnoresTheCanonicalBase() {
+        ClientBaseUrlSettingsRegistry.install(
+            () -> new ClientBaseUrlSettings(false, List.of(), "https://registry.example.com")
+        );
+        final ClientBaseUrl client = new ClientBaseUrl(Headers.from("Host", "pantera:8081"));
+        MatcherAssert.assertThat(
+            "the served origin is the request's own",
+            client.served("/my-npm/"),
+            new IsEqual<>("http://pantera:8081/my-npm")
+        );
+        MatcherAssert.assertThat(
+            "the absolute base still takes the canonical one",
+            client.absolute("/my-npm"),
+            new IsEqual<>("https://registry.example.com/my-npm")
+        );
+    }
+
     /**
      * Topology 1: a bare origin, no global path prefix in the request.
      */

@@ -237,7 +237,7 @@ public final class ComposerProxyPackageProcessor implements Runnable {
             if (!this.asto.exists(key).join()) {
                 continue;
             }
-            final javax.json.JsonObject meta = javax.json.Json.createReader(
+            final javax.json.JsonObject meta = com.auto1.pantera.asto.misc.Jsonp.PROVIDER.createReader(
                 new java.io.StringReader(new String(
                     this.asto.value(key).join().asBytesFuture().join(),
                     java.nio.charset.StandardCharsets.UTF_8
@@ -343,7 +343,7 @@ public final class ComposerProxyPackageProcessor implements Runnable {
                 java.nio.charset.StandardCharsets.UTF_8
             );
             
-            final javax.json.JsonObject metadata = javax.json.Json.createReader(
+            final javax.json.JsonObject metadata = com.auto1.pantera.asto.misc.Jsonp.PROVIDER.createReader(
                 new java.io.StringReader(jsonStr)
             ).readObject();
 

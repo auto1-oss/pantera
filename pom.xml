@@ -39,6 +39,7 @@ Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
     <module>conda-adapter</module>
     <module>conda-adapter/benchmarks</module>
     <module>go-adapter</module>
+    <module>terraform-adapter</module>
     <module>rpm-adapter</module>
     <module>rpm-adapter/benchmarks</module>
     <module>vertx-server</module>
@@ -77,7 +78,7 @@ Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
     <netty.version>4.1.141.Final</netty.version>
     <guava.version>33.8.0-jre</guava.version>
     <javax.json.version>1.1.4</javax.json.version>
-    <jetty.version>12.1.15</jetty.version>
+    <jetty.version>12.1.16</jetty.version>
     <s3mock.version>3.12.0</s3mock.version>
     <bouncycastle-lts.version>2.73.13</bouncycastle-lts.version>
     <httpclient.version>5.6.5</httpclient.version>
@@ -93,6 +94,9 @@ Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
     -->
     <micrometer.version>1.17.2</micrometer.version>
     <testcontainers.version>2.0.5</testcontainers.version>
+    <!-- Failsafe leaves out ITs tagged with these JUnit tags. The "network" tag marks ITs
+         that reach a public internet host; -Dit.network=true (profile "network") runs them. -->
+    <it.excludedGroups>network</it.excludedGroups>
   </properties>
   <developers>
     <!-- Required for publishing to central -->
@@ -590,6 +594,7 @@ Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
             <configuration>
               <parallel>none</parallel>
               <trimStackTrace>false</trimStackTrace>
+              <excludedGroups>${it.excludedGroups}</excludedGroups>
               <includes>
                 <include>.*IT.java</include>
                 <include>.*ITCase.java</include>
@@ -606,6 +611,18 @@ Originally based on Artipie (https://github.com/artipie/artipie), MIT License.
           </plugin>
         </plugins>
       </build>
+    </profile>
+    <profile>
+      <id>network</id>
+      <activation>
+        <property>
+          <name>it.network</name>
+          <value>true</value>
+        </property>
+      </activation>
+      <properties>
+        <it.excludedGroups></it.excludedGroups>
+      </properties>
     </profile>
     <profile>
       <id>sonatype</id>

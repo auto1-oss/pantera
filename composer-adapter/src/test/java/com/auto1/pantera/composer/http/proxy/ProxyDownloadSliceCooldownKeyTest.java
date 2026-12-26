@@ -11,6 +11,8 @@
 package com.auto1.pantera.composer.http.proxy;
 
 import com.auto1.pantera.asto.Content;
+import com.auto1.pantera.asto.Key;
+import com.auto1.pantera.asto.Storage;
 import com.auto1.pantera.asto.memory.InMemoryStorage;
 import com.auto1.pantera.cooldown.api.CooldownBlock;
 import com.auto1.pantera.cooldown.api.CooldownDependency;
@@ -23,6 +25,7 @@ import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -44,12 +47,23 @@ final class ProxyDownloadSliceCooldownKeyTest {
     @Test
     void cooldownKeyIsTheLowercasePackageName() {
         final RecordingCooldown cooldown = new RecordingCooldown();
+        // The stored list has the version: a version no list has is not
+        // judged, it is not found.
+        final Storage storage = new InMemoryStorage();
+        storage.save(
+            new Key.From("Acme/Widget.json"),
+            new Content.From(
+                ("{\"packages\":{\"Acme/Widget\":[{\"version\":\"1.0.0\",\"dist\":"
+                    + "{\"url\":\"https://upstream.example/Acme/Widget/1.0.0.zip\"}}]}}")
+                    .getBytes(StandardCharsets.UTF_8)
+            )
+        ).join();
         new ProxyDownloadSlice(
             (line, headers, body) -> CompletableFuture.completedFuture(
                 ResponseBuilder.notFound().build()
             ),
             null, URI.create("https://upstream.example"), Optional.empty(),
-            "composer-proxy", "php", new InMemoryStorage(), cooldown, new NoDates()
+            "composer-proxy", "php", storage, cooldown, new NoDates()
         ).response(
             new RequestLine(RqMethod.GET, "/dist/Acme/Widget/1.0.0.zip"),
             Headers.EMPTY, Content.EMPTY

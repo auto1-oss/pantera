@@ -26,9 +26,11 @@ import com.auto1.pantera.http.hm.SliceHasResponse;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.http.RsStatus;
-import com.auto1.pantera.maven.security.InMemoryKeyringStore;
-import com.auto1.pantera.maven.security.KeyringStoreRegistry;
 import com.auto1.pantera.scheduling.ArtifactEvent;
+import com.auto1.pantera.security.pgp.InMemoryScopedKeyring;
+import com.auto1.pantera.security.pgp.ScopedKeyring;
+import com.auto1.pantera.security.pgp.ScopedKeyrings;
+import com.auto1.pantera.security.pgp.TestPgpKeys;
 import com.jcabi.xml.XMLDocument;
 import org.bouncycastle.bcpg.ArmoredOutputStream;
 import org.bouncycastle.bcpg.BCPGOutputStream;
@@ -55,6 +57,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
@@ -65,6 +69,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.stream.Collectors;
 
 /**
  * Test for {@link UploadSlice}.
@@ -91,7 +96,7 @@ class UploadSliceTest {
     void resetKeyringRegistry() {
         // WS4-maven tests install a fixture keyring — never leak it into
         // other test classes running in the same JVM.
-        KeyringStoreRegistry.uninstall();
+        ScopedKeyrings.uninstall();
     }
 
     @Test
@@ -811,10 +816,16 @@ class UploadSliceTest {
         + "regression guard proving byte-identical pre-2.3.0 behaviour")
     void verifyPgpDisabledNeverConsultsKeyring() throws Exception {
         final java.util.concurrent.atomic.AtomicInteger lookups = new java.util.concurrent.atomic.AtomicInteger();
-        KeyringStoreRegistry.install(id -> {
-            lookups.incrementAndGet();
-            return Optional.empty();
-        });
+        final ScopedKeyring real = new InMemoryScopedKeyring();
+        ScopedKeyrings.install(
+            (ScopedKeyring) java.lang.reflect.Proxy.newProxyInstance(
+                ScopedKeyring.class.getClassLoader(), new Class<?>[] {ScopedKeyring.class},
+                (proxy, method, args) -> {
+                    lookups.incrementAndGet();
+                    return method.invoke(real, args);
+                }
+            )
+        );
         final byte[] jar = "jar-bytes".getBytes(StandardCharsets.UTF_8);
         put(this.ums, "/com/example/nopgp/1.0/nopgp-1.0.jar", jar);
         final Response resp = put(
@@ -836,9 +847,7 @@ class UploadSliceTest {
         + "and both primary + .asc are persisted")
     void verifyPgpAcceptsTrustedSignature() throws Exception {
         final PgpFixture pgp = PgpFixture.generate("trusted@example.com");
-        final InMemoryKeyringStore keyring = new InMemoryKeyringStore();
-        keyring.addAsciiArmored(pgp.armoredPublicKey());
-        KeyringStoreRegistry.install(keyring);
+        ScopedKeyrings.install(UploadSliceTest.mavenKeyring(pgp));
 
         final Slice slice = new UploadSlice(
             this.asto, Optional.empty(), "signed", com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
@@ -869,7 +878,7 @@ class UploadSliceTest {
     void verifyPgpRejectsUntrustedSignature() throws Exception {
         final PgpFixture pgp = PgpFixture.generate("untrusted@example.com");
         // Empty keyring — the signer is never registered.
-        KeyringStoreRegistry.install(new InMemoryKeyringStore());
+        ScopedKeyrings.install(new InMemoryScopedKeyring());
 
         final Slice slice = new UploadSlice(
             this.asto, Optional.empty(), "signed", com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
@@ -901,9 +910,7 @@ class UploadSliceTest {
         + "its own PUT and a valid .asc arriving — it only becomes servable once verified")
     void verifyPgpQuarantinesPrimaryUntilSignatureArrives() throws Exception {
         final PgpFixture pgp = PgpFixture.generate("quarantine@example.com");
-        final InMemoryKeyringStore keyring = new InMemoryKeyringStore();
-        keyring.addAsciiArmored(pgp.armoredPublicKey());
-        KeyringStoreRegistry.install(keyring);
+        ScopedKeyrings.install(UploadSliceTest.mavenKeyring(pgp));
 
         final Slice slice = new UploadSlice(
             this.asto, Optional.empty(), "quarantine", com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
@@ -940,10 +947,187 @@ class UploadSliceTest {
     }
 
     @Test
+    @DisplayName("A signature made by a signing subkey of a trusted maven key verifies: the "
+        + "keyring finds the subkey by its own id")
+    void verifyPgpAcceptsSignatureOfASigningSubkey() {
+        final TestPgpKeys signer = TestPgpKeys.withSigningSubkey("subkey@example.com");
+        final ScopedKeyring keyring = new InMemoryScopedKeyring();
+        keyring.add(ScopedKeyring.MAVEN, signer.armored(), null, "admin");
+        ScopedKeyrings.install(keyring);
+        final Slice slice = new UploadSlice(
+            this.asto, Optional.empty(), "subkey", com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
+            new MavenHostedPolicy(true, false)
+        );
+        final byte[] jar = "subkey-signed".getBytes(StandardCharsets.UTF_8);
+        put(slice, "/com/example/sub/1.0/sub-1.0.jar", jar);
+        final Response resp = put(slice, "/com/example/sub/1.0/sub-1.0.jar.asc", signer.sign(jar));
+        MatcherAssert.assertThat(
+            "the subkey's signature is accepted", resp.status(), Matchers.is(RsStatus.CREATED)
+        );
+        MatcherAssert.assertThat(
+            "the primary is published",
+            this.asto.exists(new Key.From("com/example/sub/1.0/sub-1.0.jar")).join(),
+            Matchers.is(true)
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("A trusted maven key that binds another key's signing subkey without that "
+        + "subkey's back-signature (none, or one copied from the other key) does not make "
+        + "the subkey's signature verify: the upload is refused and nothing is published")
+    void verifyPgpRefusesASubkeyBoundWithoutItsBackSignature(final boolean copied) {
+        final TestPgpKeys victim = TestPgpKeys.withSigningSubkey("victim@example.com");
+        final TestPgpKeys crafted = TestPgpKeys.generate("crafted@example.com")
+            .withSubkeyOf(victim, copied);
+        final ScopedKeyring keyring = new InMemoryScopedKeyring();
+        keyring.add(ScopedKeyring.MAVEN, crafted.armored(), null, "admin");
+        ScopedKeyrings.install(keyring);
+        final Slice slice = new UploadSlice(
+            this.asto, Optional.empty(), "crafted", com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
+            new MavenHostedPolicy(true, false)
+        );
+        final byte[] jar = "signed-by-the-victim-subkey".getBytes(StandardCharsets.UTF_8);
+        put(slice, "/com/example/crafted/1.0/crafted-1.0.jar", jar);
+        MatcherAssert.assertThat(
+            "the signature of the subkey the crafted key binds is refused",
+            put(slice, "/com/example/crafted/1.0/crafted-1.0.jar.asc", victim.sign(jar)).status(),
+            Matchers.is(RsStatus.FORBIDDEN)
+        );
+        MatcherAssert.assertThat(
+            "the primary is not published",
+            this.asto.exists(new Key.From("com/example/crafted/1.0/crafted-1.0.jar")).join(),
+            Matchers.is(false)
+        );
+        MatcherAssert.assertThat(
+            "the signature is not stored",
+            this.asto.exists(new Key.From("com/example/crafted/1.0/crafted-1.0.jar.asc")).join(),
+            Matchers.is(false)
+        );
+        final byte[] own = "signed-by-the-crafted-primary".getBytes(StandardCharsets.UTF_8);
+        put(slice, "/com/example/crafted/2.0/crafted-2.0.jar", own);
+        MatcherAssert.assertThat(
+            "the crafted key's own primary key still verifies on the same path",
+            put(slice, "/com/example/crafted/2.0/crafted-2.0.jar.asc", crafted.sign(own)).status(),
+            Matchers.is(RsStatus.CREATED)
+        );
+    }
+
+    @Test
+    @DisplayName("A keyring that cannot be read answers 503 keyring_unavailable to the "
+        + "signature, publishes nothing and keeps the staged primary for a retry")
+    void verifyPgpKeyringUnavailableOnSignatureAnswers503() throws Exception {
+        final PgpFixture pgp = PgpFixture.generate("retry@example.com");
+        final Slice slice = new UploadSlice(
+            this.asto, Optional.empty(), "unreadable", com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
+            new MavenHostedPolicy(true, false)
+        );
+        final Key primaryKey = new Key.From("com/example/down/1.0/down-1.0.jar");
+        final byte[] jar = "jar-bytes".getBytes(StandardCharsets.UTF_8);
+        ScopedKeyrings.install(UploadSliceTest.unreadableKeyring());
+        put(slice, "/com/example/down/1.0/down-1.0.jar", jar);
+        final Response resp = put(
+            slice, "/com/example/down/1.0/down-1.0.jar.asc", pgp.signDetached(jar)
+        );
+        MatcherAssert.assertThat(
+            "the signature gets 503 while the keyring cannot be read",
+            resp.status(), Matchers.is(RsStatus.SERVICE_UNAVAILABLE)
+        );
+        MatcherAssert.assertThat(
+            "nothing is published",
+            this.asto.exists(primaryKey).join(),
+            Matchers.is(false)
+        );
+        MatcherAssert.assertThat(
+            "the staged primary waits for a retry",
+            this.asto.exists(new Key.From(UploadSlice.STAGING_PREFIX + "/" + primaryKey.string())).join(),
+            Matchers.is(true)
+        );
+        ScopedKeyrings.install(UploadSliceTest.mavenKeyring(pgp));
+        MatcherAssert.assertThat(
+            "the retried signature publishes",
+            put(slice, "/com/example/down/1.0/down-1.0.jar.asc", pgp.signDetached(jar)).status(),
+            Matchers.is(RsStatus.CREATED)
+        );
+        MatcherAssert.assertThat(
+            "and the primary is published",
+            this.asto.exists(primaryKey).join(), Matchers.is(true)
+        );
+    }
+
+    @Test
+    @DisplayName("After a 503 keyring_unavailable on a primary whose signature came first, a "
+        + "retried signature publishes the pair and leaves nothing staged")
+    void verifyPgpRetryAfterKeyringUnavailableLeavesNothingStaged() throws Exception {
+        final PgpFixture pgp = PgpFixture.generate("restaged@example.com");
+        final Slice slice = new UploadSlice(
+            this.asto, Optional.empty(), "unreadable-retry",
+            com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
+            new MavenHostedPolicy(true, false)
+        );
+        final Key primaryKey = new Key.From("com/example/again/1.0/again-1.0.jar");
+        final byte[] jar = "jar-bytes".getBytes(StandardCharsets.UTF_8);
+        ScopedKeyrings.install(UploadSliceTest.unreadableKeyring());
+        put(slice, "/com/example/again/1.0/again-1.0.jar.asc", pgp.signDetached(jar));
+        MatcherAssert.assertThat(
+            "the primary gets 503 while the keyring cannot be read",
+            put(slice, "/com/example/again/1.0/again-1.0.jar", jar).status(),
+            Matchers.is(RsStatus.SERVICE_UNAVAILABLE)
+        );
+        ScopedKeyrings.install(UploadSliceTest.mavenKeyring(pgp));
+        MatcherAssert.assertThat(
+            "the retried signature publishes",
+            put(slice, "/com/example/again/1.0/again-1.0.jar.asc", pgp.signDetached(jar)).status(),
+            Matchers.is(RsStatus.CREATED)
+        );
+        MatcherAssert.assertThat(
+            "the primary is published",
+            this.asto.exists(primaryKey).join(), Matchers.is(true)
+        );
+        MatcherAssert.assertThat(
+            "with its signature",
+            this.asto.exists(new Key.From(primaryKey.string() + ".asc")).join(),
+            Matchers.is(true)
+        );
+        MatcherAssert.assertThat(
+            "and nothing of it is left staged",
+            this.asto.list(new Key.From(UploadSlice.STAGING_PREFIX)).join().stream()
+                .map(Key::string).filter(path -> path.contains("again-1.0"))
+                .collect(Collectors.toList()),
+            Matchers.empty()
+        );
+    }
+
+    @Test
+    @DisplayName("A keyring that cannot be read answers 503 keyring_unavailable to a primary "
+        + "whose signature came first, and publishes nothing")
+    void verifyPgpKeyringUnavailableOnPrimaryAnswers503() throws Exception {
+        final PgpFixture pgp = PgpFixture.generate("early@example.com");
+        final Slice slice = new UploadSlice(
+            this.asto, Optional.empty(), "unreadable-early",
+            com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
+            new MavenHostedPolicy(true, false)
+        );
+        final byte[] jar = "jar-bytes".getBytes(StandardCharsets.UTF_8);
+        ScopedKeyrings.install(UploadSliceTest.unreadableKeyring());
+        put(slice, "/com/example/early/1.0/early-1.0.jar.asc", pgp.signDetached(jar));
+        final Response resp = put(slice, "/com/example/early/1.0/early-1.0.jar", jar);
+        MatcherAssert.assertThat(
+            "the primary gets 503 while the keyring cannot be read",
+            resp.status(), Matchers.is(RsStatus.SERVICE_UNAVAILABLE)
+        );
+        MatcherAssert.assertThat(
+            "nothing is published",
+            this.asto.exists(new Key.From("com/example/early/1.0/early-1.0.jar")).join(),
+            Matchers.is(false)
+        );
+    }
+
+    @Test
     @DisplayName("H1 bypass (b) closed: a primary uploaded with verifyPgp on, whose .asc "
         + "never arrives, is never served and never enters maven-metadata.xml")
     void verifyPgpBypassOmissionPrimaryNeverServedWithoutSignature() {
-        KeyringStoreRegistry.install(new InMemoryKeyringStore());
+        ScopedKeyrings.install(new InMemoryScopedKeyring());
         final Slice slice = new UploadSlice(
             this.asto, Optional.empty(), "omitted", com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
             new MavenHostedPolicy(true, false)
@@ -973,7 +1157,7 @@ class UploadSliceTest {
     void verifyPgpBypassReorderUntrustedSignatureBeforePrimaryNeverPublishes() throws Exception {
         final PgpFixture attacker = PgpFixture.generate("attacker@example.com");
         // Empty keyring — the attacker's key is never trusted.
-        KeyringStoreRegistry.install(new InMemoryKeyringStore());
+        ScopedKeyrings.install(new InMemoryScopedKeyring());
         final Slice slice = new UploadSlice(
             this.asto, Optional.empty(), "reorder-attack", com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
             new MavenHostedPolicy(true, false)
@@ -1014,9 +1198,7 @@ class UploadSliceTest {
         + "its matching primary still publishes once the primary arrives")
     void verifyPgpBypassReorderTrustedSignatureBeforePrimaryStillPublishes() throws Exception {
         final PgpFixture pgp = PgpFixture.generate("early-signer@example.com");
-        final InMemoryKeyringStore keyring = new InMemoryKeyringStore();
-        keyring.addAsciiArmored(pgp.armoredPublicKey());
-        KeyringStoreRegistry.install(keyring);
+        ScopedKeyrings.install(UploadSliceTest.mavenKeyring(pgp));
         final Slice slice = new UploadSlice(
             this.asto, Optional.empty(), "reorder-ok", com.auto1.pantera.index.SyncArtifactIndexer.NOOP,
             new MavenHostedPolicy(true, false)
@@ -1096,6 +1278,38 @@ class UploadSliceTest {
             storage.value(new Key.From(baseKey + "/maven-metadata.xml")).join()
                 .asBytesFuture().join(),
             StandardCharsets.UTF_8
+        );
+    }
+
+    /**
+     * A keyring that trusts the key of a fixture in scope {@code maven}, as an
+     * admin adds it.
+     * @param pgp Fixture
+     * @return Keyring
+     * @throws Exception On a key the keyring refuses
+     */
+    private static ScopedKeyring mavenKeyring(final PgpFixture pgp) throws Exception {
+        final ScopedKeyring keyring = new InMemoryScopedKeyring();
+        keyring.add(ScopedKeyring.MAVEN, pgp.armoredPublicKey(), null, "admin");
+        return keyring;
+    }
+
+    /**
+     * A keyring that cannot be read, as the database keyring when the
+     * database is down.
+     * @return Keyring
+     */
+    private static ScopedKeyring unreadableKeyring() {
+        return (ScopedKeyring) java.lang.reflect.Proxy.newProxyInstance(
+            ScopedKeyring.class.getClassLoader(), new Class<?>[] {ScopedKeyring.class},
+            (proxy, method, args) -> {
+                if ("trusted".equals(method.getName())) {
+                    return (com.auto1.pantera.security.pgp.KeyringStore) id -> {
+                        throw new IllegalStateException("The keyring cannot be read");
+                    };
+                }
+                throw new IllegalStateException("The keyring cannot be read");
+            }
         );
     }
 

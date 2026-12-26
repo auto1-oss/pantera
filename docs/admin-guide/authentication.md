@@ -17,7 +17,7 @@ On a database-backed start where no `admin` user and no holder of the `admin` ro
 | **Role** | `admin` (all permissions) |
 | **Must change password** | `true` |
 
-**On first login the server refuses every other API call** and the UI redirects to a forced-password-change page until you pick a compliant password. The complexity rules (enforced server-side in `PasswordPolicy.java` and mirrored in the UI) are:
+**Until the password is changed the server refuses every other API call** ([what it answers](#what-the-api-answers-until-the-password-is-changed)) and the UI redirects to a forced-password-change page. The complexity rules (enforced server-side in `PasswordPolicy.java` and mirrored in the UI) are:
 
 - At least **12 characters**
 - At least one **uppercase** letter
@@ -27,11 +27,33 @@ On a database-backed start where no `admin` user and no holder of the `admin` ro
 - **Not** equal to the username
 - **Not** in the well-known weak-password list (`password`, `admin`, `changeme`, ...)
 
-When `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` is set (non-blank) that value is used. Otherwise Pantera generates a random password and writes it to an owner-only file `<pantera.home>/bootstrap-admin-password` (default `/var/pantera/bootstrap-admin-password`, mode 0600); the startup log records only that file's path, at WARN level — never the password. Read it, sign in, change the password, then delete the file. With the bundled docker-compose stack: `docker exec pantera cat /var/pantera/bootstrap-admin-password`.
+When `PANTERA_BOOTSTRAP_ADMIN_PASSWORD` is set (non-blank) that value is used. Otherwise Pantera generates a random password and writes it to an owner-only file `<pantera.home>/bootstrap-admin-password` (default `/var/pantera/bootstrap-admin-password`, mode 0600); the startup log records only that file's path, at WARN level — never the password. Read it, sign in, change the password, then delete the file. With the bundled docker-compose stack: `docker cp pantera:/var/pantera/bootstrap-admin-password - | tar -xO` (the image has no shell or `cat`).
 
 The same rules apply to every local password: self-service changes, an admin resetting a user's password, and the initial password in the **Create User** dialog. The UI shows the checklist while you type and displays the server's rejection message if a password (or a role you are not allowed to grant) is refused.
 
 ⚠ **Change this password immediately.** The bootstrap only runs when no `admin` user and no other holder of the `admin` role exists, so it will not overwrite an existing admin account.
+
+### What the API answers until the password is changed
+
+While the `must_change_password` flag of a user is set (the bootstrap administrator until its first change; an operator can set it in the `users` table), the server refuses every `/api/v1/*` request made with a token of that user, a UI session and an API token alike (v2.2.21+):
+
+```json
+{"error": "PASSWORD_CHANGE_REQUIRED", "message": "Change your password before using the API", "status": 403}
+```
+
+Only these pass:
+
+| Request | Why |
+|---|---|
+| `GET /api/v1/auth/me` | The UI learns that the password must be changed (`must_change_password: true`). |
+| `POST /api/v1/auth/refresh` | The session lasts while the user picks a password. |
+| `POST /api/v1/users/<own name>/password` | The change itself, with the current password. The password of another user stays refused. |
+
+The routes that take no token (sign-in, the provider list, SSO, `GET /api/v1/health`, the signed artifact download) are not affected, and neither are repository requests: the flag gates the management API only.
+
+The change clears the flag and, as every password change does, revokes every token of the user: sign in again with the new password and make new API tokens. On the node that made the change the next request passes at once; the other nodes of a cluster drop the flag when the Valkey invalidation reaches them. Otherwise a node keeps the flag it read: once that is 10 seconds old, the user's next request starts a new read and still gets the old answer, and so does any request that arrives while the read runs. So a flag set in the database by hand is in force on every node about 10 seconds later, once that user has made one more request.
+
+When the flag cannot be read (the database fails), the request is let through and a `WARN` record (`event.action: password_change_check`) names the user. A node keeps refusing a user it read as flagged for as long as it holds that answer; after 10 minutes without a request from that user, a restart or an eviction it holds none, and a database error then lets that user through too, with the same `WARN`. A server without a database has no flag and refuses nothing for it. SSO sign-in creates users without the flag. See [Logging](logging.md#management-api-refusals-for-a-password-change) for the records.
 
 ---
 
@@ -62,16 +84,16 @@ meta:
     - type: keycloak       # Checked first
     - type: jwt-password   # Checked second
     - type: okta           # Checked third
-    - type: env            # Checked fourth
-    - type: pantera        # Checked last
+    - type: env            # Checked fourth (without a database only)
+    - type: local          # Checked last
 ```
 
 Recommended ordering for production:
 
 1. **SSO providers** (keycloak, okta) -- Handle interactive users first.
 2. **jwt-password** -- Handle programmatic clients using JWT tokens as passwords.
-3. **env** -- Static admin credential for emergency or DB-less access.
-4. **pantera** -- Native user database fallback.
+3. **env** -- One user name and password from the environment, without a database only (ignored with one). It grants no permissions itself: see [Environment Variables Provider](#environment-variables-provider-type-env).
+4. **local** -- The user files, without a database. With a database, its users are checked before this list and a `local` entry is skipped.
 
 ### API keys are checked apart from passwords
 
@@ -121,7 +143,7 @@ What to expect:
 
 ## Environment Variables Provider (type: env)
 
-The simplest provider. Reads a single admin credential (`PANTERA_USER_NAME` / `PANTERA_USER_PASS`) from environment variables — a static admin login for emergency or development access, and for DB-less deployments. It is separate from the database bootstrap administrator (user `admin`, whose initial password comes from `PANTERA_BOOTSTRAP_ADMIN_PASSWORD`).
+The simplest provider, for a server without a database. Reads one user name and password from environment variables (`PANTERA_USER_NAME` / `PANTERA_USER_PASS`). It only signs that user in, with the auth context `env`: it grants no permissions of its own. With a database it is ignored: see [The env user with a database](#the-env-user-with-a-database). What the user may do comes from the policy, as for any other user, and that depends on whether Pantera has a database. It is separate from the database bootstrap administrator (user `admin`, whose initial password comes from `PANTERA_BOOTSTRAP_ADMIN_PASSWORD`).
 
 ```yaml
 credentials:
@@ -130,21 +152,43 @@ credentials:
 
 | Environment Variable | Description |
 |---------------------|-------------|
-| `PANTERA_USER_NAME` | Admin username |
-| `PANTERA_USER_PASS` | Admin password |
+| `PANTERA_USER_NAME` | User name |
+| `PANTERA_USER_PASS` | Password |
 
-The env provider creates a virtual user with full admin permissions. It has no additional configuration keys.
+It has no additional configuration keys.
+
+### The env user with a database
+
+With `artifacts_database` set, the env provider is off: the database is the policy, and users are database users. A `type: env` entry in `credentials` is ignored, Pantera logs one `WARN` at start (`event.action: auth_init`, `event.reason: env_ignored_with_database`, no secrets) that says to remove it, and `PANTERA_USER_NAME` / `PANTERA_USER_PASS` sign nobody in: a sign-in with them is answered as for any unknown name and password (the sign-in form and `POST /api/v1/auth/token` answer `401` with no token, repository requests `401`) and counts as a failed login in the same way. No setting turns the provider back on (v2.2.21+; 2.2.20 signed the env user in, and a database user of that name without a password gave it roles).
+
+A database user without a password (`password_hash` empty or unset) cannot sign in with a password: no password signs it in, the empty one included. Users created by SSO have no password either and sign in through their identity provider, which this does not change. Sign in as a database user, such as the bootstrap administrator (`PANTERA_BOOTSTRAP_ADMIN_PASSWORD`, see [Installation](installation.md)), and create the users you need.
+
+### The env user without a database
+
+Without a database, `meta.policy` decides:
+
+- **`policy: type: local`**: the user has what its file `users/<PANTERA_USER_NAME>.yaml` in the policy storage grants (`permissions` and `roles`), plus the role `default/env` (the file `roles/default/env.yaml`), which every sign-in through this provider gets. The user file needs no password for this provider. With neither file the user has no permissions (`403` on repositories and in the API), and Pantera logs an `ERROR` for each missing file. To give it every permission:
+
+  ```yaml
+  # roles/default/env.yaml in the policy storage
+  permissions:
+    all_permission: {}
+  ```
+
+- **No `meta.policy` section**: every request is denied, also those of this user.
 
 ---
 
-## Pantera Native Users (type: pantera)
+## Pantera Native Users (type: local)
 
 Native user management stored in YAML files under the policy storage path, or in the PostgreSQL database when configured.
 
 ```yaml
 credentials:
-  - type: pantera
+  - type: local
 ```
+
+With a database, the users of the database sign in whatever this list says, and a `local` entry is skipped: the files under `users/` are imported into the database once. A type that no provider registers, such as `pantera`, is not loaded: an `ERROR` (`event.action: auth_init`) names it at the start.
 
 Users are managed via:
 

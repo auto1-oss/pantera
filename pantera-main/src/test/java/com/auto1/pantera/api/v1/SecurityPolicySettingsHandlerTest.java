@@ -50,7 +50,7 @@ final class SecurityPolicySettingsHandlerTest {
     }
 
     @Test
-    void failedLoginsWhitelistCoversTheTenKeys() {
+    void failedLoginsWhitelistCoversTheTwelveKeys() {
         MatcherAssert.assertThat(
             SecurityPolicySettingsHandlerTest.keys("FAILED_LOGINS_KEYS"),
             new IsEqual<>(
@@ -60,7 +60,8 @@ final class SecurityPolicySettingsHandlerTest {
                     "failed_logins_unlock_after_minutes", "failed_logins_forget_after_minutes",
                     "failed_logins_count_rejected_keys", "failed_logins_lock_all_credentials",
                     "failed_logins_second_factor_limit",
-                    "failed_logins_second_factor_pause_minutes"
+                    "failed_logins_second_factor_pause_minutes",
+                    "failed_logins_full_lock_enabled", "failed_logins_full_lock_addresses"
                 )
             )
         );
@@ -84,6 +85,14 @@ final class SecurityPolicySettingsHandlerTest {
             section.validate(new JsonObject().put("failed_logins_unlock_after_minutes", "-1")));
         Assertions.assertThrows(IllegalArgumentException.class, (Executable) () ->
             section.validate(new JsonObject().put("failed_logins_count_rejected_keys", "maybe")));
+        section.validate(
+            new JsonObject().put("failed_logins_full_lock_enabled", "false")
+                .put("failed_logins_full_lock_addresses", "100")
+        );
+        Assertions.assertThrows(IllegalArgumentException.class, (Executable) () ->
+            section.validate(new JsonObject().put("failed_logins_full_lock_addresses", "1")));
+        Assertions.assertThrows(IllegalArgumentException.class, (Executable) () ->
+            section.validate(new JsonObject().put("failed_logins_full_lock_enabled", "maybe")));
         Assertions.assertThrows(
             IllegalArgumentException.class,
             (Executable) () -> section.validate(
@@ -105,6 +114,14 @@ final class SecurityPolicySettingsHandlerTest {
         MatcherAssert.assertThat(
             "as a string, like the other sections",
             current.getValue("failed_logins_lock_after"), new IsEqual<>("3")
+        );
+        MatcherAssert.assertThat(
+            "the full lock is on, after three addresses",
+            java.util.List.of(
+                current.getValue("failed_logins_full_lock_enabled"),
+                current.getValue("failed_logins_full_lock_addresses")
+            ),
+            new IsEqual<>(java.util.List.of("true", "3"))
         );
     }
 

@@ -3,6 +3,10 @@
 
 set -e
 
+: "${PANTERA_USER:?set PANTERA_USER (and PANTERA_PASS) to a Pantera login}"
+: "${PANTERA_PASS:?set PANTERA_PASS}"
+export PANTERA_USER PANTERA_PASS
+
 echo "======================================"
 echo "Gradle Sample - Pantera Demo"
 echo "======================================"
@@ -10,7 +14,7 @@ echo ""
 
 # Check if Pantera is running
 echo "1. Checking Pantera server..."
-if curl -s -f -u ayd:ayd http://localhost:8081/gradle_group > /dev/null 2>&1; then
+if curl -s -f -u "$PANTERA_USER:$PANTERA_PASS" http://localhost:8081/gradle_group > /dev/null 2>&1; then
     echo "   ✓ Pantera server is running"
 else
     echo "   ✗ Pantera server is not accessible"
@@ -55,7 +59,7 @@ echo ""
 # Verify publication
 echo "8. Verifying published artifacts in Pantera:"
 echo "   Checking: http://localhost:8081/gradle/com/example/gradle-sample/1.0.0/"
-curl -s -u ayd:ayd http://localhost:8081/gradle/com/example/gradle-sample/1.0.0/ | grep -o 'gradle-sample-[^"]*' | sort -u
+curl -s -u "$PANTERA_USER:$PANTERA_PASS" http://localhost:8081/gradle/com/example/gradle-sample/1.0.0/ | grep -o 'gradle-sample-[^"]*' | sort -u
 echo ""
 
 echo "======================================"
@@ -70,8 +74,8 @@ echo "  repositories {"
 echo "    maven {"
 echo "      url = 'http://localhost:8081/gradle_group'"
 echo "      credentials {"
-echo "        username = 'ayd'"
-echo "        password = 'ayd'"
+echo "        username = 'your-user'"
+echo "        password = 'your-password'"
 echo "      }"
 echo "    }"
 echo "  }"

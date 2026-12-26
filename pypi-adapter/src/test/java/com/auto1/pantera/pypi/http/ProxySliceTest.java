@@ -37,6 +37,7 @@ import com.auto1.pantera.http.hm.RsHasBody;
 import com.auto1.pantera.http.hm.RsHasHeaders;
 import com.auto1.pantera.http.hm.RsHasStatus;
 import com.auto1.pantera.http.hm.SliceHasResponse;
+import com.auto1.pantera.http.log.RequestReasons;
 import com.auto1.pantera.http.rq.RequestLine;
 import com.auto1.pantera.http.rq.RqMethod;
 import com.auto1.pantera.http.slice.PathPrefixStripSlice;
@@ -321,6 +322,39 @@ class ProxySliceTest {
             this.storage.list(Key.ROOT).join().isEmpty(),
             new IsEqual<>(true)
         );
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "example_project-1.2.3-py3-none-any.whl,false",
+        "example_project-1.2.3.tar.gz,false",
+        "example_project-1.2.3.egg,true"
+    })
+    void leavesTheCopyOfADistributionToTheCallerThatStoresIt(
+        final String filename, final boolean stored
+    ) throws Exception {
+        final byte[] data = "file body".getBytes(StandardCharsets.UTF_8);
+        final Headers headers = Headers.from(new Authorization.Basic(USER, PASSWORD))
+            .add(ProxySlice.STORED_BY_CALLER, "true");
+        final Response response = this.newProxySlice(
+            new SliceSimple(ResponseBuilder.ok().body(data).build()),
+            new TestClientSlices(line -> ResponseBuilder.internalError().build()),
+            Optional.of(this.events)
+        ).response(
+            new RequestLine(RqMethod.GET, String.format("/%s", filename)), headers, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(
+            "the file is served", response.body().asBytes(), new IsEqual<>(data)
+        );
+        // A copy is saved once the body ends; give it the time it takes.
+        Thread.sleep(300L);
+        MatcherAssert.assertThat(
+            "the caller's writer stores and checks a wheel or sdist; this slice keeps no"
+                + " second copy (other files are not the caller's)",
+            this.storage.exists(new Key.From(filename)).join(),
+            new IsEqual<>(stored)
+        );
+        MatcherAssert.assertThat("the download is still announced", this.events.size(), Matchers.is(1));
     }
 
     @Test
@@ -650,6 +684,134 @@ class ProxySliceTest {
         );
         Assertions.assertTrue(
             clients.invoked(), "an allowed .metadata request must still reach upstream"
+        );
+    }
+
+    @ParameterizedTest
+    @CsvSource({"unchecked", "failed"})
+    void metadataSidecarIsHiddenWhileCooldownCannotCheck(final String outcome) {
+        final TestClientSlices clients = new TestClientSlices(line ->
+            ResponseBuilder.ok()
+                .body("must-not-be-served".getBytes(StandardCharsets.UTF_8))
+                .build()
+        );
+        final CompletableFuture<com.auto1.pantera.cooldown.api.CooldownResult> result;
+        if ("failed".equals(outcome)) {
+            result = CompletableFuture.failedFuture(new IllegalStateException("database down"));
+        } else {
+            result = CompletableFuture.completedFuture(
+                com.auto1.pantera.cooldown.api.CooldownResult.unchecked()
+            );
+        }
+        final String slot = RequestReasons.instance().open();
+        final Headers headers = new Headers().add(RequestReasons.SLOT_HEADER, slot);
+        headers.addAll(this.authorization);
+        final Response response = this.newProxySliceWithCooldown(
+            clients, new FixedCooldownService(result)
+        ).response(
+            new RequestLine(
+                RqMethod.GET, "/packages/aa/bb/sample_pkg-9.9.9-py3-none-any.whl.metadata"
+            ),
+            headers,
+            Content.EMPTY
+        ).toCompletableFuture().join();
+        MatcherAssert.assertThat(
+            "the .metadata of a version cooldown cannot check is hidden; the client"
+                + " falls back to the file, which decides cached or new",
+            response.status(), Matchers.is(RsStatus.NOT_FOUND)
+        );
+        MatcherAssert.assertThat(
+            "the answer says cooldown could not check the version",
+            response.headers().values("X-Pantera-Cooldown"),
+            Matchers.contains("unavailable")
+        );
+        MatcherAssert.assertThat(
+            "the access record names why",
+            RequestReasons.instance().close(slot),
+            Matchers.is(Optional.of("cooldown_unavailable"))
+        );
+        Assertions.assertFalse(clients.invoked(), "the upstream is not asked");
+    }
+
+    @Test
+    void rewritesTheFileLinksOfAJsonPageAndKeepsTheRest() {
+        final String page = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"pkg\",\"files\":["
+            + "{\"filename\":\"pkg-1.0.0-py3-none-any.whl\",\"url\":"
+            + "\"https://files.pythonhosted.org/packages/aa/bb/pkg-1.0.0-py3-none-any.whl#sha256=abc\","
+            + "\"hashes\":{\"sha256\":\"abc\"},\"yanked\":\"see <a href=\\\"https://example.org/\\\">notes</a>\"},"
+            + "{\"filename\":\"pkg-1.0.0.tar.gz\",\"url\": \"https://files.pythonhosted.org/packages/cc/dd/pkg-1.0.0.tar.gz\","
+            + "\"hashes\":{\"sha256\":\"def\"}}],\"versions\":[\"1.0.0\"]}";
+        final String expected = page
+            .replace(
+                "\"url\":\"https://files.pythonhosted.org/packages/aa/bb/pkg-1.0.0-py3-none-any.whl#sha256=abc\"",
+                "\"url\":\"/my-pypi-proxy/packages/aa/bb/pkg-1.0.0-py3-none-any.whl#sha256=abc\""
+            )
+            .replace(
+                "\"url\": \"https://files.pythonhosted.org/packages/cc/dd/pkg-1.0.0.tar.gz\"",
+                "\"url\":\"/my-pypi-proxy/packages/cc/dd/pkg-1.0.0.tar.gz\""
+            );
+        final Response response = this.newProxySlice(
+            new SliceSimple(ProxySliceTest.jsonPage(page)),
+            new TestClientSlices(line -> ResponseBuilder.ok().build()),
+            Optional.of(this.events)
+        ).response(
+            new RequestLine(RqMethod.GET, "/my-pypi-proxy/pkg/"), this.authorization, Content.EMPTY
+        ).toCompletableFuture().join();
+        MatcherAssert.assertThat(
+            "only the file links change",
+            new String(response.body().asBytes(), StandardCharsets.UTF_8),
+            new IsEqual<>(expected)
+        );
+    }
+
+    @Test
+    void servesAJsonPageWhoseLinksPointHereAsSent() {
+        final String page = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"pkg\",\"files\":["
+            + "{\"filename\":\"pkg-1.0.0.tar.gz\",\"url\":\"/my-pypi-proxy/packages/cc/dd/pkg-1.0.0.tar.gz\","
+            + "\"hashes\":{\"sha256\":\"def\"}}],\"versions\":[\"1.0.0\"]}\n";
+        final Response response = this.newProxySlice(
+            new SliceSimple(ProxySliceTest.jsonPage(page)),
+            new TestClientSlices(line -> ResponseBuilder.ok().build()),
+            Optional.of(this.events)
+        ).response(
+            new RequestLine(RqMethod.GET, "/my-pypi-proxy/pkg/"), this.authorization, Content.EMPTY
+        ).toCompletableFuture().join();
+        MatcherAssert.assertThat(
+            new String(response.body().asBytes(), StandardCharsets.UTF_8), new IsEqual<>(page)
+        );
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "/my-pypi-proxy/packages/aa/bb/pkg-3.0.0-py3-none-any.whl,/packages/aa/bb/pkg-3.0.0-py3-none-any.whl",
+        "/packages/aa/bb/pkg-3.0.0-py3-none-any.whl,/packages/aa/bb/pkg-3.0.0-py3-none-any.whl",
+        "/my-pypi-proxy/packages/aa/bb/pkg-3.0.0-py3-none-any.whl.metadata,/packages/aa/bb/pkg-3.0.0-py3-none-any.whl.metadata",
+        "/packages/aa/bb/pkg-3.0.0-py3-none-any.whl.metadata,/packages/aa/bb/pkg-3.0.0-py3-none-any.whl.metadata"
+    })
+    void fetchesAFileFromTheHostItsJsonPageNames(final String path, final String upstream) {
+        // Not files.pythonhosted.org: a file without a mapping is fetched
+        // from there, so only another host shows that the mapping is used.
+        final String page = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"pkg\",\"files\":["
+            + "{\"filename\":\"pkg-3.0.0-py3-none-any.whl\",\"url\":"
+            + "\"https://mirror.example:8443/packages/aa/bb/pkg-3.0.0-py3-none-any.whl#sha256=abc\","
+            + "\"hashes\":{\"sha256\":\"abc\"}}],\"versions\":[\"3.0.0\"]}";
+        final TestClientSlices clients = new TestClientSlices(
+            line -> ResponseBuilder.ok().body(Content.EMPTY).build()
+        );
+        final ProxySlice slice = this.newProxySlice(
+            new SliceSimple(ProxySliceTest.jsonPage(page)), clients, Optional.of(this.events)
+        );
+        slice.response(
+            new RequestLine(RqMethod.GET, "/my-pypi-proxy/pkg/"), this.authorization, Content.EMPTY
+        ).toCompletableFuture().join().body().asBytes();
+        clients.reset();
+        slice.response(
+            new RequestLine(RqMethod.GET, path), this.authorization, Content.EMPTY
+        ).toCompletableFuture().join().body().asBytes();
+        MatcherAssert.assertThat("host", clients.host(), new IsEqual<>("mirror.example"));
+        MatcherAssert.assertThat("port", clients.port(), new IsEqual<>(8443));
+        MatcherAssert.assertThat(
+            "path", clients.lastLine().uri().getPath(), new IsEqual<>(upstream)
         );
     }
 
@@ -1010,6 +1172,70 @@ class ProxySliceTest {
         }
     }
 
+    /**
+     * Cooldown that answers every evaluation with one outcome.
+     */
+    private static final class FixedCooldownService implements CooldownService {
+
+        private final CompletableFuture<com.auto1.pantera.cooldown.api.CooldownResult> result;
+
+        FixedCooldownService(
+            final CompletableFuture<com.auto1.pantera.cooldown.api.CooldownResult> result
+        ) {
+            this.result = result;
+        }
+
+        @Override
+        public CompletableFuture<com.auto1.pantera.cooldown.api.CooldownResult> evaluate(
+            final com.auto1.pantera.cooldown.api.CooldownRequest request,
+            final com.auto1.pantera.cooldown.api.CooldownInspector inspector
+        ) {
+            return this.result;
+        }
+
+        @Override
+        public java.time.Duration window(
+            final com.auto1.pantera.cooldown.api.CooldownRequest request
+        ) {
+            return java.time.Duration.ofDays(7L);
+        }
+
+        @Override
+        public CompletableFuture<Void> unblock(
+            final String repoType, final String repoName,
+            final String artifact, final String version, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Void> unblockAll(
+            final String repoType, final String repoName, final String actor
+        ) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<java.util.List<com.auto1.pantera.cooldown.api.CooldownBlock>> activeBlocks(
+            final String repoType, final String repoName
+        ) {
+            return CompletableFuture.completedFuture(java.util.Collections.emptyList());
+        }
+    }
+
+    /**
+     * Upstream answer with a PEP 691 project page.
+     *
+     * @param page Page
+     * @return Response
+     */
+    private static Response jsonPage(final String page) {
+        return ResponseBuilder.ok()
+            .header("Content-Type", "application/vnd.pypi.simple.v1+json")
+            .body(page.getBytes(StandardCharsets.UTF_8))
+            .build();
+    }
+
     private static Cache cacheFailing() {
         return (key, remote, control) ->
             new FailedCompletionStage<>(
@@ -1036,6 +1262,10 @@ class ProxySliceTest {
 
         String host() {
             return this.host;
+        }
+
+        Integer port() {
+            return this.port;
         }
 
         RequestLine lastLine() {

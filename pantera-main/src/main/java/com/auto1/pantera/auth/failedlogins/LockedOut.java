@@ -12,15 +12,18 @@ package com.auto1.pantera.auth.failedlogins;
 
 import com.auto1.pantera.http.auth.AuthUser;
 import com.auto1.pantera.http.auth.Authentication;
+import com.auto1.pantera.http.auth.LoginSource;
 import java.util.Optional;
 
 /**
- * Gate in front of the sign-in chain: a locked user can use no credential.
- * A password and an API key of a locked name are refused with 403 and
- * "Account locked", and nothing behind the gate is asked.
+ * Gate in front of the sign-in chain: a locked user can use no credential
+ * where the lock holds. A password and an API key of a name locked at the
+ * client address of the login, or at every address, are refused with 403
+ * and "Account locked", and nothing behind the gate is asked.
  *
- * <p>The gate asks {@link FailedLogins#locked(String)}, which answers from
- * memory: it stands in the path of every login.</p>
+ * <p>The gate asks {@link FailedLogins#locked(String, String)} with the
+ * address of {@link LoginSource#current()}, which answers from memory: it
+ * stands in the path of every login.</p>
  *
  * @since 2.2.15
  */
@@ -50,7 +53,7 @@ public final class LockedOut implements Authentication {
     @Override
     public Optional<AuthUser> user(final String username, final String password) {
         final Optional<AuthUser> res;
-        if (this.logins.locked(username)) {
+        if (this.logins.locked(username, LoginSource.current().clientIp())) {
             this.logins.refuse(Admission.LOCKED, username);
             res = Optional.empty();
         } else {

@@ -15,8 +15,10 @@ import com.auto1.pantera.asto.test.TestResource;
 import com.auto1.pantera.composer.AstoRepository;
 import com.auto1.pantera.composer.test.ComposerSimple;
 import com.auto1.pantera.composer.test.HttpUrlUpload;
+import com.auto1.pantera.composer.test.TestAuthentication;
 import com.auto1.pantera.http.misc.RandomFreePort;
 import com.auto1.pantera.http.slice.LoggingSlice;
+import com.auto1.pantera.http.slice.TrimPathSlice;
 import com.auto1.pantera.scheduling.ArtifactEvent;
 import com.auto1.pantera.security.policy.Policy;
 import com.auto1.pantera.vertx.VertxSliceServer;
@@ -90,7 +92,7 @@ final class HttpZipArchiveIT {
     void setUp() throws IOException {
         this.tmp = Files.createTempDirectory("");
         this.port = RandomFreePort.get();
-        this.url = String.format("http://host.testcontainers.internal:%s", this.port);
+        this.url = String.format("http://host.testcontainers.internal:%s/test", this.port);
         this.events = new LinkedList<>();
         final AstoRepository asto = new AstoRepository(
             new FileStorage(this.tmp), Optional.of(this.url)
@@ -98,9 +100,14 @@ final class HttpZipArchiveIT {
         this.server = new VertxSliceServer(
             HttpZipArchiveIT.VERTX,
             new LoggingSlice(
-                new PhpComposer(
-                    asto,  Policy.FREE, (username, password) -> Optional.empty(),
-                    "*", Optional.of(this.events)
+                // Mounted under the repository name, as Pantera serves it:
+                // the links PhpComposer emits are rooted at /test.
+                new TrimPathSlice(
+                    new PhpComposer(
+                        asto,  Policy.FREE, new TestAuthentication(),
+                        "test", Optional.of(this.events)
+                    ),
+                    "test"
                 )
             ),
             this.port
@@ -135,7 +142,13 @@ final class HttpZipArchiveIT {
     void shouldInstallAddedPackageThroughComposerRepo() throws Exception {
         this.addArchive();
         MatcherAssert.assertThat("One event was added to queue", this.events.size() == 1);
-        new ComposerSimple(this.url, "psr/log", "1.1.3")
+        new ComposerSimple(
+            String.format(
+                "http://%s:%s@host.testcontainers.internal:%s/test",
+                TestAuthentication.ALICE.name(), TestAuthentication.ALICE.password(), this.port
+            ),
+            "psr/log", "1.1.3"
+        )
             .writeTo(this.tmp.resolve("composer.json"));
         MatcherAssert.assertThat(
             this.exec("composer", "install", "--verbose", "--no-cache"),
@@ -201,9 +214,9 @@ final class HttpZipArchiveIT {
     private void addArchive() throws Exception {
         final String name = "log-1.1.3.zip";
         new HttpUrlUpload(
-            String.format("http://localhost:%d/%s", this.port, name),
+            String.format("http://localhost:%d/test/%s", this.port, name),
             new TestResource(name).asBytes()
-        ).upload(Optional.empty());
+        ).upload(Optional.of(TestAuthentication.ALICE));
     }
 
     private void writeComposer(final String path) throws IOException {

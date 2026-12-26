@@ -96,6 +96,23 @@ final class JdbcAuditServiceTest {
     }
 
     @Test
+    @DisplayName("record() renders a list in details as a JSON array")
+    void recordRendersAListAsAJsonArray() throws Exception {
+        final CapturingDataSource source = new CapturingDataSource();
+        final JdbcAuditService service = new JdbcAuditService(source);
+        final Map<String, Object> details = new HashMap<>();
+        details.put("dropped", List.of("0123456789ABCDEF", "FEDCBA9876543210"));
+        service.record(
+            new AuditEvent(Instant.now(), "alice", "PGP_KEY_DROP", "x", details, true, null)
+        ).get();
+        assertThat(
+            "reason: each item of the list is a JSON string in an array",
+            source.last().detailsJson,
+            new IsEqual<>("{\"dropped\":[\"0123456789ABCDEF\",\"FEDCBA9876543210\"]}")
+        );
+    }
+
+    @Test
     @DisplayName("record() with empty details renders {} JSON")
     void emptyDetailsRendersEmptyObject() throws Exception {
         final CapturingDataSource source = new CapturingDataSource();

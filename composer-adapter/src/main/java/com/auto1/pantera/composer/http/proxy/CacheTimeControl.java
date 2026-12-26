@@ -34,6 +34,14 @@ final class CacheTimeControl implements CacheControl {
     static final Key CACHE_FILE = new Key.From("cache-info.json");
 
     /**
+     * Lifetime of a stored package list: 10 minutes. A stale list is still
+     * served; the request that finds it stale refreshes it in the
+     * background with a conditional request, so a new version is seen within
+     * minutes and an unchanged list costs a {@code 304}.
+     */
+    static final Duration LIFETIME = Duration.ofMinutes(10);
+
+    /**
      * Time during which the file is valid.
      */
     private final Duration expiration;
@@ -44,11 +52,11 @@ final class CacheTimeControl implements CacheControl {
     private final Storage storage;
 
     /**
-     * Ctor with default value for time of expiration (12 hours).
+     * Ctor with the lifetime of a package list.
      * @param storage Storage
      */
     CacheTimeControl(final Storage storage) {
-        this(storage, Duration.ofHours(12));
+        this(storage, CacheTimeControl.LIFETIME);
     }
 
     /**

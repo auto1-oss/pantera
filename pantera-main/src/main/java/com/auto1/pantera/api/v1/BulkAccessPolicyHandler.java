@@ -248,14 +248,26 @@ public final class BulkAccessPolicyHandler {
                 skipped.add(new JsonObject().put("name", name).put("reason", "not_found"));
                 continue;
             }
-            final RepoKind kind = BulkAccessPolicyHandler.classify(repoSection);
+            final RepoKind kind = RepoKind.of(repoSection);
             if (!selector.matchesKind(kind)) {
                 continue;
             }
-            final boolean prevRead = BulkAccessPolicyHandler.readEffective(repoSection, kind);
+            final boolean prevRead = BulkAccessPolicyHandler.readEffective(repoSection);
             final boolean prevWrite = BulkAccessPolicyHandler.writeEffective(repoSection);
             final boolean newRead = readOverride != null ? readOverride : prevRead;
             final boolean newWrite = writeOverride != null ? writeOverride : prevWrite;
+            if (kind != RepoKind.HOSTED && writeOverride != null && writeOverride) {
+                skipped.add(new JsonObject()
+                    .put("name", name).put("reason", "anonymous_write_not_hosted"));
+                continue;
+            }
+            if ("terraform-proxy".equals(repoSection.getString("type", ""))
+                && !newRead) {
+                // Terraform and OpenTofu clients fetch anonymously.
+                skipped.add(new JsonObject()
+                    .put("name", name).put("reason", "anonymous_read_required"));
+                continue;
+            }
             if (prevRead == newRead && prevWrite == newWrite) {
                 skipped.add(new JsonObject().put("name", name).put("reason", "no_change"));
                 continue;
@@ -414,39 +426,12 @@ public final class BulkAccessPolicyHandler {
     }
 
     /**
-     * Classify a repo by its config's repo section.
-     * @param repoSection The {@code repo} subobject
-     * @return Logical kind
-     */
-    private static RepoKind classify(final javax.json.JsonObject repoSection) {
-        final String type = repoSection.getString("type", "");
-        if (type.endsWith("-group")) {
-            return RepoKind.GROUP;
-        }
-        if (type.endsWith("-proxy")) {
-            return RepoKind.PROXY;
-        }
-        // hosted: no remotes (or empty), and not a group type
-        final boolean hasRemotes = repoSection.containsKey("remotes")
-            && repoSection.get("remotes").getValueType() == JsonValue.ValueType.ARRAY
-            && !repoSection.getJsonArray("remotes").isEmpty();
-        if (hasRemotes) {
-            // proxy-shaped by virtue of having remotes, even if type does
-            // not end with -proxy. Treat as proxy for default purposes.
-            return RepoKind.PROXY;
-        }
-        return RepoKind.HOSTED;
-    }
-
-    /**
      * Effective anonymous_read for a repo — explicit value if set,
-     * otherwise the kind-derived default.
+     * otherwise {@code false}, as the access gate reads it.
      * @param repoSection repo subobject
-     * @param kind Logical kind
      * @return Effective value
      */
-    private static boolean readEffective(final javax.json.JsonObject repoSection,
-        final RepoKind kind) {
+    private static boolean readEffective(final javax.json.JsonObject repoSection) {
         if (repoSection.containsKey(BulkAccessPolicyHandler.AREAD)) {
             final JsonValue.ValueType vt =
                 repoSection.get(BulkAccessPolicyHandler.AREAD).getValueType();
@@ -463,7 +448,7 @@ public final class BulkAccessPolicyHandler {
                         BulkAccessPolicyHandler.AREAD)).getString());
             }
         }
-        return kind != RepoKind.HOSTED;
+        return false;
     }
 
     /**
@@ -568,11 +553,6 @@ public final class BulkAccessPolicyHandler {
             )
         );
     }
-
-    /**
-     * Logical repository kind.
-     */
-    private enum RepoKind { HOSTED, PROXY, GROUP }
 
     /**
      * Parsed selector — type + optional explicit names. {@code names ==

@@ -66,6 +66,16 @@ public final class RepositoryHandler {
     private static final String TAG_REFRESH = "tag_refresh_seconds";
 
     /**
+     * Key of a file-proxy repository's own metadata globs.
+     */
+    private static final String METADATA_PATHS = "metadata_paths";
+
+    /**
+     * Key of a file-proxy repository's own metadata period (ISO-8601).
+     */
+    private static final String METADATA_MAX_AGE = "metadata_max_age";
+
+    /**
      * Local-path extraction only (no roots): which storage blocks address
      * the local filesystem.
      */
@@ -600,6 +610,38 @@ public final class RepositoryHandler {
                     "anonymous_write must be a boolean");
                 return;
             }
+            if (vt == javax.json.JsonValue.ValueType.TRUE
+                && RepoKind.of(repo) != RepoKind.HOSTED) {
+                ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                    "anonymous_write is allowed on hosted repositories only");
+                return;
+            }
+        }
+        if ("terraform-proxy".equals(repoType)) {
+            // Terraform and OpenTofu fetch providers anonymously from the
+            // download URLs the registry answers with, and one repository
+            // proxies exactly one registry.
+            if (!repo.containsKey("anonymous_read")
+                || repo.get("anonymous_read").getValueType()
+                != javax.json.JsonValue.ValueType.TRUE) {
+                ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                    "terraform-proxy repositories require anonymous_read: true");
+                return;
+            }
+            if (!repo.containsKey("remotes")
+                || repo.get("remotes").getValueType() != javax.json.JsonValue.ValueType.ARRAY
+                || repo.getJsonArray("remotes").size() != 1) {
+                ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                    "terraform-proxy repositories require exactly one remote");
+                return;
+            }
+            if (repo.containsKey("download_hosts")
+                && !RepositoryHandler.validDownloadHosts(repo.get("download_hosts"))) {
+                ApiResponse.sendError(ctx, 400, "BAD_REQUEST",
+                    "download_hosts must be a non-empty list of bare host names "
+                    + "(no scheme, port or path)");
+                return;
+            }
         }
         if (repo.containsKey("immutable")) {
             final javax.json.JsonValue.ValueType vt = repo.get("immutable").getValueType();
@@ -619,6 +661,11 @@ public final class RepositoryHandler {
                     com.auto1.pantera.adapters.docker.DockerTagRefreshSettingsLoader.MAX_SECONDS
                 )
             );
+            return;
+        }
+        final Optional<String> metadataError = RepositoryHandler.metadataError(repo);
+        if (metadataError.isPresent()) {
+            ApiResponse.sendError(ctx, 400, "BAD_REQUEST", metadataError.get());
             return;
         }
         final Optional<String> urlError = RepositoryHandler.urlError(repo);
@@ -841,6 +888,69 @@ public final class RepositoryHandler {
         return name != null && !name.isBlank() && name.length() <= 200
             && name.matches("[A-Za-z0-9][A-Za-z0-9._/-]*")
             && !name.contains("..") && !name.endsWith("/");
+    }
+
+    /**
+     * Why the file-proxy metadata keys of a repository cannot be saved:
+     * {@code metadata_paths} must be a list of valid globs and
+     * {@code metadata_max_age} a positive ISO-8601 duration. The proxy would
+     * ignore anything else at runtime, so it is refused here, where it was typed.
+     * @param repo Submitted {@code repo} section
+     * @return The message for the client, empty when both keys are absent or valid
+     */
+    private static Optional<String> metadataError(final javax.json.JsonObject repo) {
+        Optional<String> res = Optional.empty();
+        if (repo.containsKey(RepositoryHandler.METADATA_PATHS)) {
+            final JsonValue paths = repo.get(RepositoryHandler.METADATA_PATHS);
+            final java.util.List<String> globs = new java.util.ArrayList<>();
+            boolean valid = paths instanceof javax.json.JsonArray;
+            if (valid) {
+                for (final JsonValue item : (javax.json.JsonArray) paths) {
+                    if (item instanceof javax.json.JsonString str) {
+                        globs.add(str.getString());
+                    } else {
+                        valid = false;
+                    }
+                }
+            }
+            if (valid) {
+                try {
+                    new com.auto1.pantera.http.cache.MetadataFreshness(
+                        globs, com.auto1.pantera.http.cache.MetadataFreshness.DEFAULT_MAX_AGE
+                    );
+                } catch (final IllegalArgumentException ex) {
+                    res = Optional.of(
+                        RepositoryHandler.METADATA_PATHS + " must be a list of valid globs: "
+                            + ex.getMessage()
+                    );
+                }
+            } else {
+                res = Optional.of(
+                    RepositoryHandler.METADATA_PATHS + " must be a list of glob strings"
+                );
+            }
+        }
+        if (res.isEmpty() && repo.containsKey(RepositoryHandler.METADATA_MAX_AGE)) {
+            final JsonValue age = repo.get(RepositoryHandler.METADATA_MAX_AGE);
+            String error = RepositoryHandler.METADATA_MAX_AGE
+                + " must be a positive ISO-8601 duration such as PT2H";
+            if (age instanceof javax.json.JsonString str) {
+                try {
+                    new com.auto1.pantera.http.cache.MetadataFreshness(
+                        java.util.List.of(),
+                        com.auto1.pantera.http.cache.MetadataFreshness.parsePeriod(str.getString())
+                    );
+                    error = null;
+                } catch (final IllegalArgumentException ex) {
+                    error = RepositoryHandler.METADATA_MAX_AGE
+                        + " must be a positive ISO-8601 duration such as PT2H";
+                }
+            }
+            if (error != null) {
+                res = Optional.of(error);
+            }
+        }
+        return res;
     }
 
     /**
@@ -1562,5 +1672,28 @@ public final class RepositoryHandler {
             res = bound;
         }
         return res;
+    }
+
+    /**
+     * Whether a {@code download_hosts} value is a non-empty list of bare host
+     * names.
+     * @param value JSON value
+     * @return True when valid
+     */
+    private static boolean validDownloadHosts(final javax.json.JsonValue value) {
+        boolean ok = value.getValueType() == javax.json.JsonValue.ValueType.ARRAY
+            && !((javax.json.JsonArray) value).isEmpty();
+        if (ok) {
+            for (final javax.json.JsonValue item : (javax.json.JsonArray) value) {
+                if (item.getValueType() != javax.json.JsonValue.ValueType.STRING
+                    || !com.auto1.pantera.adapters.terraform.TerraformProxy.isBareHost(
+                        ((javax.json.JsonString) item).getString()
+                    )) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        return ok;
     }
 }

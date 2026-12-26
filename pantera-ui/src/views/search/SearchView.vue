@@ -275,6 +275,12 @@ function browseUrl(data: SearchResult): string {
     rtype.startsWith('nuget')
   ) {
     path = '/' + name
+  } else if (rtype === 'terraform-proxy') {
+    // One row per version. path_prefix is the version directory of a
+    // provider (providers/<ns>/<type>/<version>) or of a release
+    // (releases/<product>/<version>), and the module's own directory
+    // (modules/<ns>/<name>/<provider>), which holds <version>.tar.gz.
+    path = '/' + (realKey ? realKey.replace(/^\/+/, '') : '')
   } else if (rtype === 'file' || rtype === 'file-proxy' || rtype === 'file-group') {
     // artifact_path is the DOTTED display name -- the writer flattens every
     // separator into a dot, and that is not reversible (filenames and versions
@@ -496,7 +502,7 @@ const SORT_OPTIONS = [
               <div class="flex items-center gap-2 mt-2 flex-wrap">
                 <RepoTypeBadge :type="item.repo_type" />
                 <span class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-500">{{ item.repo_name }}</span>
-                <span v-if="item.version" class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500">v{{ item.version }}</span>
+                <span v-if="item.version" class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500">{{ item.version }}</span>
                 <span class="text-xs text-gray-500">{{ formatSize(item.size) }}</span>
                 <span
                   v-if="item.created_at"

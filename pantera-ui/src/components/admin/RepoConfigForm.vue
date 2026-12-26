@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue'
 import { listStorages, putStorage } from '@/api/settings'
+import { getFileProxyMetadataSettings } from '@/api/auth'
 import { useNotificationStore } from '@/stores/notifications'
 import { REPO_TYPE_CREATE_OPTIONS } from '@/utils/repoTypes'
 import { isoToShortDuration, shortToIsoDuration } from '@/utils/duration'
@@ -8,6 +9,7 @@ import { ruleMember, rulesOf } from '@/utils/routingRules'
 import type { RepoConfigEnvelope, RoutingRule } from '@/types/repo'
 import type { StorageAlias } from '@/types'
 import InputText from 'primevue/inputtext'
+import Textarea from 'primevue/textarea'
 import InputNumber from 'primevue/inputnumber'
 import Select from 'primevue/select'
 import Button from 'primevue/button'
@@ -96,7 +98,8 @@ const hadStorage = ref(true)
 // types it applies to (see supportsImmutable); on proxy/group/docker configs
 // any stray value is round-tripped untouched like any other unmodelled key.
 // `tag_refresh_seconds` is not listed for the same reason: owned for
-// docker-proxy only (see isDockerProxy).
+// docker-proxy only (see isDockerProxy); `metadata_paths` / `metadata_max_age`
+// likewise for file-proxy only (see isFileProxy).
 const OWNED_KEYS = [
   'type', 'url', 'storage', 'remotes', 'members', 'cooldown',
   'anonymous_read', 'anonymous_write',
@@ -321,9 +324,58 @@ const tagRefreshSeconds = ref<number | null>(null)
 /** Largest age the server accepts: a year. */
 const TAG_REFRESH_MAX = 31_536_000
 
+// Metadata refresh of a file-proxy (`repo.metadata_paths`, `repo.metadata_max_age`):
+// the patterns are edited as text, one glob per line; empty fields leave the
+// keys out of the config, and the global settings apply. The global values
+// are shown as placeholders.
+const metadataPaths = ref('')
+const metadataMaxAge = ref('')
+const globalMetadataPaths = ref('**/index.json')
+const globalMetadataMaxAge = ref('PT2H')
+/** A positive-looking ISO-8601 duration such as PT2H or P1D; the server decides about zero. */
+const ISO_DURATION = /^P(?=\d|T\d)(\d+D)?(T(?=\d)(\d+H)?(\d+M)?(\d+(\.\d+)?S)?)?$/
+
+/** The patterns as a list: one per line, trimmed, blank lines dropped. */
+function metadataPatternList(): string[] {
+  return metadataPaths.value.split('\n').map(l => l.trim()).filter(Boolean)
+}
+
 // Computed type flags
 const isProxy = computed(() => repoType.value.endsWith('-proxy'))
 const isGroup = computed(() => repoType.value.endsWith('-group'))
+// `anonymous_write` is allowed on hosted repositories only; the server answers
+// 400 for a proxy or a group.
+const isHosted = computed(() => !isProxy.value && !isGroup.value)
+
+// Terraform and OpenTofu fetch provider packages from the download URLs the
+// registry names, without credentials, so the server refuses a terraform-proxy
+// saved without anonymous reads. The box is forced on and cannot be cleared.
+const isTerraform = computed(() => repoType.value === 'terraform-proxy')
+watch(isTerraform, forced => {
+  if (forced) anonymousRead.value = true
+})
+
+// Anonymous read on a group decides for everything read through it, whatever
+// the members' own flags say. Turning it on asks first, listing the members.
+const anonReadGroupVisible = ref(false)
+
+function onAnonymousReadChange(value: boolean) {
+  if (value && isGroup.value) {
+    anonReadGroupVisible.value = true
+    return
+  }
+  anonymousRead.value = value
+}
+
+function confirmAnonymousReadGroup() {
+  anonReadGroupVisible.value = false
+  anonymousRead.value = true
+}
+
+function cancelAnonymousReadGroup() {
+  anonReadGroupVisible.value = false
+  anonymousRead.value = false
+}
 
 // `immutable` governs published artifacts of hosted repositories only. Proxies
 // and groups never accept uploads, and docker tag moves are governed by the
@@ -343,6 +395,19 @@ const tagRefreshInvalid = computed(() => {
     && (!Number.isInteger(seconds) || seconds < 0 || seconds > TAG_REFRESH_MAX)
 })
 
+// The metadata refresh applies to file proxies only.
+const isFileProxy = computed(() => repoType.value === 'file-proxy')
+
+// A set period must be an ISO-8601 duration and a pattern needs closed
+// brackets; the server refuses anything else with 400.
+const metadataInvalid = computed(() => {
+  if (!isFileProxy.value) return false
+  const age = metadataMaxAge.value.trim()
+  if (age !== '' && !ISO_DURATION.test(age)) return true
+  return metadataPatternList().some(glob =>
+    (glob.match(/[[{]/g) ?? []).length !== (glob.match(/[\]}]/g) ?? []).length)
+})
+
 const repoTypes = REPO_TYPE_CREATE_OPTIONS
 
 // ---------------------------------------------------------------------------
@@ -355,10 +420,28 @@ const isValid = computed<boolean>(() => {
   if (cooldownEnabled.value && !cooldownDuration.value) return false
   if (baseUrlInvalid.value) return false
   if (tagRefreshInvalid.value) return false
+  if (metadataInvalid.value) return false
   return true
 })
 
 watch(isValid, v => emit('valid-change', v), { immediate: true })
+
+// The global settings are only shown as placeholders; a failure (an admin-only
+// endpoint) leaves the built-in defaults in place.
+watch(isFileProxy, async (yes) => {
+  if (!yes) return
+  try {
+    const global = await getFileProxyMetadataSettings()
+    if (global.file_proxy_metadata_paths) {
+      globalMetadataPaths.value = global.file_proxy_metadata_paths.join('\n')
+    }
+    if (global.file_proxy_metadata_max_age) {
+      globalMetadataMaxAge.value = global.file_proxy_metadata_max_age
+    }
+  } catch {
+    // keep the built-in defaults
+  }
+}, { immediate: true })
 
 // ---------------------------------------------------------------------------
 // Storage aliases
@@ -431,7 +514,7 @@ function decomposeConfig(raw: RepoConfigEnvelope) {
   // must explicitly enable anonymous reads (typical for curlable
   // public-mirror proxies) or anonymous writes (rare; usually wrong).
   // Matches the backend RepositorySlices.anonymousPolicy contract.
-  anonymousRead.value  = repo.anonymous_read  ?? false
+  anonymousRead.value  = isTerraform.value || (repo.anonymous_read ?? false)
   anonymousWrite.value = repo.anonymous_write ?? false
 
   // Missing ⇒ immutable (server default). Tolerate a string "false" from
@@ -452,6 +535,13 @@ function decomposeConfig(raw: RepoConfigEnvelope) {
   } else {
     tagRefreshSeconds.value = null
   }
+
+  // A list of globs and an ISO-8601 string from the server.
+  const rawPaths: unknown = repo.metadata_paths
+  metadataPaths.value = Array.isArray(rawPaths)
+    ? rawPaths.filter((g): g is string => typeof g === 'string').join('\n')
+    : ''
+  metadataMaxAge.value = typeof repo.metadata_max_age === 'string' ? repo.metadata_max_age : ''
 
   // Storage
   if (typeof repo.storage === 'string') {
@@ -604,8 +694,8 @@ function buildConfig(): RepoConfigEnvelope {
   // the effective default policy (e.g. switching from -proxy to hosted would
   // silently close down anonymous reads). Emitting the current resolved
   // values makes the operator's intent persistent.
-  repo.anonymous_read  = anonymousRead.value
-  repo.anonymous_write = anonymousWrite.value
+  repo.anonymous_read  = anonymousRead.value || isTerraform.value
+  repo.anonymous_write = isHosted.value && anonymousWrite.value
 
   // Emitted explicitly for every type it governs, so the operator's choice is
   // persisted rather than left to the server default. For proxy/group/docker
@@ -627,6 +717,23 @@ function buildConfig(): RepoConfigEnvelope {
     }
   }
 
+  // File proxies: the patterns and the period when set; an empty field
+  // removes its key, so the global setting applies. Other types keep a stray
+  // value untouched.
+  if (isFileProxy.value) {
+    const globs = metadataPatternList()
+    if (globs.length > 0) {
+      repo.metadata_paths = globs
+    } else {
+      delete repo.metadata_paths
+    }
+    if (metadataMaxAge.value.trim() !== '') {
+      repo.metadata_max_age = metadataMaxAge.value.trim()
+    } else {
+      delete repo.metadata_max_age
+    }
+  }
+
   return { repo }
 }
 
@@ -645,6 +752,7 @@ watch(
     anonymousRead, anonymousWrite,
     immutableArtifacts,
     tagRefreshSeconds,
+    metadataPaths, metadataMaxAge,
     clientBaseUrl,
   ],
   () => { emitConfig() },
@@ -664,6 +772,9 @@ defineExpose({
   supportsImmutable,
   tagRefreshSeconds,
   isDockerProxy,
+  metadataPaths,
+  metadataMaxAge,
+  isFileProxy,
 })
 </script>
 
@@ -1141,6 +1252,50 @@ defineExpose({
     </template>
   </Card>
 
+  <!-- Metadata refresh (file-proxy only) -->
+  <Card v-if="isFileProxy" class="shadow-sm" data-testid="metadata-card">
+    <template #title>Metadata refresh</template>
+    <template #content>
+      <div class="space-y-3">
+        <div>
+          <label for="metadataPaths" class="block text-xs text-gray-500 mb-1">
+            Metadata patterns
+          </label>
+          <Textarea
+            id="metadataPaths"
+            v-model="metadataPaths"
+            rows="3"
+            :placeholder="globalMetadataPaths"
+            class="w-full font-mono text-sm"
+          />
+          <p class="text-xs text-gray-400">
+            One glob per line, relative to the repository root (a pattern starting with
+            <code>**/</code> also matches at the root). A file matching one is refreshed in
+            the background once its stored copy is older than the refresh period; the stored
+            copy is served meanwhile. Metadata is not held by cooldown. Empty uses the global
+            setting (System Settings, File proxy metadata).
+          </p>
+        </div>
+        <div>
+          <label for="metadataMaxAge" class="block text-xs text-gray-500 mb-1">
+            Refresh period
+          </label>
+          <InputText
+            id="metadataMaxAge"
+            v-model="metadataMaxAge"
+            :placeholder="globalMetadataMaxAge"
+            class="w-48"
+            :invalid="metadataInvalid"
+          />
+          <p class="text-xs text-gray-400">
+            ISO-8601 duration, for example <code>PT30M</code>, <code>PT2H</code> or
+            <code>P1D</code>. Empty uses the global setting.
+          </p>
+        </div>
+      </div>
+    </template>
+  </Card>
+
   <!-- Publishing (immutable artifacts — hosted, non-docker repos only) -->
   <Card v-if="supportsImmutable" class="shadow-sm">
     <template #title>Publishing</template>
@@ -1168,17 +1323,35 @@ defineExpose({
     <template #content>
       <div class="space-y-3">
         <div class="flex items-center gap-2">
-          <Checkbox v-model="anonymousRead" :binary="true" input-id="anonRead" />
+          <Checkbox
+            :model-value="anonymousRead"
+            :binary="true"
+            input-id="anonRead"
+            :disabled="isTerraform"
+            @update:model-value="onAnonymousReadChange"
+          />
           <label for="anonRead" class="text-sm cursor-pointer">
             Allow anonymous reads (no Authorization header)
           </label>
         </div>
-        <div class="flex items-center gap-2">
+        <div v-if="isHosted" class="flex items-center gap-2">
           <Checkbox v-model="anonymousWrite" :binary="true" input-id="anonWrite" />
           <label for="anonWrite" class="text-sm cursor-pointer">
-            Allow anonymous writes (uploads, deletes, …)
+            Allow anonymous uploads (never deletes)
           </label>
         </div>
+        <p v-else class="text-xs text-gray-400">
+          Anonymous uploads are allowed on hosted repositories only.
+        </p>
+        <p v-if="isTerraform" class="text-xs text-gray-400">
+          Terraform and OpenTofu fetch provider packages without credentials, so anonymous reads
+          are always on for this type. Access is still limited by network policy and by the
+          cooldown and signature checks.
+        </p>
+        <p v-if="isGroup" class="text-xs text-gray-400">
+          On a group this setting decides for everything read through it; the
+          members' own settings do not matter for reads through the group.
+        </p>
         <p class="text-xs text-gray-400">
           When disabled, unauthenticated requests get
           <code>401 Unauthorized</code> with
@@ -1188,4 +1361,37 @@ defineExpose({
       </div>
     </template>
   </Card>
+
+  <Dialog
+    v-model:visible="anonReadGroupVisible"
+    header="Allow anonymous reads on this group"
+    modal
+    :style="{ width: '30rem' }"
+  >
+    <div class="space-y-2 text-sm" data-testid="anon-read-group-dialog">
+      <p>
+        Anyone without credentials will be able to read everything served
+        through this group, including the content of these members, whatever
+        their own anonymous read settings are:
+      </p>
+      <ul class="list-disc pl-5 font-mono">
+        <li v-for="m in memberNames" :key="m">{{ m }}</li>
+      </ul>
+    </div>
+    <template #footer>
+      <Button
+        label="Cancel"
+        severity="secondary"
+        text
+        data-testid="anon-read-group-cancel"
+        @click="cancelAnonymousReadGroup"
+      />
+      <Button
+        label="Allow anonymous reads"
+        severity="danger"
+        data-testid="anon-read-group-confirm"
+        @click="confirmAnonymousReadGroup"
+      />
+    </template>
+  </Dialog>
 </template>

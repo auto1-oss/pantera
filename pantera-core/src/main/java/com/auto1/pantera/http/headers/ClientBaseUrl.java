@@ -47,13 +47,19 @@ import java.util.Optional;
  * exactly as an absent one rather than emitted verbatim. An empty/unset
  * allowlist is permissive (today's behaviour, honouring any {@code Host}).</p>
  *
- * <p><b>The canonical base URL setting supersedes both of the above.</b>
- * When the DB-backed {@code client_base_url} admin setting (env fallback
- * {@code PANTERA_CLIENT_BASE_URL}) is non-empty, it supplies the origin (and
- * optional path prefix) for every repository with no explicit {@code url:}
- * -- {@code Host} and {@code X-Forwarded-*} are not consulted at all for
- * those repositories, which makes Host-spoofing structurally impossible
- * rather than merely filtered by the allowlist. The repository-relative
+ * <p><b>On the main port, the canonical base URL setting supersedes both
+ * of the above.</b> When the DB-backed {@code client_base_url} admin setting
+ * (env fallback {@code PANTERA_CLIENT_BASE_URL}) is non-empty, {@link
+ * #absolute(String)} and {@link #derive(String, String)} take the origin
+ * (and optional path prefix) from it for every repository with no explicit
+ * {@code url:} -- {@code Host} and {@code X-Forwarded-*} are not consulted
+ * for them, so a spoofed {@code Host} cannot steer their links. A
+ * repository on its own port is not covered: the canonical base names the
+ * main port, which does not serve it, so its links come from {@link
+ * #served(String)}, the origin the request was served on, under the host
+ * allowlist, the forwarded-header trust and the scheme setting. An empty
+ * allowlist leaves those links to any {@code Host} a client sends, whatever
+ * the canonical base says. The repository-relative
  * path portion is still derived from the request in {@link #derive(String,
  * String)}, since a deployment may use a global path prefix and/or the
  * {@code /api/<type>/<name>} route style. Unset (the default) falls through
@@ -330,7 +336,9 @@ public final class ClientBaseUrl {
      * {@code Host} always participates (see {@link #origin()}); the {@code
      * X-Forwarded-*} triplet only participates when this instance trusts
      * forwarded headers, since {@link #origin()} and
-     * {@link #forwardedPrefix()} only read them in that case.</p>
+     * {@link #forwardedPrefix()} only read them in that case. A body built
+     * from {@link #served(String)} (a repository on its own port) varies on
+     * {@link #servedVaryHeaderValue()} instead, canonical base or not.</p>
      *
      * <p>Deliberately independent of the headers this instance was built
      * with: whether a header participates in the derivation is a property
@@ -347,9 +355,25 @@ public final class ClientBaseUrl {
      */
     public String varyHeaderValue() {
         final String result;
-        if (!this.canonicalOrigin.isEmpty()) {
+        if (this.canonicalOrigin.isEmpty()) {
+            result = this.servedVaryHeaderValue();
+        } else {
             result = "";
-        } else if (this.trustForwarded) {
+        }
+        return result;
+    }
+
+    /**
+     * {@code Vary} response header value for a response whose body embeds
+     * the base {@link #served(String)} derives, which never reads the
+     * canonical base URL: {@code Host}, and the {@code X-Forwarded-*}
+     * triplet when this instance trusts forwarded headers.
+     *
+     * @return Vary header value, never empty
+     */
+    public String servedVaryHeaderValue() {
+        final String result;
+        if (this.trustForwarded) {
             result = "Host, X-Forwarded-Proto, X-Forwarded-Host, X-Forwarded-Prefix";
         } else {
             result = "Host";
@@ -415,6 +439,28 @@ public final class ClientBaseUrl {
             result = this.canonicalOrigin + this.canonicalPrefix + path;
         }
         return result;
+    }
+
+    /**
+     * Prepend the origin this request was served on to a repository path,
+     * whatever the canonical base URL setting says (tier 3 of {@link
+     * #absolute(String)}).
+     *
+     * <p>For a repository served on its own port: the canonical base names
+     * the main port's origin, which does not serve that repository, so its
+     * links must point at the origin the client reached. The scheme follows
+     * {@link #origin()}: a forced {@code client_base_scheme}, a trusted
+     * {@code X-Forwarded-Proto}, else {@code http}. The authority is the
+     * {@code Host} header, subject to the host allowlist, or a trusted
+     * {@code X-Forwarded-Host}; a trusted {@code X-Forwarded-Prefix} is
+     * kept.</p>
+     *
+     * @param repoPath Repository base path
+     * @return Absolute URL without a trailing slash
+     */
+    public String served(final String repoPath) {
+        return this.origin() + this.forwardedPrefix()
+            + ClientBaseUrl.withoutTrailingSlash(repoPath);
     }
 
     /**

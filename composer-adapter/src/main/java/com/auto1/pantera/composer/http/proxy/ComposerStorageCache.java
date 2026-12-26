@@ -15,9 +15,9 @@ import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.cache.Cache;
 import com.auto1.pantera.asto.cache.CacheControl;
 import com.auto1.pantera.asto.cache.Remote;
+import com.auto1.pantera.asto.misc.Jsonp;
 import com.auto1.pantera.composer.Repository;
 
-import javax.json.Json;
 import javax.json.JsonObject;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -167,7 +167,7 @@ public final class ComposerStorageCache implements Cache {
             res = this.repo.save(
                 CacheTimeControl.CACHE_FILE,
                 new Content.From(
-                    Json.createObjectBuilder().build()
+                    Jsonp.PROVIDER.createObjectBuilder().build()
                         .toString().getBytes()
                 )
             );
@@ -182,7 +182,7 @@ public final class ComposerStorageCache implements Cache {
      * @return Updated JSON with added info for passed key.
      */
     private static byte[] addTimeFor(final JsonObject json, final Key name) {
-        return Json.createObjectBuilder(json)
+        return Jsonp.PROVIDER.createObjectBuilder(json)
             .add(
                 name.string(),
                 ZonedDateTime.ofInstant(

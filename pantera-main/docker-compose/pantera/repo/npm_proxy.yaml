@@ -6,3 +6,5 @@ repo:
   storage:
     type: fs
     path: /var/pantera/data/
+  cooldown:
+    duration: P7D

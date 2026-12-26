@@ -12,6 +12,8 @@ package com.auto1.pantera.test.vertxmain;
 
 import com.amihaiemil.eoyaml.Yaml;
 import com.amihaiemil.eoyaml.YamlMappingBuilder;
+import com.amihaiemil.eoyaml.YamlSequence;
+import com.auto1.pantera.test.TestJwtKeys;
 import org.apache.hc.core5.net.URIBuilder;
 
 import java.io.IOException;
@@ -31,6 +33,16 @@ public class MetaBuilder {
     private Path repos;
 
     private Path security;
+
+    /**
+     * Port of the metrics endpoint; 0 when metrics are off.
+     */
+    private int metrics;
+
+    /**
+     * Crontab of the server; none when null.
+     */
+    private YamlSequence crontab;
 
     public MetaBuilder withBaseUrl(URI baseUrl) {
         this.baseUrl = baseUrl;
@@ -60,6 +72,28 @@ public class MetaBuilder {
         return this;
     }
 
+    /**
+     * Turns metrics on, served at {@code /metrics} on the given port.
+     *
+     * @param port Metrics port
+     * @return MetaBuilder
+     */
+    public MetaBuilder withMetrics(final int port) {
+        this.metrics = port;
+        return this;
+    }
+
+    /**
+     * Sets the crontab of the server ({@code meta.crontab}).
+     *
+     * @param entries Crontab entries
+     * @return MetaBuilder
+     */
+    public MetaBuilder withCrontab(final YamlSequence entries) {
+        this.crontab = entries;
+        return this;
+    }
+
     public Path build(Path base) throws IOException {
         if (this.repos == null) {
             throw new IllegalStateException("Directory of repositories is not defined");
@@ -86,6 +120,24 @@ public class MetaBuilder {
                         .add("type", "local")
                         .add("storage", TestVertxMainBuilder.fileStorageCfg(this.security))
                         .build());
+        // Pantera signs its tokens with an RS256 key pair and does not start
+        // without one: the config names its PEM files.
+        final TestJwtKeys keys = TestJwtKeys.instance();
+        meta = meta.add("jwt",
+                Yaml.createYamlMappingBuilder()
+                        .add("private-key-path", keys.privateKey().toString())
+                        .add("public-key-path", keys.publicKey().toString())
+                        .build());
+        if (this.metrics > 0) {
+            meta = meta.add("metrics",
+                    Yaml.createYamlMappingBuilder()
+                            .add("endpoint", "/metrics")
+                            .add("port", String.valueOf(this.metrics))
+                            .build());
+        }
+        if (this.crontab != null) {
+            meta = meta.add("crontab", this.crontab);
+        }
         String data = Yaml.createYamlMappingBuilder()
                 .add("meta", meta.build())
                 .build()

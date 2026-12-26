@@ -91,7 +91,7 @@ final class JettyClientSlicesRetryTest {
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void sendsGetAgainWhenUpstreamClosesTheConnectionBeforeAnswering() throws Exception {
         try (FlakyUpstream upstream = new FlakyUpstream(1)) {
-            final Response response = this.clients.http("localhost", upstream.port()).response(
+            final Response response = this.clients.http("127.0.0.1", upstream.port()).response(
                 new RequestLine(RqMethod.GET, JettyClientSlicesRetryTest.BLOB),
                 Headers.EMPTY, Content.EMPTY
             ).get(30, TimeUnit.SECONDS);
@@ -122,7 +122,7 @@ final class JettyClientSlicesRetryTest {
         // The shape of a Docker layer download: HEAD, then GET on the
         // connection the HEAD left in the pool.
         try (FlakyUpstream upstream = new FlakyUpstream(2)) {
-            final Slice slice = this.clients.http("localhost", upstream.port());
+            final Slice slice = this.clients.http("127.0.0.1", upstream.port());
             final Response head = slice.response(
                 new RequestLine(RqMethod.HEAD, JettyClientSlicesRetryTest.BLOB),
                 Headers.EMPTY, Content.EMPTY
@@ -164,7 +164,7 @@ final class JettyClientSlicesRetryTest {
         try (FlakyUpstream upstream = new FlakyUpstream(1, 2, 3, 4, 5, 6)) {
             final ExecutionException failure = Assertions.assertThrows(
                 ExecutionException.class,
-                () -> this.clients.http("localhost", upstream.port()).response(
+                () -> this.clients.http("127.0.0.1", upstream.port()).response(
                     new RequestLine(RqMethod.GET, JettyClientSlicesRetryTest.BLOB),
                     Headers.EMPTY, Content.EMPTY
                 ).get(30, TimeUnit.SECONDS),
@@ -189,7 +189,7 @@ final class JettyClientSlicesRetryTest {
         try (FlakyUpstream upstream = new FlakyUpstream(1)) {
             Assertions.assertThrows(
                 ExecutionException.class,
-                () -> this.clients.http("localhost", upstream.port()).response(
+                () -> this.clients.http("127.0.0.1", upstream.port()).response(
                     new RequestLine(RqMethod.POST, "/v2/token"),
                     Headers.EMPTY,
                     new Content.From("grant".getBytes(StandardCharsets.US_ASCII))
@@ -258,7 +258,7 @@ final class JettyClientSlicesRetryTest {
         private final ExecutorService threads;
 
         FlakyUpstream(final Integer... dropped) throws IOException {
-            this.server = new ServerSocket(0, 50, InetAddress.getByName("localhost"));
+            this.server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
             this.dropped = Set.of(dropped);
             this.seen = new CopyOnWriteArrayList<>();
             this.connections = new AtomicInteger();

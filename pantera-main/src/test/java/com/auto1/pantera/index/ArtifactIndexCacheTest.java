@@ -136,6 +136,14 @@ final class ArtifactIndexCacheTest {
      * will therefore throw if accidentally exercised).
      */
     private static class TestStubIndex implements ArtifactIndex {
+
+        @Override
+        public CompletableFuture<Integer> removeVersion(
+            final String repoName, final String name, final String version
+        ) {
+            return CompletableFuture.completedFuture(0);
+        }
+
         @Override
         public CompletableFuture<Void> index(final ArtifactDocument doc) {
             throw new UnsupportedOperationException();

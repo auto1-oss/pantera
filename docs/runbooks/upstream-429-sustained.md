@@ -46,6 +46,10 @@ a Pantera-internal subsystem (refresh, prewarm) is the culprit.
    * A negative-cache TTL set so low that 404s round-trip on every request.
    * A metadata-refresh interval too aggressive for the upstream
      (T-P10/P11 conditional-GET work fixes this).
+   * `caller_tag="read_ahead"`: the packument read-ahead of an `npm-proxy`.
+     It stops for 30 s after each failed fetch on its own; lower
+     `PANTERA_NPM_READ_AHEAD_RATE` or set `PANTERA_NPM_READ_AHEAD=false`
+     and restart.
 3. **If foreground**: client traffic genuinely exceeds the upstream's budget.
    Consider:
    * Raising the per-host budget cautiously (test against the upstream's

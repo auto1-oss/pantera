@@ -17,10 +17,10 @@ import tempfile
 from pathlib import Path
 
 
-# Same index as test.sh: honour PANTERA_URL, default to the dev stack group.
+# The index: test.sh passes it in PANTERA_URL, with credentials.
 PANTERA_GROUP = os.environ.get(
     "PANTERA_URL",
-    "http://ayd:ayd@localhost:8081/test_prefix/api/pypi/pypi_group/simple/",
+    "http://localhost:8081/test_prefix/api/pypi/pypi_group/simple/",
 ).rstrip("/") + "/"
 
 

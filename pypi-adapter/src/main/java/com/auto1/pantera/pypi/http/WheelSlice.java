@@ -47,6 +47,7 @@ import io.reactivex.Single;
 import org.reactivestreams.Publisher;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
@@ -73,6 +74,12 @@ final class WheelSlice implements Slice {
      * Multipart field name carrying twine's client-declared SHA-256 digest.
      */
     private static final String SHA256_DIGEST_FIELD = "sha256_digest";
+
+    /**
+     * Longest accepted upload filename, in UTF-8 bytes: the name limit of
+     * common file systems (ext4, APFS, NTFS). Valid PyPI filenames are ASCII.
+     */
+    private static final int MAX_FILENAME_BYTES = 255;
 
     private final Storage storage;
 
@@ -153,13 +160,7 @@ final class WheelSlice implements Slice {
         final String owner = new Login(iterable).getValue();
         final Key.From key = new Key.From(UUID.randomUUID().toString());
         return this.filePart(iterable, publisher, key).thenCompose(
-            uploaded -> this.storage.value(key).thenCompose(
-                val -> new ContentAsStream<Metadata.Extracted>(val).process(
-                    input -> new Metadata.FromArchive(input, uploaded.filename()).readWithMetadata()
-                )
-            ).thenCompose(
-                extracted -> this.validated(key, uploaded, extracted, iterable, auditCtx, owner)
-            )
+            uploaded -> this.checked(key, uploaded, iterable, auditCtx, owner)
         ).handle(
             (response, throwable) -> {
                 final CompletionStage<Response> res;
@@ -175,6 +176,48 @@ final class WheelSlice implements Slice {
                 return res;
             }
         ).thenCompose(Function.identity()).toCompletableFuture();
+    }
+
+    /**
+     * Refuse a filename over the limit, otherwise read the archive metadata,
+     * validate and publish the upload.
+     *
+     * @param key Temporary upload key
+     * @param uploaded Uploaded file descriptor (filename + declared digest)
+     * @param iterable Request headers
+     * @param auditCtx Request correlation context captured at slice entry
+     * @param owner Uploading user
+     * @return Response
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    private CompletionStage<Response> checked(
+        final Key key, final UploadedFile uploaded, final Headers iterable,
+        final AuditContext auditCtx, final String owner
+    ) {
+        final int length = uploaded.filename().getBytes(StandardCharsets.UTF_8).length;
+        final CompletionStage<Response> res;
+        if (length > WheelSlice.MAX_FILENAME_BYTES) {
+            res = this.storage.delete(key).thenApply(
+                nothing -> ResponseBuilder.badRequest()
+                    .textBody(
+                        String.format(
+                            "Filename is longer than %d bytes (%d bytes)",
+                            WheelSlice.MAX_FILENAME_BYTES, length
+                        )
+                    )
+                    .build()
+            );
+        } else {
+            res = this.storage.value(key).thenCompose(
+                val -> new ContentAsStream<Metadata.Extracted>(val).process(
+                    input -> new Metadata.FromArchive(input, uploaded.filename())
+                        .readWithMetadata()
+                )
+            ).thenCompose(
+                extracted -> this.validated(key, uploaded, extracted, iterable, auditCtx, owner)
+            );
+        }
+        return res;
     }
 
     /**

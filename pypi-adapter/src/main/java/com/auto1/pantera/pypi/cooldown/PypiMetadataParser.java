@@ -311,14 +311,16 @@ public final class PypiMetadataParser implements MetadataParser<PypiSimpleIndex>
         if (metadata == null || metadata.links().isEmpty()) {
             return Collections.emptyList();
         }
-        final List<String> versions = new ArrayList<>();
+        // A set, not a list scan per file: a page lists every file of every
+        // version (tens of thousands for nightly-build projects).
+        final java.util.Set<String> versions = new java.util.LinkedHashSet<>();
         for (final PypiSimpleIndex.Link link : metadata.links()) {
             final String ver = link.version();
-            if (ver != null && !ver.isEmpty() && !versions.contains(ver)) {
+            if (ver != null && !ver.isEmpty()) {
                 versions.add(ver);
             }
         }
-        return versions;
+        return new ArrayList<>(versions);
     }
 
     /**
@@ -391,12 +393,14 @@ public final class PypiMetadataParser implements MetadataParser<PypiSimpleIndex>
     }
 
     /**
-     * Extract a version string from a PyPI distribution filename.
+     * Extract a version string from a PyPI distribution filename. The proxy
+     * reads the version of a file it does not hold with it too, so the file
+     * is dated as the page filter dates the version.
      *
      * @param filename The distribution filename (e.g., "my-pkg-1.0.0.tar.gz")
      * @return Extracted version, or {@code null} if version cannot be determined
      */
-    static String extractVersionFromFilename(final String filename) {
+    public static String extractVersionFromFilename(final String filename) {
         if (filename == null || filename.isEmpty()) {
             return null;
         }

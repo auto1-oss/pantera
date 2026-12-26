@@ -472,6 +472,22 @@ public final class GroupResolver implements Slice {
         ).isEmpty();
     }
 
+    /**
+     * Whether a member refused because its cooldown could not check the
+     * version and the member does not hold it ({@code X-Pantera-Cooldown:
+     * unavailable}). Not authoritative: a later member that holds the
+     * version serves it; the refusal is the group's answer only when no
+     * member serves. Never negative-cached (it carries the cooldown marker).
+     *
+     * @param resp Member response
+     * @return True for such a refusal
+     */
+    static boolean isCooldownUnavailable(final Response resp) {
+        return resp.headers().values(
+            com.auto1.pantera.cooldown.response.CooldownResponseFactory.HEADER
+        ).contains(com.auto1.pantera.cooldown.response.CooldownVerdicts.UNAVAILABLE);
+    }
+
     private static boolean containsVersionRangeSyntax(final String path) {
         for (int idx = 0; idx < path.length(); idx++) {
             final char chr = path.charAt(idx);
@@ -646,6 +662,27 @@ public final class GroupResolver implements Slice {
                     return CompletableFuture.completedFuture(resp);
                 }
                 this.memberPin.invalidate(pinKey);
+                if (GroupResolver.isCooldownUnavailable(resp)) {
+                    // The pinned member cannot check cooldown for a version
+                    // it no longer holds: another member may serve it; its
+                    // refusal is the answer only when none does.
+                    return indexLookup(
+                        idx, line, headers, new Content.From(bytes), artifactName, null,
+                        pinKey, Set.of(pinned.name())
+                    ).thenApply(
+                        next -> {
+                            final Response answer;
+                            if (isAuthoritative(next)) {
+                                drainBody(resp.body());
+                                answer = next;
+                            } else {
+                                drainBody(next.body());
+                                answer = resp;
+                            }
+                            return answer;
+                        }
+                    );
+                }
                 drainBody(resp.body());
                 final PinnedMiss miss = PinnedMiss.of(resp);
                 this.logPinDropped(pinned, line, headers, pinKey, resp.status(), miss);
@@ -807,10 +844,11 @@ public final class GroupResolver implements Slice {
      */
     private static boolean isAuthoritative(final Response resp) {
         final RsStatus status = resp.status();
-        return status.success()
-            || status == RsStatus.NOT_MODIFIED
-            || status == RsStatus.FORBIDDEN
-            || GroupResolver.isCooldownVerdict(resp);
+        return !GroupResolver.isCooldownUnavailable(resp)
+            && (status.success()
+                || status == RsStatus.NOT_MODIFIED
+                || status == RsStatus.FORBIDDEN
+                || GroupResolver.isCooldownVerdict(resp));
     }
 
     /**
@@ -1423,6 +1461,14 @@ public final class GroupResolver implements Slice {
         final String pinArtifactName
     ) {
         if (!iter.hasNext()) {
+            final java.util.Optional<Response> unavailable = walk.unavailable();
+            if (unavailable.isPresent()) {
+                // A member could not check cooldown for a version it does
+                // not hold, and no member served it: its refusal is the
+                // answer (never negative-cached: it carries the marker).
+                result.complete(unavailable.get());
+                return;
+            }
             if (!isTargetedLocalRead && walk.onlyProxiesUnreachable()) {
                 // A member said "not found" and every member that did not
                 // answer is a proxy: failed, or skipped with its circuit
@@ -1575,6 +1621,21 @@ public final class GroupResolver implements Slice {
                 return;
             }
             final RsStatus status = resp.status();
+            if (GroupResolver.isCooldownUnavailable(resp)) {
+                // Its cooldown could not check a version it does not hold:
+                // not this group's answer while a later member may hold it.
+                // Kept for the end of the walk; the member is not pinned.
+                member.recordSuccess();
+                recordMemberOutcome(member, "client_error", memberLatency);
+                resp.body().asBytesFuture().whenComplete((bytes, drainErr) -> {
+                    walk.noteUnavailable(
+                        resp, drainErr == null ? bytes : new byte[0]
+                    );
+                    tryNextSequentialMember(iter, line, headers, requestBytes,
+                        isTargetedLocalRead, walk, result, pinArtifactName);
+                });
+                return;
+            }
             if (status == RsStatus.OK || status == RsStatus.PARTIAL_CONTENT
                 || status == RsStatus.NOT_MODIFIED || status == RsStatus.FORBIDDEN
                 || GroupResolver.isCooldownVerdict(resp)) {
@@ -1926,12 +1987,39 @@ public final class GroupResolver implements Slice {
         private final java.util.concurrent.atomic.AtomicReference<NotFoundSnapshot> notFoundSnapshot =
             new java.util.concurrent.atomic.AtomicReference<>();
 
+        /**
+         * First member refusal because its cooldown could not check the
+         * version, as status, headers and body: the walk's answer when no
+         * member serves.
+         */
+        private final java.util.concurrent.atomic.AtomicReference<Response> unavailable =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
         WalkState() {
             this(false);
         }
 
         WalkState(final boolean partial) {
             this.partial = partial;
+        }
+
+        /**
+         * Keep the first refusal of a member whose cooldown could not check.
+         * @param resp Member answer
+         * @param bytes Its body, read
+         */
+        void noteUnavailable(final Response resp, final byte[] bytes) {
+            this.unavailable.compareAndSet(
+                null, new Response(resp.status(), resp.headers(), new Content.From(bytes))
+            );
+        }
+
+        /**
+         * The kept refusal of a member whose cooldown could not check.
+         * @return Answer, empty when no member refused that way
+         */
+        java.util.Optional<Response> unavailable() {
+            return java.util.Optional.ofNullable(this.unavailable.get());
         }
 
         /**

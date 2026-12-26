@@ -91,7 +91,7 @@ final class JettyClientSliceRequestBodyTest {
         this.clients = new JettyClientSlices(new HttpClientSettings());
         this.clients.start();
         this.slice = new JettyClientSlice(
-            this.clients.httpClient(), false, "localhost", port, 30_000L
+            this.clients.httpClient(), false, "127.0.0.1", port, 30_000L
         );
     }
 

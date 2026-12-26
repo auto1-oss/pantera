@@ -171,6 +171,16 @@ final class ReasonSliceTest {
             new IsEqual<>(Optional.of("cooldown_active"))
         );
         MatcherAssert.assertThat(
+            "a version cooldown could not check",
+            ReasonSliceTest.reason(
+                ReasonSliceTest.answering(
+                    ResponseBuilder.forbidden()
+                        .header(CooldownResponseFactory.HEADER, "unavailable").build()
+                )
+            ),
+            new IsEqual<>(Optional.of("cooldown_unavailable"))
+        );
+        MatcherAssert.assertThat(
             "a translated fault",
             ReasonSliceTest.reason(
                 ReasonSliceTest.answering(

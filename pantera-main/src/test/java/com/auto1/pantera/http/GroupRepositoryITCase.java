@@ -24,17 +24,15 @@ import org.apache.http.client.utils.URIBuilder;
 import org.hamcrest.MatcherAssert;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 /**
  * Integration tests for grouped repositories.
  * @since 0.10
- * @todo #370:30min Enable `test.networkEnabled` property for some CI builds.
- *  Make sure these tests are not failing due to network issues, maybe we should retry
- *  it to avoid false failures.
+ * Reaches a public host, so it is tagged {@code network} (run with {@code -Dit.network=true}).
  */
-@EnabledIfSystemProperty(named = "test.networkEnabled", matches = "true|yes|on|1")
+@Tag("network")
 final class GroupRepositoryITCase {
 
     /**

@@ -46,12 +46,21 @@ public final class DbPublishDateRegistry implements PublishDateRegistry {
     private final Map<String, PublishDateSource> sourcesByRepoType;
     private final Cache<CacheKey, Instant> l1;
     /**
-     * Short-TTL cache of recent fetch failures. Avoids hammering a slow or
-     * unreachable upstream registry once we know it's not answering for a
-     * given (repoType, name, version). Sentinel-only: presence means "we
-     * just tried and failed, don't try again for {@link #NEGATIVE_TTL}".
+     * Short-TTL cache of recent source answers without a date: presence
+     * means "the source just said it has no date, don't ask again for
+     * {@link #NEGATIVE_TTL}".
      */
     private final Cache<CacheKey, Boolean> negativeL1;
+
+    /**
+     * Short-TTL cache of recent fetch failures. Avoids hammering a slow or
+     * unreachable upstream registry once we know it's not answering for a
+     * given (repoType, name, version): for {@link #NEGATIVE_TTL} a lookup
+     * fails at once with the remembered failure. A failure is never an
+     * empty answer: cooldown cannot check a version whose date lookup
+     * failed.
+     */
+    private final Cache<CacheKey, PublishDateUnavailable> failedL1;
     private static final java.time.Duration NEGATIVE_TTL = java.time.Duration.ofSeconds(60);
 
     /**
@@ -96,6 +105,10 @@ public final class DbPublishDateRegistry implements PublishDateRegistry {
             .expireAfterWrite(NEGATIVE_TTL)
             .recordStats()
             .build();
+        this.failedL1 = Caffeine.newBuilder()
+            .maximumSize(50_000)
+            .expireAfterWrite(NEGATIVE_TTL)
+            .build();
     }
 
     @Override
@@ -116,9 +129,15 @@ public final class DbPublishDateRegistry implements PublishDateRegistry {
             recordOutcome(repoType, "l1_hit", startNanos);
             return CompletableFuture.completedFuture(Optional.of(l1hit));
         }
-        // Recent fetch failure within negative TTL — short-circuit, don't
-        // retry the upstream fetch. Lets cooldown fail-open instantly when
-        // the registry is degraded and avoids retry storms.
+        // Recent fetch failure within the negative TTL: fail at once with
+        // it, don't retry the upstream fetch (avoids retry storms). It stays
+        // a source failure, in every mode: the database did not fail. A
+        // recent answer without a date is "no date" for as long.
+        final PublishDateUnavailable failed = this.failedL1.getIfPresent(key);
+        if (failed != null) {
+            recordOutcome(repoType, "negative_hit", startNanos);
+            return CompletableFuture.failedFuture(failed);
+        }
         if (this.negativeL1.getIfPresent(key) != null) {
             recordOutcome(repoType, "negative_hit", startNanos);
             return CompletableFuture.completedFuture(Optional.empty());
@@ -260,7 +279,12 @@ public final class DbPublishDateRegistry implements PublishDateRegistry {
                 return opt;
             })
             .exceptionally(err -> {
-                this.negativeL1.put(key, Boolean.TRUE);
+                final PublishDateUnavailable failure = new PublishDateUnavailable(
+                    "Publish date of " + repoType + " " + name + "@" + version
+                        + " cannot be fetched",
+                    err
+                );
+                this.failedL1.put(key, failure);
                 recordOutcome(repoType, "source_error", startNanos);
                 // One record per package and minute: the versions of one
                 // package are looked up together and fail together.
@@ -279,7 +303,7 @@ public final class DbPublishDateRegistry implements PublishDateRegistry {
                         .field("log.source", "application")
                         .log()
                 );
-                return Optional.<Instant>empty();
+                throw failure;
             })
             .whenComplete((opt, err) -> {
                 this.inFlight.remove(key);
@@ -312,13 +336,18 @@ public final class DbPublishDateRegistry implements PublishDateRegistry {
             }
         } catch (Exception ex) {
             EcsLogger.warn("com.auto1.pantera.publishdate")
-                .message("DB read failed for publish_date")
+                .message("DB read failed for publish_date; the date cannot be looked up")
                 .eventCategory("database")
                 .eventAction("publish_date_read")
                 .eventOutcome("failure")
                 .error(ex)
                 .field("log.source", "application")
                 .log();
+            throw PublishDateUnavailable.ofDatabase(
+                "Publish date of " + key.repoType + " " + key.name + "@" + key.version
+                    + " cannot be read",
+                ex
+            );
         }
         return Optional.empty();
     }

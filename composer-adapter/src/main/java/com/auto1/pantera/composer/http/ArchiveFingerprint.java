@@ -10,6 +10,7 @@
  */
 package com.auto1.pantera.composer.http;
 
+import com.auto1.pantera.asto.misc.Jsonp;
 import com.auto1.pantera.composer.JsonPackage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -22,7 +23,6 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
-import javax.json.Json;
 import javax.json.JsonException;
 import javax.json.JsonReader;
 import org.apache.commons.compress.archivers.ArchiveEntry;
@@ -264,8 +264,8 @@ final class ArchiveFingerprint {
             if (this.first == null) {
                 return new byte[0];
             }
-            try (JsonReader reader = Json.createReader(new ByteArrayInputStream(this.first))) {
-                return Json.createObjectBuilder(reader.readObject())
+            try (JsonReader reader = Jsonp.PROVIDER.createReader(new ByteArrayInputStream(this.first))) {
+                return Jsonp.PROVIDER.createObjectBuilder(reader.readObject())
                     .add(JsonPackage.VRSN, version)
                     .build()
                     .toString()

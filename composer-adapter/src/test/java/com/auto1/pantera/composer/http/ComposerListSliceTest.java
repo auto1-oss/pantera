@@ -114,6 +114,13 @@ final class ComposerListSliceTest {
         }
 
         @Override
+        public CompletableFuture<Integer> removeVersion(
+            final String repoName, final String name, final String version
+        ) {
+            return CompletableFuture.completedFuture(0);
+        }
+
+        @Override
         public CompletableFuture<SearchResult> search(
             final String query, final int maxResults, final int offset
         ) {

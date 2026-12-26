@@ -418,36 +418,6 @@ public final class EcsLogEvent {
     }
 
     /**
-     * Extract IP from X-Forwarded-For or remote address.
-     * Returns null if no valid IP can be determined (never returns "unknown").
-     * @param headers Request headers
-     * @param remoteAddress Fallback remote address (may be null)
-     * @return Client IP, or null if unavailable
-     */
-    public static String extractClientIp(final Headers headers, final String remoteAddress) {
-        // Check X-Forwarded-For first
-        for (Header h : headers.find("x-forwarded-for")) {
-            final String value = h.getValue();
-            if (value != null && !value.isEmpty()) {
-                final int comma = value.indexOf(',');
-                return comma > 0 ? value.substring(0, comma).trim() : value.trim();
-            }
-        }
-        // Check X-Real-IP
-        for (Header h : headers.find("x-real-ip")) {
-            final String value = h.getValue();
-            if (value != null && !value.isEmpty()) {
-                return value;
-            }
-        }
-        // Fallback to remote address
-        if (remoteAddress != null && !remoteAddress.isEmpty() && !"unknown".equals(remoteAddress)) {
-            return remoteAddress;
-        }
-        return null;
-    }
-
-    /**
      * Extract username from Authorization header.
      * @param headers Request headers
      * @return Username or null

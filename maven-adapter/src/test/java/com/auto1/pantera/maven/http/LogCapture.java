@@ -15,6 +15,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -37,6 +39,12 @@ final class LogCapture extends AbstractAppender implements AutoCloseable {
      */
     private final List<Map<String, Object>> events =
         Collections.synchronizedList(new ArrayList<>());
+
+    /**
+     * Waits for a first payload of an action, by action.
+     */
+    private final List<Map.Entry<String, CompletableFuture<Map<String, Object>>>> waiters =
+        new ArrayList<>();
 
     /**
      * The captured logger, as the code under test obtains it.
@@ -90,6 +98,30 @@ final class LogCapture extends AbstractAppender implements AutoCloseable {
         return out;
     }
 
+    /**
+     * Wait for the first payload whose {@code event.action} equals the
+     * given action, logged before or after this call.
+     * @param action ECS event.action
+     * @param seconds How long to wait
+     * @return Payload
+     * @throws Exception When no such payload is logged in time
+     */
+    Map<String, Object> await(final String action, final long seconds) throws Exception {
+        final CompletableFuture<Map<String, Object>> seen = new CompletableFuture<>();
+        synchronized (this.events) {
+            for (final Map<String, Object> event : this.events) {
+                if (action.equals(String.valueOf(event.get("event.action")))) {
+                    seen.complete(event);
+                    break;
+                }
+            }
+            if (!seen.isDone()) {
+                this.waiters.add(Map.entry(action, seen));
+            }
+        }
+        return seen.get(seconds, TimeUnit.SECONDS);
+    }
+
     @Override
     public void append(final LogEvent event) {
         if (event.getMessage() instanceof MapMessage<?, ?> map) {
@@ -98,7 +130,15 @@ final class LogCapture extends AbstractAppender implements AutoCloseable {
             // The ECS layout writes MDC-owned fields (trace.id, ...) from the
             // context data, which wins over a payload field of the same name.
             data.putAll(event.getContextData().toMap());
-            this.events.add(data);
+            synchronized (this.events) {
+                this.events.add(data);
+                for (final Map.Entry<String, CompletableFuture<Map<String, Object>>> waiter
+                    : this.waiters) {
+                    if (waiter.getKey().equals(String.valueOf(data.get("event.action")))) {
+                        waiter.getValue().complete(data);
+                    }
+                }
+            }
         }
     }
 

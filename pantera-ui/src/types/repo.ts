@@ -40,9 +40,9 @@ export interface RepoConfig {
   /** Routing rules of a group, in their order; missing ⇒ every member is asked for every path. */
   routing?: RoutingRule[]
   cooldown?: RepoCooldown
-  /** Allow unauthenticated reads. Default true for proxy/group, false for hosted. */
+  /** Allow unauthenticated reads. Default false for every kind. */
   anonymous_read?: boolean
-  /** Allow unauthenticated writes. Default false everywhere. */
+  /** Allow unauthenticated uploads (never delete). Hosted repositories only: the API refuses it on proxy and group. Default false. */
   anonymous_write?: boolean
   /**
    * Published artifacts cannot be overwritten (re-upload of an existing
@@ -56,6 +56,17 @@ export interface RepoConfig {
    * Missing ⇒ the global `docker_tag_refresh_seconds` setting applies.
    */
   tag_refresh_seconds?: number
+  /**
+   * file-proxy only: globs (relative to the repository root) of the paths
+   * refreshed in the background once their stored copy is older than
+   * `metadata_max_age`. Missing ⇒ the global `file_proxy_metadata_paths` applies.
+   */
+  metadata_paths?: string[]
+  /**
+   * file-proxy only: ISO-8601 age (e.g. `PT2H`) of a stored metadata copy that
+   * starts a refresh. Missing ⇒ the global `file_proxy_metadata_max_age` applies.
+   */
+  metadata_max_age?: string
   /**
    * Keys this UI does not model (e.g. `path`, the deb/rpm `settings` block).
    * They are round-tripped verbatim by RepoConfigForm: the server stores the

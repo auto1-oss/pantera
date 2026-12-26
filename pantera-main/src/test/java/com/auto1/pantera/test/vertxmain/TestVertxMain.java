@@ -26,6 +26,10 @@ public class TestVertxMain implements AutoCloseable {
         return port;
     }
 
+    public VertxMain server() {
+        return server;
+    }
+
     @Override
     public void close() {
         server.stop();

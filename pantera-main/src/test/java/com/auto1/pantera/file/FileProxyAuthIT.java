@@ -48,6 +48,7 @@ final class FileProxyAuthIT {
             new MapEntry<>(
                 "pantera-proxy",
                 () -> TestDeployment.PanteraContainer.defaultDefinition()
+                    .withUser("security/users/alice.yaml", "alice")
                     .withRepoConfig("binary/bin-proxy.yml", "my-bin-proxy")
                     .withRepoConfig("binary/bin-proxy-cache.yml", "my-bin-proxy-cache")
                     .withRepoConfig("binary/bin-proxy-port.yml", "my-bin-proxy-port")
@@ -71,7 +72,7 @@ final class FileProxyAuthIT {
             new ContainerResultMatcher(
                 new IsEqual<>(0), new StringContains("HTTP/1.1 200 OK")
             ),
-            "curl", "-i", "-X", "GET", String.format("http://pantera-proxy:%s/foo/bar.txt", repo)
+            "curl", "-i", "--user", "alice:123", "-X", "GET", String.format("http://pantera-proxy:%s/foo/bar.txt", repo)
         );
     }
 
@@ -87,7 +88,7 @@ final class FileProxyAuthIT {
             new ContainerResultMatcher(
                 new IsEqual<>(0), new StringContains("HTTP/1.1 200 OK")
             ),
-            "curl", "-i", "-X", "GET", "http://pantera-proxy:8080/my-bin-proxy-cache/foo/bar.txt"
+            "curl", "-i", "--user", "alice:123", "-X", "GET", "http://pantera-proxy:8080/my-bin-proxy-cache/foo/bar.txt"
         );
         this.containers.assertPanteraContent(
             "pantera-proxy", "Proxy cached data",

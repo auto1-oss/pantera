@@ -49,7 +49,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@code go list -m -versions} even for a module whose {@code .zip} was
  * already cached. This loader closes that gap: the raw, unfiltered
  * upstream body is cached through {@link Cache} with a revived
- * {@link CacheTimeControl} (12h TTL), concurrent misses for the same
+ * {@link CacheTimeControl} (10-minute TTL), concurrent misses for the same
  * document collapse onto one upstream call via {@link SingleFlight}, and
  * an upstream failure falls back to serving whatever is on disk — stale,
  * but better than a hard failure — as long as some copy exists.</p>

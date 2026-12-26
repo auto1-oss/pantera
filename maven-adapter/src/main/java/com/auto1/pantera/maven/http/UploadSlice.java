@@ -34,9 +34,10 @@ import com.auto1.pantera.maven.cooldown.MavenMetadataCoordinates;
 import com.auto1.pantera.maven.metadata.MavenMetadataRegenerator;
 import com.auto1.pantera.maven.metadata.MavenTimestamp;
 import com.auto1.pantera.maven.metadata.Version;
-import com.auto1.pantera.maven.security.KeyringStoreRegistry;
-import com.auto1.pantera.maven.security.PgpVerifier;
 import com.auto1.pantera.scheduling.ArtifactEvent;
+import com.auto1.pantera.security.pgp.PgpVerifier;
+import com.auto1.pantera.security.pgp.ScopedKeyring;
+import com.auto1.pantera.security.pgp.ScopedKeyrings;
 import com.jcabi.xml.XMLDocument;
 
 import java.io.IOException;
@@ -101,6 +102,11 @@ public final class UploadSlice implements Slice {
      * sufficient; the path must be unaddressable.
      */
     static final String STAGING_PREFIX = ".pgp-pending";
+
+    /**
+     * Reason of an upload refused because the PGP keyring cannot be read.
+     */
+    private static final String KEYRING_UNAVAILABLE = "keyring_unavailable";
 
     /**
      * Storage.
@@ -766,6 +772,9 @@ public final class UploadSlice implements Slice {
                 );
             })
         ).exceptionally(throwable -> {
+            if (UploadSlice.keyringUnavailable(throwable)) {
+                return this.keyringUnavailable(keyPath, headers, throwable);
+            }
             EcsLogger.error("com.auto1.pantera.maven")
                 .message("Failed to verify/save PGP signature")
                 .eventCategory("web")
@@ -792,8 +801,7 @@ public final class UploadSlice implements Slice {
     ) {
         return this.storage.value(primaryKey).thenCompose(Content::asBytesFuture).thenCompose(
             primaryBytes -> {
-                final PgpVerifier.Result result = new PgpVerifier(KeyringStoreRegistry.active())
-                    .verify(primaryBytes, sigBytes);
+                final PgpVerifier.Result result = UploadSlice.verified(primaryBytes, sigBytes);
                 if (result == PgpVerifier.Result.VERIFIED) {
                     return this.storage.save(sigKey, new Content.From(sigBytes))
                         .thenApply(nothing -> ResponseBuilder.created().build());
@@ -876,6 +884,9 @@ public final class UploadSlice implements Slice {
                         headers, () -> this.storage.move(stagedSigKey, unstagedKey(stagedSigKey))
                     )));
         }).exceptionally(throwable -> {
+            if (UploadSlice.keyringUnavailable(throwable)) {
+                return this.keyringUnavailable(keyPath, headers, throwable);
+            }
             EcsLogger.error("com.auto1.pantera.maven")
                 .message("Failed to stage primary pending PGP verification")
                 .eventCategory("web")
@@ -899,7 +910,8 @@ public final class UploadSlice implements Slice {
      * <p>VERIFIED promotes: moves the staged primary to its real key,
      * lands the signature at its real key via the caller-supplied {@code
      * landSignature} (a move-from-staging or a fresh save, depending on
-     * which direction triggered this), then runs the same checksums +
+     * which direction triggered this), removes any signature still staged
+     * for it, then runs the same checksums +
      * metadata-regeneration + {@link ArtifactEvent} tail a non-quarantined
      * publish does ({@link #publishPrimary}) — so a PGP-verified hosted
      * publish is indistinguishable from a plain one once it lands. Any
@@ -913,16 +925,78 @@ public final class UploadSlice implements Slice {
         final String owner, final long size, final AuditContext auditCtx,
         final Headers headers, final Supplier<CompletableFuture<Void>> landSignature
     ) {
-        final PgpVerifier.Result result = new PgpVerifier(KeyringStoreRegistry.active())
-            .verify(primaryBytes, sigBytes);
+        final PgpVerifier.Result result = UploadSlice.verified(primaryBytes, sigBytes);
         if (result == PgpVerifier.Result.VERIFIED) {
             return this.storage.move(this.stagingKey(primaryKey), primaryKey)
                 .thenCompose(nothing -> landSignature.get())
+                .thenCompose(nothing -> this.deleteStagedSignatures(primaryKey))
                 .thenCompose(
                     nothing -> this.publishPrimary(primaryKey, primaryPath, owner, size, headers)
                 );
         }
         return this.rejectStagedPgp(primaryKey, primaryPath, result, owner, size, auditCtx);
+    }
+
+    /**
+     * Verify a signature against the trusted keys of scope
+     * {@link ScopedKeyring#MAVEN}.
+     * @param primary Signed bytes
+     * @param signature Detached signature
+     * @return Outcome
+     * @throws KeyringUnavailable When the keyring cannot be read
+     */
+    private static PgpVerifier.Result verified(final byte[] primary, final byte[] signature) {
+        try {
+            return new PgpVerifier(ScopedKeyrings.active().trusted(ScopedKeyring.MAVEN))
+                .verify(primary, signature);
+        } catch (final IllegalStateException err) {
+            throw new KeyringUnavailable(err);
+        }
+    }
+
+    /**
+     * Whether a failure is a keyring that cannot be read.
+     * @param err Failure, possibly wrapped by a completion stage
+     * @return True for {@link KeyringUnavailable}
+     */
+    private static boolean keyringUnavailable(final Throwable err) {
+        Throwable cause = err;
+        while (cause instanceof java.util.concurrent.CompletionException
+            && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause instanceof KeyringUnavailable;
+    }
+
+    /**
+     * Answer an upload whose signature could not be checked because the
+     * keyring cannot be read: {@code 503}, reason {@code keyring_unavailable}.
+     * Nothing is published; a staged primary or signature stays staged, so
+     * the client's retry completes the pair.
+     * @param keyPath Uploaded path
+     * @param headers Request headers
+     * @param err Failure
+     * @return Response
+     */
+    private Response keyringUnavailable(
+        final String keyPath, final Headers headers, final Throwable err
+    ) {
+        EcsLogger.error("com.auto1.pantera.maven")
+            .message("The PGP keyring cannot be read; the upload is not verified")
+            .eventCategory("web")
+            .eventAction("pgp_verification_failed")
+            .eventOutcome("failure")
+            .error(err)
+            .field("repository.name", this.rname)
+            .field("package.path", keyPath)
+            .field("event.reason", UploadSlice.KEYRING_UNAVAILABLE)
+            .field("log.source", "application")
+            .log();
+        com.auto1.pantera.http.log.RequestReasons.instance()
+            .note(headers, UploadSlice.KEYRING_UNAVAILABLE);
+        return ResponseBuilder.unavailable()
+            .textBody("The PGP keyring cannot be read")
+            .build();
     }
 
     /**
@@ -968,7 +1042,21 @@ public final class UploadSlice implements Slice {
      * @return Completion stage, always resolves
      */
     private CompletableFuture<Void> deleteStagedArtifacts(final Key primaryKey) {
-        CompletableFuture<Void> chain = this.deleteIfExists(this.stagingKey(primaryKey));
+        return this.deleteIfExists(this.stagingKey(primaryKey))
+            .thenCompose(ignored -> this.deleteStagedSignatures(primaryKey));
+    }
+
+    /**
+     * Best-effort delete of every staged {@code .asc}/{@code .sig} of a
+     * primary. Once the primary is published, a signature still staged for
+     * it is stale: one staged by an earlier attempt that a retry answered
+     * with a fresh signature, after a {@code 503 keyring_unavailable} kept
+     * the staged halves.
+     * @param primaryKey Real (unstaged) primary key
+     * @return Completion stage, always resolves
+     */
+    private CompletableFuture<Void> deleteStagedSignatures(final Key primaryKey) {
+        CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
         for (final String suffix : SIGNATURE_SUFFIXES) {
             final Key stagedSig = this.stagingKey(new Key.From(primaryKey.string() + suffix));
             chain = chain.thenCompose(ignored -> this.deleteIfExists(stagedSig));
@@ -1490,5 +1578,17 @@ public final class UploadSlice implements Slice {
         // Sync path: write the index row inline so the next group lookup
         // sees the artifact without waiting for the async batch.
         return this.syncIndex.recordSync(event);
+    }
+
+    /**
+     * The keyring could not be read while a signature was verified.
+     */
+    private static final class KeyringUnavailable extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        KeyringUnavailable(final Throwable cause) {
+            super("The PGP keyring cannot be read", cause);
+        }
     }
 }

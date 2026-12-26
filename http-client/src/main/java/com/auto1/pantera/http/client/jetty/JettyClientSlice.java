@@ -14,6 +14,7 @@ import com.auto1.pantera.http.Headers;
 import com.auto1.pantera.http.ResponseBuilder;
 import com.auto1.pantera.http.Response;
 import com.auto1.pantera.http.Slice;
+import com.auto1.pantera.http.client.ClientSlices;
 import com.auto1.pantera.http.headers.Header;
 import com.auto1.pantera.http.context.CallerContext;
 import com.auto1.pantera.http.log.EcsLogger;
@@ -569,7 +570,15 @@ final class JettyClientSlice implements Slice {
         // the request's trace context. No-op when MDC has no trace.id.
         final Headers withTrace = TraceHeaders.inject(headers);
         for (Header header : withTrace) {
-            request.headers(mutable -> mutable.add(header.getKey(), header.getValue()));
+            if (ClientSlices.NO_REDIRECTS.equalsIgnoreCase(header.getKey())) {
+                // The caller follows redirects itself, hop by hop; the
+                // marker is for this client and never goes upstream.
+                if ("true".equalsIgnoreCase(header.getValue().trim())) {
+                    request.followRedirects(false);
+                }
+            } else {
+                request.headers(mutable -> mutable.add(header.getKey(), header.getValue()));
+            }
         }
         // A gzip file is fetched as stored. A server that announces the
         // encoding of its .gz / .tgz files (Apache "AddEncoding x-gzip .gz

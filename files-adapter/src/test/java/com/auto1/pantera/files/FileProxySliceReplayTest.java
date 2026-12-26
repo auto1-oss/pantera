@@ -206,6 +206,29 @@ final class FileProxySliceReplayTest {
 
     @Test
     @Timeout(120)
+    void replayRemovesNoFileThatBlocksADirectory(@TempDir final Path dir) throws Exception {
+        final Storage storage = new FileStorage(dir);
+        storage.save(new Key.From("tools"), new Content.From("<html>".getBytes())).join();
+        final Response replay = FileProxySliceReplayTest.replay(
+            Wiring.CACHE_FIRST.slice(
+                FileProxySliceReplayTest.upstream(
+                    new AtomicInteger(), FileProxySliceReplayTest.BODY
+                ),
+                storage, new ConcurrentLinkedQueue<>()
+            )
+        );
+        replay.body().asBytesFuture().get(60, TimeUnit.SECONDS);
+        for (int idx = 0; idx < 20; idx += 1) {
+            MatcherAssert.assertThat(
+                "the replay leaves the stored file as it found it",
+                storage.exists(new Key.From("tools")).join(), new IsEqual<>(true)
+            );
+            TimeUnit.MILLISECONDS.sleep(15L);
+        }
+    }
+
+    @Test
+    @Timeout(120)
     void replayIsServedAFileTheProxyHolds() throws Exception {
         final byte[] held = "the stored copy".getBytes(StandardCharsets.UTF_8);
         final Storage storage = new InMemoryStorage();

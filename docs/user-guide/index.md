@@ -24,6 +24,7 @@ Step-by-step instructions for configuring your client and working with each pack
 - [Composer (PHP)](repositories/composer.md) -- Install dependencies, publish packages, configure `composer.json`.
 - [Go Modules](repositories/go.md) -- Fetch modules, configure `GOPROXY`.
 - [Helm](repositories/helm.md) -- Add repositories, search charts, install and push charts.
+- [Terraform and OpenTofu](repositories/terraform.md) -- Proxy the public registries with cooldown and signature checks, configure the CLI `host` block.
 - [Generic Files](repositories/generic-files.md) -- Upload and download arbitrary files via curl.
 - [Other Formats](repositories/other-formats.md) -- RubyGems, NuGet, Debian, RPM, Conda, Conan, Hex.
 

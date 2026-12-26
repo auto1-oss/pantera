@@ -114,7 +114,7 @@ final class JettyClientSliceChunkLifecycleTest {
         );
         final int port = this.server.start();
         this.slice = new JettyClientSlice(
-            this.clients.httpClient(), false, "localhost", port, 30_000L
+            this.clients.httpClient(), false, "127.0.0.1", port, 30_000L
         );
 
         // Baseline measurement
@@ -176,7 +176,7 @@ final class JettyClientSliceChunkLifecycleTest {
         );
         final int port = this.server.start();
         this.slice = new JettyClientSlice(
-            this.clients.httpClient(), false, "localhost", port, 30_000L
+            this.clients.httpClient(), false, "127.0.0.1", port, 30_000L
         );
 
         final JettyClientSlices.BufferPoolStats baseline = this.clients.getBufferPoolStats();
@@ -235,7 +235,7 @@ final class JettyClientSliceChunkLifecycleTest {
         );
         final int port = this.server.start();
         this.slice = new JettyClientSlice(
-            this.clients.httpClient(), false, "localhost", port, 30_000L
+            this.clients.httpClient(), false, "127.0.0.1", port, 30_000L
         );
 
         final JettyClientSlices.BufferPoolStats baseline = this.clients.getBufferPoolStats();
@@ -292,7 +292,7 @@ final class JettyClientSliceChunkLifecycleTest {
         );
         final int port = this.server.start();
         this.slice = new JettyClientSlice(
-            this.clients.httpClient(), false, "localhost", port, 60_000L
+            this.clients.httpClient(), false, "127.0.0.1", port, 60_000L
         );
 
         // Execute a few requests with large bodies
@@ -328,7 +328,7 @@ final class JettyClientSliceChunkLifecycleTest {
         );
         final int port = this.server.start();
         this.slice = new JettyClientSlice(
-            this.clients.httpClient(), false, "localhost", port, 30_000L
+            this.clients.httpClient(), false, "127.0.0.1", port, 30_000L
         );
 
         final JettyClientSlices.BufferPoolStats baseline = this.clients.getBufferPoolStats();
@@ -387,7 +387,7 @@ final class JettyClientSliceChunkLifecycleTest {
         );
         final int port = this.server.start();
         this.slice = new JettyClientSlice(
-            this.clients.httpClient(), false, "localhost", port, 30_000L
+            this.clients.httpClient(), false, "127.0.0.1", port, 30_000L
         );
 
         // Execute many requests with empty bodies
@@ -417,7 +417,7 @@ final class JettyClientSliceChunkLifecycleTest {
         );
         final int port = this.server.start();
         this.slice = new JettyClientSlice(
-            this.clients.httpClient(), false, "localhost", port, 30_000L
+            this.clients.httpClient(), false, "127.0.0.1", port, 30_000L
         );
 
         // Sustained load test
@@ -471,7 +471,7 @@ final class JettyClientSliceChunkLifecycleTest {
         );
         final int port = this.server.start();
         this.slice = new JettyClientSlice(
-            this.clients.httpClient(), false, "localhost", port, 500L
+            this.clients.httpClient(), false, "127.0.0.1", port, 500L
         );
         final Response resp = this.slice.response(
             new RequestLine(RqMethod.GET, "/"), Headers.EMPTY, Content.EMPTY

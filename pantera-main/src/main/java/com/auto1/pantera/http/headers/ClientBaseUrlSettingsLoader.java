@@ -75,8 +75,9 @@ public final class ClientBaseUrlSettingsLoader implements Supplier<ClientBaseUrl
 
     /**
      * Canonical client-facing base URL — enforced (not merely a fallback
-     * default) for every repository with no explicit {@code url:} once set;
-     * see {@link ClientBaseUrl#derive(String, String)}. Env fallback is
+     * default) for every repository on the main port with no explicit
+     * {@code url:} once set; see {@link ClientBaseUrl#derive(String, String)}.
+     * A repository on its own port links to the origin it is served on. Env fallback is
      * {@code PANTERA_CLIENT_BASE_URL} via {@link #envName(String)}.
      */
     static final String KEY_CANONICAL_BASE_URL = "client_base_url";

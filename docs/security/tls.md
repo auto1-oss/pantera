@@ -109,19 +109,16 @@ must terminate with `tlsv1 alert protocol version` or equivalent.
 
 # Anonymous Access Controls (v2.2.0+)
 
-Every repo carries two independent flags that decide whether unauthenticated
-requests get a `401` challenge or pass through to downstream auth:
+Every repository carries two independent flags that decide whether a request
+without an `Authorization` header is served or challenged:
 
-| Flag             | Default for proxy repos | Default for hosted repos |
-|------------------|------------------------|--------------------------|
-| `anonymous_read` | `true`                 | `false`                  |
-| `anonymous_write`| `false`                | `false`                  |
+| Flag             | Default for every type (proxy, hosted, group) |
+|------------------|-----------------------------------------------|
+| `anonymous_read` | `false`                                       |
+| `anonymous_write`| `false` (hosted repositories only)            |
 
-The defaults match the Artifactory / Nexus convention — proxy repos stay
-curlable for OSS mirrors, hosted repos require credentials on every method.
-
-When a request arrives with **no** `Authorization` header and the matching
-flag is `false`, `AnonymousAccessSlice` returns:
+Access is denied by default for every repository type. A request with **no**
+`Authorization` header to a repository whose matching flag is `false` gets:
 
 ```
 HTTP/1.1 401 Unauthorized
@@ -132,6 +129,13 @@ The `WWW-Authenticate` challenge makes every package manager (mvn, npm, pip,
 docker login, ...) prompt for credentials instead of silently failing the
 request.
 
+With `anonymous_read: true`, a `GET`, `HEAD` or `OPTIONS` without credentials is
+served as the user `anonymous`, with no challenge. A request that carries wrong
+credentials is still refused with `401`. `anonymous_write: true` lets anonymous
+callers upload to a hosted repository; a delete is never granted anonymously.
+See [Anonymous access](../admin-guide/authorization.md#anonymous-access) for the
+full rules (groups, docker, npm audit).
+
 YAML overrides per repo:
 
 ```yaml
@@ -140,10 +144,10 @@ repo:
   anonymous_write: false
 ```
 
-The slice is the outermost wrap on every per-repo chain (wired by
+The check is the outermost wrap on every per-repo chain (wired by
 `RepositorySlices.wrapIntoCommonSlices`), so the flags apply uniformly across
-all 15 adapter types. When the header is present the slice passes through
-unconditionally — real credential validation stays the downstream auth
+all adapter types. When the header is present the slice passes through
+unconditionally: real credential validation stays the downstream auth
 slice's job.
 
 ---
@@ -186,11 +190,14 @@ either:
 
 # PGP Signature Verifier (v2.2.0+, scoped subset)
 
-The Maven adapter ships a PGP detached-signature verifier in 2.2.0. The
-**verifier + keyring + DB migration + tests** are in place; the **admin REST
-endpoint to upload trusted public keys is deferred** to a follow-up. This is
-documented here so operators do not look for an admin UI surface that does
-not yet exist.
+Pantera ships a PGP detached-signature verifier since 2.2.0. From 2.2.21 it
+checks the signatures of Terraform providers and HashiCorp releases; from 2.3.0
+it also checks the `.asc` signatures of Maven and Gradle repositories with
+`verifyPgp: true`. Trusted public keys are managed through the admin REST API,
+per scope: the `maven` scope holds the keys Maven verification trusts. The model
+(scopes, pin on first use, approvals, dropping a leaked key) is in the
+[PGP Keyring guide](../admin-guide/pgp-keyring.md); the routes are in
+[Admin: PGP Keyring](../rest-api-reference.md#14-admin-pgp-keyring).
 
 ## Components
 
@@ -199,25 +206,22 @@ not yet exist.
   `VERIFIED`, `TAMPERED`, `UNTRUSTED_KEY`, `MISSING_SIGNATURE`, `MALFORMED`.
 - `KeyringStore` — trust-anchor abstraction keyed by 64-bit OpenPGP long
   key id.
-- `JdbcKeyringStore` — reads from the `pgp_keyring` table (V131 migration)
-  with a 256-entry / 5-minute Caffeine cache to keep verification off the
-  HikariCP pool for repeats.
-- `InMemoryKeyringStore` — used by tests, no-DB boots, and as an L1 layer.
+- `ScopedKeyring` — the keyring of the process: the `pgp_keyring` table
+  (V131, scopes since V155), read per scope and cached for 30 seconds; a change
+  through the admin API clears the cache of the node that served it at once, and
+  of every other node at once with Valkey, else within 30 seconds. Its
+  `trusted(scope)` view finds a trusted key by the id of the key or of any of
+  its subkeys, and verifies nothing with a revoked key or one that may not sign.
+- `InMemoryKeyringStore` — used by tests.
 
-## Loading trusted keys before the admin endpoint lands
+## Loading trusted keys
 
-Until the admin REST endpoint ships, populate the `pgp_keyring` table
-directly via SQL:
+Add a key to the `maven` scope with `POST /api/v1/admin/pgp-keys` (body
+`{"public_key_armored": "...", "description": "..."}`; the scope defaults to
+`maven`), or use the **PGP Keyring** page of the admin UI. Keys are never
+inserted into `pgp_keyring` by hand.
 
-```sql
-INSERT INTO pgp_keyring (key_id_hex, fingerprint, public_key_armored,
-                         uploaded_by, uploaded_at)
-VALUES ('ABCDEF0123456789',
-        'ABCDEF0123456789ABCDEF0123456789ABCDEF01',
-        '-----BEGIN PGP PUBLIC KEY BLOCK-----\n... -----END PGP PUBLIC KEY BLOCK-----',
-        'admin',
-        NOW());
-```
-
-The `JdbcKeyringStore` cache picks up new keys within 5 minutes (or restart
-the instance for immediate effect).
+A key added or dropped through the admin API counts for the next verification
+on the node that served the call. Other nodes follow at once when Valkey is
+configured (cache-invalidation namespace `pgp-keyring`), otherwise within 30
+seconds.

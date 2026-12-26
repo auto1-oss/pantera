@@ -212,6 +212,35 @@ public final class ArtifactDeletion {
     }
 
     /**
+     * Remove the search index row of one version of a package. Never fails:
+     * a failure is logged and counts as no rows.
+     * @param repo Repository name
+     * @param name Package name as indexed
+     * @param version Version as indexed
+     * @param context Request headers carrying the {@code X-Pantera-Ctx-*}
+     *  request-context fields, bound to the MDC before a failure is logged
+     * @return Number of rows removed
+     * @checkstyle ParameterNumberCheck (5 lines)
+     */
+    public CompletableFuture<Integer> unindexVersion(
+        final String repo, final String name, final String version, final Headers context
+    ) {
+        return CompletableFuture.<Void>completedFuture(null)
+            .thenCompose(nothing -> this.index.removeVersion(repo, name, version))
+            .handle((count, err) -> {
+                if (err != null) {
+                    RequestContextHeaders.bindToMdc(context);
+                    ArtifactDeletion.cascadeFailed(
+                        "Deleted from storage but the search index cascade failed",
+                        repo, name + "/" + version, err
+                    );
+                    return 0;
+                }
+                return count == null ? 0 : count;
+            });
+    }
+
+    /**
      * Drop the tree view's cached storage metadata of a deleted path.
      * @param repo Repository name
      * @param path Deleted path

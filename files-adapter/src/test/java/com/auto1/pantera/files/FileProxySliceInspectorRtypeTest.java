@@ -76,10 +76,14 @@ final class FileProxySliceInspectorRtypeTest {
             latch.countDown();
             return CompletableFuture.completedFuture(Optional.empty());
         });
-        final Slice failingRemote = (line, headers, body) ->
-            CompletableFuture.failedFuture(new IllegalStateException("upstream"));
+        // The upstream answers without a date, so the registry is asked (a
+        // HEAD that fails is a failed lookup, which no fallback stands in for).
+        final Slice undatedRemote = (line, headers, body) ->
+            CompletableFuture.completedFuture(
+                com.auto1.pantera.http.ResponseBuilder.ok().build()
+            );
         final FileProxySlice slice = new FileProxySlice(
-            failingRemote,
+            undatedRemote,
             Cache.NOP,
             Optional.empty(),
             "my_file_proxy",

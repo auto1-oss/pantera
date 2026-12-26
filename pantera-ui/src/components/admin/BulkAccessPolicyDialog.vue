@@ -63,7 +63,46 @@
         label="Apply"
         severity="primary"
         :disabled="!setRead && !setWrite"
-        @click="submit"
+        data-testid="bulk-apply"
+        @click="onApply"
+      />
+    </template>
+  </Dialog>
+
+  <Dialog
+    v-model:visible="groupConfirmVisible"
+    header="Allow anonymous reads on groups"
+    :modal="true"
+    :style="{ width: '32rem' }"
+  >
+    <div class="space-y-3 text-sm" data-testid="bulk-group-confirm-dialog">
+      <p>
+        A group's setting decides for everything read through it, whatever its
+        members' own settings are. Anyone without credentials will be able to
+        read the content of these members through:
+      </p>
+      <ul class="space-y-2">
+        <li v-for="g in groupMembers" :key="g.name">
+          <span class="font-mono font-semibold">{{ g.name }}</span>
+          <span v-if="g.members.length > 0" class="font-mono text-xs text-gray-500">
+            : {{ g.members.join(', ') }}
+          </span>
+        </li>
+      </ul>
+    </div>
+    <template #footer>
+      <Button
+        label="Cancel"
+        severity="secondary"
+        text
+        data-testid="bulk-group-cancel"
+        @click="groupConfirmVisible = false"
+      />
+      <Button
+        label="Allow anonymous reads"
+        severity="danger"
+        data-testid="bulk-group-confirm"
+        @click="confirmGroups"
       />
     </template>
   </Dialog>
@@ -79,8 +118,10 @@ import ToggleSwitch from 'primevue/toggleswitch'
 import {
   bulkUpdateAccessPolicy,
   type BulkAccessPolicyRequest,
+  getMembers,
   type BulkAccessPolicyResult,
 } from '@/api/repos'
+import type { RepoListItem } from '@/types'
 
 const props = defineProps<{
   visible: boolean
@@ -88,6 +129,8 @@ const props = defineProps<{
   selectorType: 'hosted' | 'proxy' | 'group' | 'all'
   /** Optional explicit list — intersected with selectorType server-side. */
   selectedNames?: string[]
+  /** The selected rows, to find the groups a read change would open. */
+  selectedItems?: RepoListItem[]
   /** Total count for the scope description ("17 hosted repositories"). */
   scopeCount: number
 }>()
@@ -142,6 +185,31 @@ watch(() => props.visible, (open) => {
     anonymousWrite.value = false
   }
 })
+
+const groupConfirmVisible = ref(false)
+const groupMembers = ref<Array<{ name: string; members: string[] }>>([])
+
+// Opening reads on a group opens its members' content too: ask first.
+async function onApply() {
+  const groups = (props.selectedItems ?? []).filter(i => i.mode === 'group')
+  if (!(setRead.value && anonymousRead.value) || groups.length === 0) {
+    await submit()
+    return
+  }
+  groupMembers.value = await Promise.all(groups.map(async g => {
+    try {
+      return { name: g.name, members: (await getMembers(g.name)).map(m => m.name) }
+    } catch {
+      return { name: g.name, members: [] }
+    }
+  }))
+  groupConfirmVisible.value = true
+}
+
+async function confirmGroups() {
+  groupConfirmVisible.value = false
+  await submit()
+}
 
 async function submit() {
   const body: BulkAccessPolicyRequest = {

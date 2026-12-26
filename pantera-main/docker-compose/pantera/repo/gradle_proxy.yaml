@@ -6,3 +6,5 @@ repo:
   remotes:
     - url: https://repo1.maven.org/maven2
     - url: https://plugins.gradle.org/m2
+  cooldown:
+    duration: P7D

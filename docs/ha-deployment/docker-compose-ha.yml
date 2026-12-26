@@ -122,7 +122,7 @@ services:
     networks:
       - pantera-ha
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/.health"]
+      test: ["CMD", "pantera-health", "http://127.0.0.1:8080/.health"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -159,7 +159,7 @@ services:
     networks:
       - pantera-ha
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/.health"]
+      test: ["CMD", "pantera-health", "http://127.0.0.1:8080/.health"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -196,7 +196,7 @@ services:
     networks:
       - pantera-ha
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/.health"]
+      test: ["CMD", "pantera-health", "http://127.0.0.1:8080/.health"]
       interval: 15s
       timeout: 5s
       retries: 3

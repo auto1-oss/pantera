@@ -34,6 +34,12 @@ public final class AllVersionsBlockedException extends RuntimeException {
     private final Set<String> blockedVersions;
 
     /**
+     * Whether cooldown could not check a version of the list: the versions
+     * were hidden by their release dates, not by blocks.
+     */
+    private final boolean nochecks;
+
+    /**
      * Constructor.
      *
      * @param packageName Package name
@@ -43,6 +49,21 @@ public final class AllVersionsBlockedException extends RuntimeException {
         final String packageName,
         final Set<String> blockedVersions
     ) {
+        this(packageName, blockedVersions, false);
+    }
+
+    /**
+     * Constructor.
+     *
+     * @param packageName Package name
+     * @param blockedVersions Set of all hidden versions
+     * @param unchecked Whether cooldown could not check a version of the list
+     */
+    public AllVersionsBlockedException(
+        final String packageName,
+        final Set<String> blockedVersions,
+        final boolean unchecked
+    ) {
         super(String.format(
             "All %d versions of package '%s' are blocked by cooldown",
             blockedVersions.size(),
@@ -50,6 +71,17 @@ public final class AllVersionsBlockedException extends RuntimeException {
         ));
         this.packageName = packageName;
         this.blockedVersions = Collections.unmodifiableSet(blockedVersions);
+        this.nochecks = unchecked;
+    }
+
+    /**
+     * Whether cooldown could not check a version of the list: the answer
+     * carries {@code X-Pantera-Cooldown: unavailable}, not {@code all-blocked}.
+     *
+     * @return True when a version was hidden by its release date only
+     */
+    public boolean unchecked() {
+        return this.nochecks;
     }
 
     /**

@@ -12,6 +12,7 @@ package com.auto1.pantera.composer.http;
 
 import com.auto1.pantera.asto.Key;
 import com.auto1.pantera.asto.Meta;
+import com.auto1.pantera.asto.misc.Jsonp;
 import com.auto1.pantera.composer.JsonPackage;
 import com.auto1.pantera.composer.Name;
 import com.auto1.pantera.composer.Packages;
@@ -21,7 +22,6 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
-import javax.json.Json;
 import javax.json.JsonObject;
 import javax.json.JsonObjectBuilder;
 
@@ -247,7 +247,7 @@ final class ReleaseGuard {
      * @return Comparable entry
      */
     private static JsonObject normalised(final JsonObject entry, final String version) {
-        final JsonObjectBuilder builder = Json.createObjectBuilder(entry).remove("uid");
+        final JsonObjectBuilder builder = Jsonp.PROVIDER.createObjectBuilder(entry).remove("uid");
         if (!entry.containsKey(JsonPackage.VRSN)) {
             builder.add(JsonPackage.VRSN, version);
         }

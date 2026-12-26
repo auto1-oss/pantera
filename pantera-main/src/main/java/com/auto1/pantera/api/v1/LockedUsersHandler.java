@@ -13,6 +13,7 @@ package com.auto1.pantera.api.v1;
 import com.auto1.pantera.api.AuthTokenRest;
 import com.auto1.pantera.api.AuthzHandler;
 import com.auto1.pantera.api.perms.ApiUserPermission;
+import com.auto1.pantera.auth.failedlogins.FailedLoginStore;
 import com.auto1.pantera.auth.failedlogins.FailedLogins;
 import com.auto1.pantera.auth.failedlogins.LockedName;
 import com.auto1.pantera.http.context.HandlerExecutor;
@@ -29,17 +30,22 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 
 /**
- * Admin endpoints of the account lock: who is locked and why, and the
- * unlock of one user or of all.
+ * Admin endpoints of the account lock: who is locked where and why, and the
+ * unlock of one address, of one user or of all.
  *
  * <ul>
- *   <li>{@code GET /api/v1/locked-users} - the locked names, oldest lock
- *   first, each with its count and where its last failed login came from.
- *   A locked name need not be a Pantera user.</li>
+ *   <li>{@code GET /api/v1/locked-users} - the locks in force, oldest
+ *   first: one item per locked client address of a name ({@code scope}
+ *   {@code address}) and one for a name locked at every address
+ *   ({@code address} {@code *}, {@code scope} {@code all}), each with its
+ *   count and where its last failed login came from. A locked name need not
+ *   be a Pantera user.</li>
  *   <li>{@code GET /api/v1/users/:name/failed-logins} - count, lock and
  *   last failure of one name.</li>
- *   <li>{@code POST /api/v1/users/:name/unlock} - remove the lock and the
- *   count of one name.</li>
+ *   <li>{@code POST /api/v1/users/:name/unlock} - remove the locks and the
+ *   counts of one name; with the query parameter {@code address}, those of
+ *   that address alone ({@code *} for the lock of every address, empty for
+ *   the requests without an address).</li>
  *   <li>{@code POST /api/v1/users/unlock-all} - remove every lock.</li>
  * </ul>
  *
@@ -54,6 +60,16 @@ public final class LockedUsersHandler {
      * Path parameter of the user name.
      */
     private static final String NAME = "name";
+
+    /**
+     * Query parameter and field of the client address of a lock.
+     */
+    private static final String ADDRESS = "address";
+
+    /**
+     * Field that tells a lock of one address from a lock of every address.
+     */
+    private static final String SCOPE = "scope";
 
     /**
      * Failed logins.
@@ -135,8 +151,10 @@ public final class LockedUsersHandler {
                     body = new JsonObject().put(LockedUsersHandler.NAME, name).put("failures", 0);
                 }
                 // In force for this policy: a lock that expired, or that the
-                // policy no longer keeps, is not reported as a lock.
-                return body.put("locked", this.logins.passwordLocked(name));
+                // policy no longer keeps, is not reported as a lock. Locked
+                // at one address at least, and whether at every address.
+                return body.put("locked", this.logins.hasLock(name))
+                    .put("fully_locked", this.logins.fullyLocked(name));
             }
         );
     }
@@ -144,11 +162,20 @@ public final class LockedUsersHandler {
     private void unlock(final RoutingContext ctx) {
         final String name = ctx.pathParam(LockedUsersHandler.NAME);
         final String actor = LockedUsersHandler.actor(ctx);
+        // Absent: every row of the name. Present, even empty: that row.
+        final String address = ctx.queryParam(LockedUsersHandler.ADDRESS).stream()
+            .findFirst().orElse(null);
         LockedUsersHandler.answer(
             ctx,
-            () -> new JsonObject()
-                .put(LockedUsersHandler.NAME, name)
-                .put("unlocked", this.logins.unlock(name, actor))
+            () -> {
+                final JsonObject body = new JsonObject()
+                    .put(LockedUsersHandler.NAME, name)
+                    .put("unlocked", this.logins.unlock(name, address, actor));
+                if (address != null) {
+                    body.put(LockedUsersHandler.ADDRESS, FailedLoginStore.rowOf(address));
+                }
+                return body;
+            }
         );
     }
 
@@ -186,8 +213,16 @@ public final class LockedUsersHandler {
     }
 
     private static JsonObject json(final LockedName one) {
+        final String scope;
+        if (FailedLoginStore.USER_WIDE.equals(one.address())) {
+            scope = "all";
+        } else {
+            scope = LockedUsersHandler.ADDRESS;
+        }
         return new JsonObject()
             .put(LockedUsersHandler.NAME, one.name())
+            .put(LockedUsersHandler.ADDRESS, one.address())
+            .put(LockedUsersHandler.SCOPE, scope)
             .put("failures", one.failures())
             .put("locked_at", LockedUsersHandler.iso(one.lockedAt()))
             .put("last_failure_at", LockedUsersHandler.iso(one.lastFailure()))

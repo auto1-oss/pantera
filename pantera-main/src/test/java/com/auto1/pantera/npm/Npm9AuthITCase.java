@@ -120,7 +120,7 @@ final class Npm9AuthITCase {
         final Container.ExecResult res = this.containers.exec(
             "curl", "-X", "POST", "-d", "{\"name\":\"alice\",\"pass\":\"123\"}",
             "-H", "Content-type: application/json",
-            "http://pantera:8086/api/v1/oauth/token"
+            "http://pantera:8086/api/v1/auth/token"
         );
         this.containers.putBinaryToClient(
             String.format(

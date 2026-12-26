@@ -33,7 +33,7 @@ docker-demo:
 
 verify:
 	@echo "Checking published artifacts..."
-	@curl -s -u ayd:ayd http://localhost:8081/gradle/com/example/gradle-sample/1.0.0/ | grep -o 'gradle-sample-[^"]*' | sort -u || echo "No artifacts found"
+	@curl -s -u "$$PANTERA_USER:$$PANTERA_PASS" http://localhost:8081/gradle/com/example/gradle-sample/1.0.0/ | grep -o 'gradle-sample-[^"]*' | sort -u || echo "No artifacts found"
 
 all: clean build test publish verify
 	@echo "✓ All tasks completed successfully!"

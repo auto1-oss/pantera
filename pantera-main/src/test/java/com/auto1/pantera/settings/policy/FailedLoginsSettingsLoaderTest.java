@@ -86,7 +86,10 @@ final class FailedLoginsSettingsLoaderTest {
         "failed_logins_second_factor_limit, 101",
         "failed_logins_second_factor_limit, many",
         "failed_logins_second_factor_pause_minutes, 0",
-        "failed_logins_second_factor_pause_minutes, 1441"
+        "failed_logins_second_factor_pause_minutes, 1441",
+        "failed_logins_full_lock_addresses, 1",
+        "failed_logins_full_lock_addresses, 101",
+        "failed_logins_full_lock_addresses, many"
     })
     void valueOutsideItsRangeFallsBackAloneToItsDefault(final String key, final String value) {
         final FailedLoginsSettingsLoader loader = new FailedLoginsSettingsLoader(
@@ -170,6 +173,38 @@ final class FailedLoginsSettingsLoaderTest {
         MatcherAssert.assertThat(
             FailedLoginsSettingsLoader.activeSupplier().get().lockAfterFailures(),
             new IsEqual<>(9)
+        );
+    }
+
+    @Test
+    void fullLockKeysLoadWithDefaults() {
+        MatcherAssert.assertThat(
+            "without a row or a variable the user is locked everywhere after three addresses",
+            java.util.List.of(
+                String.valueOf(
+                    new FailedLoginsSettingsLoader(
+                        FakeAuthSettings.empty(), Map.<String, String>of()::get
+                    ).get().fullLockEnabled()
+                ),
+                String.valueOf(
+                    new FailedLoginsSettingsLoader(
+                        FakeAuthSettings.empty(), Map.<String, String>of()::get
+                    ).get().fullLockAddresses()
+                )
+            ),
+            new IsEqual<>(java.util.List.of("true", "3"))
+        );
+        final FailedLoginsSettingsLoader loader = new FailedLoginsSettingsLoader(
+            FakeAuthSettings.withRows(Map.of("failed_logins_full_lock_enabled", "false")),
+            Map.of("PANTERA_FAILED_LOGINS_FULL_LOCK_ADDRESSES", "5")::get
+        );
+        MatcherAssert.assertThat(
+            "the row switches it off, the environment sets the number of addresses",
+            java.util.List.of(
+                String.valueOf(loader.get().fullLockEnabled()),
+                String.valueOf(loader.get().fullLockAddresses())
+            ),
+            new IsEqual<>(java.util.List.of("false", "5"))
         );
     }
 

@@ -116,6 +116,47 @@ final class DockerManifestByTagHandlerTest {
     }
 
     @Test
+    void servesAStoredManifestCooldownCannotCheck() throws Exception {
+        this.upstream.putManifest(
+            "/v2/library/nginx/manifests/latest", FAKE_DIGEST, "{\"schemaVersion\":2}"
+        );
+        this.cooldown.unchecked();
+        final Response resp = new DockerManifestByTagHandler(
+            this.upstream, this.cooldown, new NullInspector(), "docker-proxy", "docker-test",
+            new CooldownImageName("docker-test", new com.auto1.pantera.docker.misc.OfficialImageName(false)),
+            ManifestReleaseRecorder.NONE,
+            (name, digest) -> CompletableFuture.completedFuture(
+                "library/nginx".equals(name) && FAKE_DIGEST.equals(digest)
+            )
+        ).handle(
+            new RequestLine(RqMethod.GET, "/v2/library/nginx/manifests/latest"),
+            Headers.EMPTY, Content.EMPTY, "alice"
+        ).get();
+        assertThat(resp.status().code(), equalTo(200));
+    }
+
+    @Test
+    void refusesAManifestNotStoredCooldownCannotCheck() throws Exception {
+        this.upstream.putManifest(
+            "/v2/library/nginx/manifests/latest", FAKE_DIGEST, "{\"schemaVersion\":2}"
+        );
+        this.cooldown.unchecked();
+        final Response resp = this.handler.handle(
+            new RequestLine(RqMethod.GET, "/v2/library/nginx/manifests/latest"),
+            Headers.EMPTY, Content.EMPTY, "alice"
+        ).get();
+        assertThat("403", resp.status().code(), equalTo(403));
+        assertThat(
+            "marker", headerValue(resp, "X-Pantera-Cooldown"), equalTo("unavailable")
+        );
+        assertThat(
+            "a Registry v2 error the client prints",
+            new ObjectMapper().readTree(bodyBytes(resp)).get("errors").get(0).get("code").asText(),
+            equalTo("DENIED")
+        );
+    }
+
+    @Test
     void tagBlockedReturns404ManifestUnknown() throws Exception {
         this.upstream.putManifest(
             "/v2/library/nginx/manifests/latest",
@@ -324,6 +365,11 @@ final class DockerManifestByTagHandlerTest {
     /** Scripted {@link CooldownService}: flags listed versions as blocked. */
     private static final class ScriptedCooldown implements CooldownService {
         private final Set<String> blocked = new HashSet<>();
+        private volatile boolean unchecked;
+
+        void unchecked() {
+            this.unchecked = true;
+        }
 
         void block(final String... versions) {
             for (final String v : versions) {
@@ -335,6 +381,9 @@ final class DockerManifestByTagHandlerTest {
         public CompletableFuture<CooldownResult> evaluate(
             final CooldownRequest request, final CooldownInspector inspector
         ) {
+            if (this.unchecked) {
+                return CompletableFuture.completedFuture(CooldownResult.unchecked());
+            }
             if (!this.blocked.contains(request.version())) {
                 return CompletableFuture.completedFuture(CooldownResult.allowed());
             }

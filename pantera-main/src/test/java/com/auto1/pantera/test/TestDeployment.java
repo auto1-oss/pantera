@@ -10,11 +10,11 @@
  */
 package com.auto1.pantera.test;
 
-import com.auto1.pantera.rpm.misc.UncheckedConsumer;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -38,8 +38,10 @@ import org.testcontainers.containers.BindMode;
 import org.testcontainers.containers.Container.ExecResult;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
+import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.containers.output.OutputFrame;
 import org.testcontainers.containers.output.Slf4jLogConsumer;
+import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.images.builder.ImageFromDockerfile;
 import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.lifecycle.Startable;
@@ -85,6 +87,16 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
     private ClientContainer client;
 
     /**
+     * Whether a PostgreSQL database runs beside Pantera.
+     */
+    private boolean database;
+
+    /**
+     * PostgreSQL database, reachable as {@code postgres:5432} on the network.
+     */
+    private PostgreSQLContainer<?> postgres;
+
+    /**
      * Pantera loggers.
      */
     private final ConcurrentMap<String, Consumer<OutputFrame>> aloggers;
@@ -117,9 +129,41 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
         this.aloggers = new ConcurrentHashMap<>();
     }
 
+    /**
+     * Run a PostgreSQL database beside Pantera, as {@code postgres:5432} on
+     * the network (database {@code artifacts}, user and password
+     * {@code pantera}), started before Pantera.
+     *
+     * @return This deployment
+     */
+    public TestDeployment withPostgres() {
+        this.database = true;
+        return this;
+    }
+
+    /**
+     * Host and port of the PostgreSQL database, as the test JVM reaches it.
+     *
+     * @return Host and port
+     */
+    public String postgresAddress() {
+        return String.format(
+            "%s:%d", this.postgres.getHost(), this.postgres.getMappedPort(5432)
+        );
+    }
+
     @Override
     public void beforeEach(final ExtensionContext context) throws Exception {
         this.net = Network.newNetwork();
+        if (this.database) {
+            this.postgres = new PostgreSQLContainer<>("postgres:15")
+                .withDatabaseName("artifacts")
+                .withUsername("pantera")
+                .withPassword("pantera")
+                .withNetwork(this.net)
+                .withNetworkAliases("postgres");
+            this.postgres.start();
+        }
         this.pantera = this.asup.entrySet().stream()
             .map(entry -> new MapEntry<>(entry.getKey(), entry.getValue().get()))
             .map(
@@ -144,9 +188,6 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
         this.pantera.values().forEach(GenericContainer::start);
         this.client.start();
         this.client.execInContainer("sleep", "1");
-        this.pantera.values().forEach(
-            new UncheckedConsumer<>(cnt -> cnt.execInContainer("sleep", "1"))
-        );
     }
 
     @Override
@@ -158,6 +199,9 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
         if (this.client != null) {
             this.client.stop();
             this.client.close();
+        }
+        if (this.postgres != null) {
+            this.postgres.stop();
         }
         if (this.net != null) {
             this.net.close();
@@ -377,7 +421,13 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
     public static final class PanteraContainer extends GenericContainer<PanteraContainer> {
 
         /**
-         * New default pantera container.
+         * Longest wait for Pantera to start.
+         */
+        private static final Duration STARTUP = Duration.ofMinutes(2);
+
+        /**
+         * New default pantera container: the image test_images/build.sh builds
+         * from pantera-main/Dockerfile, the definition of the published image.
          */
         public PanteraContainer() {
             this(DockerImageName.parse("pantera/pantera-tests:1.0-SNAPSHOT"));
@@ -392,6 +442,26 @@ public final class TestDeployment implements BeforeEachCallback, AfterEachCallba
         public PanteraContainer(final DockerImageName name) {
             super(name);
             this.withEnv("JVM_ARGS", "-XX:+TieredCompilation -XX:TieredStopAtLevel=1");
+            // The image attaches the Elastic APM agent; no APM server runs here.
+            this.withEnv("ELASTIC_APM_ENABLED", "false");
+            // The image has no shell to wait in: a container has started when
+            // Pantera says so.
+            this.waitingFor(
+                Wait.forLogMessage(".*Pantera started successfully.*", 1)
+                    .withStartupTimeout(PanteraContainer.STARTUP)
+            );
+            // Pantera signs its tokens with an RS256 key pair and does not
+            // start without one. The container gets it as a real one does:
+            // PEM files whose paths the config reads from the environment.
+            final TestJwtKeys keys = TestJwtKeys.instance();
+            this.withEnv("JWT_PRIVATE_KEY_PATH", TestJwtKeys.PRIVATE_IN_CONTAINER)
+                .withEnv("JWT_PUBLIC_KEY_PATH", TestJwtKeys.PUBLIC_IN_CONTAINER)
+                .withCopyToContainer(
+                    Transferable.of(keys.privatePem(), 0644), TestJwtKeys.PRIVATE_IN_CONTAINER
+                )
+                .withCopyToContainer(
+                    Transferable.of(keys.publicPem(), 0644), TestJwtKeys.PUBLIC_IN_CONTAINER
+                );
         }
 
         /**

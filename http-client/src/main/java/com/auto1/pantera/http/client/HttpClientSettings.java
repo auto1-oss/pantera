@@ -159,7 +159,9 @@ public class HttpClientSettings {
     private boolean followRedirects;
 
     /**
-     * Use http3 transport.
+     * Whether the settings ask for HTTP/3 ({@code http3: true}). HTTP/3 is not
+     * available: the client always uses HTTP/1.1, and this is read only to
+     * warn that the key is ignored.
      */
     private boolean http3;
 
@@ -390,6 +392,11 @@ public class HttpClientSettings {
         return this;
     }
 
+    /**
+     * Whether the settings ask for HTTP/3. Read only to warn that the key is
+     * ignored: the client never uses HTTP/3.
+     * @return True if {@code http3: true} was set
+     */
     public boolean http3() {
         return http3;
     }
