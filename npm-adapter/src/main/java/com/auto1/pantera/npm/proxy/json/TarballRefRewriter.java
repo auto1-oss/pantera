@@ -115,9 +115,15 @@ public final class TarballRefRewriter {
             this.scratch = new byte[len];
         }
         chunk.duplicate().get(this.scratch, 0, len);
+        final byte[] bytes = this.scratch;
         int flushed = 0;
-        for (int pos = 0; pos < len; pos += 1) {
-            final byte current = this.scratch[pos];
+        int pos = 0;
+        while (pos < len) {
+            pos = this.skip(bytes, pos, len);
+            if (pos == len) {
+                break;
+            }
+            final byte current = bytes[pos];
             if (this.state == State.CAPTURE) {
                 if (this.closes(current)) {
                     out.write(this.rewritten());
@@ -127,13 +133,60 @@ public final class TarballRefRewriter {
                     this.value.write(current);
                 }
             } else if (this.step(current)) {
-                out.write(this.scratch, flushed, pos + 1 - flushed);
+                out.write(bytes, flushed, pos + 1 - flushed);
                 flushed = pos + 1;
             }
+            pos += 1;
         }
         if (this.state != State.CAPTURE) {
-            out.write(this.scratch, flushed, len - flushed);
+            out.write(bytes, flushed, len - flushed);
         }
+    }
+
+    /**
+     * Pass over the bytes that cannot change the lexer state, in one go:
+     * outside any string everything but a quote; inside a string (not right
+     * after a backslash) everything but a quote or a backslash, recorded as
+     * the per-byte path would record it.
+     *
+     * @param bytes Chunk
+     * @param from First byte to look at
+     * @param end End of the chunk
+     * @return Position of the next byte the per-byte path must see, or
+     *  {@code end}
+     */
+    private int skip(final byte[] bytes, final int from, final int end) {
+        int pos = from;
+        if (this.state == State.OUTSIDE) {
+            while (pos < end && bytes[pos] != '"') {
+                pos += 1;
+            }
+        } else if (!this.escaped && (this.state == State.STRING || this.state == State.CAPTURE)) {
+            while (pos < end && bytes[pos] != '"' && bytes[pos] != '\\') {
+                pos += 1;
+            }
+            if (this.state == State.STRING) {
+                this.remember(bytes, from, pos);
+            } else {
+                this.value.write(bytes, from, pos - from);
+            }
+        }
+        return pos;
+    }
+
+    /**
+     * Record plain string bytes as {@link #inString(byte)} records each of
+     * them: only the last {@link #TAIL} can still be in the ring.
+     *
+     * @param bytes Chunk
+     * @param from First byte
+     * @param end End of the run
+     */
+    private void remember(final byte[] bytes, final int from, final int end) {
+        for (int idx = Math.max(from, end - TarballRefRewriter.TAIL); idx < end; idx += 1) {
+            this.tail[(int) ((this.length + idx - from) & (TarballRefRewriter.TAIL - 1))] = bytes[idx];
+        }
+        this.length += end - from;
     }
 
     /**
