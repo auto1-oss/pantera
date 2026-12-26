@@ -324,6 +324,39 @@ class ProxySliceTest {
         );
     }
 
+    @ParameterizedTest
+    @CsvSource({
+        "example_project-1.2.3-py3-none-any.whl,false",
+        "example_project-1.2.3.tar.gz,false",
+        "example_project-1.2.3.egg,true"
+    })
+    void leavesTheCopyOfADistributionToTheCallerThatStoresIt(
+        final String filename, final boolean stored
+    ) throws Exception {
+        final byte[] data = "file body".getBytes(StandardCharsets.UTF_8);
+        final Headers headers = Headers.from(new Authorization.Basic(USER, PASSWORD))
+            .add(ProxySlice.STORED_BY_CALLER, "true");
+        final Response response = this.newProxySlice(
+            new SliceSimple(ResponseBuilder.ok().body(data).build()),
+            new TestClientSlices(line -> ResponseBuilder.internalError().build()),
+            Optional.of(this.events)
+        ).response(
+            new RequestLine(RqMethod.GET, String.format("/%s", filename)), headers, Content.EMPTY
+        ).join();
+        MatcherAssert.assertThat(
+            "the file is served", response.body().asBytes(), new IsEqual<>(data)
+        );
+        // A copy is saved once the body ends; give it the time it takes.
+        Thread.sleep(300L);
+        MatcherAssert.assertThat(
+            "the caller's writer stores and checks a wheel or sdist; this slice keeps no"
+                + " second copy (other files are not the caller's)",
+            this.storage.exists(new Key.From(filename)).join(),
+            new IsEqual<>(stored)
+        );
+        MatcherAssert.assertThat("the download is still announced", this.events.size(), Matchers.is(1));
+    }
+
     @Test
     void enqueuesEventWithReleaseInfoForArtifacts() {
         final byte[] data = "wheel body".getBytes(StandardCharsets.UTF_8);

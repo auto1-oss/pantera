@@ -58,9 +58,11 @@ import java.util.concurrent.ForkJoinPool;
  * to both the client and the local temp file in a single pass, so the
  * client receives TTFB at upstream TTFB + a few ms rather than after the
  * full body buffers. No checksum files are fetched: PyPI publishes a
- * file's hashes in the index, which the client checks. Concurrent
- * requests for the same uncached primary collapse via {@link SingleFlight}
- * to a single upstream call.
+ * file's hashes in the index, which the client checks, and the cache checks
+ * the file against the hashes the stored project page lists for it
+ * ({@link ListedDigests}) before it is stored. Concurrent requests for the
+ * same uncached primary collapse via {@link SingleFlight} to a single
+ * upstream call.
  *
  * @since 1.0
  */
@@ -119,6 +121,12 @@ public final class CachedPyProxySlice implements Slice {
      * {@link #rawStorage} is empty.
      */
     private final ProxyCacheWriter cacheWriter;
+
+    /**
+     * Digests the stored project pages list for the files; null when
+     * {@link #rawStorage} is empty.
+     */
+    private final ListedDigests listed;
 
     /**
      * Per-key single-flight gate for the primary-artifact path (T-P06).
@@ -215,6 +223,7 @@ public final class CachedPyProxySlice implements Slice {
         this.cacheWriter = storage
             .map(raw -> new ProxyCacheWriter(raw, repoName, meterRegistry()))
             .orElse(null);
+        this.listed = storage.map(ListedDigests::new).orElse(null);
         this.primarySingleFlight = new SingleFlight<>(
             Duration.ofMinutes(5),
             10_000,
@@ -288,7 +297,7 @@ public final class CachedPyProxySlice implements Slice {
      * @param path Request path.
      * @return {@code true} if the path ends with a primary-artifact extension.
      */
-    private static boolean isPrimaryArtifact(final String path) {
+    static boolean isPrimaryArtifact(final String path) {
         if (path.endsWith("/")) {
             return false;
         }
@@ -574,7 +583,11 @@ public final class CachedPyProxySlice implements Slice {
         // The request headers carry the authenticated caller and the
         // X-Pantera-Ctx-* request context; the origin derives the audit
         // user.name / client.ip / trace.id of this fetch from them.
-        return this.origin.response(line, headers, Content.EMPTY)
+        // The origin is told this slice stores the file: its own copy would
+        // be stored unchecked, and written a second time.
+        return this.origin.response(
+            line, headers.copy().add(ProxySlice.STORED_BY_CALLER, "true"), Content.EMPTY
+        )
             .thenCompose(resp -> {
                 if (CachedPyProxySlice.isCooldownVerdict(resp)) {
                     // Pantera's own cooldown 403 for a blocked file, not an
@@ -638,6 +651,10 @@ public final class CachedPyProxySlice implements Slice {
                     // commit until they came back.
                     Map.of(),
                     Collections.emptySet(),
+                    // The hashes the stored project page lists for the
+                    // file, read while it streams: a file that does not
+                    // match them is not cached.
+                    this.listed.of(path),
                     ctx
                 ).toCompletableFuture().thenApply(result -> {
                     if (result instanceof Result.Err<ProxyCacheWriter.StreamedArtifact> err) {

@@ -59,6 +59,8 @@ Every 5xx response that Pantera generates internally carries an `X-Pantera-Fault
 
 **Action:** Usually resolves within a refetch cycle. If sustained, verify the upstream registry is not itself serving drift; the corresponding cache entry is naturally absent so the next client request re-fetches from scratch.
 
+**A file sent while it was checked.** A PyPI proxy sends a wheel or sdist to the client as it arrives and checks it against the hashes its stored project page lists for it (the `hashes` of the PEP 691 JSON page, the `#sha256=` of the HTML page's link). When they differ the client has already had a `200`, and pip, uv or Poetry refuse the file on their own check of the same hash; the proxy does not store it. The same counter counts it, and an `ERROR` (`event.action: cache_write`, `event.outcome: integrity_failure`) names the file, the hash the page lists (`index_claim=`) and the hash of the bytes (`computed=`). A file whose project page is not stored, or does not list it, is stored unchecked. If the mismatch persists, compare the upstream's page with its file: an index whose page and files come from different mirrors or epochs shows this.
+
 ---
 
 ## AllProxiesFailed pass-through (behavior change in v2.2.0)
